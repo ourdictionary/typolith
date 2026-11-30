@@ -153,3 +153,48 @@ def test_upgraded_train_bundle_contents(tmp_path: Path) -> None:
         assert "RESIZE_MODE:-add" in sh
         nb = json.loads(zf.read("colab_train.ipynb").decode("utf-8"))
         assert len(nb["cells"]) >= 5
+
+
+def _make_dense_300dpi_page(path: Path) -> None:
+    """Create a synthetic 300-dpi page with 45 px line pitch where fixed raise_top=52 would overlap."""
+    im = Image.new("RGB", (600, 320), (255, 255, 255))
+    dr = ImageDraw.Draw(im)
+    for y_top in (40, 85, 130, 175, 220):
+        dr.rectangle((60, y_top, 520, y_top + 18), fill=(15, 15, 15))
+    im.save(path)
+
+
+def test_adaptive_raise_top_for_dense_300dpi_and_sparse_600dpi_pages(tmp_path: Path) -> None:
+    from typolith.engines.geometry import compute_adaptive_raise_top
+
+    dense_baselines = [[(60, y), (520, y)] for y in (55, 100, 145, 190)]  # pitch = 45 px
+    assert compute_adaptive_raise_top(dense_baselines, max_raise_top_px=52) == [35, 35, 35, 35]
+
+    footnote_baselines = [[(60, y), (400, y)] for y in (500, 535, 570)]  # pitch = 35 px
+    assert compute_adaptive_raise_top(footnote_baselines, max_raise_top_px=52) == [27, 27, 27]
+
+    sparse_baselines = [[(60, y), (520, y)] for y in (120, 216, 312)]  # pitch = 96 px (600 dpi)
+    assert compute_adaptive_raise_top(sparse_baselines, max_raise_top_px=52) == [52, 52, 52]
+
+    assert compute_adaptive_raise_top(dense_baselines, max_raise_top_px=0) == [0, 0, 0, 0]
+
+    dense_img = tmp_path / "dense300.png"
+    _make_dense_300dpi_page(dense_img)
+    engine = ProjectionLayoutEngine()
+
+    auto_regions = engine.segment_page(dense_img, page_id="p0001", raise_top_px=52, auto_raise_top=True)
+    auto_lines = auto_regions[0].lines
+    assert len(auto_lines) == 5
+    for prev_ln, next_ln in zip(auto_lines, auto_lines[1:]):
+        prev_base_y = min(p[1] for p in prev_ln.baseline)
+        next_top_y = min(p[1] for p in next_ln.polygon)
+        assert next_top_y > prev_base_y
+
+    fixed_regions = engine.segment_page(dense_img, page_id="p0001", raise_top_px=52, auto_raise_top=False)
+    fixed_lines = fixed_regions[0].lines
+    overlaps = sum(
+        1
+        for prev_ln, next_ln in zip(fixed_lines, fixed_lines[1:])
+        if min(p[1] for p in next_ln.polygon) <= min(p[1] for p in prev_ln.baseline)
+    )
+    assert overlaps >= 1

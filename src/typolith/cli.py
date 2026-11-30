@@ -27,6 +27,7 @@ def _cmd_init(args: argparse.Namespace) -> int:
         name=args.name or Path(args.project).resolve().name,
         script_profile=args.profile,
         raise_top_px=args.raise_top,
+        auto_raise_top=args.auto_raise_top,
     )
     print(f"Initialized Typolith project '{proj.manifest.name}' at {proj.root}")
     return 0
@@ -73,6 +74,7 @@ def _cmd_segment(args: argparse.Namespace) -> int:
             page_id=pid,
             backend=args.backend,
             raise_top_px=args.raise_top,
+            auto_raise_top=args.auto_raise_top,
             overwrite_verified=args.overwrite_verified,
         )
         used_engine = engine_name
@@ -251,6 +253,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_init.add_argument("--name", default=None, help="Human-readable project name")
     p_init.add_argument("--profile", default="cu-synodal", help="Script profile (e.g. cu-synodal, pre-1918)")
     p_init.add_argument("--raise-top", type=int, default=52, help="Default raise_top polygon shift in px")
+    p_init.add_argument(
+        "--auto-raise-top",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Adapt raise_top ceiling to detected line pitch (default: enabled)",
+    )
     p_init.set_defaults(func=_cmd_init)
 
     p_imp = sub.add_parser("import", help="Import image folder, PDF, or DjVu into project")
@@ -271,6 +279,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_seg.add_argument("project", help="Existing Typolith project directory")
     p_seg.add_argument("--backend", default="auto", choices=["auto", "projection", "blla"], help="Layout engine")
     p_seg.add_argument("--raise-top", type=int, default=None, help="Override raise_top px above baseline")
+    p_seg.add_argument(
+        "--auto-raise-top",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Override automatic raise_top pitch adaptation (default: use project setting)",
+    )
     p_seg.add_argument("--pages", default=None, help="Comma-separated page IDs (default: all)")
     p_seg.add_argument("--overwrite-verified", action="store_true", help="Allow re-segmenting verified lines")
     p_seg.set_defaults(func=_cmd_segment)

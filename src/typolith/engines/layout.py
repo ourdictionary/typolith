@@ -12,7 +12,7 @@ import numpy as np
 from PIL import Image
 
 from typolith.engines.base import LayoutEngine
-from typolith.engines.geometry import is_rubric_mask, raise_polygon_top
+from typolith.engines.geometry import compute_adaptive_raise_top, is_rubric_mask, raise_polygon_top
 from typolith.ir.models import TextLine, TextRegion
 from typolith.storage.pagexml import read_page_xml
 
@@ -272,11 +272,10 @@ class ProjectionLayoutEngine:
         region_id: str,
         region_order: int,
         region_type: str,
+        auto_raise_top: bool = True,
     ) -> TextRegion | None:
         bands = _segment_line_bands(sub_ink)
-        lines: list[TextLine] = []
-        reg_xs: list[int] = []
-        reg_ys: list[int] = []
+        raw_items: list[tuple[list[tuple[int, int]], list[tuple[int, int]]]] = []
 
         for y0_rel, y1_rel in bands:
             band_ink = sub_ink[y0_rel : y1_rel + 1, :]
@@ -295,10 +294,28 @@ class ProjectionLayoutEngine:
 
             baseline = [(lx0, by), (lx1, by)]
             raw_poly = [(lx0, y0), (lx1, y0), (lx1, y1), (lx0, y1)]
+            raw_items.append((raw_poly, baseline))
+
+        if not raw_items:
+            return None
+
+        if auto_raise_top:
+            raises = compute_adaptive_raise_top(
+                [b for _, b in raw_items],
+                max_raise_top_px=raise_top_px,
+            )
+        else:
+            raises = [raise_top_px] * len(raw_items)
+
+        lines: list[TextLine] = []
+        reg_xs: list[int] = []
+        reg_ys: list[int] = []
+
+        for (raw_poly, baseline), eff_raise in zip(raw_items, raises):
             raised_poly = raise_polygon_top(
                 raw_poly,
                 baseline,
-                min_above_baseline_px=raise_top_px,
+                min_above_baseline_px=eff_raise,
                 image_height=image_height,
             )
 
@@ -320,9 +337,6 @@ class ProjectionLayoutEngine:
                 reg_xs.append(px)
                 reg_ys.append(py)
 
-        if not lines:
-            return None
-
         reg_poly = [
             (min(reg_xs), min(reg_ys)),
             (max(reg_xs), min(reg_ys)),
@@ -342,6 +356,7 @@ class ProjectionLayoutEngine:
         image_path: Path,
         page_id: str,
         raise_top_px: int = 52,
+        auto_raise_top: bool = True,
     ) -> list[TextRegion]:
         with Image.open(image_path) as im:
             rgb_img = im.convert("RGB")
@@ -383,6 +398,7 @@ class ProjectionLayoutEngine:
                 region_id="r0",
                 region_order=region_order,
                 region_type="header",
+                auto_raise_top=auto_raise_top,
             )
             if hdr_reg is not None:
                 regions.append(hdr_reg)
@@ -401,6 +417,7 @@ class ProjectionLayoutEngine:
                 region_id=f"r{r_idx}",
                 region_order=region_order,
                 region_type="paragraph",
+                auto_raise_top=auto_raise_top,
             )
             if col_reg is not None:
                 regions.append(col_reg)
@@ -426,6 +443,7 @@ class KrakenBllaLayoutEngine:
         image_path: Path,
         page_id: str,
         raise_top_px: int = 52,
+        auto_raise_top: bool = True,
     ) -> list[TextRegion]:
         exe = self.kraken_bin or shutil.which("kraken")
         if not exe:
@@ -452,13 +470,20 @@ class KrakenBllaLayoutEngine:
         line_idx = 0
         for r_idx, reg in enumerate(parsed.regions, start=1):
             norm_lines: list[TextLine] = []
-            for line in reg.lines:
+            if auto_raise_top:
+                raises = compute_adaptive_raise_top(
+                    [list(ln.baseline) for ln in reg.lines],
+                    max_raise_top_px=raise_top_px,
+                )
+            else:
+                raises = [raise_top_px] * len(reg.lines)
+            for line, eff_raise in zip(reg.lines, raises):
                 line_idx += 1
                 raw_poly = list(line.raw_polygon or line.polygon)
                 raised_poly = raise_polygon_top(
                     raw_poly,
                     line.baseline,
-                    min_above_baseline_px=raise_top_px,
+                    min_above_baseline_px=eff_raise,
                     image_height=height,
                 )
                 norm_lines.append(

@@ -27,6 +27,7 @@ class ProjectUpdateRequest(BaseModel):
     name: str | None = None
     script_profile: str | None = None
     raise_top_px: int | None = None
+    auto_raise_top: bool | None = None
 
 
 class LineUpdateRequest(BaseModel):
@@ -84,6 +85,7 @@ class ImportRequest(BaseModel):
 class SegmentRequest(BaseModel):
     backend: str = "auto"
     raise_top_px: int | None = None
+    auto_raise_top: bool | None = None
     overwrite_verified: bool = False
 
 
@@ -182,6 +184,7 @@ def create_app(project_dir: Path | None = None, frontend_dist: Path | None = Non
                 page_id=page_id,
                 backend=req.backend,
                 raise_top_px=req.raise_top_px,
+                auto_raise_top=req.auto_raise_top,
                 overwrite_verified=req.overwrite_verified,
             )
         except (KeyError, FileNotFoundError) as exc:
@@ -313,6 +316,7 @@ def create_app(project_dir: Path | None = None, frontend_dist: Path | None = Non
                 name=body.name,
                 script_profile=body.script_profile,
                 raise_top_px=body.raise_top_px,
+                auto_raise_top=body.auto_raise_top,
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -336,6 +340,7 @@ def create_app(project_dir: Path | None = None, frontend_dist: Path | None = Non
                     page_id=pid,
                     backend=req.backend,
                     raise_top_px=req.raise_top_px,
+                    auto_raise_top=req.auto_raise_top,
                     overwrite_verified=req.overwrite_verified,
                 )
                 used_engine = engine_name

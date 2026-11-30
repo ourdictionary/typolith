@@ -54,6 +54,7 @@ class TypolithProject:
         name: str,
         script_profile: str = "cu-synodal",
         raise_top_px: int = 52,
+        auto_raise_top: bool = True,
     ) -> TypolithProject:
         root = root.resolve()
         root.mkdir(parents=True, exist_ok=True)
@@ -63,6 +64,7 @@ class TypolithProject:
             name=name,
             script_profile=script_profile,
             raise_top_px=raise_top_px,
+            auto_raise_top=auto_raise_top,
             pages=[],
         )
         project = cls(root)
@@ -281,6 +283,7 @@ class TypolithProject:
         page_id: str,
         backend: str = "auto",
         raise_top_px: int | None = None,
+        auto_raise_top: bool | None = None,
         overwrite_verified: bool = False,
     ) -> tuple[Page, str]:
         """Run layout segmentation on a page and persist updated PAGE XML + index."""
@@ -296,11 +299,13 @@ class TypolithProject:
             raise ValueError("Page contains verified lines; pass overwrite_verified=True to re-segment")
 
         effective_raise = self.manifest.raise_top_px if raise_top_px is None else raise_top_px
+        effective_auto = self.manifest.auto_raise_top if auto_raise_top is None else auto_raise_top
         engine = get_layout_engine(backend=backend)
         regions = engine.segment_page(
             image_path=self.pages_dir / page.image_filename,
             page_id=page.id,
             raise_top_px=effective_raise,
+            auto_raise_top=effective_auto,
         )
         page.regions = regions
         page.status = "segmented"
@@ -380,6 +385,7 @@ class TypolithProject:
         name: str | None = None,
         script_profile: str | None = None,
         raise_top_px: int | None = None,
+        auto_raise_top: bool | None = None,
     ) -> ProjectManifest:
         """Validate and persist updates to project manifest metadata."""
         manifest = self.manifest.model_copy(deep=True)
@@ -398,6 +404,8 @@ class TypolithProject:
             if not (0 <= raise_top_px <= 200):
                 raise ValueError(f"raise_top_px must be between 0 and 200, got {raise_top_px}")
             manifest.raise_top_px = int(raise_top_px)
+        if auto_raise_top is not None:
+            manifest.auto_raise_top = bool(auto_raise_top)
         self._write_manifest(manifest)
         return manifest
 

@@ -20,6 +20,101 @@ def interpolate_baseline(baseline: list[Point], x: float) -> float:
     return float(pts[-1][1])
 
 
+def _baseline_stats(baseline: list[Point]) -> tuple[float, int, int] | None:
+    if not baseline:
+        return None
+    xs = [p[0] for p in baseline]
+    ys = [p[1] for p in baseline]
+    return (float(np.median(ys)), int(min(xs)), int(max(xs)))
+
+
+def _closest_prev_dy(
+    ordered: list[tuple[int, float, int, int]],
+    pos: int,
+) -> float | None:
+    _, by, x0, x1 = ordered[pos]
+    best_overlap_dy: float | None = None
+    best_any_dy: float | None = None
+    for j in range(pos - 1, -1, -1):
+        _, py, px0, px1 = ordered[j]
+        dy = by - py
+        if dy < 8.0:
+            continue
+        if best_any_dy is None:
+            best_any_dy = dy
+        if min(x1, px1) >= max(x0, px0):
+            best_overlap_dy = dy
+            break
+    return best_overlap_dy if best_overlap_dy is not None else best_any_dy
+
+
+def estimate_line_pitch_px(baselines: list[list[Point]]) -> float | None:
+    """Estimate median vertical line spacing (pitch) from a list of baselines."""
+    items: list[tuple[int, float, int, int]] = []
+    for idx, bl in enumerate(baselines):
+        st = _baseline_stats(bl)
+        if st is not None:
+            items.append((idx, st[0], st[1], st[2]))
+    if len(items) < 2:
+        return None
+
+    ordered = sorted(items, key=lambda it: (it[1], it[2]))
+    diffs: list[float] = []
+    for pos in range(1, len(ordered)):
+        dy = _closest_prev_dy(ordered, pos)
+        if dy is not None and dy >= 8.0:
+            diffs.append(dy)
+    if not diffs:
+        return None
+    return float(np.median(diffs))
+
+
+def compute_adaptive_raise_top(
+    baselines: list[list[Point]],
+    max_raise_top_px: int = 52,
+    pitch_ratio: float = 0.78,
+    min_raise_top_px: int = 12,
+    fallback_pitch_px: float | None = None,
+) -> list[int]:
+    """Compute per-line raise_top caps from local line pitch while keeping max_raise_top_px ceiling."""
+    if not baselines:
+        return []
+    if max_raise_top_px <= 0:
+        return [0] * len(baselines)
+
+    items: list[tuple[int, float, int, int]] = []
+    for idx, bl in enumerate(baselines):
+        st = _baseline_stats(bl)
+        if st is not None:
+            items.append((idx, st[0], st[1], st[2]))
+
+    region_pitch = estimate_line_pitch_px(baselines)
+    if region_pitch is None:
+        region_pitch = fallback_pitch_px
+
+    floor_px = min(min_raise_top_px, max_raise_top_px)
+    if region_pitch is not None:
+        region_cap = min(max_raise_top_px, max(floor_px, int(round(pitch_ratio * region_pitch))))
+    else:
+        region_cap = max_raise_top_px
+
+    caps = [region_cap] * len(baselines)
+    if len(items) < 2:
+        return caps
+
+    ordered = sorted(items, key=lambda it: (it[1], it[2]))
+    max_local_dy = 1.5 * region_pitch if region_pitch is not None else 200.0
+    for pos in range(1, len(ordered)):
+        orig_idx = ordered[pos][0]
+        dy = _closest_prev_dy(ordered, pos)
+        if dy is not None and 8.0 <= dy <= max_local_dy:
+            local_cap = max(floor_px, int(round(pitch_ratio * dy)))
+            caps[orig_idx] = min(region_cap, local_cap)
+        else:
+            caps[orig_idx] = region_cap
+    return caps
+
+
 def raise_polygon_top(
     polygon: list[Point],
     baseline: list[Point],
