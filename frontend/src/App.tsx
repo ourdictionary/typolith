@@ -53,11 +53,19 @@ type ModalKind = "import" | "export" | "vlm" | "train" | "settings" | "shortcuts
 export default function App() {
   const [theme, setTheme] = useState<ThemeMode>(() => {
     const saved = localStorage.getItem("typolith_theme");
-    return saved === "dark" ? "dark" : "light";
+    if (saved === "dark" || saved === "light") return saved;
+    if (typeof window !== "undefined" && window.matchMedia?.("(prefers-color-scheme: dark)").matches) {
+      return "dark";
+    }
+    return "light";
   });
   const [lang, setLang] = useState<LangCode>(() => {
     const saved = localStorage.getItem("typolith_lang");
     return saved === "en" ? "en" : "ru";
+  });
+  const [editorFontSize, setEditorFontSize] = useState<number>(() => {
+    const saved = Number.parseInt(localStorage.getItem("typolith_editor_font_size") ?? "", 10);
+    return Number.isFinite(saved) && saved >= 17 && saved <= 30 ? saved : 22;
   });
 
   const t = useMemo(() => getMessages(lang), [lang]);
@@ -70,6 +78,14 @@ export default function App() {
   useEffect(() => {
     localStorage.setItem("typolith_lang", lang);
   }, [lang]);
+
+  useEffect(() => {
+    localStorage.setItem("typolith_editor_font_size", String(editorFontSize));
+  }, [editorFontSize]);
+
+  const handleChangeFontSize = useCallback((delta: number) => {
+    setEditorFontSize((prev) => Math.max(17, Math.min(30, prev + delta)));
+  }, []);
 
   const [project, setProject] = useState<ProjectInfo | null>(null);
   const [engines, setEngines] = useState<EnginesInfo | null>(null);
@@ -87,8 +103,8 @@ export default function App() {
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [canvasTool, setCanvasTool] = useState<CanvasTool>("select");
 
-  const [lineListWidth, setLineListWidth] = useState(350);
-  const [stripHeight, setStripHeight] = useState(210);
+  const [lineListWidth, setLineListWidth] = useState(390);
+  const [stripHeight, setStripHeight] = useState(265);
 
   const [query, setQuery] = useState("");
   const [searchHits, setSearchHits] = useState<SearchHit[]>([]);
@@ -183,6 +199,50 @@ export default function App() {
     [pageLines, selectedLineId]
   );
 
+  const activePageIndex = useMemo(
+    () => pages.findIndex((p) => p.id === activePageId),
+    [pages, activePageId]
+  );
+
+  const selectedLineIndex = useMemo(
+    () => pageLines.findIndex((l) => l.id === selectedLineId),
+    [pageLines, selectedLineId]
+  );
+
+  const pageVerifiedCount = useMemo(
+    () => pageLines.filter((l) => l.status === "verified").length,
+    [pageLines]
+  );
+
+  const pageFlaggedCount = useMemo(
+    () => pageLines.filter((l) => l.status === "low_conf" || l.status === "disagree").length,
+    [pageLines]
+  );
+
+  const handlePrevPage = useCallback(() => {
+    if (activePageIndex > 0) {
+      setActivePageId(pages[activePageIndex - 1].id);
+    }
+  }, [activePageIndex, pages]);
+
+  const handleNextPage = useCallback(() => {
+    if (activePageIndex >= 0 && activePageIndex < pages.length - 1) {
+      setActivePageId(pages[activePageIndex + 1].id);
+    }
+  }, [activePageIndex, pages]);
+
+  const handlePrevLine = useCallback(() => {
+    if (selectedLineIndex > 0) {
+      setSelectedLineId(pageLines[selectedLineIndex - 1].id);
+    }
+  }, [selectedLineIndex, pageLines]);
+
+  const handleNextLine = useCallback(() => {
+    if (selectedLineIndex >= 0 && selectedLineIndex < pageLines.length - 1) {
+      setSelectedLineId(pageLines[selectedLineIndex + 1].id);
+    }
+  }, [selectedLineIndex, pageLines]);
+
   const handleNextFlagged = useCallback(async () => {
     const params = new URLSearchParams();
     if (activePageId) params.set("after_page_id", activePageId);
@@ -202,7 +262,8 @@ export default function App() {
       lineId: string,
       text: string,
       status: LineStatus,
-      styles?: ColorSpan[]
+      styles?: ColorSpan[],
+      preserveSelection = false
     ) => {
       const payload: { text: string; status: LineStatus; styles?: ColorSpan[] } = {
         text,
@@ -224,18 +285,28 @@ export default function App() {
       const updatedPage = (await fetch(apiUrl(`/api/pages/${encodeURIComponent(pageId)}`)).then(
         (r) => r.json()
       )) as Page;
-      setActivePage(updatedPage);
-      setActivePageId(pageId);
-      setSelectedLineId(lineId);
+      if (preserveSelection) {
+        setActivePage((curr) => (curr && curr.id === pageId ? updatedPage : curr));
+      } else {
+        setActivePage(updatedPage);
+        setActivePageId(pageId);
+        setSelectedLineId(lineId);
+      }
     },
     [loadOverview]
   );
 
   const handleSaveLine = useCallback(
-    async (lineId: string, text: string, status: LineStatus, styles?: ColorSpan[]) => {
+    async (
+      lineId: string,
+      text: string,
+      status: LineStatus,
+      styles?: ColorSpan[],
+      preserveSelection = false
+    ) => {
       if (!activePageId) return;
       const existing = pageLines.find((l) => l.id === lineId);
-      await applyLineUpdate(activePageId, lineId, text, status, styles);
+      await applyLineUpdate(activePageId, lineId, text, status, styles, preserveSelection);
       if (existing) {
         setHistoryStack((prev) =>
           pushCommand(prev, {
@@ -250,6 +321,39 @@ export default function App() {
       }
     },
     [activePageId, pageLines, applyLineUpdate]
+  );
+
+  const handleConfirmAndAdvance = useCallback(
+    async (lineId: string, text: string, styles?: ColorSpan[]) => {
+      if (!activePageId) return;
+      await handleSaveLine(lineId, text, "verified", styles);
+
+      const params = new URLSearchParams();
+      params.set("after_page_id", activePageId);
+      params.set("after_line_id", lineId);
+      const res = await fetch(apiUrl(`/api/next-flagged?${params.toString()}`));
+      if (res.ok) {
+        const data = (await res.json()) as { item: SearchHit | null };
+        if (data.item) {
+          setActivePageId(data.item.page_id);
+          setSelectedLineId(data.item.line_id);
+          return;
+        }
+      }
+
+      const idx = pageLines.findIndex((l) => l.id === lineId);
+      const orderedAfter = idx >= 0 ? [...pageLines.slice(idx + 1), ...pageLines.slice(0, idx)] : pageLines;
+      const nextUnverified = orderedAfter.find((l) => l.id !== lineId && l.status !== "verified");
+      if (nextUnverified) {
+        setSelectedLineId(nextUnverified.id);
+      } else {
+        if (idx >= 0 && idx < pageLines.length - 1) {
+          setSelectedLineId(pageLines[idx + 1].id);
+        }
+        showNotice(t.pageVerifiedNotice);
+      }
+    },
+    [activePageId, handleSaveLine, pageLines, showNotice, t.pageVerifiedNotice]
   );
 
   const handleUndo = useCallback(async () => {
@@ -666,7 +770,19 @@ export default function App() {
         else if (k === "e") setCanvasTool("edit");
         else if (k === "n") setCanvasTool("draw");
         else if (evt.key === "?") setActiveModal("shortcuts");
-        else if (evt.key === "Tab" && !evt.shiftKey && !evt.altKey && !evt.ctrlKey && !evt.metaKey) {
+        else if (evt.key === "[") {
+          evt.preventDefault();
+          handlePrevPage();
+        } else if (evt.key === "]") {
+          evt.preventDefault();
+          handleNextPage();
+        } else if (evt.key === "ArrowUp") {
+          evt.preventDefault();
+          handlePrevLine();
+        } else if (evt.key === "ArrowDown") {
+          evt.preventDefault();
+          handleNextLine();
+        } else if (evt.key === "Tab" && !evt.shiftKey && !evt.altKey && !evt.ctrlKey && !evt.metaKey) {
           evt.preventDefault();
           void handleNextFlagged();
         }
@@ -674,7 +790,16 @@ export default function App() {
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [handleNextFlagged, handleUndo, handleRedo, activeModal]);
+  }, [
+    handleNextFlagged,
+    handleUndo,
+    handleRedo,
+    handlePrevPage,
+    handleNextPage,
+    handlePrevLine,
+    handleNextLine,
+    activeModal,
+  ]);
 
   // Global drag-and-drop import
   useEffect(() => {
@@ -721,7 +846,7 @@ export default function App() {
     const startX = evt.clientX;
     const startW = lineListWidth;
     const onMove = (e: MouseEvent) => {
-      const next = Math.max(240, Math.min(560, startW - (e.clientX - startX)));
+      const next = Math.max(280, Math.min(600, startW - (e.clientX - startX)));
       setLineListWidth(next);
     };
     const onUp = () => {
@@ -737,7 +862,7 @@ export default function App() {
     const startY = evt.clientY;
     const startH = stripHeight;
     const onMove = (e: MouseEvent) => {
-      const next = Math.max(170, Math.min(460, startH - (e.clientY - startY)));
+      const next = Math.max(200, Math.min(500, startH - (e.clientY - startY)));
       setStripHeight(next);
     };
     const onUp = () => {
@@ -752,7 +877,10 @@ export default function App() {
   const showLineList = workspaceMode === "studio";
 
   return (
-    <div className="studio-shell">
+    <div
+      className="studio-shell"
+      style={{ "--editor-font-size": `${editorFontSize}px` } as React.CSSProperties}
+    >
       <TopBar
         project={project}
         engines={engines}
@@ -779,6 +907,7 @@ export default function App() {
         onOpenTrain={() => setActiveModal("train")}
         onOpenSettings={() => setActiveModal("settings")}
         onOpenShortcuts={() => setActiveModal("shortcuts")}
+        onJumpFlagged={() => void handleNextFlagged()}
         onChangeWorkspaceMode={setWorkspaceMode}
         onUndo={() => void handleUndo()}
         onRedo={() => void handleRedo()}
@@ -812,19 +941,31 @@ export default function App() {
             {workspaceMode === "reading" ? (
               <ReadingView
                 page={activePage}
+                pageIndex={activePageIndex}
+                totalPages={pages.length}
+                editorFontSize={editorFontSize}
                 selectedLineId={selectedLineId}
                 t={t}
+                onChangeFontSize={handleChangeFontSize}
+                onPrevPage={handlePrevPage}
+                onNextPage={handleNextPage}
                 onSelectLine={setSelectedLineId}
                 onCopySuccess={showNotice}
               />
             ) : (
               <PageCanvas
                 page={activePage}
+                pageIndex={activePageIndex}
+                totalPages={pages.length}
+                verifiedCount={pageVerifiedCount}
+                flaggedCount={pageFlaggedCount}
                 selectedLineId={selectedLineId}
                 tool={canvasTool}
                 t={t}
                 onChangeTool={setCanvasTool}
                 onSelectLine={setSelectedLineId}
+                onPrevPage={handlePrevPage}
+                onNextPage={handleNextPage}
                 onUpdateGeometry={handleUpdateGeometry}
                 onAddLine={handleAddLine}
                 onDeleteLine={handleDeleteLine}
@@ -840,9 +981,11 @@ export default function App() {
                     lines={pageLines}
                     selectedLineId={selectedLineId}
                     onlyFlagged={onlyFlagged}
+                    busy={busyAction !== null}
                     t={t}
                     onToggleOnlyFlagged={setOnlyFlagged}
                     onSelectLine={setSelectedLineId}
+                    onSegmentCurrent={() => void handleSegmentCurrent()}
                   />
                 </div>
               </>
@@ -854,10 +997,17 @@ export default function App() {
           <LineStripEditor
             pageId={activePageId}
             line={selectedLine}
+            lineIndex={selectedLineIndex}
+            totalLines={pageLines.length}
             scriptProfile={project?.manifest.script_profile}
             heightPx={stripHeight}
+            editorFontSize={editorFontSize}
             t={t}
+            onChangeFontSize={handleChangeFontSize}
             onSave={handleSaveLine}
+            onConfirmAndAdvance={handleConfirmAndAdvance}
+            onPrevLine={handlePrevLine}
+            onNextLine={handleNextLine}
             onNextFlagged={() => void handleNextFlagged()}
           />
         </main>

@@ -59,7 +59,7 @@ export function PageSidebar({
   const rowVirtualizer = useVirtualizer({
     count: filteredPages.length,
     getScrollElement: () => scrollRef.current,
-    estimateSize: () => (viewMode === "thumbs" ? 106 : 56),
+    estimateSize: () => (viewMode === "thumbs" ? 116 : 64),
     overscan: 6,
   });
 
@@ -72,7 +72,7 @@ export function PageSidebar({
           onClick={onToggleCollapse}
           title={t.expandSidebar}
         >
-          <PanelLeftOpen size={16} />
+          <PanelLeftOpen size={17} />
         </button>
         <span className="collapsed-page-tag mono-num">{activePageId ?? "—"}</span>
       </aside>
@@ -83,7 +83,7 @@ export function PageSidebar({
     <aside className="sidebar">
       <div className="sidebar-head">
         <div className="search-input-wrap">
-          <Search size={14} className="search-icon" />
+          <Search size={16} className="search-icon" />
           <input
             ref={searchInputRef}
             type="search"
@@ -98,7 +98,7 @@ export function PageSidebar({
           onClick={onToggleCollapse}
           title={t.collapseSidebar}
         >
-          <PanelLeftClose size={15} />
+          <PanelLeftClose size={17} />
         </button>
       </div>
 
@@ -135,7 +135,7 @@ export function PageSidebar({
               onClick={() => setViewMode("thumbs")}
               title={t.viewThumbs}
             >
-              <LayoutGrid size={13} />
+              <LayoutGrid size={15} />
             </button>
             <button
               type="button"
@@ -143,7 +143,7 @@ export function PageSidebar({
               onClick={() => setViewMode("list")}
               title={t.viewList}
             >
-              <List size={13} />
+              <List size={15} />
             </button>
           </div>
         </div>
@@ -197,7 +197,7 @@ export function PageSidebar({
                 >
                   {viewMode === "thumbs" && (
                     <div className="page-thumb-frame">
-                      <img src={pageThumbUrl(p.id, 140)} alt={p.id} loading="lazy" />
+                      <img src={pageThumbUrl(p.id, 160)} alt={p.id} loading="lazy" />
                     </div>
                   )}
                   <div className="page-meta-col">
@@ -225,7 +225,7 @@ export function PageSidebar({
 
       <div className="sidebar-footer">
         <button type="button" className="sidebar-import-btn" onClick={onOpenImport}>
-          <FilePlus2 size={14} />
+          <FilePlus2 size={16} />
           <span>{t.importMore}</span>
         </button>
       </div>

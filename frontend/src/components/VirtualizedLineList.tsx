@@ -1,4 +1,5 @@
 import { useVirtualizer } from "@tanstack/react-virtual";
+import { ScanText } from "lucide-react";
 import { type ReactNode, useEffect, useMemo, useRef } from "react";
 import type { Messages } from "../i18n";
 import type { ColorSpan, TextLine } from "../types";
@@ -7,9 +8,11 @@ interface VirtualizedLineListProps {
   lines: TextLine[];
   selectedLineId: string | null;
   onlyFlagged: boolean;
+  busy?: boolean;
   t: Messages;
   onToggleOnlyFlagged: (onlyFlagged: boolean) => void;
   onSelectLine: (lineId: string) => void;
+  onSegmentCurrent?: () => void;
 }
 
 export function renderStyledLineText(text: string, styles: ColorSpan[]): ReactNode {
@@ -56,9 +59,11 @@ export function VirtualizedLineList({
   lines,
   selectedLineId,
   onlyFlagged,
+  busy = false,
   t,
   onToggleOnlyFlagged,
   onSelectLine,
+  onSegmentCurrent,
 }: VirtualizedLineListProps) {
   const scrollRef = useRef<HTMLDivElement | null>(null);
 
@@ -70,7 +75,7 @@ export function VirtualizedLineList({
   const rowVirtualizer = useVirtualizer({
     count: visibleLines.length,
     getScrollElement: () => scrollRef.current,
-    estimateSize: () => 54,
+    estimateSize: () => 64,
     overscan: 10,
   });
 
@@ -112,7 +117,18 @@ export function VirtualizedLineList({
       <div ref={scrollRef} className="line-list-scroll">
         {visibleLines.length === 0 ? (
           <div className="line-list-empty">
-            {lines.length === 0 ? t.noLinesSegmented : t.noFlaggedOnPage}
+            <p>{lines.length === 0 ? t.noLinesSegmented : t.noFlaggedOnPage}</p>
+            {lines.length === 0 && onSegmentCurrent && (
+              <button
+                type="button"
+                className="btn-primary"
+                disabled={busy}
+                onClick={onSegmentCurrent}
+              >
+                <ScanText size={16} />
+                <span>{t.segmentNowBtn}</span>
+              </button>
+            )}
           </div>
         ) : (
           <div

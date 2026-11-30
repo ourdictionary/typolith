@@ -22,6 +22,8 @@ interface CodeMirrorLineEditorProps {
   onPickOptical: () => void;
   onPickVlm: () => void;
   onNextFlagged: () => void;
+  onPrevLine?: () => void;
+  onNextLine?: () => void;
 }
 
 export const CodeMirrorLineEditor = forwardRef<
@@ -37,6 +39,8 @@ export const CodeMirrorLineEditor = forwardRef<
     onPickOptical,
     onPickVlm,
     onNextFlagged,
+    onPrevLine,
+    onNextLine,
   },
   ref
 ) {
@@ -51,6 +55,8 @@ export const CodeMirrorLineEditor = forwardRef<
     onPickOptical,
     onPickVlm,
     onNextFlagged,
+    onPrevLine,
+    onNextLine,
   });
   callbacksRef.current = {
     onChange,
@@ -59,6 +65,8 @@ export const CodeMirrorLineEditor = forwardRef<
     onPickOptical,
     onPickVlm,
     onNextFlagged,
+    onPrevLine,
+    onNextLine,
   };
 
   useEffect(() => {
@@ -104,6 +112,22 @@ export const CodeMirrorLineEditor = forwardRef<
           return true;
         },
       },
+      {
+        key: "Alt-ArrowUp",
+        preventDefault: true,
+        run: () => {
+          callbacksRef.current.onPrevLine?.();
+          return true;
+        },
+      },
+      {
+        key: "Alt-ArrowDown",
+        preventDefault: true,
+        run: () => {
+          callbacksRef.current.onNextLine?.();
+          return true;
+        },
+      },
     ]);
 
     const theme = EditorView.theme({
@@ -112,7 +136,7 @@ export const CodeMirrorLineEditor = forwardRef<
         borderRadius: "var(--radius-md)",
         backgroundColor: "var(--surface-input)",
         color: "var(--ink-primary)",
-        fontSize: "19px",
+        fontSize: "var(--editor-font-size, 22px)",
         transition: "border-color 120ms ease, box-shadow 120ms ease",
       },
       "&.cm-focused": {
@@ -122,8 +146,8 @@ export const CodeMirrorLineEditor = forwardRef<
       },
       ".cm-content": {
         fontFamily: "var(--font-archival)",
-        padding: "10px 12px",
-        minHeight: "48px",
+        padding: "11px 14px",
+        minHeight: "56px",
         caretColor: "var(--accent)",
       },
       ".cm-line": {

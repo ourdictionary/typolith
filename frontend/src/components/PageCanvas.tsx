@@ -1,6 +1,8 @@
 import {
   ArrowDownFromLine,
   ArrowUpFromLine,
+  ChevronLeft,
+  ChevronRight,
   Contrast,
   Eye,
   Hash,
@@ -21,11 +23,17 @@ import type { CanvasTool, LineStatus, Page, Point, TextLine } from "../types";
 
 interface PageCanvasProps {
   page: Page | null;
+  pageIndex: number;
+  totalPages: number;
+  verifiedCount: number;
+  flaggedCount: number;
   selectedLineId: string | null;
   tool: CanvasTool;
   t: Messages;
   onChangeTool: (tool: CanvasTool) => void;
   onSelectLine: (lineId: string) => void;
+  onPrevPage: () => void;
+  onNextPage: () => void;
   onUpdateGeometry: (
     lineId: string,
     payload: { polygon?: Point[]; baseline?: Point[]; raise_top_delta?: number }
@@ -60,11 +68,17 @@ function clamp(v: number, lo: number, hi: number): number {
 
 export function PageCanvas({
   page,
+  pageIndex,
+  totalPages,
+  verifiedCount,
+  flaggedCount,
   selectedLineId,
   tool,
   t,
   onChangeTool,
   onSelectLine,
+  onPrevPage,
+  onNextPage,
   onUpdateGeometry,
   onAddLine,
   onDeleteLine,
@@ -449,10 +463,45 @@ export function PageCanvas({
     <div className="canvas-pane">
       <div className="canvas-top-strip">
         <div className="canvas-page-info">
+          <div className="pager-group">
+            <button
+              type="button"
+              className="mini-action-btn"
+              disabled={pageIndex <= 0}
+              onClick={onPrevPage}
+              title={t.prevPage}
+              aria-label={t.prevPage}
+            >
+              <ChevronLeft size={16} />
+            </button>
+            <span className="pager-counter mono-num">
+              {pageIndex >= 0 ? pageIndex + 1 : 1}/{Math.max(1, totalPages)}
+            </span>
+            <button
+              type="button"
+              className="mini-action-btn"
+              disabled={pageIndex < 0 || pageIndex >= totalPages - 1}
+              onClick={onNextPage}
+              title={t.nextPage}
+              aria-label={t.nextPage}
+            >
+              <ChevronRight size={16} />
+            </button>
+          </div>
           <strong className="mono-num">{page.id}</strong>
           <span className="muted mono-num">
             {page.width}×{page.height}
           </span>
+          {allLines.length > 0 && (
+            <span className="page-mini-stat mono-num">
+              {verifiedCount}/{allLines.length} {t.verifiedOf}
+              {flaggedCount > 0 && (
+                <span className="text-disagree">
+                  {" "}· {flaggedCount} {t.flaggedCount}
+                </span>
+              )}
+            </span>
+          )}
           {tool === "draw" && <span className="tool-hint-pill">{t.drawHint}</span>}
           {tool === "edit" && <span className="tool-hint-pill">{t.editHint}</span>}
         </div>
@@ -465,7 +514,7 @@ export function PageCanvas({
               onClick={() => void onUpdateGeometry(selectedLine.id, { raise_top_delta: 8 })}
               title={t.raiseTopBtn}
             >
-              <ArrowUpFromLine size={13} />
+              <ArrowUpFromLine size={15} />
               <span>{t.raiseTopBtn}</span>
             </button>
             <button
@@ -474,7 +523,7 @@ export function PageCanvas({
               onClick={() => void onUpdateGeometry(selectedLine.id, { raise_top_delta: -8 })}
               title={t.lowerTopBtn}
             >
-              <ArrowDownFromLine size={13} />
+              <ArrowDownFromLine size={15} />
               <span>{t.lowerTopBtn}</span>
             </button>
             <button
@@ -483,7 +532,7 @@ export function PageCanvas({
               onClick={() => void onDeleteLine(selectedLine.id)}
               title={t.deleteLineBtn}
             >
-              <Trash2 size={13} />
+              <Trash2 size={15} />
             </button>
           </div>
         )}
@@ -507,27 +556,30 @@ export function PageCanvas({
         <div className="hud-group">
           <button
             type="button"
-            className={tool === "select" ? "hud-btn active" : "hud-btn"}
+            className={tool === "select" ? "hud-btn hud-tool-btn active" : "hud-btn hud-tool-btn"}
             onClick={() => onChangeTool("select")}
             title={t.toolSelect}
           >
-            <MousePointer2 size={14} />
+            <MousePointer2 size={16} />
+            <span className="hud-tool-label">{t.toolSelectShort}</span>
           </button>
           <button
             type="button"
-            className={tool === "edit" ? "hud-btn active" : "hud-btn"}
+            className={tool === "edit" ? "hud-btn hud-tool-btn active" : "hud-btn hud-tool-btn"}
             onClick={() => onChangeTool("edit")}
             title={t.toolEdit}
           >
-            <PenTool size={14} />
+            <PenTool size={16} />
+            <span className="hud-tool-label">{t.toolEditShort}</span>
           </button>
           <button
             type="button"
-            className={tool === "draw" ? "hud-btn active" : "hud-btn"}
+            className={tool === "draw" ? "hud-btn hud-tool-btn active" : "hud-btn hud-tool-btn"}
             onClick={() => onChangeTool("draw")}
             title={t.toolDraw}
           >
-            <PlusSquare size={14} />
+            <PlusSquare size={16} />
+            <span className="hud-tool-label">{t.toolDrawShort}</span>
           </button>
         </div>
 
@@ -539,21 +591,28 @@ export function PageCanvas({
             className="hud-btn"
             onClick={() => setZoom((z) => clamp(+(z - 0.15).toFixed(2), 0.15, 3.0))}
           >
-            <ZoomOut size={14} />
+            <ZoomOut size={16} />
           </button>
-          <span className="hud-zoom mono-num">{Math.round(zoom * 100)}%</span>
+          <button
+            type="button"
+            className="hud-zoom mono-num"
+            onClick={fitWidth}
+            title={t.zoomResetFit}
+          >
+            {Math.round(zoom * 100)}%
+          </button>
           <button
             type="button"
             className="hud-btn"
             onClick={() => setZoom((z) => clamp(+(z + 0.15).toFixed(2), 0.15, 3.0))}
           >
-            <ZoomIn size={14} />
+            <ZoomIn size={16} />
           </button>
-          <button type="button" className="hud-btn hud-text-btn" onClick={fitWidth} title={t.zoomFitWidth}>
-            <MoveHorizontal size={13} />
+          <button type="button" className="hud-btn" onClick={fitWidth} title={t.zoomFitWidth}>
+            <MoveHorizontal size={15} />
           </button>
-          <button type="button" className="hud-btn hud-text-btn" onClick={fitPage} title={t.zoomFitPage}>
-            <Maximize size={13} />
+          <button type="button" className="hud-btn" onClick={fitPage} title={t.zoomFitPage}>
+            <Maximize size={15} />
           </button>
         </div>
 
@@ -566,7 +625,7 @@ export function PageCanvas({
             onClick={() => setShowPolygons((v) => !v)}
             title={t.layerPolygons}
           >
-            <Eye size={14} />
+            <Eye size={16} />
           </button>
           <button
             type="button"
@@ -574,7 +633,7 @@ export function PageCanvas({
             onClick={() => setShowBaselines((v) => !v)}
             title={t.layerBaselines}
           >
-            <Spline size={14} />
+            <Spline size={16} />
           </button>
           <button
             type="button"
@@ -582,7 +641,7 @@ export function PageCanvas({
             onClick={() => setShowOrder((v) => !v)}
             title={t.layerOrder}
           >
-            <Hash size={14} />
+            <Hash size={16} />
           </button>
           <button
             type="button"
@@ -590,7 +649,7 @@ export function PageCanvas({
             onClick={() => setDimScan((v) => !v)}
             title={t.layerDim}
           >
-            <Contrast size={14} />
+            <Contrast size={16} />
           </button>
         </div>
       </div>

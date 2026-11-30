@@ -1,5 +1,6 @@
 import {
   CheckCircle2,
+  ChevronLeft,
   ChevronRight,
   Contrast,
   Highlighter,
@@ -18,25 +19,44 @@ import { GraphemePalette } from "./GraphemePalette";
 interface LineStripEditorProps {
   pageId: string | null;
   line: TextLine | null;
+  lineIndex: number;
+  totalLines: number;
   scriptProfile?: string;
   heightPx: number;
+  editorFontSize: number;
   t: Messages;
+  onChangeFontSize: (delta: number) => void;
   onSave: (
     lineId: string,
     text: string,
     status: LineStatus,
+    styles?: ColorSpan[],
+    preserveSelection?: boolean
+  ) => Promise<void>;
+  onConfirmAndAdvance: (
+    lineId: string,
+    text: string,
     styles?: ColorSpan[]
   ) => Promise<void>;
+  onPrevLine: () => void;
+  onNextLine: () => void;
   onNextFlagged: () => void;
 }
 
 export function LineStripEditor({
   pageId,
   line,
+  lineIndex,
+  totalLines,
   scriptProfile,
   heightPx,
+  editorFontSize,
   t,
+  onChangeFontSize,
   onSave,
+  onConfirmAndAdvance,
+  onPrevLine,
+  onNextLine,
   onNextFlagged,
 }: LineStripEditorProps) {
   const [draft, setDraft] = useState("");
@@ -50,12 +70,45 @@ export function LineStripEditor({
   const [cropInvert, setCropInvert] = useState(false);
 
   const editorRef = useRef<CodeMirrorLineEditorHandle | null>(null);
+  const snapshotRef = useRef<{
+    lineId: string;
+    originalText: string;
+    draft: string;
+    draftStatus: LineStatus;
+    draftStyles: ColorSpan[];
+  } | null>(null);
 
   useEffect(() => {
-    setDraft(line?.text ?? "");
-    setDraftStyles(line?.styles ?? []);
-    setDraftStatus(line?.status ?? "ok");
+    const prev = snapshotRef.current;
+    const nextId = line?.id ?? null;
+    if (prev && prev.lineId && prev.lineId !== nextId && prev.draft !== prev.originalText) {
+      void onSave(prev.lineId, prev.draft, prev.draftStatus, prev.draftStyles, true);
+    }
+
+    const nextText = line?.text ?? "";
+    const nextStatus = line?.status ?? "ok";
+    const nextStyles = line?.styles ?? [];
+    setDraft(nextText);
+    setDraftStyles(nextStyles);
+    setDraftStatus(nextStatus);
+    snapshotRef.current = line
+      ? {
+          lineId: line.id,
+          originalText: nextText,
+          draft: nextText,
+          draftStatus: nextStatus,
+          draftStyles: nextStyles,
+        }
+      : null;
   }, [line?.id, line?.text, line?.status]);
+
+  useEffect(() => {
+    if (snapshotRef.current && line && snapshotRef.current.lineId === line.id) {
+      snapshotRef.current.draft = draft;
+      snapshotRef.current.draftStatus = draftStatus;
+      snapshotRef.current.draftStyles = draftStyles;
+    }
+  }, [line, draft, draftStatus, draftStyles]);
 
   // Alt+G toggles Grapheme Palette
   useEffect(() => {
@@ -70,19 +123,24 @@ export function LineStripEditor({
   }, []);
 
   const commit = useCallback(
-    async (nextStatus: LineStatus, advanceFlagged = false, overrideStyles?: ColorSpan[]) => {
+    async (nextStatus: LineStatus, advance = false, overrideStyles?: ColorSpan[]) => {
       if (!line) return;
+      const stylesToSave = overrideStyles ?? draftStyles;
       setSaving(true);
       try {
-        await onSave(line.id, draft, nextStatus, overrideStyles ?? draftStyles);
-        if (advanceFlagged) {
-          onNextFlagged();
+        if (snapshotRef.current && snapshotRef.current.lineId === line.id) {
+          snapshotRef.current.originalText = draft;
+        }
+        if (advance) {
+          await onConfirmAndAdvance(line.id, draft, stylesToSave);
+        } else {
+          await onSave(line.id, draft, nextStatus, stylesToSave);
         }
       } finally {
         setSaving(false);
       }
     },
-    [line, draft, draftStyles, onSave, onNextFlagged]
+    [line, draft, draftStyles, onSave, onConfirmAndAdvance]
   );
 
   const handleToggleRubric = useCallback(() => {
@@ -133,11 +191,39 @@ export function LineStripEditor({
     .filter(Boolean)
     .join(" ");
 
+  const isDirty = draft !== line.text;
+
   return (
     <div className="strip-pane" style={{ minHeight: `${heightPx}px` }}>
       <div className="strip-header">
         <div className="strip-meta">
+          <div className="pager-group">
+            <button
+              type="button"
+              className="mini-action-btn"
+              disabled={lineIndex <= 0}
+              onClick={onPrevLine}
+              title={t.prevLine}
+              aria-label={t.prevLine}
+            >
+              <ChevronLeft size={16} />
+            </button>
+            <span className="pager-counter mono-num">
+              {lineIndex >= 0 ? lineIndex + 1 : 1}/{Math.max(1, totalLines)}
+            </span>
+            <button
+              type="button"
+              className="mini-action-btn"
+              disabled={lineIndex < 0 || lineIndex >= totalLines - 1}
+              onClick={onNextLine}
+              title={t.nextLine}
+              aria-label={t.nextLine}
+            >
+              <ChevronRight size={16} />
+            </button>
+          </div>
           <span className="mono-num strip-line-id">{line.id}</span>
+          {isDirty && <span className="unsaved-pill">{t.unsavedBadge}</span>}
           <select
             className={`status-select status-${draftStatus}`}
             value={draftStatus}
@@ -169,13 +255,31 @@ export function LineStripEditor({
         <div className="strip-tools">
           <button
             type="button"
+            className="mini-action-btn"
+            onClick={() => onChangeFontSize(-2)}
+            disabled={editorFontSize <= 17}
+            title={t.fontSmaller}
+          >
+            <span>A−</span>
+          </button>
+          <button
+            type="button"
+            className="mini-action-btn"
+            onClick={() => onChangeFontSize(2)}
+            disabled={editorFontSize >= 30}
+            title={t.fontLarger}
+          >
+            <span>A+</span>
+          </button>
+          <button
+            type="button"
             className={cropScale !== 1 ? "mini-action-btn active" : "mini-action-btn"}
             onClick={() =>
               setCropScale((s) => (s === 1 ? 1.5 : s === 1.5 ? 2 : 1))
             }
             title={t.cropZoom}
           >
-            <ZoomIn size={13} />
+            <ZoomIn size={15} />
             <span className="mono-num">{cropScale}×</span>
           </button>
           <button
@@ -184,7 +288,7 @@ export function LineStripEditor({
             onClick={() => setCropContrast((v) => !v)}
             title={t.cropContrast}
           >
-            <Contrast size={13} />
+            <Contrast size={15} />
           </button>
           <button
             type="button"
@@ -192,7 +296,7 @@ export function LineStripEditor({
             onClick={() => setCropInvert((v) => !v)}
             title={t.cropInvert}
           >
-            <MoonStar size={13} />
+            <MoonStar size={15} />
           </button>
           <button
             type="button"
@@ -201,7 +305,7 @@ export function LineStripEditor({
             onClick={handleToggleRubric}
             title={t.rubricToggle}
           >
-            <Highlighter size={13} />
+            <Highlighter size={15} />
             <span>{t.rubricToggle}</span>
           </button>
           <button
@@ -210,11 +314,11 @@ export function LineStripEditor({
             onClick={() => setPaletteOpen((v) => !v)}
             title={t.paletteToggle}
           >
-            <Keyboard size={13} />
+            <Keyboard size={15} />
             <span>{t.paletteToggle}</span>
           </button>
-          <button type="button" onClick={onNextFlagged} className="mini-action-btn">
-            <ChevronRight size={14} />
+          <button type="button" onClick={onNextFlagged} className="mini-action-btn" title={t.jumpFlaggedTitle}>
+            <ChevronRight size={15} />
             <span>F8</span>
           </button>
         </div>
@@ -225,7 +329,7 @@ export function LineStripEditor({
           src={lineCropUrl(pageId, line.id)}
           alt={line.id}
           style={{
-            height: `${Math.round(58 * cropScale)}px`,
+            height: `${Math.round(74 * cropScale)}px`,
             filter: filterCss || undefined,
           }}
         />
@@ -244,6 +348,8 @@ export function LineStripEditor({
           if (vlm) setDraft(vlm.text);
         }}
         onNextFlagged={onNextFlagged}
+        onPrevLine={onPrevLine}
+        onNextLine={onNextLine}
       />
 
       {paletteOpen && (
@@ -313,9 +419,9 @@ export function LineStripEditor({
           type="button"
           disabled={saving}
           onClick={() => void commit("verified", true)}
-          className="btn-primary"
+          className="btn-confirm"
         >
-          <CheckCircle2 size={14} />
+          <CheckCircle2 size={16} />
           <span>{t.confirmBtn}</span>
         </button>
       </div>

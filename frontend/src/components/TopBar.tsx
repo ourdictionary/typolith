@@ -53,6 +53,7 @@ interface TopBarProps {
   onOpenTrain: () => void;
   onOpenSettings: () => void;
   onOpenShortcuts: () => void;
+  onJumpFlagged: () => void;
   onChangeWorkspaceMode: (m: WorkspaceMode) => void;
   onUndo: () => void;
   onRedo: () => void;
@@ -86,6 +87,7 @@ export function TopBar({
   onOpenTrain,
   onOpenSettings,
   onOpenShortcuts,
+  onJumpFlagged,
   onChangeWorkspaceMode,
   onUndo,
   onRedo,
@@ -114,7 +116,7 @@ export function TopBar({
     <header className="studio-topbar" ref={menuHostRef}>
       <div className="topbar-brand">
         <div className="brand-mark" aria-hidden="true">
-          <svg width="24" height="24" viewBox="0 0 32 32">
+          <svg width="30" height="30" viewBox="0 0 32 32">
             <rect width="32" height="32" rx="7" fill="var(--accent)" />
             <path d="M8 9h16v3h-6.5v12h-3V12H8V9z" fill="#F6F5F1" />
             <circle cx="22.5" cy="22.5" r="2.6" fill="var(--rubric)" />
@@ -140,9 +142,14 @@ export function TopBar({
               </span>
               <span className="progress-caption">{t.verifiedOf}</span>
               {stats.flagged > 0 && (
-                <span className="flagged-mini-badge mono-num">
+                <button
+                  type="button"
+                  className="flagged-mini-btn mono-num"
+                  onClick={onJumpFlagged}
+                  title={t.jumpFlaggedTitle}
+                >
                   {stats.flagged} {t.flaggedCount}
-                </span>
+                </button>
               )}
             </div>
             <div className="progress-track">
@@ -160,7 +167,7 @@ export function TopBar({
           disabled={busyAction !== null}
           onClick={onOpenImport}
         >
-          <FilePlus2 size={15} />
+          <FilePlus2 size={16} />
           <span>{t.importBtn}</span>
         </button>
 
@@ -171,9 +178,9 @@ export function TopBar({
             disabled={busyAction !== null}
             onClick={() => setOpenMenu((m) => (m === "segment" ? null : "segment"))}
           >
-            <ScanText size={15} />
+            <ScanText size={16} />
             <span>{busyAction === "segment" ? "..." : t.segmentBtn}</span>
-            <ChevronDown size={13} />
+            <ChevronDown size={14} />
           </button>
           {openMenu === "segment" && (
             <div className="popover-menu">
@@ -224,12 +231,13 @@ export function TopBar({
             disabled={busyAction !== null}
             onClick={() => setOpenMenu((m) => (m === "recognize" ? null : "recognize"))}
           >
-            <Cpu size={15} />
-            <span>{busyAction === "ocr" ? "..." : t.recognizeBtn}</span>
-            <ChevronDown size={13} />
+            <Cpu size={16} />
+            <span>{busyAction === "ocr" || busyAction === "verify" ? "..." : t.recognizeBtn}</span>
+            <ChevronDown size={14} />
           </button>
           {openMenu === "recognize" && (
             <div className="popover-menu">
+              <div className="popover-label">{t.recognizeOpticalSection}</div>
               {engines && engines.local_models.length > 0 ? (
                 <>
                   <select
@@ -243,7 +251,6 @@ export function TopBar({
                       </option>
                     ))}
                   </select>
-                  <div className="popover-sep" />
                   <button
                     type="button"
                     className="popover-item"
@@ -282,6 +289,20 @@ export function TopBar({
                   </button>
                 </div>
               )}
+              <div className="popover-sep" />
+              <div className="popover-label">{t.recognizeVlmSection}</div>
+              <button
+                type="button"
+                className="popover-item popover-item-icon"
+                disabled={!activePageId || !pageHasLines || busyAction !== null}
+                onClick={() => {
+                  setOpenMenu(null);
+                  onOpenVlm();
+                }}
+              >
+                <Sparkles size={14} />
+                <span>{t.recognizeVlmAction}</span>
+              </button>
             </div>
           )}
         </div>
@@ -289,20 +310,10 @@ export function TopBar({
         <button
           type="button"
           className="tb-btn"
-          disabled={!activePageId || !pageHasLines || busyAction !== null}
-          onClick={onOpenVlm}
-        >
-          <Sparkles size={15} />
-          <span>{t.verifyVlmBtn}</span>
-        </button>
-
-        <button
-          type="button"
-          className="tb-btn"
           disabled={(project?.stats.pages ?? 0) === 0 || busyAction !== null}
           onClick={onOpenExport}
         >
-          <Download size={15} />
+          <Download size={16} />
           <span>{t.exportBtn}</span>
         </button>
 
@@ -312,7 +323,7 @@ export function TopBar({
           disabled={(project?.stats.pages ?? 0) === 0 || busyAction !== null}
           onClick={onOpenTrain}
         >
-          <GraduationCap size={15} />
+          <GraduationCap size={16} />
           <span>{t.trainBtn}</span>
         </button>
       </div>
@@ -325,7 +336,7 @@ export function TopBar({
             onClick={() => onChangeWorkspaceMode("studio")}
             title={t.modeStudio}
           >
-            <Columns2 size={14} />
+            <Columns2 size={15} />
             <span>{t.modeStudio}</span>
           </button>
           <button
@@ -334,7 +345,7 @@ export function TopBar({
             onClick={() => onChangeWorkspaceMode("focus")}
             title={t.modeFocus}
           >
-            <Maximize2 size={14} />
+            <Maximize2 size={15} />
             <span>{t.modeFocus}</span>
           </button>
           <button
@@ -343,7 +354,7 @@ export function TopBar({
             onClick={() => onChangeWorkspaceMode("reading")}
             title={t.modeReading}
           >
-            <AlignLeft size={14} />
+            <AlignLeft size={15} />
             <span>{t.modeReading}</span>
           </button>
         </div>
@@ -356,7 +367,7 @@ export function TopBar({
             onClick={onUndo}
             title={t.undoTitle}
           >
-            <Undo2 size={15} />
+            <Undo2 size={17} />
           </button>
           <button
             type="button"
@@ -365,7 +376,7 @@ export function TopBar({
             onClick={onRedo}
             title={t.redoTitle}
           >
-            <Redo2 size={15} />
+            <Redo2 size={17} />
           </button>
         </div>
 
@@ -384,7 +395,7 @@ export function TopBar({
             onClick={onToggleTheme}
             title={theme === "light" ? t.themeDark : t.themeLight}
           >
-            {theme === "light" ? <Moon size={15} /> : <Sun size={15} />}
+            {theme === "light" ? <Moon size={17} /> : <Sun size={17} />}
           </button>
           <button
             type="button"
@@ -392,7 +403,7 @@ export function TopBar({
             onClick={onOpenShortcuts}
             title={t.shortcutsTitle}
           >
-            <HelpCircle size={15} />
+            <HelpCircle size={17} />
           </button>
           <button
             type="button"
@@ -400,7 +411,7 @@ export function TopBar({
             onClick={onOpenSettings}
             title={t.settingsTitle}
           >
-            <Settings2 size={15} />
+            <Settings2 size={17} />
           </button>
         </div>
       </div>

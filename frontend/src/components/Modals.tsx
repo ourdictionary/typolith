@@ -53,7 +53,7 @@ function ModalFrame({ title, subtitle, onClose, children, wide }: ModalFrameProp
             {subtitle && <p className="modal-sub">{subtitle}</p>}
           </div>
           <button type="button" className="tb-icon-btn" onClick={onClose} aria-label="Close">
-            <X size={16} />
+            <X size={18} />
           </button>
         </div>
         <div className="modal-body">{children}</div>
@@ -87,7 +87,7 @@ export function ImportModal({
   return (
     <ModalFrame title={t.importTitle} onClose={onClose}>
       <div className="import-drop-panel">
-        <UploadCloud size={28} className="muted" />
+        <UploadCloud size={32} className="muted" />
         <p>{t.importDropText}</p>
         <label className="btn-primary file-picker-label">
           <span>{t.importChooseFiles}</span>
@@ -139,7 +139,7 @@ export function ImportModal({
             }
           }}
         >
-          <UploadCloud size={15} />
+          <UploadCloud size={16} />
           <span>{t.importRunUpload}</span>
         </button>
       </div>
@@ -164,7 +164,7 @@ export function ImportModal({
               onClose();
             }}
           >
-            <FolderUp size={15} />
+            <FolderUp size={16} />
             <span>{t.importRunPath}</span>
           </button>
         </div>
@@ -662,23 +662,10 @@ export function SettingsDrawer({
 /* ---------------- Shortcuts Modal ---------------- */
 
 export function ShortcutsModal({ t, onClose }: { t: Messages; onClose: () => void }) {
-  const rows = [
-    ["F8", "Следующая спорная строка / Next flagged line"],
-    ["Ctrl / Cmd + Enter", "Подтвердить (Verified) и перейти далее"],
-    ["Ctrl / Cmd + S", "Сохранить текущую строку"],
-    ["Alt + 1 / Alt + 2", "Вставить гипотезу Оптики / VLM"],
-    ["Alt + G", "Показать / скрыть палитру графем"],
-    ["Ctrl / Cmd + K", "Быстрый поиск по строкам проекта"],
-    ["V / E / N", "Выбор / Правка полигона / Новая строка"],
-    ["Space + Drag", "Перемещение холста"],
-    ["Ctrl / Cmd + Wheel", "Масштабирование скана"],
-    ["Ctrl / Cmd + Alt + Z", "Отменить правку строки"],
-  ];
-
   return (
     <ModalFrame title={t.shortcutsHeading} onClose={onClose}>
       <div className="shortcuts-table">
-        {rows.map(([keys, desc]) => (
+        {t.shortcuts.map(([keys, desc]) => (
           <div key={keys} className="shortcut-row">
             <kbd>{keys}</kbd>
             <span>{desc}</span>

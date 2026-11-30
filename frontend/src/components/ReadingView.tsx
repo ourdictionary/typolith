@@ -1,4 +1,4 @@
-import { Check, Copy } from "lucide-react";
+import { Check, ChevronLeft, ChevronRight, Copy } from "lucide-react";
 import { useState } from "react";
 import type { Messages } from "../i18n";
 import type { Page } from "../types";
@@ -6,16 +6,28 @@ import { renderStyledLineText } from "./VirtualizedLineList";
 
 interface ReadingViewProps {
   page: Page | null;
+  pageIndex: number;
+  totalPages: number;
+  editorFontSize: number;
   selectedLineId: string | null;
   t: Messages;
+  onChangeFontSize: (delta: number) => void;
+  onPrevPage: () => void;
+  onNextPage: () => void;
   onSelectLine: (lineId: string) => void;
   onCopySuccess: (msg: string) => void;
 }
 
 export function ReadingView({
   page,
+  pageIndex,
+  totalPages,
+  editorFontSize,
   selectedLineId,
   t,
+  onChangeFontSize,
+  onPrevPage,
+  onNextPage,
   onSelectLine,
   onCopySuccess,
 }: ReadingViewProps) {
@@ -46,14 +58,59 @@ export function ReadingView({
   return (
     <div className="reading-view">
       <div className="reading-header">
-        <div>
+        <div className="reading-header-left">
+          <div className="pager-group">
+            <button
+              type="button"
+              className="mini-action-btn"
+              disabled={pageIndex <= 0}
+              onClick={onPrevPage}
+              title={t.prevPage}
+              aria-label={t.prevPage}
+            >
+              <ChevronLeft size={16} />
+            </button>
+            <span className="pager-counter mono-num">
+              {pageIndex >= 0 ? pageIndex + 1 : 1}/{Math.max(1, totalPages)}
+            </span>
+            <button
+              type="button"
+              className="mini-action-btn"
+              disabled={pageIndex < 0 || pageIndex >= totalPages - 1}
+              onClick={onNextPage}
+              title={t.nextPage}
+              aria-label={t.nextPage}
+            >
+              <ChevronRight size={16} />
+            </button>
+          </div>
           <strong className="mono-num">{page.id}</strong>
           <span className="muted mono-num"> · {page.regions.length} reg.</span>
         </div>
-        <button type="button" className="tb-btn" disabled={!allText} onClick={() => void handleCopy()}>
-          {copied ? <Check size={14} /> : <Copy size={14} />}
-          <span>{t.copyPageText}</span>
-        </button>
+        <div className="reading-header-actions">
+          <button
+            type="button"
+            className="mini-action-btn"
+            onClick={() => onChangeFontSize(-2)}
+            disabled={editorFontSize <= 17}
+            title={t.fontSmaller}
+          >
+            <span>A−</span>
+          </button>
+          <button
+            type="button"
+            className="mini-action-btn"
+            onClick={() => onChangeFontSize(2)}
+            disabled={editorFontSize >= 30}
+            title={t.fontLarger}
+          >
+            <span>A+</span>
+          </button>
+          <button type="button" className="tb-btn" disabled={!allText} onClick={() => void handleCopy()}>
+            {copied ? <Check size={15} /> : <Copy size={15} />}
+            <span>{t.copyPageText}</span>
+          </button>
+        </div>
       </div>
 
       <article className="reading-sheet">
