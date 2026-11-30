@@ -7,6 +7,7 @@ import { createUndoRedoStack, popRedo, popUndo, pushCommand } from "./history";
 import { apiUrl } from "./platform";
 import type {
   EnginesInfo,
+  ExportFormat,
   LayoutBackend,
   LineStatus,
   Page,
@@ -16,6 +17,7 @@ import type {
   SearchHit,
   SegmentResponse,
   TextLine,
+  VerifyResponse,
 } from "./types";
 
 function isEditableFocus(target: EventTarget | null): boolean {
@@ -42,6 +44,11 @@ export default function App() {
   const [searchHits, setSearchHits] = useState<SearchHit[]>([]);
   const [historyStack, setHistoryStack] = useState(() => createUndoRedoStack());
   const [error, setError] = useState<string | null>(null);
+  const [vlmOpen, setVlmOpen] = useState(false);
+  const [vlmBaseUrl, setVlmBaseUrl] = useState("http://127.0.0.1:8000/v1");
+  const [vlmModel, setVlmModel] = useState("Qwen/Qwen3-VL-8B-Instruct");
+  const [vlmThreshold, setVlmThreshold] = useState("0.85");
+  const [exportFormat, setExportFormat] = useState<ExportFormat>("pdf");
 
   const sidebarScrollRef = useRef<HTMLDivElement | null>(null);
 
@@ -255,6 +262,74 @@ export default function App() {
     }
   }, [activePageId, selectedModel, loadOverview]);
 
+  const handleVerifyPage = useCallback(async () => {
+    if (!activePageId) return;
+    setBusyAction("verify");
+    setError(null);
+    try {
+      const thresh = Number.parseFloat(vlmThreshold);
+      const res = await fetch(
+        apiUrl(`/api/pages/${encodeURIComponent(activePageId)}/verify`),
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            base_url: vlmBaseUrl,
+            model: vlmModel,
+            conf_threshold: Number.isFinite(thresh) ? thresh : 0.85,
+          }),
+        }
+      );
+      if (!res.ok) {
+        const body = (await res.json().catch(() => ({}))) as { detail?: string };
+        throw new Error(body.detail || `Ошибка сверки (${res.status})`);
+      }
+      const data = (await res.json()) as VerifyResponse;
+      setActivePage(data.page);
+      await loadOverview();
+      setStatusNotice(
+        `Сверка VLM: отправлено ${data.report.routed}, совпало ${data.report.agreed}, расхождений ${data.report.disagree}`
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusyAction(null);
+    }
+  }, [activePageId, vlmBaseUrl, vlmModel, vlmThreshold, loadOverview]);
+
+  const handleExportDownload = useCallback(async () => {
+    setBusyAction("export");
+    setError(null);
+    try {
+      const res = await fetch(apiUrl("/api/export"), {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ format: exportFormat }),
+      });
+      if (!res.ok) {
+        const body = (await res.json().catch(() => ({}))) as { detail?: string };
+        throw new Error(body.detail || `Ошибка экспорта (${res.status})`);
+      }
+      const blob = await res.blob();
+      const disp = res.headers.get("Content-Disposition") ?? "";
+      const match = /filename="([^"]+)"/.exec(disp);
+      const filename = match?.[1] ?? `typolith_export_${exportFormat}`;
+      const url = URL.createObjectURL(blob);
+      const anchor = document.createElement("a");
+      anchor.href = url;
+      anchor.download = filename;
+      document.body.appendChild(anchor);
+      anchor.click();
+      anchor.remove();
+      URL.revokeObjectURL(url);
+      setStatusNotice(`Экспорт (${exportFormat}) скачан: ${filename}`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusyAction(null);
+    }
+  }, [exportFormat]);
+
   useEffect(() => {
     const onKeyDown = (evt: KeyboardEvent) => {
       if (evt.key === "F8") {
@@ -407,6 +482,34 @@ export default function App() {
                 </button>
               </>
             )}
+
+            <button
+              type="button"
+              disabled={!activePageId || pageLines.length === 0 || busyAction !== null}
+              onClick={() => setVlmOpen((prev) => !prev)}
+            >
+              Сверка VLM
+            </button>
+
+            <select
+              value={exportFormat}
+              onChange={(e) => setExportFormat(e.target.value as ExportFormat)}
+              aria-label="Формат экспорта"
+            >
+              <option value="pdf">Searchable PDF</option>
+              <option value="alto">ALTO 4.x (.zip)</option>
+              <option value="docx">DOCX</option>
+              <option value="markdown">Markdown</option>
+              <option value="pagexml">PAGE XML (.zip)</option>
+              <option value="train-bundle">Дообучение (.zip)</option>
+            </select>
+            <button
+              type="button"
+              disabled={busyAction !== null}
+              onClick={() => void handleExportDownload()}
+            >
+              {busyAction === "export" ? "Экспорт..." : "Экспорт"}
+            </button>
           </div>
 
           <div className="toolbar-group">
@@ -428,6 +531,46 @@ export default function App() {
             </button>
           </div>
         </div>
+
+        {vlmOpen && (
+          <div className="vlm-bar">
+            <label>
+              URL{" "}
+              <input
+                type="text"
+                value={vlmBaseUrl}
+                onChange={(e) => setVlmBaseUrl(e.target.value)}
+                placeholder="http://127.0.0.1:8000/v1"
+              />
+            </label>
+            <label>
+              Модель{" "}
+              <input
+                type="text"
+                value={vlmModel}
+                onChange={(e) => setVlmModel(e.target.value)}
+                placeholder="Qwen/Qwen3-VL-8B-Instruct"
+              />
+            </label>
+            <label>
+              Порог{" "}
+              <input
+                type="text"
+                value={vlmThreshold}
+                onChange={(e) => setVlmThreshold(e.target.value)}
+                className="vlm-thresh-input"
+              />
+            </label>
+            <button
+              type="button"
+              className="btn-primary"
+              disabled={!activePageId || pageLines.length === 0 || busyAction !== null}
+              onClick={() => void handleVerifyPage()}
+            >
+              {busyAction === "verify" ? "Сверка..." : "Запустить сверку"}
+            </button>
+          </div>
+        )}
 
         {error && <div className="error-banner">{error}</div>}
         {statusNotice && !error && <div className="notice-banner">{statusNotice}</div>}

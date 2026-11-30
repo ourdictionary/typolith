@@ -128,3 +128,26 @@ export interface RecognizeResponse {
   engine: string;
   stats: ProjectStats;
 }
+
+export interface VerifyReport {
+  total: number;
+  routed: number;
+  skipped_verified: number;
+  skipped_ok: number;
+  disagree: number;
+  agreed: number;
+}
+
+export interface VerifyResponse {
+  page: Page;
+  report: VerifyReport;
+  stats: ProjectStats;
+}
+
+export type ExportFormat =
+  | "pdf"
+  | "alto"
+  | "docx"
+  | "markdown"
+  | "pagexml"
+  | "train-bundle";

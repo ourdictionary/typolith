@@ -18,6 +18,7 @@ from .optical import (
     load_optical_engine,
     select_onnx_providers,
 )
+from .vlm import OpenAIVLMVerifier, needs_vlm_verification, prompt_for_profile
 
 __all__ = [
     "KrakenBllaLayoutEngine",
@@ -26,6 +27,7 @@ __all__ = [
     "OnnxCtcOpticalEngine",
     "OnnxModelMeta",
     "OpenAIVLMConfig",
+    "OpenAIVLMVerifier",
     "OpticalEngine",
     "ProjectionLayoutEngine",
     "VLMVerifierEngine",
@@ -38,6 +40,8 @@ __all__ = [
     "interpolate_baseline",
     "is_rubric_mask",
     "load_optical_engine",
+    "needs_vlm_verification",
+    "prompt_for_profile",
     "raise_polygon_top",
     "select_onnx_providers",
 ]

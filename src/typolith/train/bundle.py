@@ -1,0 +1,261 @@
+"""1-click training bundle exporter with strict page-disjoint train/validation split."""
+
+from __future__ import annotations
+
+import json
+import os
+import random
+import tempfile
+import unicodedata
+import zipfile
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from typolith.storage.project import TypolithProject
+
+_EVAL_SCRIPT = '''#!/usr/bin/env python3
+"""Evaluate honest CER (with and without diacritics) on line text pairs."""
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import unicodedata
+from pathlib import Path
+
+WS_RE = re.compile(r"\\s+")
+
+
+def norm(s: str) -> str:
+    return unicodedata.normalize("NFC", WS_RE.sub(" ", (s or "").replace("\\t", " ")).strip())
+
+
+def strip_mn(s: str) -> str:
+    return unicodedata.normalize(
+        "NFC",
+        "".join(c for c in unicodedata.normalize("NFD", norm(s)) if unicodedata.category(c) != "Mn"),
+    )
+
+
+def lev(a: str, b: str) -> int:
+    n, m = len(a), len(b)
+    if n < m:
+        a, b, n, m = b, a, m, n
+    prev = list(range(m + 1))
+    for i in range(1, n + 1):
+        curr = [i] + [0] * m
+        ai = a[i - 1]
+        for j in range(1, m + 1):
+            curr[j] = min(prev[j] + 1, curr[j - 1] + 1, prev[j - 1] + (ai != b[j - 1]))
+        prev = curr
+    return prev[m]
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("refs", type=Path)
+    ap.add_argument("preds", type=Path)
+    args = ap.parse_args()
+    refs = args.refs.read_text(encoding="utf-8").splitlines()
+    preds = args.preds.read_text(encoding="utf-8").splitlines()
+    assert len(refs) == len(preds), f"{len(refs)} != {len(preds)}"
+    cf = cb = ef = eb = ex_f = ex_b = 0
+    for r, p in zip(refs, preds):
+        rf, pf = norm(r), norm(p)
+        rb, pb = strip_mn(rf), strip_mn(pf)
+        df, db = lev(rf, pf), lev(rb, pb)
+        cf += len(rf); cb += len(rb)
+        ef += df; eb += db
+        ex_f += int(df == 0); ex_b += int(db == 0)
+    print(json.dumps({
+        "cer_full": round(100.0 * ef / max(1, cf), 3),
+        "cer_base": round(100.0 * eb / max(1, cb), 3),
+        "exact_full": ex_f,
+        "exact_base": ex_b,
+        "n_lines": len(refs),
+    }, indent=2))
+
+
+if __name__ == "__main__":
+    main()
+'''
+
+_KETOS_SH = """#!/usr/bin/env bash
+set -euo pipefail
+
+# Fine-tune or train a Kraken recognition model from Typolith exported lines.
+# Pass BASE_MODEL=/path/to/base.mlmodel to fine-tune, or leave empty to train from scratch.
+BASE_MODEL="${BASE_MODEL:-}"
+OUTPUT_PREFIX="${OUTPUT_PREFIX:-models/typolith_rec}"
+mkdir -p "$(dirname "$OUTPUT_PREFIX")"
+
+if [[ ! -s val_list.txt ]]; then
+  echo "Warning: val_list.txt is empty (single-page export); add >=2 pages for a clean held-out check." >&2
+  cp train_list.txt val_list.txt
+fi
+
+if [[ -n "$BASE_MODEL" ]]; then
+  ketos train -f path -t train_list.txt -e val_list.txt -i "$BASE_MODEL" -o "$OUTPUT_PREFIX" --resize new -u NFC
+else
+  ketos train -f path -t train_list.txt -e val_list.txt -o "$OUTPUT_PREFIX" -u NFC
+fi
+"""
+
+
+def _build_colab_notebook(project_name: str, script_profile: str) -> str:
+    nb = {
+        "nbformat": 4,
+        "nbformat_minor": 5,
+        "metadata": {
+            "colab": {"name": "typolith_colab_train.ipynb", "provenance": []},
+            "kernelspec": {"name": "python3", "display_name": "Python 3"},
+            "language_info": {"name": "python"},
+        },
+        "cells": [
+            {
+                "cell_type": "markdown",
+                "metadata": {},
+                "source": [
+                    f"# Typolith Fine-Tuning: {project_name} ({script_profile})\n",
+                    "\n",
+                    "Upload `typolith-train-bundle.zip` next to this notebook and run cells top to bottom.\n",
+                ],
+            },
+            {
+                "cell_type": "code",
+                "execution_count": None,
+                "metadata": {},
+                "outputs": [],
+                "source": [
+                    "!pip install -q kraken\n",
+                    "!unzip -q -o typolith-train-bundle.zip -d bundle\n",
+                    "%cd bundle\n",
+                    "!cat manifest.json\n",
+                ],
+            },
+            {
+                "cell_type": "code",
+                "execution_count": None,
+                "metadata": {},
+                "outputs": [],
+                "source": [
+                    "!bash train_ketos.sh\n",
+                ],
+            },
+        ],
+    }
+    return json.dumps(nb, ensure_ascii=False, indent=2) + "\n"
+
+
+def export_train_bundle(
+    project: TypolithProject,
+    out_zip: Path,
+    val_ratio: float = 0.15,
+    seed: int = 42,
+    only_verified: bool = True,
+) -> dict[str, Any]:
+    """Export verified lines into a page-disjoint training bundle ZIP archive."""
+    if not (0.0 < val_ratio < 0.8):
+        raise ValueError(f"val_ratio must be between 0.0 and 0.8, got {val_ratio}")
+
+    pages_lines: dict[str, list[tuple[str, str]]] = {}
+    for pid in project.manifest.pages:
+        page = project.get_page(pid)
+        collected: list[tuple[str, str]] = []
+        for region in page.regions:
+            for line in region.lines:
+                txt = unicodedata.normalize("NFC", line.text.strip())
+                if not txt:
+                    continue
+                if only_verified and line.status != "verified":
+                    continue
+                collected.append((line.id, txt))
+        if collected:
+            pages_lines[pid] = collected
+
+    if not pages_lines:
+        raise ValueError(
+            "No eligible lines found for training bundle "
+            f"(only_verified={only_verified}). Verify or recognize lines first."
+        )
+
+    page_ids = list(pages_lines.keys())
+    warning: str | None = None
+    if len(page_ids) >= 2:
+        rng = random.Random(seed)
+        shuffled = list(page_ids)
+        rng.shuffle(shuffled)
+        n_val = max(1, min(len(shuffled) - 1, int(round(len(shuffled) * val_ratio))))
+        val_pages = sorted(shuffled[:n_val])
+        train_pages = sorted(shuffled[n_val:])
+    else:
+        train_pages = list(page_ids)
+        val_pages = []
+        warning = "single_page_no_val"
+
+    train_list: list[str] = []
+    val_list: list[str] = []
+
+    out = Path(out_zip)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(
+        dir=out.parent, prefix=f".{out.name}.", suffix=".tmp", delete=False
+    ) as tf:
+        tmp_path = Path(tf.name)
+
+    try:
+        with zipfile.ZipFile(tmp_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            for split_name, split_pages, target_list in (
+                ("train", train_pages, train_list),
+                ("val", val_pages, val_list),
+            ):
+                for pid in split_pages:
+                    for lid, text in pages_lines[pid]:
+                        stem = f"lines/{pid}_{lid}"
+                        png_bytes = project.crop_line_png(pid, lid, pad=6)
+                        zf.writestr(f"{stem}.png", png_bytes)
+                        zf.writestr(f"{stem}.gt.txt", (text + "\n").encode("utf-8"))
+                        target_list.append(f"{stem}.png")
+
+            manifest: dict[str, Any] = {
+                "project": project.manifest.name,
+                "script_profile": project.manifest.script_profile,
+                "seed": seed,
+                "val_ratio": val_ratio,
+                "only_verified": only_verified,
+                "split_policy": "page-disjoint",
+                "train_pages": train_pages,
+                "val_pages": val_pages,
+                "train_lines": len(train_list),
+                "val_lines": len(val_list),
+            }
+            if warning:
+                manifest["warning"] = warning
+
+            zf.writestr("train_list.txt", ("\n".join(train_list) + ("\n" if train_list else "")).encode("utf-8"))
+            zf.writestr("val_list.txt", ("\n".join(val_list) + ("\n" if val_list else "")).encode("utf-8"))
+            zf.writestr("manifest.json", (json.dumps(manifest, ensure_ascii=False, indent=2) + "\n").encode("utf-8"))
+            zf.writestr("train_ketos.sh", _KETOS_SH.encode("utf-8"))
+            zf.writestr("evaluate_cer.py", _EVAL_SCRIPT.encode("utf-8"))
+            zf.writestr(
+                "colab_train.ipynb",
+                _build_colab_notebook(project.manifest.name, project.manifest.script_profile).encode("utf-8"),
+            )
+
+        os.replace(tmp_path, out)
+    except BaseException:
+        if tmp_path.exists():
+            tmp_path.unlink()
+        raise
+
+    result: dict[str, Any] = {
+        "train_lines": len(train_list),
+        "val_lines": len(val_list),
+        "train_pages": train_pages,
+        "val_pages": val_pages,
+        "out_path": str(out),
+    }
+    if warning:
+        result["warning"] = warning
+    return result

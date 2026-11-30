@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import json
 import os
+import tempfile
 from pathlib import Path
+from typing import Literal
 
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
@@ -13,8 +15,10 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from typolith import __version__
+from typolith.engines.base import OpenAIVLMConfig
 from typolith.engines.layout import available_layout_backends
 from typolith.engines.optical import available_optical_backends
+from typolith.exporters import export_project
 from typolith.ir.models import ColorSpan, LineStatus
 from typolith.storage.project import TypolithProject
 
@@ -41,6 +45,22 @@ class RecognizeRequest(BaseModel):
     backend: str = "auto"
     low_conf_threshold: float = 0.85
     detect_rubric: bool = True
+
+
+class VerifyRequest(BaseModel):
+    base_url: str = "http://127.0.0.1:8000/v1"
+    model: str = "Qwen/Qwen3-VL-8B-Instruct"
+    api_key: str | None = None
+    conf_threshold: float = 0.85
+    force_all: bool = False
+
+
+class ExportRequest(BaseModel):
+    format: Literal["pdf", "alto", "docx", "markdown", "pagexml", "train-bundle"]
+    out_path: str | None = None
+    page_ids: list[str] | None = None
+    dpi: int = 300
+    only_verified: bool = True
 
 
 def create_app(project_dir: Path | None = None, frontend_dist: Path | None = None) -> FastAPI:
@@ -143,6 +163,90 @@ def create_app(project_dir: Path | None = None, frontend_dist: Path | None = Non
         except (ValueError, RuntimeError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         return {"page": page.model_dump(), "engine": engine_name, "stats": proj.index.get_stats()}
+
+    @app.post("/api/pages/{page_id}/verify")
+    def verify_page_endpoint(page_id: str, body: VerifyRequest) -> dict:
+        proj = _project()
+        cfg = OpenAIVLMConfig(
+            base_url=body.base_url,
+            model=body.model,
+            api_key=body.api_key,
+            conf_threshold=body.conf_threshold,
+        )
+        try:
+            page, report = proj.verify_page(
+                page_id=page_id,
+                config=cfg,
+                force_all=body.force_all,
+            )
+        except (KeyError, FileNotFoundError) as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except (ValueError, RuntimeError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {"page": page.model_dump(), "report": report, "stats": proj.index.get_stats()}
+
+    @app.post("/api/export")
+    def export_endpoint(body: ExportRequest) -> Response:
+        proj = _project()
+        fmt = body.format
+        ext_map = {
+            "pdf": ("document.pdf", "application/pdf"),
+            "alto": ("alto_export.zip", "application/zip"),
+            "docx": (
+                "document.docx",
+                "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            ),
+            "markdown": ("document.md", "text/markdown; charset=utf-8"),
+            "pagexml": ("pagexml_bundle.zip", "application/zip"),
+            "train-bundle": ("typolith-train-bundle.zip", "application/zip"),
+        }
+        default_name, media_type = ext_map[fmt]
+
+        if body.out_path:
+            out_file = Path(body.out_path)
+            try:
+                summary = export_project(
+                    proj,
+                    fmt=fmt,
+                    out_path=out_file,
+                    page_ids=body.page_ids,
+                    dpi=body.dpi,
+                    only_verified=body.only_verified,
+                )
+            except (KeyError, FileNotFoundError) as exc:
+                raise HTTPException(status_code=404, detail=str(exc)) from exc
+            except (ValueError, RuntimeError) as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+            return Response(
+                content=json.dumps(
+                    {"format": fmt, "out_path": str(out_file), "summary": summary},
+                    ensure_ascii=False,
+                ),
+                media_type="application/json",
+            )
+
+        with tempfile.TemporaryDirectory() as td:
+            out_file = Path(td) / default_name
+            try:
+                export_project(
+                    proj,
+                    fmt=fmt,
+                    out_path=out_file,
+                    page_ids=body.page_ids,
+                    dpi=body.dpi,
+                    only_verified=body.only_verified,
+                )
+            except (KeyError, FileNotFoundError) as exc:
+                raise HTTPException(status_code=404, detail=str(exc)) from exc
+            except (ValueError, RuntimeError) as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+            payload = out_file.read_bytes()
+
+        return Response(
+            content=payload,
+            media_type=media_type,
+            headers={"Content-Disposition": f'attachment; filename="{default_name}"'},
+        )
 
     @app.get("/api/project")
     def get_project() -> dict:

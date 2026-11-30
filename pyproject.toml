@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "typolith"
-version = "0.1.0b0"
+version = "0.1.0"
 description = "Compact local OCR/HTR studio for historical, Church Slavonic, and polytonic editions."
 readme = "README.md"
 license = { file = "LICENSE" }
@@ -18,6 +18,7 @@ dependencies = [
     "Pillow>=10.0",
     "python-multipart>=0.0.9",
     "numpy>=1.26",
+    "httpx>=0.27",
 ]
 
 [project.optional-dependencies]
@@ -31,11 +32,21 @@ pdf = [
     "pikepdf>=9.0",
     "fonttools>=4.53",
 ]
+docx = [
+    "python-docx>=1.1",
+]
 onnx = [
     "onnxruntime>=1.19",
 ]
 kraken = [
     "kraken>=5.0",
+]
+all = [
+    "onnxruntime>=1.19",
+    "pymupdf>=1.24",
+    "pikepdf>=9.0",
+    "fonttools>=4.53",
+    "python-docx>=1.1",
 ]
 
 [project.scripts]

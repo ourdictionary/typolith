@@ -96,6 +96,9 @@ export function LineStripEditor({
 
       {(optical || vlm) && (
         <div className="hypotheses">
+          {line.status === "disagree" && (
+            <span className="disagree-badge">Расхождение оптики и VLM — выберите вариант:</span>
+          )}
           {optical && (
             <button
               type="button"
@@ -103,17 +106,17 @@ export function LineStripEditor({
               onClick={() => setDraft(optical.text)}
               title="Alt+1"
             >
-              <span>Оптика:</span> {optical.text}
+              <span>Оптика (Alt+1):</span> {optical.text}
             </button>
           )}
           {vlm && (
             <button
               type="button"
-              className="hyp-pill"
+              className="hyp-pill hyp-pill-vlm"
               onClick={() => setDraft(vlm.text)}
               title="Alt+2"
             >
-              <span>VLM:</span> {vlm.text}
+              <span>VLM (Alt+2):</span> {vlm.text}
             </button>
           )}
         </div>

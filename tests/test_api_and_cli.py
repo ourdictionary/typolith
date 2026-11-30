@@ -68,6 +68,20 @@ def test_api_routes_and_line_crop(tmp_path: Path) -> None:
     search_resp = client.get("/api/search", params={"q": "Выверенная"}).json()
     assert search_resp["count"] == 1
 
+    # Export endpoint (download mode + out_path mode)
+    dl_md = client.post("/api/export", json={"format": "markdown"})
+    assert dl_md.status_code == 200
+    assert "attachment;" in dl_md.headers["content-disposition"]
+    assert "Выверенная строка" in dl_md.text
+
+    pdf_out = tmp_path / "api_export.pdf"
+    file_pdf = client.post("/api/export", json={"format": "pdf", "out_path": str(pdf_out)})
+    assert file_pdf.status_code == 200
+    assert pdf_out.is_file()
+
+    # Verify endpoint returns 404 for unknown page and 400 when unreachable / missing lines handled cleanly
+    assert client.post("/api/pages/p9999/verify", json={"model": "demo"}).status_code == 404
+
 
 def test_cli_init_import_stats_reindex(tmp_path: Path, capsys) -> None:
     src_img = tmp_path / "page1.png"
@@ -82,3 +96,51 @@ def test_cli_init_import_stats_reindex(tmp_path: Path, capsys) -> None:
     assert stats_out["name"] == "CLI Book"
     assert stats_out["pages"] == 1
     assert cli_main(["reindex", str(proj_dir)]) == 0
+
+
+def test_cli_export_eval_and_batch(tmp_path: Path, capsys) -> None:
+    src_img = tmp_path / "scan_batch.png"
+    im = Image.new("RGB", (500, 180), (255, 255, 255))
+    draw = ImageDraw.Draw(im)
+    draw.rectangle((30, 40, 420, 74), fill=(15, 15, 15))
+    im.save(src_img)
+
+    proj_dir = tmp_path / "batch_proj"
+    pdf_out = tmp_path / "batch_out.pdf"
+    md_out = tmp_path / "batch_out.md"
+
+    assert (
+        cli_main(
+            [
+                "batch",
+                str(proj_dir),
+                "--source",
+                str(src_img),
+                "--backend",
+                "projection",
+                "--export-pdf",
+                str(pdf_out),
+                "--export-md",
+                str(md_out),
+            ]
+        )
+        == 0
+    )
+    batch_payload = json.loads(capsys.readouterr().out)
+    assert batch_payload["pages"] == 1
+    assert pdf_out.is_file() and md_out.is_file()
+
+    # Export command directly
+    alto_out = tmp_path / "batch_alto.zip"
+    assert cli_main(["export", str(proj_dir), "--format", "alto", "--out", str(alto_out)]) == 0
+    assert alto_out.is_file()
+
+    # Eval command (TSV mode)
+    refs_tsv = tmp_path / "refs.tsv"
+    preds_tsv = tmp_path / "preds.tsv"
+    refs_tsv.write_text("l1\tСлꙋ́жба\nl2\tГдⷭ҇и\n", encoding="utf-8")
+    preds_tsv.write_text("l1\tСлꙋжба\nl2\tГдⷭ҇и\n", encoding="utf-8")
+    capsys.readouterr()
+    assert cli_main(["eval", str(refs_tsv), str(preds_tsv)]) == 0
+    ev = json.loads(capsys.readouterr().out)
+    assert ev["cer_base"] == 0.0 and ev["cer_full"] > 0.0

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import socket
 import sys
 from pathlib import Path
@@ -11,8 +12,11 @@ from pathlib import Path
 import uvicorn
 
 from typolith.api.app import create_app
+from typolith.engines.base import OpenAIVLMConfig
 from typolith.engines.export_onnx import export_kraken_to_onnx
+from typolith.exporters import export_project
 from typolith.storage.project import TypolithProject
+from typolith.train.metrics import compute_cer
 
 
 def _cmd_init(args: argparse.Namespace) -> int:
@@ -111,6 +115,112 @@ def _cmd_export_onnx(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_verify(args: argparse.Namespace) -> int:
+    proj = TypolithProject.open_project(Path(args.project))
+    targets = _resolve_target_pages(proj, args.pages)
+    api_key = os.environ.get(args.api_key_env) if args.api_key_env else None
+    cfg = OpenAIVLMConfig(
+        base_url=args.base_url,
+        model=args.model,
+        api_key=api_key,
+        conf_threshold=args.conf_threshold,
+    )
+    agg = {"routed": 0, "agreed": 0, "disagree": 0, "skipped_verified": 0, "skipped_ok": 0}
+    for pid in targets:
+        _, rep = proj.verify_page(page_id=pid, config=cfg, force_all=args.force_all)
+        for key in agg:
+            agg[key] += int(rep.get(key, 0))
+    print(
+        f"Verified {len(targets)} page(s): routed={agg['routed']} "
+        f"agreed={agg['agreed']} disagree={agg['disagree']} "
+        f"skipped_ok={agg['skipped_ok']} skipped_verified={agg['skipped_verified']}"
+    )
+    return 0
+
+
+def _cmd_export(args: argparse.Namespace) -> int:
+    proj = TypolithProject.open_project(Path(args.project))
+    targets = _resolve_target_pages(proj, args.pages) if args.pages else None
+    font_p = Path(args.font) if args.font else None
+    summary = export_project(
+        proj,
+        fmt=args.format,
+        out_path=Path(args.out),
+        page_ids=targets,
+        dpi=args.dpi,
+        font_path=font_p,
+        only_verified=not args.include_unverified,
+    )
+    print(json.dumps({"format": args.format, **summary}, ensure_ascii=False, indent=2))
+    return 0
+
+
+def _load_eval_lines(path: Path) -> list[str] | dict[str, str]:
+    raw_lines = [line for line in path.read_text(encoding="utf-8").splitlines() if line.strip() != ""]
+    if raw_lines and all("\t" in line for line in raw_lines):
+        mapping: dict[str, str] = {}
+        for line in raw_lines:
+            lid, txt = line.split("\t", 1)
+            mapping[lid] = txt
+        return mapping
+    return path.read_text(encoding="utf-8").splitlines()
+
+
+def _cmd_eval(args: argparse.Namespace) -> int:
+    refs_data = _load_eval_lines(Path(args.refs))
+    preds_data = _load_eval_lines(Path(args.preds))
+    if isinstance(refs_data, dict) and isinstance(preds_data, dict):
+        common_ids = [lid for lid in refs_data if lid in preds_data]
+        refs = [refs_data[lid] for lid in common_ids]
+        preds = [preds_data[lid] for lid in common_ids]
+    elif isinstance(refs_data, list) and isinstance(preds_data, list):
+        refs, preds = refs_data, preds_data
+    else:
+        raise ValueError("Reference and prediction files must share the same format (both TSV or both plain lines)")
+    result = compute_cer(refs, preds)
+    print(json.dumps(result, ensure_ascii=False, indent=2))
+    return 0
+
+
+def _cmd_batch(args: argparse.Namespace) -> int:
+    proj_dir = Path(args.project)
+    if (proj_dir / "project.typolith.json").is_file():
+        proj = TypolithProject.open_project(proj_dir)
+    else:
+        proj = TypolithProject.create_project(proj_dir, name=proj_dir.resolve().name)
+
+    if args.source:
+        proj.import_source(Path(args.source), dpi=args.dpi)
+
+    targets = list(proj.manifest.pages)
+    for pid in targets:
+        proj.segment_page(pid, backend=args.backend)
+
+    if args.model:
+        model_p = Path(args.model)
+        for pid in targets:
+            proj.recognize_page(pid, model_path=model_p, backend="auto")
+
+    exports: dict[str, object] = {}
+    if args.export_pdf:
+        exports["pdf"] = export_project(proj, "pdf", Path(args.export_pdf), dpi=args.dpi)
+    if args.export_alto:
+        exports["alto"] = export_project(proj, "alto", Path(args.export_alto))
+    if args.export_docx:
+        exports["docx"] = export_project(proj, "docx", Path(args.export_docx))
+    if args.export_md:
+        exports["markdown"] = export_project(proj, "markdown", Path(args.export_md))
+
+    print(
+        json.dumps(
+            {"pages": len(targets), "stats": proj.index.get_stats(), "exports": exports},
+            ensure_ascii=False,
+            indent=2,
+        )
+    )
+    return 0
+
+
 def _cmd_serve(args: argparse.Namespace) -> int:
     project_path = Path(args.project).resolve()
     TypolithProject.open_project(project_path)
@@ -174,6 +284,52 @@ def build_parser() -> argparse.ArgumentParser:
     p_exp.add_argument("out", help="Output .onnx file path")
     p_exp.add_argument("--opset", type=int, default=17, help="ONNX opset version")
     p_exp.set_defaults(func=_cmd_export_onnx)
+
+    p_ver = sub.add_parser("verify", help="Verify flagged or anomalous lines with an OpenAI-compatible VLM")
+    p_ver.add_argument("project", help="Existing Typolith project directory")
+    p_ver.add_argument("--base-url", default="http://127.0.0.1:8000/v1", help="OpenAI-compatible /v1 base URL")
+    p_ver.add_argument("--model", required=True, help="VLM model name")
+    p_ver.add_argument("--api-key-env", default=None, help="Environment variable holding optional Bearer token")
+    p_ver.add_argument("--conf-threshold", type=float, default=0.85, help="Route lines below this confidence")
+    p_ver.add_argument("--pages", default=None, help="Comma-separated page IDs (default: all)")
+    p_ver.add_argument("--force-all", action="store_true", help="Verify all non-verified lines")
+    p_ver.set_defaults(func=_cmd_verify)
+
+    p_ex = sub.add_parser("export", help="Export project to Searchable PDF, ALTO, DOCX, Markdown, PAGE XML, or train bundle")
+    p_ex.add_argument("project", help="Existing Typolith project directory")
+    p_ex.add_argument(
+        "--format",
+        required=True,
+        choices=["pdf", "alto", "docx", "markdown", "pagexml", "train-bundle"],
+        help="Target export format",
+    )
+    p_ex.add_argument("--out", required=True, help="Output file or directory path")
+    p_ex.add_argument("--dpi", type=int, default=300, help="Target DPI for PDF coordinates")
+    p_ex.add_argument("--font", default=None, help="Optional TTF/OTF font path for Searchable PDF")
+    p_ex.add_argument("--pages", default=None, help="Comma-separated page IDs (default: all)")
+    p_ex.add_argument(
+        "--include-unverified",
+        action="store_true",
+        help="Include unverified lines when exporting train-bundle",
+    )
+    p_ex.set_defaults(func=_cmd_export)
+
+    p_ev = sub.add_parser("eval", help="Compute honest CER with and without combining diacritics")
+    p_ev.add_argument("refs", help="Reference text or TSV file (id\\ttext)")
+    p_ev.add_argument("preds", help="Prediction text or TSV file (id\\ttext)")
+    p_ev.set_defaults(func=_cmd_eval)
+
+    p_bat = sub.add_parser("batch", help="Run non-interactive import -> segment -> ocr -> export pipeline")
+    p_bat.add_argument("project", help="Project directory (created if missing)")
+    p_bat.add_argument("--source", default=None, help="Optional image folder, PDF, or DjVu to import")
+    p_bat.add_argument("--dpi", type=int, default=300, help="DPI for PDF import and export")
+    p_bat.add_argument("--backend", default="auto", choices=["auto", "projection", "blla"], help="Layout backend")
+    p_bat.add_argument("--model", default=None, help="Optional optical model path (.onnx / .safetensors)")
+    p_bat.add_argument("--export-pdf", default=None, help="Optional Searchable PDF output path")
+    p_bat.add_argument("--export-alto", default=None, help="Optional ALTO 4.4 folder or .zip output path")
+    p_bat.add_argument("--export-docx", default=None, help="Optional DOCX output path")
+    p_bat.add_argument("--export-md", default=None, help="Optional Markdown output path")
+    p_bat.set_defaults(func=_cmd_batch)
 
     p_sv = sub.add_parser("serve", help="Run local Typolith HTTP API and UI server")
     p_sv.add_argument("project", help="Existing Typolith project directory")

@@ -9,6 +9,7 @@ import tempfile
 import unicodedata
 from pathlib import Path
 
+from typing import TYPE_CHECKING, Any
 from PIL import Image, ImageDraw
 
 from typolith.ir.models import (
@@ -17,6 +18,9 @@ from typolith.ir.models import (
     Page,
     ProjectManifest,
 )
+
+if TYPE_CHECKING:
+    from typolith.engines.base import OpenAIVLMConfig
 from typolith.storage.index import ProjectIndex
 from typolith.storage.pagexml import read_page_xml, write_page_xml
 
@@ -328,3 +332,37 @@ class TypolithProject:
         )
         page.status = "verified" if all_verified else "ocr"
         return self.save_page(page), engine.name
+
+    def verify_page(
+        self,
+        page_id: str,
+        config: OpenAIVLMConfig,
+        force_all: bool = False,
+        client: Any = None,
+    ) -> tuple[Page, dict[str, int]]:
+        """Run selective second-architecture VLM verification on flagged or anomalous lines."""
+        from typolith.engines.vlm import OpenAIVLMVerifier
+
+        page = self.get_page(page_id)
+        lines = [line for region in page.regions for line in region.lines]
+        if not lines:
+            raise ValueError(f"Page {page_id} has no lines; run segment/ocr first")
+
+        verifier = OpenAIVLMVerifier(config=config, client=client)
+        verified_lines = verifier.verify_lines(
+            image_path=self.pages_dir / page.image_filename,
+            lines=lines,
+            script_profile=self.manifest.script_profile,
+            force_all=force_all,
+        )
+        by_id = {line.id: line for line in verified_lines}
+        for region in page.regions:
+            region.lines = [by_id.get(line.id, line) for line in region.lines]
+
+        all_verified = all(
+            line.status == "verified"
+            for region in page.regions
+            for line in region.lines
+        )
+        page.status = "verified" if all_verified else "ocr"
+        return self.save_page(page), dict(verifier.last_report)

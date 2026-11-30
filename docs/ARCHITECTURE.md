@@ -21,8 +21,15 @@ Hierarchy: `Page -> TextRegion -> TextLine -> Hypotheses[] + ColorSpans[]`.
 - `OpticalEngine` (`engines/optical.py`, `engines/export_onnx.py`):
   - `OnnxCtcOpticalEngine` executes exported `.onnx` + `.typolith-model.json` CTC weights through `onnxruntime` (`CoreMLExecutionProvider`, `DmlExecutionProvider`, `CPUExecutionProvider`), skipping human-`verified` lines and flagging low-confidence lines.
   - `KrakenOpticalEngine` runs `.safetensors`/`.mlmodel` checkpoints directly when Kraken is available; `export_kraken_to_onnx` converts Kraken weights to portable ONNX.
-- `VLMVerifierEngine` (`engines/base.py`): OpenAI-compatible `/v1/chat/completions` contract (Stage 3) verifying only flagged/low-confidence lines.
+- `VLMVerifierEngine` (`engines/base.py`, `engines/vlm.py`):
+  - `OpenAIVLMVerifier` connects to any OpenAI-compatible `/v1/chat/completions` endpoint (`llama.cpp`, `mlx-vlm`, `vLLM`).
+  - `needs_vlm_verification` routes only `low_conf`, `disagree`, missing/anomalous, or polytonic-Greek lines while strictly protecting `verified` lines; mismatches mark `status="disagree"` and preserve `<TextEquiv index="2">` for `Alt+1`/`Alt+2` selection.
 
-## 4. UI & Transport Isolation
+## 4. Exporters & Fine-Tuning Bundle
+- `exporters/pdf.py`: Two-layer `Searchable PDF` embedding scanned pages under a vector `3 Tr` (`render_mode=3`) layer backed by `fonttools.subset` fonts (`PonomarUnicode` / `GentiumPlus` / fallback) and word-level `/Span << /ActualText <FEFF...> >> BDC ... EMC` tags so copy/search preserves combining titlos and polytonic accents.
+- `exporters/alto.py`, `exporters/docx_export.py`, `exporters/markdown.py`, `exporters/pagexml_bundle.py`: `ALTO 4.4`, styled `DOCX` (preserving `#B22222` rubrication), `Markdown`, and `PAGE XML 2019` archives.
+- `train/bundle.py` & `train/metrics.py`: 1-click `typolith-train-bundle.zip` exporter enforcing strict `page-disjoint` train/validation splits (`train_ketos.sh`, `colab_train.ipynb`, `evaluate_cer.py`) and honest `cer_full` / `cer_base` measurement.
+
+## 5. UI & Transport Isolation
 - `frontend/src/platform.ts` encapsulates all backend URLs and transport calls so v0.1 localhost HTTP cleanly wraps into a v0.2 Tauri v2 desktop bundle without duplicating editor or canvas code.
-- `PageCanvas` uses HTML5 2D `<Canvas>` + `createImageBitmap`; `VirtualizedLineList` and sidebar page lists use `@tanstack/react-virtual`; `CodeMirrorLineEditor` mounts a single `CodeMirror 6` instance only on the active line with `GraphemePalette` insertion and Command-pattern `Undo/Redo` (`history.ts`).
+- `PageCanvas` uses HTML5 2D `<Canvas>` + `createImageBitmap`; `VirtualizedLineList` and sidebar page lists use `@tanstack/react-virtual`; `CodeMirrorLineEditor` mounts a single `CodeMirror 6` instance only on the active line with `GraphemePalette` insertion, VLM/export controls, and Command-pattern `Undo/Redo` (`history.ts`).
