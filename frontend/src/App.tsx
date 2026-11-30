@@ -1,23 +1,43 @@
-import { useVirtualizer } from "@tanstack/react-virtual";
+import { UploadCloud, X } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { LineStripEditor } from "./components/LineStripEditor";
+import {
+  ExportModal,
+  ImportModal,
+  SettingsDrawer,
+  ShortcutsModal,
+  TrainModal,
+  VlmModal,
+} from "./components/Modals";
 import { PageCanvas } from "./components/PageCanvas";
+import { PageSidebar } from "./components/PageSidebar";
+import { ReadingView } from "./components/ReadingView";
+import { TopBar } from "./components/TopBar";
 import { VirtualizedLineList } from "./components/VirtualizedLineList";
 import { createUndoRedoStack, popRedo, popUndo, pushCommand } from "./history";
+import { getMessages } from "./i18n";
 import { apiUrl } from "./platform";
 import type {
+  BatchResponse,
+  CanvasTool,
+  ColorSpan,
   EnginesInfo,
   ExportFormat,
+  LangCode,
   LayoutBackend,
   LineStatus,
   Page,
   PageSummary,
+  Point,
   ProjectInfo,
   RecognizeResponse,
+  ScriptProfile,
   SearchHit,
   SegmentResponse,
   TextLine,
+  ThemeMode,
   VerifyResponse,
+  WorkspaceMode,
 } from "./types";
 
 function isEditableFocus(target: EventTarget | null): boolean {
@@ -28,36 +48,70 @@ function isEditableFocus(target: EventTarget | null): boolean {
   return target.isContentEditable;
 }
 
+type ModalKind = "import" | "export" | "vlm" | "train" | "settings" | "shortcuts" | null;
+
 export default function App() {
+  const [theme, setTheme] = useState<ThemeMode>(() => {
+    const saved = localStorage.getItem("typolith_theme");
+    return saved === "dark" ? "dark" : "light";
+  });
+  const [lang, setLang] = useState<LangCode>(() => {
+    const saved = localStorage.getItem("typolith_lang");
+    return saved === "en" ? "en" : "ru";
+  });
+
+  const t = useMemo(() => getMessages(lang), [lang]);
+
+  useEffect(() => {
+    document.documentElement.setAttribute("data-theme", theme);
+    localStorage.setItem("typolith_theme", theme);
+  }, [theme]);
+
+  useEffect(() => {
+    localStorage.setItem("typolith_lang", lang);
+  }, [lang]);
+
   const [project, setProject] = useState<ProjectInfo | null>(null);
   const [engines, setEngines] = useState<EnginesInfo | null>(null);
   const [pages, setPages] = useState<PageSummary[]>([]);
   const [activePageId, setActivePageId] = useState<string | null>(null);
   const [activePage, setActivePage] = useState<Page | null>(null);
   const [selectedLineId, setSelectedLineId] = useState<string | null>(null);
+
   const [layoutBackend, setLayoutBackend] = useState<LayoutBackend>("auto");
   const [selectedModel, setSelectedModel] = useState<string>("");
   const [onlyFlagged, setOnlyFlagged] = useState(false);
   const [busyAction, setBusyAction] = useState<string | null>(null);
-  const [statusNotice, setStatusNotice] = useState<string | null>(null);
+
+  const [workspaceMode, setWorkspaceMode] = useState<WorkspaceMode>("studio");
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+  const [canvasTool, setCanvasTool] = useState<CanvasTool>("select");
+
+  const [lineListWidth, setLineListWidth] = useState(350);
+  const [stripHeight, setStripHeight] = useState(210);
+
   const [query, setQuery] = useState("");
   const [searchHits, setSearchHits] = useState<SearchHit[]>([]);
   const [historyStack, setHistoryStack] = useState(() => createUndoRedoStack());
+
+  const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [vlmOpen, setVlmOpen] = useState(false);
+
+  const [activeModal, setActiveModal] = useState<ModalKind>(null);
   const [vlmBaseUrl, setVlmBaseUrl] = useState("http://127.0.0.1:8000/v1");
   const [vlmModel, setVlmModel] = useState("Qwen/Qwen3-VL-8B-Instruct");
   const [vlmThreshold, setVlmThreshold] = useState("0.85");
-  const [exportFormat, setExportFormat] = useState<ExportFormat>("pdf");
+  const [dragActive, setDragActive] = useState(false);
 
-  const sidebarScrollRef = useRef<HTMLDivElement | null>(null);
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
+  const noticeTimerRef = useRef<number | null>(null);
 
-  const pageVirtualizer = useVirtualizer({
-    count: pages.length,
-    getScrollElement: () => sidebarScrollRef.current,
-    estimateSize: () => 56,
-    overscan: 8,
-  });
+  const showNotice = useCallback((msg: string) => {
+    setError(null);
+    setNotice(msg);
+    if (noticeTimerRef.current) window.clearTimeout(noticeTimerRef.current);
+    noticeTimerRef.current = window.setTimeout(() => setNotice(null), 4200);
+  }, []);
 
   const loadOverview = useCallback(async () => {
     try {
@@ -67,7 +121,7 @@ export default function App() {
         fetch(apiUrl("/api/engines")),
       ]);
       if (!projRes.ok || !pagesRes.ok) {
-        throw new Error("Не удалось загрузить проект Typolith");
+        throw new Error("Failed to load Typolith project");
       }
       const projData = (await projRes.json()) as ProjectInfo;
       const pagesData = (await pagesRes.json()) as PageSummary[];
@@ -79,7 +133,6 @@ export default function App() {
         setEngines(engData);
         setSelectedModel((prev) => prev || engData.local_models[0] || "");
       }
-      setError(null);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     }
@@ -99,7 +152,9 @@ export default function App() {
       .then((page: Page) => {
         setActivePage(page);
         const allLines = page.regions.flatMap((r) => r.lines);
-        setSelectedLineId((prev) => (allLines.some((l) => l.id === prev) ? prev : allLines[0]?.id ?? null));
+        setSelectedLineId((prev) =>
+          allLines.some((l) => l.id === prev) ? prev : (allLines[0]?.id ?? null)
+        );
       })
       .catch(() => setActivePage(null));
   }, [activePageId]);
@@ -110,15 +165,15 @@ export default function App() {
       return;
     }
     const timer = window.setTimeout(() => {
-      fetch(apiUrl(`/api/search?q=${encodeURIComponent(query)}&limit=50`))
+      fetch(apiUrl(`/api/search?q=${encodeURIComponent(query)}&limit=60`))
         .then((res) => res.json())
         .then((data: { items: SearchHit[] }) => setSearchHits(data.items))
         .catch(() => setSearchHits([]));
-    }, 180);
+    }, 160);
     return () => window.clearTimeout(timer);
   }, [query]);
 
-  const pageLines: TextLine[] = useMemo(
+  const pageLines = useMemo<TextLine[]>(
     () => (activePage ? activePage.regions.flatMap((r) => r.lines) : []),
     [activePage]
   );
@@ -142,21 +197,32 @@ export default function App() {
   }, [activePageId, selectedLineId]);
 
   const applyLineUpdate = useCallback(
-    async (pageId: string, lineId: string, text: string, status: LineStatus) => {
+    async (
+      pageId: string,
+      lineId: string,
+      text: string,
+      status: LineStatus,
+      styles?: ColorSpan[]
+    ) => {
+      const payload: { text: string; status: LineStatus; styles?: ColorSpan[] } = {
+        text,
+        status,
+      };
+      if (styles !== undefined) payload.styles = styles;
       const res = await fetch(
         apiUrl(`/api/pages/${encodeURIComponent(pageId)}/lines/${encodeURIComponent(lineId)}`),
         {
           method: "PUT",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ text, status }),
+          body: JSON.stringify(payload),
         }
       );
       if (!res.ok) {
         throw new Error(`Ошибка сохранения строки ${lineId}`);
       }
       await loadOverview();
-      const updatedPage = (await fetch(apiUrl(`/api/pages/${encodeURIComponent(pageId)}`)).then((r) =>
-        r.json()
+      const updatedPage = (await fetch(apiUrl(`/api/pages/${encodeURIComponent(pageId)}`)).then(
+        (r) => r.json()
       )) as Page;
       setActivePage(updatedPage);
       setActivePageId(pageId);
@@ -166,10 +232,10 @@ export default function App() {
   );
 
   const handleSaveLine = useCallback(
-    async (lineId: string, text: string, status: LineStatus) => {
+    async (lineId: string, text: string, status: LineStatus, styles?: ColorSpan[]) => {
       if (!activePageId) return;
       const existing = pageLines.find((l) => l.id === lineId);
-      await applyLineUpdate(activePageId, lineId, text, status);
+      await applyLineUpdate(activePageId, lineId, text, status, styles);
       if (existing) {
         setHistoryStack((prev) =>
           pushCommand(prev, {
@@ -191,18 +257,18 @@ export default function App() {
     if (!command) return;
     setHistoryStack(stack);
     await applyLineUpdate(command.pageId, command.lineId, command.prevText, command.prevStatus);
-    setStatusNotice(`Отменено изменение строки ${command.lineId}`);
-  }, [historyStack, applyLineUpdate]);
+    showNotice(`↩ ${command.lineId}`);
+  }, [historyStack, applyLineUpdate, showNotice]);
 
   const handleRedo = useCallback(async () => {
     const { command, stack } = popRedo(historyStack);
     if (!command) return;
     setHistoryStack(stack);
     await applyLineUpdate(command.pageId, command.lineId, command.nextText, command.nextStatus);
-    setStatusNotice(`Повторено изменение строки ${command.lineId}`);
-  }, [historyStack, applyLineUpdate]);
+    showNotice(`↪ ${command.lineId}`);
+  }, [historyStack, applyLineUpdate, showNotice]);
 
-  const handleSegmentPage = useCallback(async () => {
+  const handleSegmentCurrent = useCallback(async () => {
     if (!activePageId) return;
     setBusyAction("segment");
     setError(null);
@@ -224,15 +290,46 @@ export default function App() {
       const allLines = data.page.regions.flatMap((r) => r.lines);
       setSelectedLineId(allLines[0]?.id ?? null);
       await loadOverview();
-      setStatusNotice(`Сегментация (${data.engine}): найдено строк — ${allLines.length}`);
+      showNotice(`${data.engine}: ${allLines.length} lines`);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
       setBusyAction(null);
     }
-  }, [activePageId, layoutBackend, loadOverview]);
+  }, [activePageId, layoutBackend, loadOverview, showNotice]);
 
-  const handleRecognizePage = useCallback(async () => {
+  const handleSegmentAll = useCallback(async () => {
+    setBusyAction("segment");
+    setError(null);
+    try {
+      const res = await fetch(apiUrl("/api/project/segment-all"), {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ backend: layoutBackend }),
+      });
+      if (!res.ok) {
+        const body = (await res.json().catch(() => ({}))) as { detail?: string };
+        throw new Error(body.detail || `Batch segment failed (${res.status})`);
+      }
+      const data = (await res.json()) as BatchResponse;
+      await loadOverview();
+      if (activePageId) {
+        const page = (await fetch(
+          apiUrl(`/api/pages/${encodeURIComponent(activePageId)}`)
+        ).then((r) => r.json())) as Page;
+        setActivePage(page);
+      }
+      showNotice(
+        `${data.engine}: ${data.processed} pp., ${data.total_lines} lines (skipped: ${data.skipped})`
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusyAction(null);
+    }
+  }, [layoutBackend, activePageId, loadOverview, showNotice]);
+
+  const handleRecognizeCurrent = useCallback(async () => {
     if (!activePageId || !selectedModel) return;
     setBusyAction("ocr");
     setError(null);
@@ -247,352 +344,618 @@ export default function App() {
       );
       if (!res.ok) {
         const body = (await res.json().catch(() => ({}))) as { detail?: string };
-        throw new Error(body.detail || `Ошибка распознавания (${res.status})`);
+        throw new Error(body.detail || `OCR failed (${res.status})`);
       }
       const data = (await res.json()) as RecognizeResponse;
       setActivePage(data.page);
       const allLines = data.page.regions.flatMap((r) => r.lines);
-      setSelectedLineId((prev) => prev ?? (allLines[0]?.id ?? null));
       await loadOverview();
-      setStatusNotice(`Распознавание (${data.engine}): обработано строк — ${allLines.length}`);
+      showNotice(`${data.engine}: ${allLines.length} lines`);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
       setBusyAction(null);
     }
-  }, [activePageId, selectedModel, loadOverview]);
+  }, [activePageId, selectedModel, loadOverview, showNotice]);
 
-  const handleVerifyPage = useCallback(async () => {
-    if (!activePageId) return;
-    setBusyAction("verify");
+  const handleRecognizeAll = useCallback(async () => {
+    if (!selectedModel) return;
+    setBusyAction("ocr");
     setError(null);
     try {
-      const thresh = Number.parseFloat(vlmThreshold);
-      const res = await fetch(
-        apiUrl(`/api/pages/${encodeURIComponent(activePageId)}/verify`),
-        {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            base_url: vlmBaseUrl,
-            model: vlmModel,
-            conf_threshold: Number.isFinite(thresh) ? thresh : 0.85,
-          }),
-        }
-      );
-      if (!res.ok) {
-        const body = (await res.json().catch(() => ({}))) as { detail?: string };
-        throw new Error(body.detail || `Ошибка сверки (${res.status})`);
-      }
-      const data = (await res.json()) as VerifyResponse;
-      setActivePage(data.page);
-      await loadOverview();
-      setStatusNotice(
-        `Сверка VLM: отправлено ${data.report.routed}, совпало ${data.report.agreed}, расхождений ${data.report.disagree}`
-      );
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setBusyAction(null);
-    }
-  }, [activePageId, vlmBaseUrl, vlmModel, vlmThreshold, loadOverview]);
-
-  const handleExportDownload = useCallback(async () => {
-    setBusyAction("export");
-    setError(null);
-    try {
-      const res = await fetch(apiUrl("/api/export"), {
+      const res = await fetch(apiUrl("/api/project/recognize-all"), {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ format: exportFormat }),
+        body: JSON.stringify({ model_path: selectedModel, backend: "auto" }),
       });
       if (!res.ok) {
         const body = (await res.json().catch(() => ({}))) as { detail?: string };
-        throw new Error(body.detail || `Ошибка экспорта (${res.status})`);
+        throw new Error(body.detail || `Batch OCR failed (${res.status})`);
       }
-      const blob = await res.blob();
-      const disp = res.headers.get("Content-Disposition") ?? "";
-      const match = /filename="([^"]+)"/.exec(disp);
-      const filename = match?.[1] ?? `typolith_export_${exportFormat}`;
-      const url = URL.createObjectURL(blob);
-      const anchor = document.createElement("a");
-      anchor.href = url;
-      anchor.download = filename;
-      document.body.appendChild(anchor);
-      anchor.click();
-      anchor.remove();
-      URL.revokeObjectURL(url);
-      setStatusNotice(`Экспорт (${exportFormat}) скачан: ${filename}`);
+      const data = (await res.json()) as BatchResponse;
+      await loadOverview();
+      if (activePageId) {
+        const page = (await fetch(
+          apiUrl(`/api/pages/${encodeURIComponent(activePageId)}`)
+        ).then((r) => r.json())) as Page;
+        setActivePage(page);
+      }
+      showNotice(`${data.engine}: ${data.processed} pp., ${data.total_lines} lines`);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
       setBusyAction(null);
     }
-  }, [exportFormat]);
+  }, [selectedModel, activePageId, loadOverview, showNotice]);
 
+  const handleVerifyPage = useCallback(
+    async (forceAll: boolean) => {
+      if (!activePageId) return;
+      setBusyAction("verify");
+      setError(null);
+      try {
+        const thresh = Number.parseFloat(vlmThreshold);
+        const res = await fetch(
+          apiUrl(`/api/pages/${encodeURIComponent(activePageId)}/verify`),
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              base_url: vlmBaseUrl,
+              model: vlmModel,
+              conf_threshold: Number.isFinite(thresh) ? thresh : 0.85,
+              force_all: forceAll,
+            }),
+          }
+        );
+        if (!res.ok) {
+          const body = (await res.json().catch(() => ({}))) as { detail?: string };
+          throw new Error(body.detail || `VLM verify failed (${res.status})`);
+        }
+        const data = (await res.json()) as VerifyResponse;
+        setActivePage(data.page);
+        await loadOverview();
+        showNotice(
+          `VLM: routed ${data.report.routed}, agreed ${data.report.agreed}, disagree ${data.report.disagree}`
+        );
+      } catch (err) {
+        setError(err instanceof Error ? err.message : String(err));
+      } finally {
+        setBusyAction(null);
+      }
+    },
+    [activePageId, vlmBaseUrl, vlmModel, vlmThreshold, loadOverview, showNotice]
+  );
+
+  const handleExportDownload = useCallback(
+    async (fmt: ExportFormat, dpi = 300, onlyVerified = true) => {
+      setBusyAction("export");
+      setError(null);
+      try {
+        const res = await fetch(apiUrl("/api/export"), {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ format: fmt, dpi, only_verified: onlyVerified }),
+        });
+        if (!res.ok) {
+          const body = (await res.json().catch(() => ({}))) as { detail?: string };
+          throw new Error(body.detail || `Export failed (${res.status})`);
+        }
+        const blob = await res.blob();
+        const disp = res.headers.get("Content-Disposition") ?? "";
+        const match = /filename="([^"]+)"/.exec(disp);
+        const filename = match?.[1] ?? `typolith_export_${fmt}`;
+        const url = URL.createObjectURL(blob);
+        const anchor = document.createElement("a");
+        anchor.href = url;
+        anchor.download = filename;
+        document.body.appendChild(anchor);
+        anchor.click();
+        anchor.remove();
+        URL.revokeObjectURL(url);
+        showNotice(`Export (${fmt}): ${filename}`);
+      } catch (err) {
+        setError(err instanceof Error ? err.message : String(err));
+      } finally {
+        setBusyAction(null);
+      }
+    },
+    [showNotice]
+  );
+
+  const handleUploadFiles = useCallback(
+    async (files: FileList, dpi = 300, markVerified = false) => {
+      setBusyAction("import");
+      setError(null);
+      try {
+        const fd = new FormData();
+        for (let i = 0; i < files.length; i++) {
+          fd.append("files", files[i]);
+        }
+        fd.append("dpi", String(dpi));
+        fd.append("mark_verified", String(markVerified));
+        const res = await fetch(apiUrl("/api/upload"), { method: "POST", body: fd });
+        if (!res.ok) {
+          const body = (await res.json().catch(() => ({}))) as { detail?: string };
+          throw new Error(body.detail || `Upload failed (${res.status})`);
+        }
+        const data = (await res.json()) as { imported: string[] };
+        await loadOverview();
+        if (data.imported.length > 0) {
+          setActivePageId(data.imported[0]);
+        }
+        showNotice(`Imported: ${data.imported.length} pp.`);
+      } catch (err) {
+        setError(err instanceof Error ? err.message : String(err));
+      } finally {
+        setBusyAction(null);
+      }
+    },
+    [loadOverview, showNotice]
+  );
+
+  const handleImportPath = useCallback(
+    async (sourcePath: string, dpi = 300) => {
+      setBusyAction("import");
+      setError(null);
+      try {
+        const res = await fetch(apiUrl("/api/import"), {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ source_path: sourcePath, dpi }),
+        });
+        if (!res.ok) {
+          const body = (await res.json().catch(() => ({}))) as { detail?: string };
+          throw new Error(body.detail || `Import failed (${res.status})`);
+        }
+        const data = (await res.json()) as { imported: string[] };
+        await loadOverview();
+        if (data.imported.length > 0) {
+          setActivePageId(data.imported[0]);
+        }
+        showNotice(`Imported: ${data.imported.length} pp.`);
+      } catch (err) {
+        setError(err instanceof Error ? err.message : String(err));
+      } finally {
+        setBusyAction(null);
+      }
+    },
+    [loadOverview, showNotice]
+  );
+
+  const handleUpdateGeometry = useCallback(
+    async (
+      lineId: string,
+      payload: { polygon?: Point[]; baseline?: Point[]; raise_top_delta?: number }
+    ) => {
+      if (!activePageId) return;
+      try {
+        const res = await fetch(
+          apiUrl(
+            `/api/pages/${encodeURIComponent(activePageId)}/lines/${encodeURIComponent(
+              lineId
+            )}/geometry`
+          ),
+          {
+            method: "PUT",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(payload),
+          }
+        );
+        if (!res.ok) {
+          const body = (await res.json().catch(() => ({}))) as { detail?: string };
+          throw new Error(body.detail || "Geometry update failed");
+        }
+        const data = (await res.json()) as { page: Page };
+        setActivePage(data.page);
+      } catch (err) {
+        setError(err instanceof Error ? err.message : String(err));
+      }
+    },
+    [activePageId]
+  );
+
+  const handleAddLine = useCallback(
+    async (polygon: Point[]) => {
+      if (!activePageId) return;
+      try {
+        const res = await fetch(
+          apiUrl(`/api/pages/${encodeURIComponent(activePageId)}/lines`),
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ polygon }),
+          }
+        );
+        if (!res.ok) {
+          const body = (await res.json().catch(() => ({}))) as { detail?: string };
+          throw new Error(body.detail || "Add line failed");
+        }
+        const data = (await res.json()) as { page: Page; line: TextLine };
+        setActivePage(data.page);
+        setSelectedLineId(data.line.id);
+        await loadOverview();
+      } catch (err) {
+        setError(err instanceof Error ? err.message : String(err));
+      }
+    },
+    [activePageId, loadOverview]
+  );
+
+  const handleDeleteLine = useCallback(
+    async (lineId: string) => {
+      if (!activePageId) return;
+      try {
+        const res = await fetch(
+          apiUrl(
+            `/api/pages/${encodeURIComponent(activePageId)}/lines/${encodeURIComponent(lineId)}`
+          ),
+          { method: "DELETE" }
+        );
+        if (!res.ok) throw new Error("Delete line failed");
+        const data = (await res.json()) as { page: Page };
+        setActivePage(data.page);
+        const allLines = data.page.regions.flatMap((r) => r.lines);
+        setSelectedLineId(allLines[0]?.id ?? null);
+        await loadOverview();
+      } catch (err) {
+        setError(err instanceof Error ? err.message : String(err));
+      }
+    },
+    [activePageId, loadOverview]
+  );
+
+  const handleSaveProject = useCallback(
+    async (payload: { name: string; script_profile: ScriptProfile; raise_top_px: number }) => {
+      setBusyAction("settings");
+      try {
+        const res = await fetch(apiUrl("/api/project"), {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload),
+        });
+        if (!res.ok) throw new Error("Failed to save settings");
+        await loadOverview();
+        showNotice(t.saveSettings);
+      } catch (err) {
+        setError(err instanceof Error ? err.message : String(err));
+      } finally {
+        setBusyAction(null);
+      }
+    },
+    [loadOverview, showNotice, t.saveSettings]
+  );
+
+  const handleReindex = useCallback(async () => {
+    setBusyAction("reindex");
+    try {
+      const res = await fetch(apiUrl("/api/reindex"), { method: "POST" });
+      if (!res.ok) throw new Error("Reindex failed");
+      await loadOverview();
+      showNotice("SQLite reindexed");
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusyAction(null);
+    }
+  }, [loadOverview, showNotice]);
+
+  // Global keyboard shortcuts
   useEffect(() => {
     const onKeyDown = (evt: KeyboardEvent) => {
+      if ((evt.metaKey || evt.ctrlKey) && evt.key.toLowerCase() === "k") {
+        evt.preventDefault();
+        setSidebarCollapsed(false);
+        window.setTimeout(() => searchInputRef.current?.focus(), 20);
+        return;
+      }
       if (evt.key === "F8") {
         evt.preventDefault();
         void handleNextFlagged();
         return;
       }
-      if (evt.key === "Tab" && !evt.shiftKey && !evt.altKey && !evt.ctrlKey && !evt.metaKey) {
-        if (!isEditableFocus(document.activeElement)) {
-          evt.preventDefault();
-          void handleNextFlagged();
-        }
-        return;
-      }
       if ((evt.metaKey || evt.ctrlKey) && evt.altKey && evt.key.toLowerCase() === "z") {
         evt.preventDefault();
-        if (evt.shiftKey) {
-          void handleRedo();
-        } else {
-          void handleUndo();
+        if (evt.shiftKey) void handleRedo();
+        else void handleUndo();
+        return;
+      }
+      if (!isEditableFocus(document.activeElement) && !activeModal) {
+        const k = evt.key.toLowerCase();
+        if (k === "v") setCanvasTool("select");
+        else if (k === "e") setCanvasTool("edit");
+        else if (k === "n") setCanvasTool("draw");
+        else if (evt.key === "?") setActiveModal("shortcuts");
+        else if (evt.key === "Tab" && !evt.shiftKey && !evt.altKey && !evt.ctrlKey && !evt.metaKey) {
+          evt.preventDefault();
+          void handleNextFlagged();
         }
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [handleNextFlagged, handleUndo, handleRedo]);
+  }, [handleNextFlagged, handleUndo, handleRedo, activeModal]);
+
+  // Global drag-and-drop import
+  useEffect(() => {
+    let depth = 0;
+    const onDragEnter = (e: DragEvent) => {
+      if (e.dataTransfer?.types.includes("Files")) {
+        e.preventDefault();
+        depth++;
+        setDragActive(true);
+      }
+    };
+    const onDragOver = (e: DragEvent) => {
+      if (e.dataTransfer?.types.includes("Files")) {
+        e.preventDefault();
+      }
+    };
+    const onDragLeave = () => {
+      depth = Math.max(0, depth - 1);
+      if (depth === 0) setDragActive(false);
+    };
+    const onDrop = (e: DragEvent) => {
+      e.preventDefault();
+      depth = 0;
+      setDragActive(false);
+      if (e.dataTransfer?.files && e.dataTransfer.files.length > 0) {
+        void handleUploadFiles(e.dataTransfer.files, 300, false);
+      }
+    };
+    window.addEventListener("dragenter", onDragEnter);
+    window.addEventListener("dragover", onDragOver);
+    window.addEventListener("dragleave", onDragLeave);
+    window.addEventListener("drop", onDrop);
+    return () => {
+      window.removeEventListener("dragenter", onDragEnter);
+      window.removeEventListener("dragover", onDragOver);
+      window.removeEventListener("dragleave", onDragLeave);
+      window.removeEventListener("drop", onDrop);
+    };
+  }, [handleUploadFiles]);
+
+  // Split resizers
+  function startHorizontalResize(evt: React.MouseEvent) {
+    evt.preventDefault();
+    const startX = evt.clientX;
+    const startW = lineListWidth;
+    const onMove = (e: MouseEvent) => {
+      const next = Math.max(240, Math.min(560, startW - (e.clientX - startX)));
+      setLineListWidth(next);
+    };
+    const onUp = () => {
+      window.removeEventListener("mousemove", onMove);
+      window.removeEventListener("mouseup", onUp);
+    };
+    window.addEventListener("mousemove", onMove);
+    window.addEventListener("mouseup", onUp);
+  }
+
+  function startVerticalResize(evt: React.MouseEvent) {
+    evt.preventDefault();
+    const startY = evt.clientY;
+    const startH = stripHeight;
+    const onMove = (e: MouseEvent) => {
+      const next = Math.max(170, Math.min(460, startH - (e.clientY - startY)));
+      setStripHeight(next);
+    };
+    const onUp = () => {
+      window.removeEventListener("mousemove", onMove);
+      window.removeEventListener("mouseup", onUp);
+    };
+    window.addEventListener("mousemove", onMove);
+    window.addEventListener("mouseup", onUp);
+  }
+
+  const showSidebar = workspaceMode !== "focus";
+  const showLineList = workspaceMode === "studio";
 
   return (
-    <div className="studio-layout">
-      <aside className="sidebar">
-        <header className="brand">
-          <h1>Typolith</h1>
-          <p>{project ? project.manifest.name : "Локальная студия OCR"}</p>
-          {project && (
-            <div className="stats-row">
-              <span>стр: {project.stats.pages}</span>
-              <span>строк: {project.stats.lines}</span>
-              <span>спорных: {project.stats.flagged}</span>
-            </div>
-          )}
-        </header>
+    <div className="studio-shell">
+      <TopBar
+        project={project}
+        engines={engines}
+        activePageId={activePageId}
+        pageHasLines={pageLines.length > 0}
+        layoutBackend={layoutBackend}
+        selectedModel={selectedModel}
+        busyAction={busyAction}
+        workspaceMode={workspaceMode}
+        canUndo={historyStack.past.length > 0}
+        canRedo={historyStack.future.length > 0}
+        theme={theme}
+        lang={lang}
+        t={t}
+        onChangeLayoutBackend={setLayoutBackend}
+        onChangeSelectedModel={setSelectedModel}
+        onSegmentCurrent={() => void handleSegmentCurrent()}
+        onSegmentAll={() => void handleSegmentAll()}
+        onRecognizeCurrent={() => void handleRecognizeCurrent()}
+        onRecognizeAll={() => void handleRecognizeAll()}
+        onOpenImport={() => setActiveModal("import")}
+        onOpenVlm={() => setActiveModal("vlm")}
+        onOpenExport={() => setActiveModal("export")}
+        onOpenTrain={() => setActiveModal("train")}
+        onOpenSettings={() => setActiveModal("settings")}
+        onOpenShortcuts={() => setActiveModal("shortcuts")}
+        onChangeWorkspaceMode={setWorkspaceMode}
+        onUndo={() => void handleUndo()}
+        onRedo={() => void handleRedo()}
+        onToggleTheme={() => setTheme((prev) => (prev === "light" ? "dark" : "light"))}
+        onToggleLang={() => setLang((prev) => (prev === "ru" ? "en" : "ru"))}
+      />
 
-        <div className="search-box">
-          <input
-            type="search"
-            value={query}
-            onChange={(e) => setQuery(e.target.value)}
-            placeholder="Поиск по строкам (FTS5)..."
+      <div className="studio-body">
+        {showSidebar && (
+          <PageSidebar
+            pages={pages}
+            activePageId={activePageId}
+            query={query}
+            searchHits={searchHits}
+            collapsed={sidebarCollapsed}
+            t={t}
+            onChangeQuery={setQuery}
+            onSelectPage={(pid) => setActivePageId(pid)}
+            onSelectHit={(hit) => {
+              setActivePageId(hit.page_id);
+              setSelectedLineId(hit.line_id);
+            }}
+            onToggleCollapse={() => setSidebarCollapsed((c) => !c)}
+            onOpenImport={() => setActiveModal("import")}
+            searchInputRef={searchInputRef}
           />
-        </div>
-
-        {query.trim() ? (
-          <ul className="nav-list">
-            {searchHits.map((hit) => (
-              <li
-                key={`${hit.page_id}-${hit.line_id}`}
-                onClick={() => {
-                  setActivePageId(hit.page_id);
-                  setSelectedLineId(hit.line_id);
-                }}
-              >
-                <div className="nav-title">
-                  {hit.page_id} · {hit.line_id}
-                </div>
-                <div className="nav-sub">{hit.text}</div>
-              </li>
-            ))}
-          </ul>
-        ) : (
-          <div ref={sidebarScrollRef} className="nav-virtual-scroll">
-            <div
-              style={{
-                height: `${pageVirtualizer.getTotalSize()}px`,
-                width: "100%",
-                position: "relative",
-              }}
-            >
-              {pageVirtualizer.getVirtualItems().map((vRow) => {
-                const p = pages[vRow.index];
-                return (
-                  <div
-                    key={p.id}
-                    className={p.id === activePageId ? "nav-item active" : "nav-item"}
-                    onClick={() => setActivePageId(p.id)}
-                    style={{
-                      position: "absolute",
-                      top: 0,
-                      left: 0,
-                      width: "100%",
-                      height: `${vRow.size}px`,
-                      transform: `translateY(${vRow.start}px)`,
-                    }}
-                  >
-                    <div className="nav-title">
-                      {p.id} <span className="nav-meta">({p.line_count} стр.)</span>
-                    </div>
-                    <div className="nav-sub">
-                      спорных: {p.flagged_count} · выверено: {p.verified_count}
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
-          </div>
         )}
-      </aside>
 
-      <main className="workspace">
-        <div className="studio-toolbar">
-          <div className="toolbar-group">
-            <select
-              value={layoutBackend}
-              onChange={(e) => setLayoutBackend(e.target.value as LayoutBackend)}
-              aria-label="Движок сегментации"
-            >
-              <option value="auto">Сегментация: авто</option>
-              <option value="projection">Projection (встроенный)</option>
-              <option value="blla" disabled={!engines?.layout.blla}>
-                Kraken blla{engines?.layout.blla ? "" : " (не установлен)"}
-              </option>
-            </select>
-            <button
-              type="button"
-              className="btn-primary"
-              disabled={!activePageId || busyAction !== null}
-              onClick={() => void handleSegmentPage()}
-            >
-              {busyAction === "segment" ? "Сегментация..." : "Сегментировать"}
-            </button>
-
-            {engines && engines.local_models.length > 0 && (
-              <>
-                <select
-                  value={selectedModel}
-                  onChange={(e) => setSelectedModel(e.target.value)}
-                  aria-label="Локальная модель"
-                >
-                  {engines.local_models.map((m) => (
-                    <option key={m} value={m}>
-                      {m.split("/").pop() ?? m}
-                    </option>
-                  ))}
-                </select>
-                <button
-                  type="button"
-                  disabled={!activePageId || pageLines.length === 0 || busyAction !== null}
-                  onClick={() => void handleRecognizePage()}
-                >
-                  {busyAction === "ocr" ? "Распознавание..." : "Распознать"}
-                </button>
-              </>
+        <main className="workspace">
+          <div className="top-split">
+            {workspaceMode === "reading" ? (
+              <ReadingView
+                page={activePage}
+                selectedLineId={selectedLineId}
+                t={t}
+                onSelectLine={setSelectedLineId}
+                onCopySuccess={showNotice}
+              />
+            ) : (
+              <PageCanvas
+                page={activePage}
+                selectedLineId={selectedLineId}
+                tool={canvasTool}
+                t={t}
+                onChangeTool={setCanvasTool}
+                onSelectLine={setSelectedLineId}
+                onUpdateGeometry={handleUpdateGeometry}
+                onAddLine={handleAddLine}
+                onDeleteLine={handleDeleteLine}
+                onOpenImport={() => setActiveModal("import")}
+              />
             )}
 
-            <button
-              type="button"
-              disabled={!activePageId || pageLines.length === 0 || busyAction !== null}
-              onClick={() => setVlmOpen((prev) => !prev)}
-            >
-              Сверка VLM
-            </button>
-
-            <select
-              value={exportFormat}
-              onChange={(e) => setExportFormat(e.target.value as ExportFormat)}
-              aria-label="Формат экспорта"
-            >
-              <option value="pdf">Searchable PDF</option>
-              <option value="alto">ALTO 4.x (.zip)</option>
-              <option value="docx">DOCX</option>
-              <option value="markdown">Markdown</option>
-              <option value="pagexml">PAGE XML (.zip)</option>
-              <option value="train-bundle">Дообучение (.zip)</option>
-            </select>
-            <button
-              type="button"
-              disabled={busyAction !== null}
-              onClick={() => void handleExportDownload()}
-            >
-              {busyAction === "export" ? "Экспорт..." : "Экспорт"}
-            </button>
+            {showLineList && (
+              <>
+                <div className="resizer-v" onMouseDown={startHorizontalResize} />
+                <div style={{ width: `${lineListWidth}px`, minWidth: `${lineListWidth}px` }} className="line-list-shell">
+                  <VirtualizedLineList
+                    lines={pageLines}
+                    selectedLineId={selectedLineId}
+                    onlyFlagged={onlyFlagged}
+                    t={t}
+                    onToggleOnlyFlagged={setOnlyFlagged}
+                    onSelectLine={setSelectedLineId}
+                  />
+                </div>
+              </>
+            )}
           </div>
 
-          <div className="toolbar-group">
-            <button
-              type="button"
-              disabled={historyStack.past.length === 0}
-              onClick={() => void handleUndo()}
-              title="Ctrl/Cmd+Alt+Z"
-            >
-              ↩ Отменить ({historyStack.past.length})
-            </button>
-            <button
-              type="button"
-              disabled={historyStack.future.length === 0}
-              onClick={() => void handleRedo()}
-              title="Ctrl/Cmd+Alt+Shift+Z"
-            >
-              ↪ Повторить ({historyStack.future.length})
-            </button>
-          </div>
-        </div>
+          <div className="resizer-h" onMouseDown={startVerticalResize} />
 
-        {vlmOpen && (
-          <div className="vlm-bar">
-            <label>
-              URL{" "}
-              <input
-                type="text"
-                value={vlmBaseUrl}
-                onChange={(e) => setVlmBaseUrl(e.target.value)}
-                placeholder="http://127.0.0.1:8000/v1"
-              />
-            </label>
-            <label>
-              Модель{" "}
-              <input
-                type="text"
-                value={vlmModel}
-                onChange={(e) => setVlmModel(e.target.value)}
-                placeholder="Qwen/Qwen3-VL-8B-Instruct"
-              />
-            </label>
-            <label>
-              Порог{" "}
-              <input
-                type="text"
-                value={vlmThreshold}
-                onChange={(e) => setVlmThreshold(e.target.value)}
-                className="vlm-thresh-input"
-              />
-            </label>
-            <button
-              type="button"
-              className="btn-primary"
-              disabled={!activePageId || pageLines.length === 0 || busyAction !== null}
-              onClick={() => void handleVerifyPage()}
-            >
-              {busyAction === "verify" ? "Сверка..." : "Запустить сверку"}
-            </button>
-          </div>
-        )}
-
-        {error && <div className="error-banner">{error}</div>}
-        {statusNotice && !error && <div className="notice-banner">{statusNotice}</div>}
-
-        <div className="top-split">
-          <PageCanvas page={activePage} selectedLineId={selectedLineId} onSelectLine={setSelectedLineId} />
-          <VirtualizedLineList
-            lines={pageLines}
-            selectedLineId={selectedLineId}
-            onlyFlagged={onlyFlagged}
-            onToggleOnlyFlagged={setOnlyFlagged}
-            onSelectLine={setSelectedLineId}
+          <LineStripEditor
+            pageId={activePageId}
+            line={selectedLine}
+            scriptProfile={project?.manifest.script_profile}
+            heightPx={stripHeight}
+            t={t}
+            onSave={handleSaveLine}
+            onNextFlagged={() => void handleNextFlagged()}
           />
-        </div>
+        </main>
+      </div>
 
-        <LineStripEditor
-          pageId={activePageId}
-          line={selectedLine}
-          onSave={handleSaveLine}
-          onNextFlagged={() => void handleNextFlagged()}
+      {/* Global Drag & Drop overlay */}
+      {dragActive && (
+        <div className="drop-overlay">
+          <div className="drop-overlay-card">
+            <UploadCloud size={40} />
+            <h2>{t.dropOverlayTitle}</h2>
+            <p>{t.dropOverlaySub}</p>
+          </div>
+        </div>
+      )}
+
+      {/* Non-intrusive toast notifications */}
+      {(error || notice) && (
+        <div className="toast-stack">
+          {error && (
+            <div className="toast toast-error">
+              <span>{error}</span>
+              <button type="button" onClick={() => setError(null)}>
+                <X size={13} />
+              </button>
+            </div>
+          )}
+          {notice && !error && (
+            <div className="toast toast-info">
+              <span>{notice}</span>
+              <button type="button" onClick={() => setNotice(null)}>
+                <X size={13} />
+              </button>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Modals & Settings Drawer */}
+      {activeModal === "import" && (
+        <ImportModal
+          t={t}
+          busy={busyAction !== null}
+          onClose={() => setActiveModal(null)}
+          onUploadFiles={handleUploadFiles}
+          onImportPath={handleImportPath}
         />
-      </main>
+      )}
+
+      {activeModal === "export" && (
+        <ExportModal
+          t={t}
+          busy={busyAction !== null}
+          initialFormat="pdf"
+          onClose={() => setActiveModal(null)}
+          onExport={handleExportDownload}
+        />
+      )}
+
+      {activeModal === "vlm" && (
+        <VlmModal
+          t={t}
+          busy={busyAction !== null}
+          baseUrl={vlmBaseUrl}
+          model={vlmModel}
+          threshold={vlmThreshold}
+          onChangeBaseUrl={setVlmBaseUrl}
+          onChangeModel={setVlmModel}
+          onChangeThreshold={setVlmThreshold}
+          onRunVerify={handleVerifyPage}
+          onClose={() => setActiveModal(null)}
+        />
+      )}
+
+      {activeModal === "train" && (
+        <TrainModal
+          t={t}
+          busy={busyAction !== null}
+          onDownloadBundle={(onlyVer) => handleExportDownload("train-bundle", 300, onlyVer)}
+          onClose={() => setActiveModal(null)}
+        />
+      )}
+
+      {activeModal === "settings" && (
+        <SettingsDrawer
+          t={t}
+          project={project}
+          engines={engines}
+          busy={busyAction !== null}
+          onSaveProject={handleSaveProject}
+          onReindex={handleReindex}
+          onClose={() => setActiveModal(null)}
+        />
+      )}
+
+      {activeModal === "shortcuts" && (
+        <ShortcutsModal t={t} onClose={() => setActiveModal(null)} />
+      )}
     </div>
   );
 }

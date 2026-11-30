@@ -1,36 +1,80 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import {
+  CheckCircle2,
+  ChevronRight,
+  Contrast,
+  Highlighter,
+  Keyboard,
+  MoonStar,
+  ZoomIn,
+} from "lucide-react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { computeSideDiff } from "../diff";
+import type { Messages } from "../i18n";
 import { lineCropUrl } from "../platform";
-import type { LineStatus, TextLine } from "../types";
+import type { ColorSpan, LineStatus, TextLine } from "../types";
 import { CodeMirrorLineEditor, type CodeMirrorLineEditorHandle } from "./CodeMirrorLineEditor";
 import { GraphemePalette } from "./GraphemePalette";
 
 interface LineStripEditorProps {
   pageId: string | null;
   line: TextLine | null;
-  onSave: (lineId: string, text: string, status: LineStatus) => Promise<void>;
+  scriptProfile?: string;
+  heightPx: number;
+  t: Messages;
+  onSave: (
+    lineId: string,
+    text: string,
+    status: LineStatus,
+    styles?: ColorSpan[]
+  ) => Promise<void>;
   onNextFlagged: () => void;
 }
 
 export function LineStripEditor({
   pageId,
   line,
+  scriptProfile,
+  heightPx,
+  t,
   onSave,
   onNextFlagged,
 }: LineStripEditorProps) {
   const [draft, setDraft] = useState("");
+  const [draftStyles, setDraftStyles] = useState<ColorSpan[]>([]);
+  const [draftStatus, setDraftStatus] = useState<LineStatus>("ok");
   const [saving, setSaving] = useState(false);
+
+  const [paletteOpen, setPaletteOpen] = useState(false);
+  const [cropScale, setCropScale] = useState<1 | 1.5 | 2>(1);
+  const [cropContrast, setCropContrast] = useState(false);
+  const [cropInvert, setCropInvert] = useState(false);
+
   const editorRef = useRef<CodeMirrorLineEditorHandle | null>(null);
 
   useEffect(() => {
     setDraft(line?.text ?? "");
-  }, [line?.id, line?.text]);
+    setDraftStyles(line?.styles ?? []);
+    setDraftStatus(line?.status ?? "ok");
+  }, [line?.id, line?.text, line?.status]);
+
+  // Alt+G toggles Grapheme Palette
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.altKey && e.key.toLowerCase() === "g") {
+        e.preventDefault();
+        setPaletteOpen((v) => !v);
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, []);
 
   const commit = useCallback(
-    async (nextStatus: LineStatus, advanceFlagged = false) => {
+    async (nextStatus: LineStatus, advanceFlagged = false, overrideStyles?: ColorSpan[]) => {
       if (!line) return;
       setSaving(true);
       try {
-        await onSave(line.id, draft, nextStatus);
+        await onSave(line.id, draft, nextStatus, overrideStyles ?? draftStyles);
         if (advanceFlagged) {
           onNextFlagged();
         }
@@ -38,50 +82,160 @@ export function LineStripEditor({
         setSaving(false);
       }
     },
-    [line, draft, onSave, onNextFlagged]
+    [line, draft, draftStyles, onSave, onNextFlagged]
   );
+
+  const handleToggleRubric = useCallback(() => {
+    if (!line) return;
+    const range = editorRef.current?.getSelectionRange() ?? { from: 0, to: 0 };
+    const start = range.to > range.from ? range.from : 0;
+    const length = range.to > range.from ? range.to - range.from : draft.length;
+    if (length <= 0) return;
+
+    const already = draftStyles.some(
+      (s) => s.kind === "rubric" && s.offset === start && s.length === length
+    );
+    const nextStyles: ColorSpan[] = already
+      ? draftStyles.filter(
+          (s) => !(s.kind === "rubric" && s.offset === start && s.length === length)
+        )
+      : [...draftStyles, { offset: start, length, color: "#A92626", kind: "rubric" }];
+    setDraftStyles(nextStyles);
+    void commit(draftStatus, false, nextStyles);
+  }, [line, draft, draftStyles, draftStatus, commit]);
+
+  const optical = line?.hypotheses.find((h) => h.source === "optical");
+  const vlm = line?.hypotheses.find((h) => h.source === "vlm");
+
+  const diffResult = useMemo(() => {
+    if (optical && vlm && optical.text !== vlm.text) {
+      return computeSideDiff(optical.text, vlm.text);
+    }
+    return null;
+  }, [optical?.text, vlm?.text]);
 
   if (!pageId || !line) {
     return (
-      <div className="strip-pane empty">
-        <p>Выберите строку на скане или в списке, чтобы открыть вырезку и редактор CodeMirror 6.</p>
+      <div className="strip-pane empty" style={{ height: `${heightPx}px` }}>
+        <p>{t.emptyStripTitle}</p>
         <button type="button" onClick={onNextFlagged} className="btn-primary">
-          К следующей спорной (F8)
+          <ChevronRight size={15} />
+          <span>{t.nextFlaggedBtn}</span>
         </button>
       </div>
     );
   }
 
-  const optical = line.hypotheses.find((h) => h.source === "optical");
-  const vlm = line.hypotheses.find((h) => h.source === "vlm");
+  const filterCss = [
+    cropContrast ? "contrast(1.45) brightness(1.05)" : "",
+    cropInvert ? "invert(1) hue-rotate(180deg)" : "",
+  ]
+    .filter(Boolean)
+    .join(" ");
 
   return (
-    <div className="strip-pane">
+    <div className="strip-pane" style={{ minHeight: `${heightPx}px` }}>
       <div className="strip-header">
         <div className="strip-meta">
-          <strong>{line.id}</strong>{" "}
-          <span className={`badge status-${line.status}`}>{line.status}</span>
+          <span className="mono-num strip-line-id">{line.id}</span>
+          <select
+            className={`status-select status-${draftStatus}`}
+            value={draftStatus}
+            onChange={(e) => {
+              const st = e.target.value as LineStatus;
+              setDraftStatus(st);
+              void commit(st, false);
+            }}
+            aria-label="Line status"
+          >
+            <option value="ok">{t.statusOk}</option>
+            <option value="low_conf">{t.statusLowConf}</option>
+            <option value="disagree">{t.statusDisagree}</option>
+            <option value="verified">{t.statusVerified}</option>
+          </select>
+
           {line.conf !== null && (
-            <span className="conf-pill">conf: {(line.conf * 100).toFixed(1)}%</span>
+            <span className="conf-pill mono-num">
+              {t.confLabel} {(line.conf * 100).toFixed(1)}%
+            </span>
           )}
-          {line.styles.length > 0 && (
-            <span className="rubric-pill">киноварь: {line.styles.length}</span>
+          {draftStyles.length > 0 && (
+            <span className="rubric-pill mono-num">
+              {t.rubricCount}: {draftStyles.length}
+            </span>
           )}
         </div>
-        <button type="button" onClick={onNextFlagged} className="btn-secondary">
-          Следующая спорная (F8)
-        </button>
+
+        <div className="strip-tools">
+          <button
+            type="button"
+            className={cropScale !== 1 ? "mini-action-btn active" : "mini-action-btn"}
+            onClick={() =>
+              setCropScale((s) => (s === 1 ? 1.5 : s === 1.5 ? 2 : 1))
+            }
+            title={t.cropZoom}
+          >
+            <ZoomIn size={13} />
+            <span className="mono-num">{cropScale}×</span>
+          </button>
+          <button
+            type="button"
+            className={cropContrast ? "mini-action-btn active" : "mini-action-btn"}
+            onClick={() => setCropContrast((v) => !v)}
+            title={t.cropContrast}
+          >
+            <Contrast size={13} />
+          </button>
+          <button
+            type="button"
+            className={cropInvert ? "mini-action-btn active" : "mini-action-btn"}
+            onClick={() => setCropInvert((v) => !v)}
+            title={t.cropInvert}
+          >
+            <MoonStar size={13} />
+          </button>
+          <button
+            type="button"
+            className={draftStyles.length > 0 ? "mini-action-btn rubric-active" : "mini-action-btn"}
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={handleToggleRubric}
+            title={t.rubricToggle}
+          >
+            <Highlighter size={13} />
+            <span>{t.rubricToggle}</span>
+          </button>
+          <button
+            type="button"
+            className={paletteOpen ? "mini-action-btn active" : "mini-action-btn"}
+            onClick={() => setPaletteOpen((v) => !v)}
+            title={t.paletteToggle}
+          >
+            <Keyboard size={13} />
+            <span>{t.paletteToggle}</span>
+          </button>
+          <button type="button" onClick={onNextFlagged} className="mini-action-btn">
+            <ChevronRight size={14} />
+            <span>F8</span>
+          </button>
+        </div>
       </div>
 
       <div className="strip-image-box">
-        <img src={lineCropUrl(pageId, line.id)} alt={line.id} />
+        <img
+          src={lineCropUrl(pageId, line.id)}
+          alt={line.id}
+          style={{
+            height: `${Math.round(58 * cropScale)}px`,
+            filter: filterCss || undefined,
+          }}
+        />
       </div>
 
       <CodeMirrorLineEditor
         ref={editorRef}
         value={draft}
         onChange={setDraft}
-        onSave={() => void commit(line.status, false)}
+        onSave={() => void commit(draftStatus, false)}
         onConfirmAndNext={() => void commit("verified", true)}
         onPickOptical={() => {
           if (optical) setDraft(optical.text);
@@ -92,12 +246,17 @@ export function LineStripEditor({
         onNextFlagged={onNextFlagged}
       />
 
-      <GraphemePalette onInsert={(snippet) => editorRef.current?.insertText(snippet)} />
+      {paletteOpen && (
+        <GraphemePalette
+          scriptProfile={scriptProfile}
+          onInsert={(snippet) => editorRef.current?.insertText(snippet)}
+        />
+      )}
 
       {(optical || vlm) && (
         <div className="hypotheses">
           {line.status === "disagree" && (
-            <span className="disagree-badge">Расхождение оптики и VLM — выберите вариант:</span>
+            <div className="disagree-badge">{t.disagreeHeading}</div>
           )}
           {optical && (
             <button
@@ -106,7 +265,16 @@ export function LineStripEditor({
               onClick={() => setDraft(optical.text)}
               title="Alt+1"
             >
-              <span>Оптика (Alt+1):</span> {optical.text}
+              <span className="hyp-tag">{t.opticalLabel}:</span>{" "}
+              <span className="archival-text">
+                {diffResult
+                  ? diffResult.left.map((seg, i) => (
+                      <span key={i} className={seg.changed ? "diff-hl-opt" : undefined}>
+                        {seg.text}
+                      </span>
+                    ))
+                  : optical.text}
+              </span>
             </button>
           )}
           {vlm && (
@@ -116,21 +284,30 @@ export function LineStripEditor({
               onClick={() => setDraft(vlm.text)}
               title="Alt+2"
             >
-              <span>VLM (Alt+2):</span> {vlm.text}
+              <span className="hyp-tag">{t.vlmLabel}:</span>{" "}
+              <span className="archival-text">
+                {diffResult
+                  ? diffResult.right.map((seg, i) => (
+                      <span key={i} className={seg.changed ? "diff-hl-vlm" : undefined}>
+                        {seg.text}
+                      </span>
+                    ))
+                  : vlm.text}
+              </span>
             </button>
           )}
         </div>
       )}
 
       <div className="strip-actions">
-        <span className="hotkey-hint">Ctrl+S сохранить · Ctrl+Enter подтвердить и далее</span>
+        <span className="hotkey-hint">{t.hotkeyStripHint}</span>
         <button
           type="button"
           disabled={saving}
-          onClick={() => void commit(line.status, false)}
-          className="btn-secondary"
+          onClick={() => void commit(draftStatus, false)}
+          className="tb-btn"
         >
-          Сохранить
+          <span>{t.saveBtn}</span>
         </button>
         <button
           type="button"
@@ -138,7 +315,8 @@ export function LineStripEditor({
           onClick={() => void commit("verified", true)}
           className="btn-primary"
         >
-          Подтвердить (Verified)
+          <CheckCircle2 size={14} />
+          <span>{t.confirmBtn}</span>
         </button>
       </div>
     </div>

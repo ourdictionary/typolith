@@ -27,9 +27,10 @@ Hierarchy: `Page -> TextRegion -> TextLine -> Hypotheses[] + ColorSpans[]`.
 
 ## 4. Exporters & Fine-Tuning Bundle
 - `exporters/pdf.py`: Two-layer `Searchable PDF` embedding scanned pages under a vector `3 Tr` (`render_mode=3`) layer backed by `fonttools.subset` fonts (`PonomarUnicode` / `GentiumPlus` / fallback) and word-level `/Span << /ActualText <FEFF...> >> BDC ... EMC` tags so copy/search preserves combining titlos and polytonic accents.
-- `exporters/alto.py`, `exporters/docx_export.py`, `exporters/markdown.py`, `exporters/pagexml_bundle.py`: `ALTO 4.4`, styled `DOCX` (preserving `#B22222` rubrication), `Markdown`, and `PAGE XML 2019` archives.
+- `exporters/alto.py`, `exporters/tei.py`, `exporters/docx_export.py`, `exporters/markdown.py`, `exporters/pagexml_bundle.py`: `ALTO 4.4`, `TEI P5 XML` (`<facsimile>` zones + `<hi rend="rubric">`), styled `DOCX` (preserving `#B22222` rubrication), `Markdown`, and `PAGE XML 2019` archives.
 - `train/bundle.py` & `train/metrics.py`: 1-click `typolith-train-bundle.zip` exporter enforcing strict `page-disjoint` train/validation splits (`train_ketos.sh`, `colab_train.ipynb`, `evaluate_cer.py`) and honest `cer_full` / `cer_base` measurement.
 
-## 5. UI & Transport Isolation
-- `frontend/src/platform.ts` encapsulates all backend URLs and transport calls so v0.1 localhost HTTP cleanly wraps into a v0.2 Tauri v2 desktop bundle without duplicating editor or canvas code.
-- `PageCanvas` uses HTML5 2D `<Canvas>` + `createImageBitmap`; `VirtualizedLineList` and sidebar page lists use `@tanstack/react-virtual`; `CodeMirrorLineEditor` mounts a single `CodeMirror 6` instance only on the active line with `GraphemePalette` insertion, VLM/export controls, and Command-pattern `Undo/Redo` (`history.ts`).
+## 5. Studio UI & Interactive Geometry
+- `frontend/src/platform.ts` isolates backend URLs and asset routes for local FastAPI serving or future desktop bundling.
+- `PageCanvas` uses Retina-scaled HiDPI `<Canvas>` + `createImageBitmap`, smooth zoom/pan (`Space + Drag`, `Ctrl/Cmd + Wheel`), fit-width/fit-page modes, interactive polygon vertex dragging, line rectangle creation, and `raise_top` polygon edge adjustment (`PUT /api/pages/{id}/lines/{line_id}/geometry`).
+- `VirtualizedLineList`, `PageSidebar` (with cached `/api/pages/{id}/thumb` thumbnails), `ReadingView`, and `CodeMirrorLineEditor` provide character-level hypothesis diffing, crop contrast/invert controls, rubrication spans, `GraphemePalette` insertion, `RU/EN` localization, and light/dark themes.

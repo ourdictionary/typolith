@@ -1,4 +1,4 @@
-"""Document exporters for Typolith (Searchable PDF, ALTO 4.4, DOCX, Markdown, PAGE XML)."""
+"""Document exporters for Typolith (Searchable PDF, ALTO 4.4, TEI P5, DOCX, Markdown, PAGE XML)."""
 
 from __future__ import annotations
 
@@ -10,6 +10,7 @@ from .docx_export import export_docx
 from .markdown import export_markdown, format_line_markdown
 from .pagexml_bundle import export_pagexml_bundle
 from .pdf import export_searchable_pdf, find_unicode_font, subset_font_for_text
+from .tei import export_tei_xml
 
 if TYPE_CHECKING:
     from typolith.storage.project import TypolithProject
@@ -36,6 +37,8 @@ def export_project(
         )
     if key == "alto":
         return export_alto(project, out_path=out_path, page_ids=page_ids)
+    if key == "tei":
+        return export_tei_xml(project, out_path=out_path, page_ids=page_ids)
     if key == "docx":
         return export_docx(project, out_docx=out_path, page_ids=page_ids)
     if key in {"md", "markdown"}:
@@ -61,6 +64,7 @@ __all__ = [
     "export_pagexml_bundle",
     "export_project",
     "export_searchable_pdf",
+    "export_tei_xml",
     "find_unicode_font",
     "format_line_markdown",
     "subset_font_for_text",

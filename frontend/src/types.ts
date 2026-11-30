@@ -2,6 +2,11 @@ export type Point = [number, number];
 export type LineStatus = "ok" | "low_conf" | "disagree" | "verified";
 export type PageStatus = "new" | "segmented" | "ocr" | "verified";
 export type LayoutBackend = "auto" | "projection" | "blla";
+export type ScriptProfile = "cu-synodal" | "pre-1918" | "polytonic";
+export type WorkspaceMode = "studio" | "focus" | "reading";
+export type CanvasTool = "select" | "edit" | "draw";
+export type ThemeMode = "light" | "dark";
+export type LangCode = "ru" | "en";
 
 export interface ColorSpan {
   offset: number;
@@ -69,14 +74,16 @@ export interface ProjectStats {
   low_conf: number;
 }
 
+export interface ProjectManifest {
+  version: string;
+  name: string;
+  script_profile: string;
+  raise_top_px: number;
+  pages: string[];
+}
+
 export interface ProjectInfo {
-  manifest: {
-    version: string;
-    name: string;
-    script_profile: string;
-    raise_top_px: number;
-    pages: string[];
-  };
+  manifest: ProjectManifest;
   stats: ProjectStats;
   root: string;
 }
@@ -129,6 +136,14 @@ export interface RecognizeResponse {
   stats: ProjectStats;
 }
 
+export interface BatchResponse {
+  processed: number;
+  skipped: number;
+  total_lines: number;
+  engine: string;
+  stats: ProjectStats;
+}
+
 export interface VerifyReport {
   total: number;
   routed: number;
@@ -144,9 +159,22 @@ export interface VerifyResponse {
   stats: ProjectStats;
 }
 
+export interface TrainPreview {
+  eligible_pages: number;
+  eligible_lines: number;
+  train_pages: string[];
+  val_pages: string[];
+  train_lines: number;
+  val_lines: number;
+  only_verified: boolean;
+  val_ratio: number;
+  warning: string | null;
+}
+
 export type ExportFormat =
   | "pdf"
   | "alto"
+  | "tei"
   | "docx"
   | "markdown"
   | "pagexml"

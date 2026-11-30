@@ -8,7 +8,7 @@ import tempfile
 from pathlib import Path
 from typing import Literal
 
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import FastAPI, File, Form, HTTPException, Query, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
@@ -19,14 +19,33 @@ from typolith.engines.base import OpenAIVLMConfig
 from typolith.engines.layout import available_layout_backends
 from typolith.engines.optical import available_optical_backends
 from typolith.exporters import export_project
-from typolith.ir.models import ColorSpan, LineStatus
+from typolith.ir.models import ColorSpan, LineStatus, Point
 from typolith.storage.project import TypolithProject
+
+
+class ProjectUpdateRequest(BaseModel):
+    name: str | None = None
+    script_profile: str | None = None
+    raise_top_px: int | None = None
 
 
 class LineUpdateRequest(BaseModel):
     text: str | None = None
     status: LineStatus | None = None
     styles: list[ColorSpan] | None = None
+
+
+class GeometryUpdateRequest(BaseModel):
+    polygon: list[Point] | None = None
+    baseline: list[Point] | None = None
+    raise_top_delta: int | None = None
+
+
+class AddLineRequest(BaseModel):
+    polygon: list[Point]
+    baseline: list[Point] | None = None
+    text: str = ""
+    region_id: str | None = None
 
 
 class ImportRequest(BaseModel):
@@ -56,7 +75,7 @@ class VerifyRequest(BaseModel):
 
 
 class ExportRequest(BaseModel):
-    format: Literal["pdf", "alto", "docx", "markdown", "pagexml", "train-bundle"]
+    format: Literal["pdf", "alto", "tei", "docx", "markdown", "pagexml", "train-bundle"]
     out_path: str | None = None
     page_ids: list[str] | None = None
     dpi: int = 300
@@ -192,6 +211,7 @@ def create_app(project_dir: Path | None = None, frontend_dist: Path | None = Non
         ext_map = {
             "pdf": ("document.pdf", "application/pdf"),
             "alto": ("alto_export.zip", "application/zip"),
+            "tei": ("document.tei.xml", "application/xml; charset=utf-8"),
             "docx": (
                 "document.docx",
                 "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
@@ -257,6 +277,95 @@ def create_app(project_dir: Path | None = None, frontend_dist: Path | None = Non
             "root": str(proj.root),
         }
 
+    @app.patch("/api/project")
+    def update_project(body: ProjectUpdateRequest) -> dict:
+        proj = _project()
+        try:
+            manifest = proj.update_manifest(
+                name=body.name,
+                script_profile=body.script_profile,
+                raise_top_px=body.raise_top_px,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {
+            "manifest": manifest.model_dump(),
+            "stats": proj.index.get_stats(),
+            "root": str(proj.root),
+        }
+
+    @app.post("/api/project/segment-all")
+    def segment_all_endpoint(body: SegmentRequest | None = None) -> dict:
+        proj = _project()
+        req = body or SegmentRequest()
+        processed = 0
+        skipped = 0
+        total_lines = 0
+        used_engine = req.backend
+        for pid in list(proj.manifest.pages):
+            try:
+                page, engine_name = proj.segment_page(
+                    page_id=pid,
+                    backend=req.backend,
+                    raise_top_px=req.raise_top_px,
+                    overwrite_verified=req.overwrite_verified,
+                )
+                used_engine = engine_name
+                processed += 1
+                total_lines += sum(len(r.lines) for r in page.regions)
+            except ValueError:
+                skipped += 1
+            except RuntimeError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {
+            "processed": processed,
+            "skipped": skipped,
+            "total_lines": total_lines,
+            "engine": used_engine,
+            "stats": proj.index.get_stats(),
+        }
+
+    @app.post("/api/project/recognize-all")
+    def recognize_all_endpoint(body: RecognizeRequest) -> dict:
+        proj = _project()
+        processed = 0
+        skipped = 0
+        total_lines = 0
+        used_engine = body.backend
+        for pid in list(proj.manifest.pages):
+            try:
+                page, engine_name = proj.recognize_page(
+                    page_id=pid,
+                    model_path=Path(body.model_path),
+                    backend=body.backend,
+                    low_conf_threshold=body.low_conf_threshold,
+                    detect_rubric=body.detect_rubric,
+                )
+                used_engine = engine_name
+                processed += 1
+                total_lines += sum(len(r.lines) for r in page.regions)
+            except FileNotFoundError as exc:
+                raise HTTPException(status_code=404, detail=str(exc)) from exc
+            except ValueError:
+                skipped += 1
+            except RuntimeError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {
+            "processed": processed,
+            "skipped": skipped,
+            "total_lines": total_lines,
+            "engine": used_engine,
+            "stats": proj.index.get_stats(),
+        }
+
+    @app.get("/api/train-preview")
+    def train_preview_endpoint(
+        val_ratio: float = Query(default=0.15, gt=0.0, lt=0.8),
+        only_verified: bool = Query(default=True),
+    ) -> dict:
+        proj = _project()
+        return proj.train_split_preview(val_ratio=val_ratio, only_verified=only_verified)
+
     @app.get("/api/pages")
     def list_pages() -> list[dict]:
         proj = _project()
@@ -288,6 +397,57 @@ def create_app(project_dir: Path | None = None, frontend_dist: Path | None = Non
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         return {"line": line.model_dump(), "stats": proj.index.get_stats()}
 
+    @app.put("/api/pages/{page_id}/lines/{line_id}/geometry")
+    def update_line_geometry(page_id: str, line_id: str, body: GeometryUpdateRequest) -> dict:
+        proj = _project()
+        try:
+            line = proj.update_line_geometry(
+                page_id=page_id,
+                line_id=line_id,
+                polygon=body.polygon,
+                baseline=body.baseline,
+                raise_top_delta=body.raise_top_delta,
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {
+            "page": proj.get_page(page_id).model_dump(),
+            "line": line.model_dump(),
+            "stats": proj.index.get_stats(),
+        }
+
+    @app.post("/api/pages/{page_id}/lines")
+    def add_line_endpoint(page_id: str, body: AddLineRequest) -> dict:
+        proj = _project()
+        try:
+            line = proj.add_line(
+                page_id=page_id,
+                polygon=body.polygon,
+                baseline=body.baseline,
+                text=body.text,
+                region_id=body.region_id,
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {
+            "page": proj.get_page(page_id).model_dump(),
+            "line": line.model_dump(),
+            "stats": proj.index.get_stats(),
+        }
+
+    @app.delete("/api/pages/{page_id}/lines/{line_id}")
+    def delete_line_endpoint(page_id: str, line_id: str) -> dict:
+        proj = _project()
+        try:
+            page = proj.delete_line(page_id=page_id, line_id=line_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        return {"page": page.model_dump(), "stats": proj.index.get_stats()}
+
     @app.get("/api/pages/{page_id}/image")
     def get_page_image(page_id: str) -> FileResponse:
         proj = _project()
@@ -298,6 +458,19 @@ def create_app(project_dir: Path | None = None, frontend_dist: Path | None = Non
         if not img_path.is_file():
             raise HTTPException(status_code=404, detail=f"Image file missing: {img_path}")
         return FileResponse(img_path, media_type="image/png")
+
+    @app.get("/api/pages/{page_id}/thumb")
+    def get_page_thumb(page_id: str, max_width: int = Query(default=180, ge=60, le=400)) -> Response:
+        proj = _project()
+        try:
+            png_bytes = proj.page_thumbnail_png(page_id=page_id, max_width=max_width)
+        except (KeyError, FileNotFoundError) as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        return Response(
+            content=png_bytes,
+            media_type="image/png",
+            headers={"Cache-Control": "max-age=300"},
+        )
 
     @app.get("/api/pages/{page_id}/lines/{line_id}/crop")
     def get_line_crop(page_id: str, line_id: str, pad: int = Query(default=8, ge=0, le=64)) -> Response:
@@ -334,6 +507,25 @@ def create_app(project_dir: Path | None = None, frontend_dist: Path | None = Non
         src = Path(body.source_path)
         try:
             pages = proj.import_source(src, dpi=body.dpi)
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {"imported": [p.id for p in pages], "stats": proj.index.get_stats()}
+
+    @app.post("/api/upload")
+    async def upload_files(
+        files: list[UploadFile] = File(...),
+        dpi: int = Form(default=300),
+        mark_verified: bool = Form(default=False),
+    ) -> dict:
+        proj = _project()
+        payloads: list[tuple[str, bytes]] = []
+        for f in files:
+            data = await f.read()
+            payloads.append((f.filename or "upload.bin", data))
+        try:
+            pages = proj.import_uploaded_files(payloads, dpi=dpi, mark_verified=mark_verified)
         except FileNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except ValueError as exc:

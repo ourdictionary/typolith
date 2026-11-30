@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 
 interface GraphemeItem {
   label: string;
@@ -56,6 +56,22 @@ const PALETTE_GROUPS: Record<string, GraphemeItem[]> = {
     { label: "ѷ", insert: "ѷ", title: "Ижица с кендемой (U+0477)" },
     { label: "ъ", insert: "ъ", title: "Ер твёрдый (U+044A)" },
   ],
+  "Бел./Ист.": [
+    { label: "ў", insert: "ў", title: "У нескладовае строчное (U+045E)" },
+    { label: "Ў", insert: "Ў", title: "У нескладовае заглавное (U+040E)" },
+    { label: "ґ", insert: "ґ", title: "Г взрывное строчное (U+0491)" },
+    { label: "Ґ", insert: "Ґ", title: "Г взрывное заглавное (U+0490)" },
+    { label: "і", insert: "і", title: "И десятеричное (U+0456)" },
+    { label: "І", insert: "І", title: "И десятеричное заглавное (U+0406)" },
+    { label: "ї", insert: "ї", title: "Ї (U+0457)" },
+    { label: "є", insert: "є", title: "Є (U+0454)" },
+    { label: "ѣ", insert: "ѣ", title: "Ять строчная (U+0463)" },
+    { label: "Ѣ", insert: "Ѣ", title: "Ять заглавная (U+0462)" },
+    { label: "ꙋ", insert: "ꙋ", title: "Ук (U+A64B)" },
+    { label: "ѿ", insert: "ѿ", title: "От (U+047F)" },
+    { label: "◌҃", insert: "\u0483", title: "Титло (U+0483)" },
+    { label: "◌́", insert: "\u0301", title: "Ударение (U+0301)" },
+  ],
   "Греч.": [
     { label: "ἀ", insert: "ἀ", title: "Альфа с тонким придыханием (U+1F00)" },
     { label: "ἁ", insert: "ἁ", title: "Альфа с густым придыханием (U+1F01)" },
@@ -76,12 +92,24 @@ const PALETTE_GROUPS: Record<string, GraphemeItem[]> = {
 
 const TABS = Object.keys(PALETTE_GROUPS);
 
+function defaultTabForProfile(profile?: string): string {
+  if (profile === "polytonic") return "Греч.";
+  if (profile === "pre-1918") return "Дорев.";
+  return "Титла";
+}
+
 interface GraphemePaletteProps {
+  scriptProfile?: string;
   onInsert: (snippet: string) => void;
 }
 
-export function GraphemePalette({ onInsert }: GraphemePaletteProps) {
-  const [activeTab, setActiveTab] = useState<string>(TABS[0]);
+export function GraphemePalette({ scriptProfile, onInsert }: GraphemePaletteProps) {
+  const [activeTab, setActiveTab] = useState<string>(() => defaultTabForProfile(scriptProfile));
+
+  useEffect(() => {
+    setActiveTab(defaultTabForProfile(scriptProfile));
+  }, [scriptProfile]);
+
   const items = PALETTE_GROUPS[activeTab] ?? [];
 
   return (

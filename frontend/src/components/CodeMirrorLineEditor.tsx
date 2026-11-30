@@ -10,6 +10,7 @@ import { forwardRef, useEffect, useImperativeHandle, useRef } from "react";
 export interface CodeMirrorLineEditorHandle {
   insertText: (snippet: string) => void;
   focus: () => void;
+  getSelectionRange: () => { from: number; to: number };
 }
 
 interface CodeMirrorLineEditorProps {
@@ -29,7 +30,7 @@ export const CodeMirrorLineEditor = forwardRef<
 >(function CodeMirrorLineEditor(
   {
     value,
-    placeholder = "Текст строки в Unicode...",
+    placeholder = "Unicode transcription...",
     onChange,
     onSave,
     onConfirmAndNext,
@@ -107,23 +108,32 @@ export const CodeMirrorLineEditor = forwardRef<
 
     const theme = EditorView.theme({
       "&": {
-        border: "1px solid #d4d4d8",
-        borderRadius: "6px",
-        backgroundColor: "#ffffff",
-        fontSize: "17px",
+        border: "1px solid var(--border-strong)",
+        borderRadius: "var(--radius-md)",
+        backgroundColor: "var(--surface-input)",
+        color: "var(--ink-primary)",
+        fontSize: "19px",
+        transition: "border-color 120ms ease, box-shadow 120ms ease",
       },
       "&.cm-focused": {
-        outline: "2px solid #93c5fd",
-        borderColor: "#2563eb",
+        outline: "none",
+        borderColor: "var(--accent)",
+        boxShadow: "0 0 0 3px var(--accent-soft)",
       },
       ".cm-content": {
-        fontFamily:
-          '"Ponomar Unicode", "Monomakh Unicode", "Gentium Plus", "Noto Serif", serif',
-        padding: "8px 10px",
-        minHeight: "42px",
+        fontFamily: "var(--font-archival)",
+        padding: "10px 12px",
+        minHeight: "48px",
+        caretColor: "var(--accent)",
       },
       ".cm-line": {
-        lineHeight: "1.45",
+        lineHeight: "1.6",
+      },
+      ".cm-placeholder": {
+        color: "var(--ink-muted)",
+      },
+      ".cm-selectionBackground, ::selection": {
+        backgroundColor: "var(--accent-soft) !important",
       },
     });
 
@@ -184,6 +194,12 @@ export const CodeMirrorLineEditor = forwardRef<
       },
       focus() {
         viewRef.current?.focus();
+      },
+      getSelectionRange() {
+        const view = viewRef.current;
+        if (!view) return { from: 0, to: 0 };
+        const { from, to } = view.state.selection.main;
+        return { from, to };
       },
     }),
     []

@@ -1,16 +1,18 @@
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { type ReactNode, useEffect, useMemo, useRef } from "react";
+import type { Messages } from "../i18n";
 import type { ColorSpan, TextLine } from "../types";
 
 interface VirtualizedLineListProps {
   lines: TextLine[];
   selectedLineId: string | null;
   onlyFlagged: boolean;
+  t: Messages;
   onToggleOnlyFlagged: (onlyFlagged: boolean) => void;
   onSelectLine: (lineId: string) => void;
 }
 
-function renderStyledLineText(text: string, styles: ColorSpan[]): ReactNode {
+export function renderStyledLineText(text: string, styles: ColorSpan[]): ReactNode {
   if (!text) {
     return <span className="muted-placeholder">(пустая строка)</span>;
   }
@@ -34,7 +36,10 @@ function renderStyledLineText(text: string, styles: ColorSpan[]): ReactNode {
     }
     if (end > start) {
       parts.push(
-        <span key={`rubric-${i}-${start}`} style={{ color: span.color || "#B22222", fontWeight: 600 }}>
+        <span
+          key={`rubric-${i}-${start}`}
+          style={{ color: span.color || "var(--rubric)", fontWeight: 600 }}
+        >
           {text.slice(start, end)}
         </span>
       );
@@ -51,6 +56,7 @@ export function VirtualizedLineList({
   lines,
   selectedLineId,
   onlyFlagged,
+  t,
   onToggleOnlyFlagged,
   onSelectLine,
 }: VirtualizedLineListProps) {
@@ -64,7 +70,7 @@ export function VirtualizedLineList({
   const rowVirtualizer = useVirtualizer({
     count: visibleLines.length,
     getScrollElement: () => scrollRef.current,
-    estimateSize: () => 48,
+    estimateSize: () => 54,
     overscan: 10,
   });
 
@@ -79,21 +85,26 @@ export function VirtualizedLineList({
   return (
     <section className="line-list-pane">
       <div className="line-list-header">
-        <strong>Строки ({visibleLines.length}/{lines.length})</strong>
+        <span className="line-list-title">
+          {t.linesHeader}{" "}
+          <span className="mono-num muted">
+            {visibleLines.length}/{lines.length}
+          </span>
+        </span>
         <div className="filter-pills">
           <button
             type="button"
             className={!onlyFlagged ? "filter-pill active" : "filter-pill"}
             onClick={() => onToggleOnlyFlagged(false)}
           >
-            Все
+            {t.linesAll}
           </button>
           <button
             type="button"
             className={onlyFlagged ? "filter-pill active" : "filter-pill"}
             onClick={() => onToggleOnlyFlagged(true)}
           >
-            Спорные
+            {t.linesFlagged}
           </button>
         </div>
       </div>
@@ -101,9 +112,7 @@ export function VirtualizedLineList({
       <div ref={scrollRef} className="line-list-scroll">
         {visibleLines.length === 0 ? (
           <div className="line-list-empty">
-            {lines.length === 0
-              ? "Нет сегментированных строк. Нажмите «Сегментировать»."
-              : "Спорных строк на этой странице нет."}
+            {lines.length === 0 ? t.noLinesSegmented : t.noFlaggedOnPage}
           </div>
         ) : (
           <div
@@ -116,6 +125,7 @@ export function VirtualizedLineList({
             {rowVirtualizer.getVirtualItems().map((vRow) => {
               const item = visibleLines[vRow.index];
               const isSelected = item.id === selectedLineId;
+              const shortId = item.id.includes("_") ? item.id.split("_").pop() : item.id;
               return (
                 <div
                   key={item.id}
@@ -131,13 +141,15 @@ export function VirtualizedLineList({
                   }}
                 >
                   <div className="line-row-top">
-                    <span className="line-id">{item.id}</span>
-                    <span className={`badge status-${item.status}`}>{item.status}</span>
+                    <span className={`status-dot status-${item.status}`} />
+                    <span className="line-num mono-num">#{item.reading_order + 1}</span>
+                    <span className="line-id mono-num">{shortId}</span>
+                    {item.styles.length > 0 && <span className="rubric-dot" title={t.rubricCount} />}
                     {item.conf !== null && (
-                      <span className="conf-mini">{(item.conf * 100).toFixed(0)}%</span>
+                      <span className="conf-mini mono-num">{(item.conf * 100).toFixed(0)}%</span>
                     )}
                   </div>
-                  <div className="line-row-text">
+                  <div className="line-row-text archival-text">
                     {renderStyledLineText(item.text, item.styles)}
                   </div>
                 </div>

@@ -7,6 +7,8 @@ import json
 import os
 import socket
 import sys
+import threading
+import webbrowser
 from pathlib import Path
 
 import uvicorn
@@ -231,6 +233,9 @@ def _cmd_serve(args: argparse.Namespace) -> int:
     sock.bind((args.host, args.port))
     bound_port = int(sock.getsockname()[1])
     print(f"TYPOLITH_PORT={bound_port}", flush=True)
+    if getattr(args, "open", False):
+        url = f"http://{args.host}:{bound_port}/"
+        threading.Timer(0.9, lambda: webbrowser.open(url)).start()
     config = uvicorn.Config(app, host=args.host, port=bound_port, log_level="info")
     server = uvicorn.Server(config)
     server.run(sockets=[sock])
@@ -295,12 +300,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_ver.add_argument("--force-all", action="store_true", help="Verify all non-verified lines")
     p_ver.set_defaults(func=_cmd_verify)
 
-    p_ex = sub.add_parser("export", help="Export project to Searchable PDF, ALTO, DOCX, Markdown, PAGE XML, or train bundle")
+    p_ex = sub.add_parser("export", help="Export project to Searchable PDF, ALTO, TEI, DOCX, Markdown, PAGE XML, or train bundle")
     p_ex.add_argument("project", help="Existing Typolith project directory")
     p_ex.add_argument(
         "--format",
         required=True,
-        choices=["pdf", "alto", "docx", "markdown", "pagexml", "train-bundle"],
+        choices=["pdf", "alto", "tei", "docx", "markdown", "pagexml", "train-bundle"],
         help="Target export format",
     )
     p_ex.add_argument("--out", required=True, help="Output file or directory path")
@@ -335,6 +340,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_sv.add_argument("project", help="Existing Typolith project directory")
     p_sv.add_argument("--host", default="127.0.0.1", help="Bind host")
     p_sv.add_argument("--port", type=int, default=8765, help="Bind port (0 chooses an ephemeral free port)")
+    p_sv.add_argument("--open", action="store_true", help="Open Typolith studio in the default web browser")
     p_sv.set_defaults(func=_cmd_serve)
 
     return ap

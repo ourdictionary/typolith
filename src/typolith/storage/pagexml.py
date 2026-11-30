@@ -236,12 +236,24 @@ def read_page_xml(path: Path, page_id: str | None = None, index: int = 0) -> Pag
         if name == "typolith_page_status" and kv.get("state") in _VALID_PAGE_STATUSES:
             page_status = kv["state"]  # type: ignore[assignment]
 
+    region_order_map: dict[str, int] = {}
+    ro_el = page_el.find("{*}ReadingOrder")
+    if ro_el is not None:
+        for ref_el in ro_el.findall(".//{*}RegionRefIndexed"):
+            ref_id = ref_el.get("regionRef")
+            idx_val = ref_el.get("index")
+            if ref_id and idx_val is not None:
+                try:
+                    region_order_map[ref_id] = int(idx_val)
+                except ValueError:
+                    pass
+
     regions: list[TextRegion] = []
     for r_idx, reg_el in enumerate(page_el.findall("{*}TextRegion")):
         reg_id = reg_el.get("id") or f"{resolved_id}_r{r_idx + 1}"
         raw_rtype = reg_el.get("type") or "paragraph"
         rtype: RegionType = raw_rtype if raw_rtype in _VALID_REGION_TYPES else "other"  # type: ignore[assignment]
-        reg_order = r_idx
+        reg_order = region_order_map.get(reg_id, r_idx)
         for name, kv in _parse_custom_attr(reg_el.get("custom")):
             if name == "readingOrder" and "index" in kv:
                 reg_order = int(kv["index"])
@@ -296,9 +308,11 @@ def read_page_xml(path: Path, page_id: str | None = None, index: int = 0) -> Pag
                 txt = unicodedata.normalize("NFC", (u_el.text or "") if u_el is not None else "")
                 conf_raw = te_el.get("conf")
                 conf = float(conf_raw) if conf_raw is not None else None
-                te_index = int(te_el.get("index") or pos)
+                te_index = int(te_el.get("index") if te_el.get("index") is not None else pos)
                 src_hint, model_id = _parse_textequiv_comments(te_el.get("comments"))
-                if te_index == 0 and src_hint is None:
+                if te_el.get("index") is None and src_hint is None:
+                    source = "active" if pos == 0 else "manual"
+                elif te_index == 0 and src_hint is None:
                     source = "active"
                 elif src_hint in {"active", "optical", "vlm", "manual"}:
                     source = src_hint
@@ -309,9 +323,10 @@ def read_page_xml(path: Path, page_id: str | None = None, index: int = 0) -> Pag
                 else:
                     source = "manual"
                 hyps.append(Hypothesis(source=source, text=txt, conf=conf, model_id=model_id))  # type: ignore[arg-type]
-                if te_index == 0 or pos == 0:
-                    active_text = txt
-                    active_conf = conf
+                if te_el.get("index") == "0" or (te_el.get("index") is None and pos == 0) or pos == 0:
+                    if not active_text or te_el.get("index") == "0":
+                        active_text = txt
+                        active_conf = conf
 
             lines.append(
                 TextLine(

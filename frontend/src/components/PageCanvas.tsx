@@ -1,18 +1,45 @@
-import { useEffect, useRef, useState } from "react";
+import {
+  ArrowDownFromLine,
+  ArrowUpFromLine,
+  Contrast,
+  Eye,
+  Hash,
+  Maximize,
+  MousePointer2,
+  MoveHorizontal,
+  PenTool,
+  PlusSquare,
+  Spline,
+  Trash2,
+  ZoomIn,
+  ZoomOut,
+} from "lucide-react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import type { Messages } from "../i18n";
 import { pageImageUrl } from "../platform";
-import type { LineStatus, Page, Point, TextLine } from "../types";
+import type { CanvasTool, LineStatus, Page, Point, TextLine } from "../types";
 
 interface PageCanvasProps {
   page: Page | null;
   selectedLineId: string | null;
+  tool: CanvasTool;
+  t: Messages;
+  onChangeTool: (tool: CanvasTool) => void;
   onSelectLine: (lineId: string) => void;
+  onUpdateGeometry: (
+    lineId: string,
+    payload: { polygon?: Point[]; baseline?: Point[]; raise_top_delta?: number }
+  ) => Promise<void>;
+  onAddLine: (polygon: Point[]) => Promise<void>;
+  onDeleteLine: (lineId: string) => Promise<void>;
+  onOpenImport: () => void;
 }
 
 const STATUS_STYLE: Record<LineStatus, { stroke: string; fill: string }> = {
-  ok: { stroke: "rgba(37, 99, 235, 0.45)", fill: "rgba(37, 99, 235, 0.06)" },
-  low_conf: { stroke: "rgba(217, 119, 6, 0.85)", fill: "rgba(245, 158, 11, 0.14)" },
-  disagree: { stroke: "rgba(220, 38, 38, 0.90)", fill: "rgba(239, 68, 68, 0.16)" },
-  verified: { stroke: "rgba(22, 163, 74, 0.70)", fill: "rgba(34, 197, 94, 0.10)" },
+  ok: { stroke: "rgba(31, 68, 110, 0.55)", fill: "rgba(31, 68, 110, 0.06)" },
+  low_conf: { stroke: "rgba(180, 83, 9, 0.88)", fill: "rgba(217, 119, 6, 0.14)" },
+  disagree: { stroke: "rgba(169, 38, 38, 0.92)", fill: "rgba(185, 28, 28, 0.16)" },
+  verified: { stroke: "rgba(33, 110, 78, 0.72)", fill: "rgba(33, 110, 78, 0.09)" },
 };
 
 function pointInPolygon(x: number, y: number, poly: Point[]): boolean {
@@ -27,11 +54,98 @@ function pointInPolygon(x: number, y: number, poly: Point[]): boolean {
   return inside;
 }
 
-export function PageCanvas({ page, selectedLineId, onSelectLine }: PageCanvasProps) {
+function clamp(v: number, lo: number, hi: number): number {
+  return Math.max(lo, Math.min(hi, v));
+}
+
+export function PageCanvas({
+  page,
+  selectedLineId,
+  tool,
+  t,
+  onChangeTool,
+  onSelectLine,
+  onUpdateGeometry,
+  onAddLine,
+  onDeleteLine,
+  onOpenImport,
+}: PageCanvasProps) {
+  const scrollRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+
   const [bitmap, setBitmap] = useState<ImageBitmap | null>(null);
   const [zoom, setZoom] = useState<number>(1.0);
+  const [showPolygons, setShowPolygons] = useState(true);
+  const [showBaselines, setShowBaselines] = useState(true);
+  const [showOrder, setShowOrder] = useState(false);
+  const [dimScan, setDimScan] = useState(false);
 
+  const [spaceDown, setSpaceDown] = useState(false);
+  const [draftPoly, setDraftPoly] = useState<Point[] | null>(null);
+  const [drawBox, setDrawBox] = useState<{ x0: number; y0: number; x1: number; y1: number } | null>(
+    null
+  );
+
+  const dragRef = useRef<
+    | { kind: "pan"; startX: number; startY: number; scrollL: number; scrollT: number }
+    | { kind: "vertex"; lineId: string; vertexIdx: number; poly: Point[] }
+    | { kind: "draw"; startX: number; startY: number }
+    | null
+  >(null);
+
+  const allLines = useMemo<TextLine[]>(
+    () => (page ? page.regions.flatMap((r) => r.lines) : []),
+    [page]
+  );
+
+  const selectedLine = useMemo(
+    () => allLines.find((l) => l.id === selectedLineId) ?? null,
+    [allLines, selectedLineId]
+  );
+
+  useEffect(() => {
+    setDraftPoly(null);
+  }, [selectedLineId, page?.id]);
+
+  // Space-to-pan modifier listener
+  useEffect(() => {
+    const isInput = (el: EventTarget | null) =>
+      el instanceof HTMLElement &&
+      (el.tagName === "INPUT" ||
+        el.tagName === "TEXTAREA" ||
+        el.tagName === "SELECT" ||
+        Boolean(el.closest(".cm-editor")));
+    const onDown = (e: KeyboardEvent) => {
+      if (e.code === "Space" && !isInput(e.target)) {
+        e.preventDefault();
+        setSpaceDown(true);
+      }
+    };
+    const onUp = (e: KeyboardEvent) => {
+      if (e.code === "Space") setSpaceDown(false);
+    };
+    window.addEventListener("keydown", onDown);
+    window.addEventListener("keyup", onUp);
+    return () => {
+      window.removeEventListener("keydown", onDown);
+      window.removeEventListener("keyup", onUp);
+    };
+  }, []);
+
+  const fitWidth = useCallback(() => {
+    if (!page || !scrollRef.current) return;
+    const availW = Math.max(240, scrollRef.current.clientWidth - 40);
+    setZoom(clamp(+(availW / page.width).toFixed(3), 0.15, 3.0));
+  }, [page]);
+
+  const fitPage = useCallback(() => {
+    if (!page || !scrollRef.current) return;
+    const availW = Math.max(240, scrollRef.current.clientWidth - 40);
+    const availH = Math.max(240, scrollRef.current.clientHeight - 40);
+    setZoom(clamp(+Math.min(availW / page.width, availH / page.height).toFixed(3), 0.15, 3.0));
+  }, [page]);
+
+  // Load bitmap for active page
   useEffect(() => {
     let cancelled = false;
     let currentBitmap: ImageBitmap | null = null;
@@ -59,81 +173,426 @@ export function PageCanvas({ page, selectedLineId, onSelectLine }: PageCanvasPro
     };
   }, [page?.id]);
 
+  // Auto-fit width when switching pages
+  useEffect(() => {
+    if (page && scrollRef.current) {
+      fitWidth();
+    }
+  }, [page?.id, fitWidth]);
+
+  // Auto-scroll selected line into view smoothly
+  useEffect(() => {
+    if (!selectedLine || !scrollRef.current) return;
+    const pts = selectedLine.polygon.length ? selectedLine.polygon : selectedLine.baseline;
+    if (!pts.length) return;
+    const minY = Math.min(...pts.map((p) => p[1])) * zoom;
+    const maxY = Math.max(...pts.map((p) => p[1])) * zoom;
+    const box = scrollRef.current;
+    const margin = 48;
+    if (minY < box.scrollTop + margin || maxY > box.scrollTop + box.clientHeight - margin) {
+      box.scrollTo({
+        top: Math.max(0, (minY + maxY) / 2 - box.clientHeight / 2),
+        behavior: "smooth",
+      });
+    }
+  }, [selectedLineId]);
+
+  // Retina HiDPI rendering
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas || !page || !bitmap) return;
-    const width = Math.max(1, Math.round(page.width * zoom));
-    const height = Math.max(1, Math.round(page.height * zoom));
-    canvas.width = width;
-    canvas.height = height;
+    const dpr = Math.min(2.5, window.devicePixelRatio || 1);
+    const cssW = Math.max(1, Math.round(page.width * zoom));
+    const cssH = Math.max(1, Math.round(page.height * zoom));
+    canvas.style.width = `${cssW}px`;
+    canvas.style.height = `${cssH}px`;
+    canvas.width = Math.round(cssW * dpr);
+    canvas.height = Math.round(cssH * dpr);
+
     const ctx = canvas.getContext("2d");
     if (!ctx) return;
 
-    ctx.clearRect(0, 0, width, height);
-    ctx.drawImage(bitmap, 0, 0, width, height);
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, cssW, cssH);
+
+    if (dimScan) {
+      ctx.globalAlpha = 0.72;
+    }
+    ctx.drawImage(bitmap, 0, 0, cssW, cssH);
+    ctx.globalAlpha = 1.0;
+
     ctx.save();
     ctx.scale(zoom, zoom);
 
     for (const region of page.regions) {
       for (const line of region.lines) {
-        if (line.polygon.length < 2) continue;
         const isSelected = line.id === selectedLineId;
+        const poly = isSelected && draftPoly ? draftPoly : line.polygon;
         const palette = STATUS_STYLE[line.status] ?? STATUS_STYLE.ok;
-        ctx.beginPath();
-        ctx.moveTo(line.polygon[0][0], line.polygon[0][1]);
-        for (let i = 1; i < line.polygon.length; i++) {
-          ctx.lineTo(line.polygon[i][0], line.polygon[i][1]);
+
+        if (showPolygons && poly.length >= 2) {
+          ctx.beginPath();
+          ctx.moveTo(poly[0][0], poly[0][1]);
+          for (let i = 1; i < poly.length; i++) {
+            ctx.lineTo(poly[i][0], poly[i][1]);
+          }
+          ctx.closePath();
+          ctx.fillStyle = isSelected ? "rgba(31, 68, 110, 0.20)" : palette.fill;
+          ctx.fill();
+          ctx.lineWidth = (isSelected ? 2.5 : 1.3) / zoom;
+          ctx.strokeStyle = isSelected ? "#1F446E" : palette.stroke;
+          ctx.stroke();
         }
-        ctx.closePath();
-        ctx.fillStyle = isSelected ? "rgba(59, 130, 246, 0.24)" : palette.fill;
-        ctx.fill();
-        ctx.lineWidth = isSelected ? 3 / zoom : 1.5 / zoom;
-        ctx.strokeStyle = isSelected ? "#1d4ed8" : palette.stroke;
-        ctx.stroke();
+
+        if (showBaselines && line.baseline.length >= 2) {
+          ctx.beginPath();
+          ctx.moveTo(line.baseline[0][0], line.baseline[0][1]);
+          for (let i = 1; i < line.baseline.length; i++) {
+            ctx.lineTo(line.baseline[i][0], line.baseline[i][1]);
+          }
+          ctx.lineWidth = (isSelected ? 2.4 : 1.4) / zoom;
+          ctx.strokeStyle = isSelected ? "#A92626" : "rgba(169, 38, 38, 0.55)";
+          ctx.stroke();
+        }
+
+        if (showOrder && poly.length >= 1) {
+          const lx = Math.min(...poly.map((p) => p[0]));
+          const ly = Math.min(...poly.map((p) => p[1]));
+          const fontSize = Math.max(11, Math.round(12 / zoom));
+          ctx.font = `600 ${fontSize}px -apple-system, BlinkMacSystemFont, sans-serif`;
+          const label = String(line.reading_order + 1);
+          const pad = 4 / zoom;
+          const tw = ctx.measureText(label).width + pad * 2;
+          const th = fontSize + pad;
+          ctx.fillStyle = isSelected ? "#1F446E" : "rgba(23, 23, 26, 0.78)";
+          ctx.fillRect(lx, Math.max(0, ly - th), tw, th);
+          ctx.fillStyle = "#FFFFFF";
+          ctx.fillText(label, lx + pad, Math.max(fontSize, ly - pad * 0.5));
+        }
+
+        // Vertex handles in Edit mode
+        if (isSelected && tool === "edit" && poly.length >= 3) {
+          const r = 5.5 / zoom;
+          for (const [vx, vy] of poly) {
+            ctx.beginPath();
+            ctx.arc(vx, vy, r, 0, Math.PI * 2);
+            ctx.fillStyle = "#FFFFFF";
+            ctx.fill();
+            ctx.lineWidth = 2 / zoom;
+            ctx.strokeStyle = "#A92626";
+            ctx.stroke();
+          }
+        }
       }
     }
-    ctx.restore();
-  }, [page, bitmap, selectedLineId, zoom]);
 
-  function handleCanvasClick(evt: React.MouseEvent<HTMLCanvasElement>) {
-    if (!page || !canvasRef.current) return;
-    const rect = canvasRef.current.getBoundingClientRect();
-    const x = (evt.clientX - rect.left) / zoom;
-    const y = (evt.clientY - rect.top) / zoom;
-    const allLines: TextLine[] = page.regions.flatMap((r) => r.lines);
+    if (drawBox) {
+      const rx = Math.min(drawBox.x0, drawBox.x1);
+      const ry = Math.min(drawBox.y0, drawBox.y1);
+      const rw = Math.abs(drawBox.x1 - drawBox.x0);
+      const rh = Math.abs(drawBox.y1 - drawBox.y0);
+      ctx.fillStyle = "rgba(31, 68, 110, 0.18)";
+      ctx.fillRect(rx, ry, rw, rh);
+      ctx.lineWidth = 2 / zoom;
+      ctx.setLineDash([6 / zoom, 4 / zoom]);
+      ctx.strokeStyle = "#1F446E";
+      ctx.strokeRect(rx, ry, rw, rh);
+      ctx.setLineDash([]);
+    }
+
+    ctx.restore();
+  }, [
+    page,
+    bitmap,
+    selectedLineId,
+    draftPoly,
+    drawBox,
+    zoom,
+    tool,
+    showPolygons,
+    showBaselines,
+    showOrder,
+    dimScan,
+  ]);
+
+  function toPageCoords(evt: React.MouseEvent<HTMLCanvasElement>): Point {
+    const rect = canvasRef.current!.getBoundingClientRect();
+    const x = clamp(Math.round((evt.clientX - rect.left) / zoom), 0, page?.width ?? 0);
+    const y = clamp(Math.round((evt.clientY - rect.top) / zoom), 0, page?.height ?? 0);
+    return [x, y];
+  }
+
+  function handleMouseDown(evt: React.MouseEvent<HTMLCanvasElement>) {
+    if (!page || !canvasRef.current || !scrollRef.current) return;
+
+    // Middle mouse or Spacebar pan
+    if (evt.button === 1 || spaceDown) {
+      evt.preventDefault();
+      dragRef.current = {
+        kind: "pan",
+        startX: evt.clientX,
+        startY: evt.clientY,
+        scrollL: scrollRef.current.scrollLeft,
+        scrollT: scrollRef.current.scrollTop,
+      };
+      return;
+    }
+
+    if (evt.button !== 0) return;
+    const [px, py] = toPageCoords(evt);
+
+    if (tool === "draw") {
+      dragRef.current = { kind: "draw", startX: px, startY: py };
+      setDrawBox({ x0: px, y0: py, x1: px, y1: py });
+      return;
+    }
+
+    if (tool === "edit" && selectedLine && selectedLine.polygon.length >= 3) {
+      const hitRadius = 11 / zoom;
+      const idx = selectedLine.polygon.findIndex(
+        ([vx, vy]) => Math.hypot(vx - px, vy - py) <= hitRadius
+      );
+      if (idx >= 0) {
+        dragRef.current = {
+          kind: "vertex",
+          lineId: selectedLine.id,
+          vertexIdx: idx,
+          poly: selectedLine.polygon.map((pt) => [pt[0], pt[1]] as Point),
+        };
+        setDraftPoly(selectedLine.polygon);
+        return;
+      }
+    }
+
     for (const line of allLines) {
-      if (pointInPolygon(x, y, line.polygon)) {
+      if (pointInPolygon(px, py, line.polygon)) {
         onSelectLine(line.id);
         return;
       }
     }
   }
 
+  function handleMouseMove(evt: React.MouseEvent<HTMLCanvasElement>) {
+    const d = dragRef.current;
+    if (!d || !page) return;
+    if (d.kind === "pan" && scrollRef.current) {
+      scrollRef.current.scrollLeft = d.scrollL - (evt.clientX - d.startX);
+      scrollRef.current.scrollTop = d.scrollT - (evt.clientY - d.startY);
+      return;
+    }
+    if (d.kind === "draw") {
+      const [px, py] = toPageCoords(evt);
+      setDrawBox({ x0: d.startX, y0: d.startY, x1: px, y1: py });
+      return;
+    }
+    if (d.kind === "vertex") {
+      const [px, py] = toPageCoords(evt);
+      const next = d.poly.map((pt, idx) => (idx === d.vertexIdx ? ([px, py] as Point) : pt));
+      d.poly = next;
+      setDraftPoly(next);
+    }
+  }
+
+  async function handleMouseUp() {
+    const d = dragRef.current;
+    dragRef.current = null;
+    if (!d) return;
+
+    if (d.kind === "vertex") {
+      const finalPoly = d.poly;
+      setDraftPoly(null);
+      await onUpdateGeometry(d.lineId, { polygon: finalPoly });
+      return;
+    }
+
+    if (d.kind === "draw" && drawBox) {
+      const x0 = Math.min(drawBox.x0, drawBox.x1);
+      const x1 = Math.max(drawBox.x0, drawBox.x1);
+      const y0 = Math.min(drawBox.y0, drawBox.y1);
+      const y1 = Math.max(drawBox.y0, drawBox.y1);
+      setDrawBox(null);
+      if (x1 - x0 >= 16 && y1 - y0 >= 10) {
+        await onAddLine([
+          [x0, y0],
+          [x1, y0],
+          [x1, y1],
+          [x0, y1],
+        ]);
+        onChangeTool("select");
+      }
+    }
+  }
+
+  function handleWheel(evt: React.WheelEvent<HTMLDivElement>) {
+    if (evt.ctrlKey || evt.metaKey) {
+      evt.preventDefault();
+      const factor = evt.deltaY < 0 ? 1.09 : 0.92;
+      setZoom((z) => clamp(+(z * factor).toFixed(3), 0.15, 3.0));
+    }
+  }
+
   if (!page) {
-    return <div className="empty-pane">Выберите или импортируйте страницу</div>;
+    return (
+      <div className="empty-pane">
+        <div className="empty-card">
+          <h3>{t.noPagesTitle}</h3>
+          <p>{t.noPagesHint}</p>
+          <button type="button" className="btn-primary" onClick={onOpenImport}>
+            {t.importMore}
+          </button>
+        </div>
+      </div>
+    );
   }
 
   return (
     <div className="canvas-pane">
-      <div className="canvas-toolbar">
-        <span>
-          Страница <strong>{page.id}</strong> ({page.width}×{page.height})
-        </span>
-        <div className="zoom-controls">
-          <button type="button" onClick={() => setZoom((z) => Math.max(0.25, +(z - 0.15).toFixed(2)))}>
-            −
+      <div className="canvas-top-strip">
+        <div className="canvas-page-info">
+          <strong className="mono-num">{page.id}</strong>
+          <span className="muted mono-num">
+            {page.width}×{page.height}
+          </span>
+          {tool === "draw" && <span className="tool-hint-pill">{t.drawHint}</span>}
+          {tool === "edit" && <span className="tool-hint-pill">{t.editHint}</span>}
+        </div>
+
+        {selectedLine && (
+          <div className="canvas-line-actions">
+            <button
+              type="button"
+              className="mini-action-btn"
+              onClick={() => void onUpdateGeometry(selectedLine.id, { raise_top_delta: 8 })}
+              title={t.raiseTopBtn}
+            >
+              <ArrowUpFromLine size={13} />
+              <span>{t.raiseTopBtn}</span>
+            </button>
+            <button
+              type="button"
+              className="mini-action-btn"
+              onClick={() => void onUpdateGeometry(selectedLine.id, { raise_top_delta: -8 })}
+              title={t.lowerTopBtn}
+            >
+              <ArrowDownFromLine size={13} />
+              <span>{t.lowerTopBtn}</span>
+            </button>
+            <button
+              type="button"
+              className="mini-action-btn danger"
+              onClick={() => void onDeleteLine(selectedLine.id)}
+              title={t.deleteLineBtn}
+            >
+              <Trash2 size={13} />
+            </button>
+          </div>
+        )}
+      </div>
+
+      <div ref={scrollRef} className="canvas-scroll" onWheel={handleWheel}>
+        <canvas
+          ref={canvasRef}
+          className={`page-canvas tool-${tool} ${spaceDown ? "panning" : ""}`}
+          onMouseDown={handleMouseDown}
+          onMouseMove={handleMouseMove}
+          onMouseUp={() => void handleMouseUp()}
+          onMouseLeave={() => {
+            if (dragRef.current?.kind === "pan") dragRef.current = null;
+          }}
+        />
+      </div>
+
+      {/* Floating glass bottom HUD */}
+      <div className="canvas-floating-hud">
+        <div className="hud-group">
+          <button
+            type="button"
+            className={tool === "select" ? "hud-btn active" : "hud-btn"}
+            onClick={() => onChangeTool("select")}
+            title={t.toolSelect}
+          >
+            <MousePointer2 size={14} />
           </button>
-          <span>{Math.round(zoom * 100)}%</span>
-          <button type="button" onClick={() => setZoom((z) => Math.min(3.0, +(z + 0.15).toFixed(2)))}>
-            +
+          <button
+            type="button"
+            className={tool === "edit" ? "hud-btn active" : "hud-btn"}
+            onClick={() => onChangeTool("edit")}
+            title={t.toolEdit}
+          >
+            <PenTool size={14} />
           </button>
-          <button type="button" onClick={() => setZoom(1.0)}>
-            100%
+          <button
+            type="button"
+            className={tool === "draw" ? "hud-btn active" : "hud-btn"}
+            onClick={() => onChangeTool("draw")}
+            title={t.toolDraw}
+          >
+            <PlusSquare size={14} />
           </button>
         </div>
-      </div>
-      <div className="canvas-scroll">
-        <canvas ref={canvasRef} onClick={handleCanvasClick} className="page-canvas" />
+
+        <div className="hud-sep" />
+
+        <div className="hud-group">
+          <button
+            type="button"
+            className="hud-btn"
+            onClick={() => setZoom((z) => clamp(+(z - 0.15).toFixed(2), 0.15, 3.0))}
+          >
+            <ZoomOut size={14} />
+          </button>
+          <span className="hud-zoom mono-num">{Math.round(zoom * 100)}%</span>
+          <button
+            type="button"
+            className="hud-btn"
+            onClick={() => setZoom((z) => clamp(+(z + 0.15).toFixed(2), 0.15, 3.0))}
+          >
+            <ZoomIn size={14} />
+          </button>
+          <button type="button" className="hud-btn hud-text-btn" onClick={fitWidth} title={t.zoomFitWidth}>
+            <MoveHorizontal size={13} />
+          </button>
+          <button type="button" className="hud-btn hud-text-btn" onClick={fitPage} title={t.zoomFitPage}>
+            <Maximize size={13} />
+          </button>
+        </div>
+
+        <div className="hud-sep" />
+
+        <div className="hud-group">
+          <button
+            type="button"
+            className={showPolygons ? "hud-btn active" : "hud-btn"}
+            onClick={() => setShowPolygons((v) => !v)}
+            title={t.layerPolygons}
+          >
+            <Eye size={14} />
+          </button>
+          <button
+            type="button"
+            className={showBaselines ? "hud-btn active" : "hud-btn"}
+            onClick={() => setShowBaselines((v) => !v)}
+            title={t.layerBaselines}
+          >
+            <Spline size={14} />
+          </button>
+          <button
+            type="button"
+            className={showOrder ? "hud-btn active" : "hud-btn"}
+            onClick={() => setShowOrder((v) => !v)}
+            title={t.layerOrder}
+          >
+            <Hash size={14} />
+          </button>
+          <button
+            type="button"
+            className={dimScan ? "hud-btn active" : "hud-btn"}
+            onClick={() => setDimScan((v) => !v)}
+            title={t.layerDim}
+          >
+            <Contrast size={14} />
+          </button>
+        </div>
       </div>
     </div>
   );
