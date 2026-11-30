@@ -27,7 +27,7 @@ class LayoutEngine(Protocol):
 
     name: str
 
-    def segment_page(self, image_path: Path, page_id: str, raise_top_px: int = 12) -> list[TextRegion]:
+    def segment_page(self, image_path: Path, page_id: str, raise_top_px: int = 52) -> list[TextRegion]:
         ...
 
 

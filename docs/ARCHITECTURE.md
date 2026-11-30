@@ -15,9 +15,14 @@ Hierarchy: `Page -> TextRegion -> TextLine -> Hypotheses[] + ColorSpans[]`.
 - `custom` attribute stores `readingOrder`, `typolith_status {state:...;}`, optional `typolith_raw_coords`, and inline `textStyle {offset:...; length:...; color:#B22222; kind:rubric;}` without splitting lines on color.
 
 ## 3. Engine Plugin Contracts
-- `LayoutEngine`: page/region/line polygon extraction with `raise_top` adjustment and rubrication detection.
-- `OpticalEngine`: line recognition via `ONNX Runtime` (`CoreML`/`DirectML`/CPU) or Kraken fallback.
-- `VLMVerifierEngine`: OpenAI-compatible `/v1/chat/completions` client verifying only flagged/low-confidence lines.
+- `LayoutEngine` (`engines/layout.py`, `engines/geometry.py`):
+  - `KrakenBllaLayoutEngine` (`blla` neural segmenter when installed) and built-in `ProjectionLayoutEngine` (Otsu binarization, two-column valley split, projection line banding, upward accent sliver merge).
+  - Applies `raise_polygon_top(..., min_above_baseline_px=raise_top_px)` while preserving `raw_polygon`, plus `detect_rubric_spans` for inline red ink.
+- `OpticalEngine` (`engines/optical.py`, `engines/export_onnx.py`):
+  - `OnnxCtcOpticalEngine` executes exported `.onnx` + `.typolith-model.json` CTC weights through `onnxruntime` (`CoreMLExecutionProvider`, `DmlExecutionProvider`, `CPUExecutionProvider`), skipping human-`verified` lines and flagging low-confidence lines.
+  - `KrakenOpticalEngine` runs `.safetensors`/`.mlmodel` checkpoints directly when Kraken is available; `export_kraken_to_onnx` converts Kraken weights to portable ONNX.
+- `VLMVerifierEngine` (`engines/base.py`): OpenAI-compatible `/v1/chat/completions` contract (Stage 3) verifying only flagged/low-confidence lines.
 
-## 4. UI Transport Isolation
-`frontend/src/platform.ts` encapsulates all backend URLs and transport calls so v0.1 localhost HTTP/WS seamlessly wraps into a v0.2 Tauri v2 desktop bundle without duplicating editor or canvas code.
+## 4. UI & Transport Isolation
+- `frontend/src/platform.ts` encapsulates all backend URLs and transport calls so v0.1 localhost HTTP cleanly wraps into a v0.2 Tauri v2 desktop bundle without duplicating editor or canvas code.
+- `PageCanvas` uses HTML5 2D `<Canvas>` + `createImageBitmap`; `VirtualizedLineList` and sidebar page lists use `@tanstack/react-virtual`; `CodeMirrorLineEditor` mounts a single `CodeMirror 6` instance only on the active line with `GraphemePalette` insertion and Command-pattern `Undo/Redo` (`history.ts`).

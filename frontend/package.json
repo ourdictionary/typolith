@@ -9,6 +9,10 @@
     "preview": "vite preview"
   },
   "dependencies": {
+    "@codemirror/commands": "^6.11.2",
+    "@codemirror/state": "^6.7.6",
+    "@codemirror/view": "^6.44.2",
+    "@tanstack/react-virtual": "^3.14.31",
     "react": "^19.0.0",
     "react-dom": "^19.0.0"
   },

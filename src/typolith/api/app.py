@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
 
@@ -12,6 +13,8 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from typolith import __version__
+from typolith.engines.layout import available_layout_backends
+from typolith.engines.optical import available_optical_backends
 from typolith.ir.models import ColorSpan, LineStatus
 from typolith.storage.project import TypolithProject
 
@@ -25,6 +28,19 @@ class LineUpdateRequest(BaseModel):
 class ImportRequest(BaseModel):
     source_path: str
     dpi: int = 300
+
+
+class SegmentRequest(BaseModel):
+    backend: str = "auto"
+    raise_top_px: int | None = None
+    overwrite_verified: bool = False
+
+
+class RecognizeRequest(BaseModel):
+    model_path: str
+    backend: str = "auto"
+    low_conf_threshold: float = 0.85
+    detect_rubric: bool = True
 
 
 def create_app(project_dir: Path | None = None, frontend_dist: Path | None = None) -> FastAPI:
@@ -57,6 +73,76 @@ def create_app(project_dir: Path | None = None, frontend_dist: Path | None = Non
     @app.get("/api/health")
     def health() -> dict[str, str]:
         return {"status": "ok", "version": __version__, "project_dir": str(resolved_dir)}
+
+    @app.get("/api/engines")
+    def get_engines() -> dict:
+        repo_models_dir = Path(__file__).resolve().parents[3] / "models"
+        proj_models_dir = resolved_dir / "models"
+        registry: dict = {"models": []}
+        for candidate in (proj_models_dir / "registry.json", repo_models_dir / "registry.json"):
+            if candidate.is_file():
+                try:
+                    registry = json.loads(candidate.read_text(encoding="utf-8"))
+                except json.JSONDecodeError:
+                    pass
+                break
+
+        local_models: list[str] = []
+        seen_paths: set[str] = set()
+        for mdir in (proj_models_dir, repo_models_dir):
+            if not mdir.is_dir():
+                continue
+            for item in sorted(mdir.iterdir()):
+                if item.is_file() and item.suffix.lower() in {".onnx", ".safetensors", ".mlmodel"}:
+                    s = str(item.resolve())
+                    if s not in seen_paths:
+                        seen_paths.add(s)
+                        local_models.append(s)
+
+        return {
+            "layout": available_layout_backends(),
+            "optical": available_optical_backends(),
+            "registry": registry,
+            "local_models": local_models,
+        }
+
+    @app.post("/api/pages/{page_id}/segment")
+    def segment_page_endpoint(page_id: str, body: SegmentRequest | None = None) -> dict:
+        proj = _project()
+        req = body or SegmentRequest()
+        try:
+            page, engine_name = proj.segment_page(
+                page_id=page_id,
+                backend=req.backend,
+                raise_top_px=req.raise_top_px,
+                overwrite_verified=req.overwrite_verified,
+            )
+        except (KeyError, FileNotFoundError) as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            msg = str(exc)
+            code = 409 if "verified lines" in msg else 400
+            raise HTTPException(status_code=code, detail=msg) from exc
+        except RuntimeError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {"page": page.model_dump(), "engine": engine_name, "stats": proj.index.get_stats()}
+
+    @app.post("/api/pages/{page_id}/recognize")
+    def recognize_page_endpoint(page_id: str, body: RecognizeRequest) -> dict:
+        proj = _project()
+        try:
+            page, engine_name = proj.recognize_page(
+                page_id=page_id,
+                model_path=Path(body.model_path),
+                backend=body.backend,
+                low_conf_threshold=body.low_conf_threshold,
+                detect_rubric=body.detect_rubric,
+            )
+        except (KeyError, FileNotFoundError) as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except (ValueError, RuntimeError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {"page": page.model_dump(), "engine": engine_name, "stats": proj.index.get_stats()}
 
     @app.get("/api/project")
     def get_project() -> dict:

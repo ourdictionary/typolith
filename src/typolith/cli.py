@@ -11,6 +11,7 @@ from pathlib import Path
 import uvicorn
 
 from typolith.api.app import create_app
+from typolith.engines.export_onnx import export_kraken_to_onnx
 from typolith.storage.project import TypolithProject
 
 
@@ -50,6 +51,66 @@ def _cmd_reindex(args: argparse.Namespace) -> int:
     return 0
 
 
+def _resolve_target_pages(proj: TypolithProject, pages_arg: str | None) -> list[str]:
+    if not pages_arg:
+        return list(proj.manifest.pages)
+    return [p.strip() for p in pages_arg.split(",") if p.strip()]
+
+
+def _cmd_segment(args: argparse.Namespace) -> int:
+    proj = TypolithProject.open_project(Path(args.project))
+    targets = _resolve_target_pages(proj, args.pages)
+    total_lines = 0
+    used_engine = args.backend
+    for pid in targets:
+        page, engine_name = proj.segment_page(
+            page_id=pid,
+            backend=args.backend,
+            raise_top_px=args.raise_top,
+            overwrite_verified=args.overwrite_verified,
+        )
+        used_engine = engine_name
+        total_lines += sum(len(r.lines) for r in page.regions)
+    print(
+        f"Segmented {len(targets)} page(s) with engine={used_engine}: "
+        f"{total_lines} line(s) total."
+    )
+    return 0
+
+
+def _cmd_ocr(args: argparse.Namespace) -> int:
+    proj = TypolithProject.open_project(Path(args.project))
+    targets = _resolve_target_pages(proj, args.pages)
+    model_path = Path(args.model)
+    total_lines = 0
+    used_engine = args.backend
+    for pid in targets:
+        page, engine_name = proj.recognize_page(
+            page_id=pid,
+            model_path=model_path,
+            backend=args.backend,
+            low_conf_threshold=args.low_conf,
+            detect_rubric=not args.no_rubric,
+        )
+        used_engine = engine_name
+        total_lines += sum(len(r.lines) for r in page.regions)
+    print(
+        f"Recognized {len(targets)} page(s) with engine={used_engine}: "
+        f"{total_lines} line(s) processed."
+    )
+    return 0
+
+
+def _cmd_export_onnx(args: argparse.Namespace) -> int:
+    out_onnx, meta_path = export_kraken_to_onnx(
+        weights_path=Path(args.weights),
+        out_onnx=Path(args.out),
+        opset=args.opset,
+    )
+    print(f"Exported ONNX model to {out_onnx} and metadata to {meta_path}")
+    return 0
+
+
 def _cmd_serve(args: argparse.Namespace) -> int:
     project_path = Path(args.project).resolve()
     TypolithProject.open_project(project_path)
@@ -74,7 +135,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_init.add_argument("project", help="Target project directory")
     p_init.add_argument("--name", default=None, help="Human-readable project name")
     p_init.add_argument("--profile", default="cu-synodal", help="Script profile (e.g. cu-synodal, pre-1918)")
-    p_init.add_argument("--raise-top", type=int, default=12, help="Default raise_top polygon shift in px")
+    p_init.add_argument("--raise-top", type=int, default=52, help="Default raise_top polygon shift in px")
     p_init.set_defaults(func=_cmd_init)
 
     p_imp = sub.add_parser("import", help="Import image folder, PDF, or DjVu into project")
@@ -90,6 +151,29 @@ def build_parser() -> argparse.ArgumentParser:
     p_rx = sub.add_parser("reindex", help="Rebuild SQLite FTS5 cache strictly from PAGE XML files")
     p_rx.add_argument("project", help="Existing Typolith project directory")
     p_rx.set_defaults(func=_cmd_reindex)
+
+    p_seg = sub.add_parser("segment", help="Segment project pages into regions, baselines, and raised polygons")
+    p_seg.add_argument("project", help="Existing Typolith project directory")
+    p_seg.add_argument("--backend", default="auto", choices=["auto", "projection", "blla"], help="Layout engine")
+    p_seg.add_argument("--raise-top", type=int, default=None, help="Override raise_top px above baseline")
+    p_seg.add_argument("--pages", default=None, help="Comma-separated page IDs (default: all)")
+    p_seg.add_argument("--overwrite-verified", action="store_true", help="Allow re-segmenting verified lines")
+    p_seg.set_defaults(func=_cmd_segment)
+
+    p_ocr = sub.add_parser("ocr", help="Recognize segmented lines with an ONNX or Kraken optical model")
+    p_ocr.add_argument("project", help="Existing Typolith project directory")
+    p_ocr.add_argument("--model", required=True, help="Path to .onnx or .safetensors/.mlmodel weights")
+    p_ocr.add_argument("--backend", default="auto", choices=["auto", "onnx", "kraken"], help="Optical backend")
+    p_ocr.add_argument("--low-conf", type=float, default=0.85, help="Flag lines below this confidence threshold")
+    p_ocr.add_argument("--no-rubric", action="store_true", help="Disable automatic cinnabar rubrication detection")
+    p_ocr.add_argument("--pages", default=None, help="Comma-separated page IDs (default: all)")
+    p_ocr.set_defaults(func=_cmd_ocr)
+
+    p_exp = sub.add_parser("export-onnx", help="Convert a Kraken checkpoint (.safetensors) to ONNX + metadata JSON")
+    p_exp.add_argument("weights", help="Source Kraken checkpoint path")
+    p_exp.add_argument("out", help="Output .onnx file path")
+    p_exp.add_argument("--opset", type=int, default=17, help="ONNX opset version")
+    p_exp.set_defaults(func=_cmd_export_onnx)
 
     p_sv = sub.add_parser("serve", help="Run local Typolith HTTP API and UI server")
     p_sv.add_argument("project", help="Existing Typolith project directory")

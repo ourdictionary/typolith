@@ -1,10 +1,43 @@
-"""Engine plugin interfaces for Typolith."""
+"""Engine plugin interfaces and implementations for Typolith."""
 
 from .base import LayoutEngine, OpenAIVLMConfig, OpticalEngine, VLMVerifierEngine
+from .export_onnx import export_kraken_to_onnx
+from .geometry import detect_rubric_spans, interpolate_baseline, is_rubric_mask, raise_polygon_top
+from .layout import (
+    KrakenBllaLayoutEngine,
+    ProjectionLayoutEngine,
+    available_layout_backends,
+    get_layout_engine,
+)
+from .optical import (
+    KrakenOpticalEngine,
+    OnnxCtcOpticalEngine,
+    OnnxModelMeta,
+    available_optical_backends,
+    ctc_greedy_decode,
+    load_optical_engine,
+    select_onnx_providers,
+)
 
 __all__ = [
+    "KrakenBllaLayoutEngine",
+    "KrakenOpticalEngine",
     "LayoutEngine",
+    "OnnxCtcOpticalEngine",
+    "OnnxModelMeta",
     "OpenAIVLMConfig",
     "OpticalEngine",
+    "ProjectionLayoutEngine",
     "VLMVerifierEngine",
+    "available_layout_backends",
+    "available_optical_backends",
+    "ctc_greedy_decode",
+    "detect_rubric_spans",
+    "export_kraken_to_onnx",
+    "get_layout_engine",
+    "interpolate_baseline",
+    "is_rubric_mask",
+    "load_optical_engine",
+    "raise_polygon_top",
+    "select_onnx_providers",
 ]

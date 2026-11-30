@@ -1,24 +1,63 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useVirtualizer } from "@tanstack/react-virtual";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { LineStripEditor } from "./components/LineStripEditor";
 import { PageCanvas } from "./components/PageCanvas";
+import { VirtualizedLineList } from "./components/VirtualizedLineList";
+import { createUndoRedoStack, popRedo, popUndo, pushCommand } from "./history";
 import { apiUrl } from "./platform";
-import type { LineStatus, Page, PageSummary, ProjectInfo, SearchHit, TextLine } from "./types";
+import type {
+  EnginesInfo,
+  LayoutBackend,
+  LineStatus,
+  Page,
+  PageSummary,
+  ProjectInfo,
+  RecognizeResponse,
+  SearchHit,
+  SegmentResponse,
+  TextLine,
+} from "./types";
+
+function isEditableFocus(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false;
+  const tag = target.tagName;
+  if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return true;
+  if (target.closest(".cm-editor")) return true;
+  return target.isContentEditable;
+}
 
 export default function App() {
   const [project, setProject] = useState<ProjectInfo | null>(null);
+  const [engines, setEngines] = useState<EnginesInfo | null>(null);
   const [pages, setPages] = useState<PageSummary[]>([]);
   const [activePageId, setActivePageId] = useState<string | null>(null);
   const [activePage, setActivePage] = useState<Page | null>(null);
   const [selectedLineId, setSelectedLineId] = useState<string | null>(null);
+  const [layoutBackend, setLayoutBackend] = useState<LayoutBackend>("auto");
+  const [selectedModel, setSelectedModel] = useState<string>("");
+  const [onlyFlagged, setOnlyFlagged] = useState(false);
+  const [busyAction, setBusyAction] = useState<string | null>(null);
+  const [statusNotice, setStatusNotice] = useState<string | null>(null);
   const [query, setQuery] = useState("");
   const [searchHits, setSearchHits] = useState<SearchHit[]>([]);
+  const [historyStack, setHistoryStack] = useState(() => createUndoRedoStack());
   const [error, setError] = useState<string | null>(null);
+
+  const sidebarScrollRef = useRef<HTMLDivElement | null>(null);
+
+  const pageVirtualizer = useVirtualizer({
+    count: pages.length,
+    getScrollElement: () => sidebarScrollRef.current,
+    estimateSize: () => 56,
+    overscan: 8,
+  });
 
   const loadOverview = useCallback(async () => {
     try {
-      const [projRes, pagesRes] = await Promise.all([
+      const [projRes, pagesRes, engRes] = await Promise.all([
         fetch(apiUrl("/api/project")),
         fetch(apiUrl("/api/pages")),
+        fetch(apiUrl("/api/engines")),
       ]);
       if (!projRes.ok || !pagesRes.ok) {
         throw new Error("Не удалось загрузить проект Typolith");
@@ -28,6 +67,11 @@ export default function App() {
       setProject(projData);
       setPages(pagesData);
       setActivePageId((prev) => prev ?? (pagesData[0]?.id ?? null));
+      if (engRes.ok) {
+        const engData = (await engRes.json()) as EnginesInfo;
+        setEngines(engData);
+        setSelectedModel((prev) => prev || engData.local_models[0] || "");
+      }
       setError(null);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -90,34 +134,153 @@ export default function App() {
     }
   }, [activePageId, selectedLineId]);
 
+  const applyLineUpdate = useCallback(
+    async (pageId: string, lineId: string, text: string, status: LineStatus) => {
+      const res = await fetch(
+        apiUrl(`/api/pages/${encodeURIComponent(pageId)}/lines/${encodeURIComponent(lineId)}`),
+        {
+          method: "PUT",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ text, status }),
+        }
+      );
+      if (!res.ok) {
+        throw new Error(`Ошибка сохранения строки ${lineId}`);
+      }
+      await loadOverview();
+      const updatedPage = (await fetch(apiUrl(`/api/pages/${encodeURIComponent(pageId)}`)).then((r) =>
+        r.json()
+      )) as Page;
+      setActivePage(updatedPage);
+      setActivePageId(pageId);
+      setSelectedLineId(lineId);
+    },
+    [loadOverview]
+  );
+
+  const handleSaveLine = useCallback(
+    async (lineId: string, text: string, status: LineStatus) => {
+      if (!activePageId) return;
+      const existing = pageLines.find((l) => l.id === lineId);
+      await applyLineUpdate(activePageId, lineId, text, status);
+      if (existing) {
+        setHistoryStack((prev) =>
+          pushCommand(prev, {
+            pageId: activePageId,
+            lineId,
+            prevText: existing.text,
+            prevStatus: existing.status,
+            nextText: text,
+            nextStatus: status,
+          })
+        );
+      }
+    },
+    [activePageId, pageLines, applyLineUpdate]
+  );
+
+  const handleUndo = useCallback(async () => {
+    const { command, stack } = popUndo(historyStack);
+    if (!command) return;
+    setHistoryStack(stack);
+    await applyLineUpdate(command.pageId, command.lineId, command.prevText, command.prevStatus);
+    setStatusNotice(`Отменено изменение строки ${command.lineId}`);
+  }, [historyStack, applyLineUpdate]);
+
+  const handleRedo = useCallback(async () => {
+    const { command, stack } = popRedo(historyStack);
+    if (!command) return;
+    setHistoryStack(stack);
+    await applyLineUpdate(command.pageId, command.lineId, command.nextText, command.nextStatus);
+    setStatusNotice(`Повторено изменение строки ${command.lineId}`);
+  }, [historyStack, applyLineUpdate]);
+
+  const handleSegmentPage = useCallback(async () => {
+    if (!activePageId) return;
+    setBusyAction("segment");
+    setError(null);
+    try {
+      const res = await fetch(
+        apiUrl(`/api/pages/${encodeURIComponent(activePageId)}/segment`),
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ backend: layoutBackend }),
+        }
+      );
+      if (!res.ok) {
+        const body = (await res.json().catch(() => ({}))) as { detail?: string };
+        throw new Error(body.detail || `Ошибка сегментации (${res.status})`);
+      }
+      const data = (await res.json()) as SegmentResponse;
+      setActivePage(data.page);
+      const allLines = data.page.regions.flatMap((r) => r.lines);
+      setSelectedLineId(allLines[0]?.id ?? null);
+      await loadOverview();
+      setStatusNotice(`Сегментация (${data.engine}): найдено строк — ${allLines.length}`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusyAction(null);
+    }
+  }, [activePageId, layoutBackend, loadOverview]);
+
+  const handleRecognizePage = useCallback(async () => {
+    if (!activePageId || !selectedModel) return;
+    setBusyAction("ocr");
+    setError(null);
+    try {
+      const res = await fetch(
+        apiUrl(`/api/pages/${encodeURIComponent(activePageId)}/recognize`),
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ model_path: selectedModel, backend: "auto" }),
+        }
+      );
+      if (!res.ok) {
+        const body = (await res.json().catch(() => ({}))) as { detail?: string };
+        throw new Error(body.detail || `Ошибка распознавания (${res.status})`);
+      }
+      const data = (await res.json()) as RecognizeResponse;
+      setActivePage(data.page);
+      const allLines = data.page.regions.flatMap((r) => r.lines);
+      setSelectedLineId((prev) => prev ?? (allLines[0]?.id ?? null));
+      await loadOverview();
+      setStatusNotice(`Распознавание (${data.engine}): обработано строк — ${allLines.length}`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusyAction(null);
+    }
+  }, [activePageId, selectedModel, loadOverview]);
+
   useEffect(() => {
     const onKeyDown = (evt: KeyboardEvent) => {
       if (evt.key === "F8") {
         evt.preventDefault();
         void handleNextFlagged();
+        return;
+      }
+      if (evt.key === "Tab" && !evt.shiftKey && !evt.altKey && !evt.ctrlKey && !evt.metaKey) {
+        if (!isEditableFocus(document.activeElement)) {
+          evt.preventDefault();
+          void handleNextFlagged();
+        }
+        return;
+      }
+      if ((evt.metaKey || evt.ctrlKey) && evt.altKey && evt.key.toLowerCase() === "z") {
+        evt.preventDefault();
+        if (evt.shiftKey) {
+          void handleRedo();
+        } else {
+          void handleUndo();
+        }
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [handleNextFlagged]);
-
-  async function handleSaveLine(lineId: string, text: string, status: LineStatus) {
-    if (!activePageId) return;
-    const res = await fetch(
-      apiUrl(`/api/pages/${encodeURIComponent(activePageId)}/lines/${encodeURIComponent(lineId)}`),
-      {
-        method: "PUT",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ text, status }),
-      }
-    );
-    if (!res.ok) return;
-    await loadOverview();
-    const updatedPage = (await fetch(apiUrl(`/api/pages/${encodeURIComponent(activePageId)}`)).then((r) =>
-      r.json()
-    )) as Page;
-    setActivePage(updatedPage);
-  }
+  }, [handleNextFlagged, handleUndo, handleRedo]);
 
   return (
     <div className="studio-layout">
@@ -161,28 +324,125 @@ export default function App() {
             ))}
           </ul>
         ) : (
-          <ul className="nav-list">
-            {pages.map((p) => (
-              <li
-                key={p.id}
-                className={p.id === activePageId ? "active" : ""}
-                onClick={() => setActivePageId(p.id)}
-              >
-                <div className="nav-title">
-                  {p.id} <span className="nav-meta">({p.line_count} стр.)</span>
-                </div>
-                <div className="nav-sub">
-                  спорных: {p.flagged_count} · выверено: {p.verified_count}
-                </div>
-              </li>
-            ))}
-          </ul>
+          <div ref={sidebarScrollRef} className="nav-virtual-scroll">
+            <div
+              style={{
+                height: `${pageVirtualizer.getTotalSize()}px`,
+                width: "100%",
+                position: "relative",
+              }}
+            >
+              {pageVirtualizer.getVirtualItems().map((vRow) => {
+                const p = pages[vRow.index];
+                return (
+                  <div
+                    key={p.id}
+                    className={p.id === activePageId ? "nav-item active" : "nav-item"}
+                    onClick={() => setActivePageId(p.id)}
+                    style={{
+                      position: "absolute",
+                      top: 0,
+                      left: 0,
+                      width: "100%",
+                      height: `${vRow.size}px`,
+                      transform: `translateY(${vRow.start}px)`,
+                    }}
+                  >
+                    <div className="nav-title">
+                      {p.id} <span className="nav-meta">({p.line_count} стр.)</span>
+                    </div>
+                    <div className="nav-sub">
+                      спорных: {p.flagged_count} · выверено: {p.verified_count}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
         )}
       </aside>
 
       <main className="workspace">
+        <div className="studio-toolbar">
+          <div className="toolbar-group">
+            <select
+              value={layoutBackend}
+              onChange={(e) => setLayoutBackend(e.target.value as LayoutBackend)}
+              aria-label="Движок сегментации"
+            >
+              <option value="auto">Сегментация: авто</option>
+              <option value="projection">Projection (встроенный)</option>
+              <option value="blla" disabled={!engines?.layout.blla}>
+                Kraken blla{engines?.layout.blla ? "" : " (не установлен)"}
+              </option>
+            </select>
+            <button
+              type="button"
+              className="btn-primary"
+              disabled={!activePageId || busyAction !== null}
+              onClick={() => void handleSegmentPage()}
+            >
+              {busyAction === "segment" ? "Сегментация..." : "Сегментировать"}
+            </button>
+
+            {engines && engines.local_models.length > 0 && (
+              <>
+                <select
+                  value={selectedModel}
+                  onChange={(e) => setSelectedModel(e.target.value)}
+                  aria-label="Локальная модель"
+                >
+                  {engines.local_models.map((m) => (
+                    <option key={m} value={m}>
+                      {m.split("/").pop() ?? m}
+                    </option>
+                  ))}
+                </select>
+                <button
+                  type="button"
+                  disabled={!activePageId || pageLines.length === 0 || busyAction !== null}
+                  onClick={() => void handleRecognizePage()}
+                >
+                  {busyAction === "ocr" ? "Распознавание..." : "Распознать"}
+                </button>
+              </>
+            )}
+          </div>
+
+          <div className="toolbar-group">
+            <button
+              type="button"
+              disabled={historyStack.past.length === 0}
+              onClick={() => void handleUndo()}
+              title="Ctrl/Cmd+Alt+Z"
+            >
+              ↩ Отменить ({historyStack.past.length})
+            </button>
+            <button
+              type="button"
+              disabled={historyStack.future.length === 0}
+              onClick={() => void handleRedo()}
+              title="Ctrl/Cmd+Alt+Shift+Z"
+            >
+              ↪ Повторить ({historyStack.future.length})
+            </button>
+          </div>
+        </div>
+
         {error && <div className="error-banner">{error}</div>}
-        <PageCanvas page={activePage} selectedLineId={selectedLineId} onSelectLine={setSelectedLineId} />
+        {statusNotice && !error && <div className="notice-banner">{statusNotice}</div>}
+
+        <div className="top-split">
+          <PageCanvas page={activePage} selectedLineId={selectedLineId} onSelectLine={setSelectedLineId} />
+          <VirtualizedLineList
+            lines={pageLines}
+            selectedLineId={selectedLineId}
+            onlyFlagged={onlyFlagged}
+            onToggleOnlyFlagged={setOnlyFlagged}
+            onSelectLine={setSelectedLineId}
+          />
+        </div>
+
         <LineStripEditor
           pageId={activePageId}
           line={selectedLine}

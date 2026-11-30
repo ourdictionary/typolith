@@ -1,0 +1,237 @@
+"""Tests for layout segmentation, ONNX CTC optical recognition, API routes, and CLI."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import numpy as np
+import onnx
+from fastapi.testclient import TestClient
+from onnx import TensorProto, helper
+from PIL import Image, ImageDraw
+
+from typolith.api.app import create_app
+from typolith.cli import main as cli_main
+from typolith.engines.layout import ProjectionLayoutEngine
+from typolith.engines.optical import OnnxCtcOpticalEngine
+from typolith.ir.models import Hypothesis
+from typolith.storage.project import TypolithProject
+
+
+def _build_synthetic_ctc_onnx(
+    out_onnx: Path,
+    alphabet: list[str],
+    sequence_indices: list[int],
+    high_logit: float = 8.0,
+) -> Path:
+    """Create a tiny valid ONNX CTC graph accepting (1, 1, 48, W) and outputting (1, T, C)."""
+    t_steps = len(sequence_indices)
+    num_classes = len(alphabet)
+    logits = np.full((1, t_steps, num_classes), -2.0, dtype=np.float32)
+    for t_idx, cls_idx in enumerate(sequence_indices):
+        logits[0, t_idx, cls_idx] = high_logit
+
+    zero_const = helper.make_tensor("zero_scalar", TensorProto.FLOAT, [], [0.0])
+    logits_const = helper.make_tensor(
+        "fixed_logits",
+        TensorProto.FLOAT,
+        list(logits.shape),
+        logits.flatten().tolist(),
+    )
+
+    reduce_node = helper.make_node(
+        "ReduceMean",
+        inputs=["input"],
+        outputs=["mean_val"],
+        axes=[1, 2, 3],
+        keepdims=0,
+    )
+    mul_node = helper.make_node("Mul", inputs=["mean_val", "zero_scalar"], outputs=["masked"])
+    add_node = helper.make_node("Add", inputs=["fixed_logits", "masked"], outputs=["logits"])
+
+    graph = helper.make_graph(
+        [reduce_node, mul_node, add_node],
+        "SyntheticCTC",
+        [helper.make_tensor_value_info("input", TensorProto.FLOAT, [1, 1, 48, "width"])],
+        [helper.make_tensor_value_info("logits", TensorProto.FLOAT, [1, t_steps, num_classes])],
+        initializer=[zero_const, logits_const],
+    )
+    model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 17)])
+    model.ir_version = 9
+    onnx.checker.check_model(model)
+    out_onnx.write_bytes(model.SerializeToString())
+
+    meta_path = out_onnx.with_name(f"{out_onnx.stem}.typolith-model.json")
+    meta_path.write_text(
+        json.dumps(
+            {
+                "model_id": out_onnx.stem,
+                "alphabet": alphabet,
+                "blank_index": 0,
+                "input_height": 48,
+                "channels": 1,
+                "mean": 0.5,
+                "std": 0.5,
+                "input_layout": "NCHW",
+                "normalize_unicode": "NFC",
+                "max_width": 2048,
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    return out_onnx
+
+
+def _make_one_col_page(path: Path) -> None:
+    im = Image.new("RGB", (500, 420), (255, 255, 255))
+    dr = ImageDraw.Draw(im)
+    # Line 1: cinnabar start + black continuation
+    dr.rectangle((60, 80, 170, 102), fill=(185, 32, 32))
+    dr.rectangle((185, 80, 410, 102), fill=(15, 15, 15))
+    # Line 2: black ink
+    dr.rectangle((60, 180, 420, 202), fill=(15, 15, 15))
+    im.save(path)
+
+
+def _make_two_col_page(path: Path) -> None:
+    im = Image.new("RGB", (600, 360), (255, 255, 255))
+    dr = ImageDraw.Draw(im)
+    # Left column lines
+    dr.rectangle((40, 80, 250, 102), fill=(20, 20, 20))
+    dr.rectangle((40, 170, 240, 192), fill=(20, 20, 20))
+    # Right column lines separated by clear center valley
+    dr.rectangle((350, 80, 560, 102), fill=(20, 20, 20))
+    dr.rectangle((350, 170, 550, 192), fill=(20, 20, 20))
+    im.save(path)
+
+
+def test_projection_layout_one_and_two_columns(tmp_path: Path) -> None:
+    p1 = tmp_path / "one_col.png"
+    p2 = tmp_path / "two_col.png"
+    _make_one_col_page(p1)
+    _make_two_col_page(p2)
+
+    engine = ProjectionLayoutEngine()
+    reg1 = engine.segment_page(p1, page_id="p0001", raise_top_px=52)
+    assert len(reg1) == 1
+    assert len(reg1[0].lines) == 2
+    l0 = reg1[0].lines[0]
+    assert l0.raw_polygon is not None
+    # Raised polygon lifts roof >= 52 px above baseline while raw_polygon stores original box
+    assert l0.polygon[0][1] < l0.raw_polygon[0][1]
+    assert [ln.reading_order for ln in reg1[0].lines] == [0, 1]
+
+    reg2 = engine.segment_page(p2, page_id="p0002", raise_top_px=52)
+    assert len(reg2) == 2
+    assert len(reg2[0].lines) == 2 and len(reg2[1].lines) == 2
+    assert [ln.reading_order for r in reg2 for ln in r.lines] == [0, 1, 2, 3]
+
+
+def test_onnx_ctc_engine_verified_protection_and_low_conf(tmp_path: Path) -> None:
+    scan_path = tmp_path / "bicolor.png"
+    _make_one_col_page(scan_path)
+
+    layout = ProjectionLayoutEngine()
+    regions = layout.segment_page(scan_path, page_id="p0001", raise_top_px=52)
+    lines = regions[0].lines
+    assert len(lines) == 2
+
+    alphabet = ["", "А", "Б", " ", "В", "Г"]
+    # Encode "АБ ВГ" with repeated indices + blanks to verify CTC collapse
+    hi_onnx = _build_synthetic_ctc_onnx(
+        tmp_path / "high.onnx",
+        alphabet=alphabet,
+        sequence_indices=[1, 1, 0, 2, 3, 4, 0, 5],
+        high_logit=8.0,
+    )
+    engine = OnnxCtcOpticalEngine(hi_onnx)
+
+    # Mark second line verified before running OCR
+    lines[1].text = "Ручная вычитка"
+    lines[1].status = "verified"
+    lines[0].hypotheses.append(Hypothesis(source="vlm", text="VLM текст", conf=0.95))
+
+    out = engine.recognize_lines(scan_path, lines, low_conf_threshold=0.85, detect_rubric=True)
+    assert out[0].text == "АБ ВГ"
+    assert out[0].status == "ok"
+    assert out[0].conf is not None and out[0].conf > 0.99
+    assert [h.source for h in out[0].hypotheses] == ["optical", "vlm"]
+    # Line 0 has red start block -> detected inline rubrication span without splitting the line
+    assert len(out[0].styles) == 1
+    assert out[0].styles[0].kind == "rubric"
+    # Human-verified line must never be overwritten
+    assert out[1].status == "verified"
+    assert out[1].text == "Ручная вычитка"
+
+    # Low-margin logits -> flagged as low_conf
+    lo_onnx = _build_synthetic_ctc_onnx(
+        tmp_path / "low.onnx",
+        alphabet=alphabet,
+        sequence_indices=[1, 2],
+        high_logit=0.5,
+    )
+    lo_engine = OnnxCtcOpticalEngine(lo_onnx)
+    fresh = layout.segment_page(scan_path, page_id="p0001", raise_top_px=52)[0].lines
+    lo_out = lo_engine.recognize_lines(scan_path, fresh, low_conf_threshold=0.85)
+    assert lo_out[0].text == "АБ"
+    assert lo_out[0].status == "low_conf"
+
+
+def test_api_segment_recognize_guard_and_cli(tmp_path: Path) -> None:
+    scan_path = tmp_path / "page1.png"
+    _make_one_col_page(scan_path)
+
+    proj_dir = tmp_path / "book"
+    assert cli_main(["init", str(proj_dir), "--name", "Stage2 Book"]) == 0
+    assert cli_main(["import", str(proj_dir), str(scan_path)]) == 0
+
+    alphabet = ["", "С", "л", "о", "в", "о"]
+    onnx_path = _build_synthetic_ctc_onnx(
+        tmp_path / "tiny.onnx",
+        alphabet=alphabet,
+        sequence_indices=[1, 2, 3, 4, 5],
+        high_logit=8.0,
+    )
+
+    assert cli_main(["segment", str(proj_dir), "--backend", "projection"]) == 0
+    assert cli_main(["ocr", str(proj_dir), "--model", str(onnx_path)]) == 0
+
+    proj = TypolithProject.open_project(proj_dir)
+    page = proj.get_page("p0001")
+    assert page.status == "ocr"
+    assert [ln.text for r in page.regions for ln in r.lines] == ["Слово", "Слово"]
+
+    # API verification
+    client = TestClient(create_app(project_dir=proj_dir))
+    eng = client.get("/api/engines")
+    assert eng.status_code == 200
+    assert eng.json()["layout"]["projection"] is True
+    assert eng.json()["optical"]["onnxruntime"] is True
+
+    # Verify one line -> re-segment without overwrite_verified returns 409
+    first_id = page.regions[0].lines[0].id
+    assert (
+        client.put(
+            f"/api/pages/p0001/lines/{first_id}",
+            json={"status": "verified"},
+        ).status_code
+        == 200
+    )
+    conflict = client.post("/api/pages/p0001/segment", json={"backend": "projection"})
+    assert conflict.status_code == 409
+
+    allowed = client.post(
+        "/api/pages/p0001/segment",
+        json={"backend": "projection", "overwrite_verified": True},
+    )
+    assert allowed.status_code == 200
+    assert allowed.json()["engine"] == "projection"
+
+    rec = client.post(
+        "/api/pages/p0001/recognize",
+        json={"model_path": str(onnx_path), "backend": "onnx"},
+    )
+    assert rec.status_code == 200
+    assert rec.json()["engine"] == "onnx-ctc"

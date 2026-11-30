@@ -1,6 +1,8 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { lineCropUrl } from "../platform";
 import type { LineStatus, TextLine } from "../types";
+import { CodeMirrorLineEditor, type CodeMirrorLineEditorHandle } from "./CodeMirrorLineEditor";
+import { GraphemePalette } from "./GraphemePalette";
 
 interface LineStripEditorProps {
   pageId: string | null;
@@ -9,33 +11,45 @@ interface LineStripEditorProps {
   onNextFlagged: () => void;
 }
 
-export function LineStripEditor({ pageId, line, onSave, onNextFlagged }: LineStripEditorProps) {
+export function LineStripEditor({
+  pageId,
+  line,
+  onSave,
+  onNextFlagged,
+}: LineStripEditorProps) {
   const [draft, setDraft] = useState("");
   const [saving, setSaving] = useState(false);
+  const editorRef = useRef<CodeMirrorLineEditorHandle | null>(null);
 
   useEffect(() => {
     setDraft(line?.text ?? "");
   }, [line?.id, line?.text]);
 
+  const commit = useCallback(
+    async (nextStatus: LineStatus, advanceFlagged = false) => {
+      if (!line) return;
+      setSaving(true);
+      try {
+        await onSave(line.id, draft, nextStatus);
+        if (advanceFlagged) {
+          onNextFlagged();
+        }
+      } finally {
+        setSaving(false);
+      }
+    },
+    [line, draft, onSave, onNextFlagged]
+  );
+
   if (!pageId || !line) {
     return (
       <div className="strip-pane empty">
-        <p>Выберите строку на скане или в списке, чтобы открыть вырезку и редактор.</p>
+        <p>Выберите строку на скане или в списке, чтобы открыть вырезку и редактор CodeMirror 6.</p>
         <button type="button" onClick={onNextFlagged} className="btn-primary">
           К следующей спорной (F8)
         </button>
       </div>
     );
-  }
-
-  async function commit(nextStatus: LineStatus) {
-    if (!line) return;
-    setSaving(true);
-    try {
-      await onSave(line.id, draft, nextStatus);
-    } finally {
-      setSaving(false);
-    }
   }
 
   const optical = line.hypotheses.find((h) => h.source === "optical");
@@ -44,10 +58,15 @@ export function LineStripEditor({ pageId, line, onSave, onNextFlagged }: LineStr
   return (
     <div className="strip-pane">
       <div className="strip-header">
-        <div>
+        <div className="strip-meta">
           <strong>{line.id}</strong>{" "}
           <span className={`badge status-${line.status}`}>{line.status}</span>
-          {line.conf !== null && <span className="conf-pill">conf: {(line.conf * 100).toFixed(1)}%</span>}
+          {line.conf !== null && (
+            <span className="conf-pill">conf: {(line.conf * 100).toFixed(1)}%</span>
+          )}
+          {line.styles.length > 0 && (
+            <span className="rubric-pill">киноварь: {line.styles.length}</span>
+          )}
         </div>
         <button type="button" onClick={onNextFlagged} className="btn-secondary">
           Следующая спорная (F8)
@@ -58,23 +77,42 @@ export function LineStripEditor({ pageId, line, onSave, onNextFlagged }: LineStr
         <img src={lineCropUrl(pageId, line.id)} alt={line.id} />
       </div>
 
-      <textarea
-        className="line-input"
-        rows={2}
+      <CodeMirrorLineEditor
+        ref={editorRef}
         value={draft}
-        onChange={(e) => setDraft(e.target.value)}
-        placeholder="Текст строки в Unicode..."
+        onChange={setDraft}
+        onSave={() => void commit(line.status, false)}
+        onConfirmAndNext={() => void commit("verified", true)}
+        onPickOptical={() => {
+          if (optical) setDraft(optical.text);
+        }}
+        onPickVlm={() => {
+          if (vlm) setDraft(vlm.text);
+        }}
+        onNextFlagged={onNextFlagged}
       />
+
+      <GraphemePalette onInsert={(snippet) => editorRef.current?.insertText(snippet)} />
 
       {(optical || vlm) && (
         <div className="hypotheses">
           {optical && (
-            <button type="button" className="hyp-pill" onClick={() => setDraft(optical.text)} title="Alt+1">
+            <button
+              type="button"
+              className="hyp-pill"
+              onClick={() => setDraft(optical.text)}
+              title="Alt+1"
+            >
               <span>Оптика:</span> {optical.text}
             </button>
           )}
           {vlm && (
-            <button type="button" className="hyp-pill" onClick={() => setDraft(vlm.text)} title="Alt+2">
+            <button
+              type="button"
+              className="hyp-pill"
+              onClick={() => setDraft(vlm.text)}
+              title="Alt+2"
+            >
               <span>VLM:</span> {vlm.text}
             </button>
           )}
@@ -82,10 +120,21 @@ export function LineStripEditor({ pageId, line, onSave, onNextFlagged }: LineStr
       )}
 
       <div className="strip-actions">
-        <button type="button" disabled={saving} onClick={() => void commit(line.status)} className="btn-secondary">
+        <span className="hotkey-hint">Ctrl+S сохранить · Ctrl+Enter подтвердить и далее</span>
+        <button
+          type="button"
+          disabled={saving}
+          onClick={() => void commit(line.status, false)}
+          className="btn-secondary"
+        >
           Сохранить
         </button>
-        <button type="button" disabled={saving} onClick={() => void commit("verified")} className="btn-primary">
+        <button
+          type="button"
+          disabled={saving}
+          onClick={() => void commit("verified", true)}
+          className="btn-primary"
+        >
           Подтвердить (Verified)
         </button>
       </div>

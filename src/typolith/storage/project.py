@@ -41,7 +41,7 @@ class TypolithProject:
         root: Path,
         name: str,
         script_profile: str = "cu-synodal",
-        raise_top_px: int = 12,
+        raise_top_px: int = 52,
     ) -> TypolithProject:
         root = root.resolve()
         root.mkdir(parents=True, exist_ok=True)
@@ -263,3 +263,68 @@ class TypolithProject:
 
     def reindex(self) -> dict[str, int]:
         return self.index.rebuild_from_xml(self.page_xml_dir, self.manifest.pages)
+
+    def segment_page(
+        self,
+        page_id: str,
+        backend: str = "auto",
+        raise_top_px: int | None = None,
+        overwrite_verified: bool = False,
+    ) -> tuple[Page, str]:
+        """Run layout segmentation on a page and persist updated PAGE XML + index."""
+        from typolith.engines.layout import get_layout_engine
+
+        page = self.get_page(page_id)
+        has_verified = any(
+            line.status == "verified"
+            for region in page.regions
+            for line in region.lines
+        )
+        if has_verified and not overwrite_verified:
+            raise ValueError("Page contains verified lines; pass overwrite_verified=True to re-segment")
+
+        effective_raise = self.manifest.raise_top_px if raise_top_px is None else raise_top_px
+        engine = get_layout_engine(backend=backend)
+        regions = engine.segment_page(
+            image_path=self.pages_dir / page.image_filename,
+            page_id=page.id,
+            raise_top_px=effective_raise,
+        )
+        page.regions = regions
+        page.status = "segmented"
+        return self.save_page(page), engine.name
+
+    def recognize_page(
+        self,
+        page_id: str,
+        model_path: Path,
+        backend: str = "auto",
+        low_conf_threshold: float = 0.85,
+        detect_rubric: bool = True,
+    ) -> tuple[Page, str]:
+        """Run optical CTC recognition over segmented lines on a page."""
+        from typolith.engines.optical import load_optical_engine
+
+        page = self.get_page(page_id)
+        lines = [line for region in page.regions for line in region.lines]
+        if not lines:
+            raise ValueError(f"Page {page_id} has no segmented lines; run segment first")
+
+        engine = load_optical_engine(model_path=Path(model_path), backend=backend)
+        recognized = engine.recognize_lines(
+            image_path=self.pages_dir / page.image_filename,
+            lines=lines,
+            low_conf_threshold=low_conf_threshold,
+            detect_rubric=detect_rubric,
+        )
+        by_id = {line.id: line for line in recognized}
+        for region in page.regions:
+            region.lines = [by_id.get(line.id, line) for line in region.lines]
+
+        all_verified = all(
+            line.status == "verified"
+            for region in page.regions
+            for line in region.lines
+        )
+        page.status = "verified" if all_verified else "ocr"
+        return self.save_page(page), engine.name

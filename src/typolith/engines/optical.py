@@ -1,0 +1,364 @@
+"""Local optical CTC recognition via ONNX Runtime and optional Kraken bridge."""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import shutil
+import subprocess
+import tempfile
+import unicodedata
+from pathlib import Path
+from typing import Any, Literal
+
+import numpy as np
+from PIL import Image, ImageDraw
+from pydantic import BaseModel, Field
+
+from typolith.engines.base import OpticalEngine
+from typolith.engines.geometry import detect_rubric_spans
+from typolith.ir.models import Hypothesis, Page, TextLine, TextRegion
+from typolith.storage.pagexml import read_page_xml, write_page_xml
+
+
+class OnnxModelMeta(BaseModel):
+    """Sidecar schema stored alongside an exported ONNX optical recognition model."""
+
+    model_id: str
+    alphabet: list[str] = Field(min_length=2)
+    blank_index: int = Field(default=0, ge=0)
+    input_height: int = Field(default=48, gt=0)
+    channels: Literal[1, 3] = 1
+    mean: float = 0.5
+    std: float = Field(default=0.5, gt=0.0)
+    input_layout: Literal["NCHW", "NHWC"] = "NCHW"
+    normalize_unicode: Literal["NFC", "NFD"] = "NFC"
+    max_width: int = Field(default=2048, gt=8)
+
+
+def _softmax(logits: np.ndarray) -> np.ndarray:
+    shifted = logits - np.max(logits, axis=-1, keepdims=True)
+    exps = np.exp(shifted)
+    return exps / np.maximum(np.sum(exps, axis=-1, keepdims=True), 1e-12)
+
+
+def ctc_greedy_decode(
+    logits: np.ndarray,
+    alphabet: list[str],
+    blank_index: int = 0,
+    normalize_unicode: str = "NFC",
+) -> tuple[str, float, float]:
+    """Decode CTC frame logits into (text, mean_conf, min_char_conf)."""
+    arr = np.asarray(logits, dtype=np.float32)
+    if arr.ndim == 3:
+        arr = arr[0]
+    if arr.ndim != 2 or arr.shape[0] == 0:
+        return ("", 0.0, 0.0)
+
+    row_sums = arr.sum(axis=-1)
+    is_probs = bool(
+        np.all(arr >= -1e-5)
+        and np.all(arr <= 1.0 + 1e-5)
+        and np.allclose(row_sums, 1.0, atol=1e-2)
+    )
+    probs = arr if is_probs else _softmax(arr)
+
+    best_idx = np.argmax(probs, axis=-1)
+    best_prob = np.max(probs, axis=-1)
+
+    chars: list[str] = []
+    confs: list[float] = []
+    prev_idx = -1
+    for t_idx in range(int(best_idx.shape[0])):
+        cls_idx = int(best_idx[t_idx])
+        if cls_idx == blank_index:
+            prev_idx = cls_idx
+            continue
+        if cls_idx == prev_idx:
+            continue
+        prev_idx = cls_idx
+        if 0 <= cls_idx < len(alphabet):
+            token = alphabet[cls_idx]
+            if token:
+                chars.append(token)
+                confs.append(float(best_prob[t_idx]))
+
+    text = unicodedata.normalize(normalize_unicode, "".join(chars))
+    if not text or not confs:
+        return ("", 0.0, 0.0)
+    mean_conf = float(sum(confs) / len(confs))
+    min_conf = float(min(confs))
+    return (text, max(0.0, min(1.0, mean_conf)), max(0.0, min(1.0, min_conf)))
+
+
+def select_onnx_providers(available: list[str] | None = None) -> list[str]:
+    """Order ONNX Runtime execution providers from local hardware accelerators to CPU."""
+    if available is None:
+        import onnxruntime as ort
+
+        available = list(ort.get_available_providers())
+    preferred = ["CoreMLExecutionProvider", "DmlExecutionProvider", "CPUExecutionProvider"]
+    chosen = [p for p in preferred if p in available]
+    if "CPUExecutionProvider" not in chosen and "CPUExecutionProvider" in available:
+        chosen.append("CPUExecutionProvider")
+    return chosen or list(available)
+
+
+def resolve_model_meta_path(model_path: Path, meta_path: Path | None = None) -> Path:
+    """Resolve sidecar `.typolith-model.json` metadata path for an `.onnx` file."""
+    if meta_path is not None:
+        return meta_path
+    stem_candidate = model_path.with_name(f"{model_path.stem}.typolith-model.json")
+    if stem_candidate.is_file():
+        return stem_candidate
+    full_candidate = model_path.with_suffix(model_path.suffix + ".typolith-model.json")
+    if full_candidate.is_file():
+        return full_candidate
+    return stem_candidate
+
+
+def _crop_masked_line(rgb_image: Image.Image, line: TextLine) -> Image.Image:
+    w, h = rgb_image.size
+    pts = line.polygon or line.baseline
+    if not pts:
+        return rgb_image
+    xs = [p[0] for p in pts]
+    ys = [p[1] for p in pts]
+    x0 = max(0, min(xs))
+    y0 = max(0, min(ys))
+    x1 = min(w, max(xs) + 1)
+    y1 = min(h, max(ys) + 1)
+    cw, ch = max(1, x1 - x0), max(1, y1 - y0)
+    region_crop = rgb_image.crop((x0, y0, x0 + cw, y0 + ch))
+    if len(line.polygon) >= 3:
+        mask = Image.new("L", (cw, ch), 0)
+        shifted = [(px - x0, py - y0) for px, py in line.polygon]
+        ImageDraw.Draw(mask).polygon(shifted, fill=255)
+        canvas = Image.new("RGB", (cw, ch), (255, 255, 255))
+        canvas.paste(region_crop, (0, 0), mask)
+        return canvas
+    return region_crop
+
+
+def _upsert_optical_hypothesis(line: TextLine, text: str, conf: float, model_id: str) -> None:
+    preserved = [h for h in line.hypotheses if h.source != "optical"]
+    opt = Hypothesis(source="optical", text=text, conf=round(conf, 4), model_id=model_id)
+    line.hypotheses = [opt, *preserved]
+
+
+class OnnxCtcOpticalEngine:
+    """Fast local optical line recognizer powered by ONNX Runtime."""
+
+    name = "onnx-ctc"
+
+    def __init__(self, model_path: Path, meta_path: Path | None = None) -> None:
+        try:
+            import onnxruntime as ort
+        except ImportError as exc:
+            raise RuntimeError(
+                "onnxruntime is not installed. Install with `pip install 'typolith[onnx]'`."
+            ) from exc
+
+        self.model_path = Path(model_path)
+        if not self.model_path.is_file():
+            raise FileNotFoundError(f"ONNX model not found: {self.model_path}")
+
+        resolved_meta = resolve_model_meta_path(self.model_path, meta_path)
+        if not resolved_meta.is_file():
+            raise FileNotFoundError(f"ONNX model metadata not found: {resolved_meta}")
+        self.meta = OnnxModelMeta.model_validate_json(resolved_meta.read_text(encoding="utf-8"))
+
+        self.providers = select_onnx_providers(ort.get_available_providers())
+        self.session = ort.InferenceSession(str(self.model_path), providers=self.providers)
+        self.input_name = self.session.get_inputs()[0].name
+        self.output_name = self.session.get_outputs()[0].name
+
+    def _prepare_tensor(self, crop: Image.Image) -> np.ndarray:
+        mode = "L" if self.meta.channels == 1 else "RGB"
+        converted = crop.convert(mode)
+        cw, ch = converted.size
+        target_h = self.meta.input_height
+        scale = float(target_h) / float(max(1, ch))
+        target_w = max(8, min(self.meta.max_width, int(round(cw * scale))))
+        resized = converted.resize((target_w, target_h), Image.Resampling.BILINEAR)
+        arr = np.asarray(resized, dtype=np.float32) / 255.0
+        arr = (arr - float(self.meta.mean)) / float(self.meta.std)
+        if self.meta.channels == 1:
+            if self.meta.input_layout == "NCHW":
+                return arr[np.newaxis, np.newaxis, :, :]
+            return arr[np.newaxis, :, :, np.newaxis]
+        if self.meta.input_layout == "NCHW":
+            return np.transpose(arr, (2, 0, 1))[np.newaxis, :, :, :]
+        return arr[np.newaxis, :, :, :]
+
+    def recognize_lines(
+        self,
+        image_path: Path,
+        lines: list[TextLine],
+        low_conf_threshold: float = 0.85,
+        detect_rubric: bool = True,
+    ) -> list[TextLine]:
+        with Image.open(image_path) as im:
+            rgb_img = im.convert("RGB")
+            rgb_np = np.asarray(rgb_img, dtype=np.uint8)
+
+        out: list[TextLine] = []
+        for line in lines:
+            if line.status == "verified":
+                out.append(line)
+                continue
+
+            crop = _crop_masked_line(rgb_img, line)
+            tensor = self._prepare_tensor(crop)
+            outputs = self.session.run([self.output_name], {self.input_name: tensor})
+            logits = np.asarray(outputs[0], dtype=np.float32)
+
+            text, mean_conf, min_char_conf = ctc_greedy_decode(
+                logits,
+                alphabet=self.meta.alphabet,
+                blank_index=self.meta.blank_index,
+                normalize_unicode=self.meta.normalize_unicode,
+            )
+
+            updated = line.model_copy(deep=True)
+            _upsert_optical_hypothesis(updated, text=text, conf=mean_conf, model_id=self.meta.model_id)
+            updated.text = text
+            updated.conf = round(mean_conf, 4)
+            updated.status = (
+                "low_conf"
+                if (not text or mean_conf < low_conf_threshold or min_char_conf < 0.65)
+                else "ok"
+            )
+            if detect_rubric:
+                updated.styles = detect_rubric_spans(rgb_np, updated)
+            out.append(updated)
+
+        return out
+
+
+class KrakenOpticalEngine:
+    """Fallback optical engine wrapping Kraken recognition checkpoints (.safetensors/.mlmodel)."""
+
+    name = "kraken"
+
+    def __init__(self, weights_path: Path, kraken_bin: str | None = None) -> None:
+        self.weights_path = Path(weights_path)
+        if not self.weights_path.is_file():
+            raise FileNotFoundError(f"Kraken model weights not found: {self.weights_path}")
+        self.kraken_bin = kraken_bin or shutil.which("kraken")
+
+    @classmethod
+    def is_available(cls, kraken_bin: str | None = None) -> bool:
+        return bool(kraken_bin or shutil.which("kraken")) or importlib.util.find_spec("kraken") is not None
+
+    def recognize_lines(
+        self,
+        image_path: Path,
+        lines: list[TextLine],
+        low_conf_threshold: float = 0.85,
+        detect_rubric: bool = True,
+    ) -> list[TextLine]:
+        exe = self.kraken_bin or shutil.which("kraken")
+        if not exe:
+            raise RuntimeError(
+                "Kraken CLI ('kraken') is not installed. Install with `pip install 'typolith[kraken]'`."
+            )
+
+        with Image.open(image_path) as im:
+            rgb_np = np.asarray(im.convert("RGB"), dtype=np.uint8)
+            h, w = rgb_np.shape[:2]
+
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            img_copy = td_path / image_path.name
+            shutil.copy2(image_path, img_copy)
+            in_xml = td_path / "in.xml"
+            out_xml = td_path / "out.xml"
+
+            page = Page(
+                id="p0001",
+                index=0,
+                image_filename=img_copy.name,
+                width=w,
+                height=h,
+                regions=[TextRegion(id="r1", reading_order=0, lines=lines)],
+                status="segmented",
+            )
+            write_page_xml(page, in_xml)
+
+            proc = subprocess.run(
+                [
+                    exe,
+                    "-x",
+                    "-f",
+                    "page",
+                    "-i",
+                    str(in_xml),
+                    str(out_xml),
+                    "ocr",
+                    "-m",
+                    str(self.weights_path),
+                ],
+                capture_output=True,
+                text=True,
+            )
+            if proc.returncode != 0 or not out_xml.is_file():
+                msg = (proc.stderr or proc.stdout or "").strip()
+                raise RuntimeError(f"Kraken OCR failed (rc={proc.returncode}): {msg[:400]}")
+
+            parsed = read_page_xml(out_xml, page_id="p0001")
+
+        parsed_by_id = {ln.id: ln for reg in parsed.regions for ln in reg.lines}
+        out: list[TextLine] = []
+        for line in lines:
+            if line.status == "verified":
+                out.append(line)
+                continue
+            rec = parsed_by_id.get(line.id)
+            updated = line.model_copy(deep=True)
+            if rec is not None:
+                conf = float(rec.conf if rec.conf is not None else 0.0)
+                text = unicodedata.normalize("NFC", rec.text)
+                _upsert_optical_hypothesis(updated, text=text, conf=conf, model_id=self.weights_path.stem)
+                updated.text = text
+                updated.conf = round(conf, 4) if rec.conf is not None else None
+                updated.status = "low_conf" if (not text or conf < low_conf_threshold) else "ok"
+            if detect_rubric:
+                updated.styles = detect_rubric_spans(rgb_np, updated)
+            out.append(updated)
+        return out
+
+
+def available_optical_backends(kraken_bin: str | None = None) -> dict[str, Any]:
+    """Report available optical recognition backends and ONNX Runtime providers."""
+    ort_spec = importlib.util.find_spec("onnxruntime")
+    providers: list[str] = []
+    if ort_spec is not None:
+        import onnxruntime as ort
+
+        providers = list(ort.get_available_providers())
+    return {
+        "onnxruntime": ort_spec is not None,
+        "onnx_providers": providers,
+        "kraken": KrakenOpticalEngine.is_available(kraken_bin=kraken_bin),
+    }
+
+
+def load_optical_engine(
+    model_path: Path,
+    backend: str = "auto",
+    meta_path: Path | None = None,
+    kraken_bin: str | None = None,
+) -> OpticalEngine:
+    """Instantiate an OpticalEngine from an ONNX or Kraken checkpoint path."""
+    path = Path(model_path)
+    suffix = path.suffix.lower()
+    if backend == "onnx" or (backend == "auto" and suffix == ".onnx"):
+        return OnnxCtcOpticalEngine(model_path=path, meta_path=meta_path)
+    if backend == "kraken" or (backend == "auto" and suffix in {".safetensors", ".mlmodel"}):
+        return KrakenOpticalEngine(weights_path=path, kraken_bin=kraken_bin)
+    if backend == "auto":
+        raise ValueError(
+            f"Cannot infer optical backend from extension '{path.suffix}'. Expected .onnx, .safetensors, or .mlmodel."
+        )
+    raise ValueError(f"Unknown optical backend: {backend}")

@@ -1,6 +1,7 @@
 export type Point = [number, number];
 export type LineStatus = "ok" | "low_conf" | "disagree" | "verified";
 export type PageStatus = "new" | "segmented" | "ocr" | "verified";
+export type LayoutBackend = "auto" | "projection" | "blla";
 
 export interface ColorSpan {
   offset: number;
@@ -88,4 +89,42 @@ export interface SearchHit {
   text: string;
   conf: number | null;
   status: LineStatus;
+}
+
+export interface RegistryModelEntry {
+  id: string;
+  title: string;
+  script_profile: string;
+  format: string;
+  raise_top_px: number;
+  notes?: string;
+}
+
+export interface EnginesInfo {
+  layout: {
+    projection: boolean;
+    blla: boolean;
+  };
+  optical: {
+    onnxruntime: boolean;
+    onnx_providers: string[];
+    kraken: boolean;
+  };
+  registry: {
+    version?: string;
+    models: RegistryModelEntry[];
+  };
+  local_models: string[];
+}
+
+export interface SegmentResponse {
+  page: Page;
+  engine: string;
+  stats: ProjectStats;
+}
+
+export interface RecognizeResponse {
+  page: Page;
+  engine: string;
+  stats: ProjectStats;
 }

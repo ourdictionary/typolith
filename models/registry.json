@@ -1,0 +1,16 @@
+{
+  "version": "1",
+  "models": [
+    {
+      "id": "cu-synodal-v1",
+      "title": "Church Slavonic Synodal CTC (v1)",
+      "script_profile": "cu-synodal",
+      "format": "safetensors",
+      "onnx_export_supported": true,
+      "raise_top_px": 52,
+      "source_repo": "https://github.com/ourdictionary/church-slavonic-kraken",
+      "weights_url": "https://github.com/ourdictionary/church-slavonic-kraken/raw/main/cu_synodal_v1.safetensors",
+      "notes": "Requires raise_top_px >= 52 for diacritics, titlos, and superscripts."
+    }
+  ]
+}

@@ -94,5 +94,5 @@ class ProjectManifest(BaseModel):
     version: str = "1"
     name: str
     script_profile: str = "cu-synodal"
-    raise_top_px: int = Field(default=12, ge=0)
+    raise_top_px: int = Field(default=52, ge=0)
     pages: list[str] = Field(default_factory=list)
