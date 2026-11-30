@@ -56,6 +56,21 @@ def _is_cyrillic_char(ch: str) -> bool:
     return (0x0400 <= code <= 0x052F) or (0x2DE0 <= code <= 0x2DFF) or (0xA640 <= code <= 0xA69F)
 
 
+def _extract_zip_safely(zip_path: Path, dst_dir: Path) -> None:
+    """Extract a ZIP archive into dst_dir after verifying against zip-slip path traversal."""
+    dst_resolved = dst_dir.resolve()
+    with zipfile.ZipFile(zip_path, "r") as zf:
+        for member in zf.infolist():
+            member_path = (dst_resolved / member.filename).resolve()
+            if member_path != dst_resolved and not str(member_path).startswith(str(dst_resolved) + os.sep):
+                raise ValueError(f"Unsafe path in ZIP archive: {member.filename}")
+            if member.is_dir():
+                member_path.mkdir(parents=True, exist_ok=True)
+            else:
+                member_path.parent.mkdir(parents=True, exist_ok=True)
+                member_path.write_bytes(zf.read(member.filename))
+
+
 def compute_alphabet_coverage(
     texts: list[str],
     script_profile: str,
@@ -195,14 +210,26 @@ class TypolithProject:
         self.index.upsert_page(page, xml_mtime=xml_path.stat().st_mtime)
         return page
 
-    def import_source(self, source: Path, dpi: int = 300) -> list[Page]:
-        """Import image file(s), PDF, or DjVu volume into canonical PNG + PAGE XML pages."""
+    def import_source(self, source: Path, dpi: int = 300, mark_verified: bool = False) -> list[Page]:
+        """Import image file(s), PAGE XML folder/ZIP, PDF, or DjVu volume into canonical PNG + PAGE XML pages."""
         src = source.resolve()
         if not src.exists():
             raise FileNotFoundError(f"Import source not found: {src}")
 
         imported: list[Page] = []
         if src.is_dir():
+            has_candidate_xml = any(
+                p.is_file()
+                and not p.name.startswith(".")
+                and "__MACOSX" not in p.parts
+                and p.name.lower() not in {"mets.xml", "metadata.xml"}
+                for p in src.rglob("*.xml")
+            )
+            if has_candidate_xml:
+                try:
+                    return self.import_pagexml_bundle(src, mark_verified=mark_verified)
+                except ValueError:
+                    pass
             for child in sorted(src.iterdir()):
                 if child.is_file() and child.suffix.lower() in _IMAGE_EXTS:
                     imported.append(self._register_image(child))
@@ -212,6 +239,25 @@ class TypolithProject:
         if suffix in _IMAGE_EXTS:
             imported.append(self._register_image(src))
             return imported
+
+        if suffix == ".zip":
+            try:
+                return self.import_pagexml_bundle(src, mark_verified=mark_verified)
+            except ValueError:
+                with tempfile.TemporaryDirectory() as td:
+                    td_path = Path(td)
+                    _extract_zip_safely(src, td_path)
+                    for img_p in sorted(td_path.rglob("*")):
+                        if (
+                            img_p.is_file()
+                            and not img_p.name.startswith(".")
+                            and "__MACOSX" not in img_p.parts
+                            and img_p.suffix.lower() in _IMAGE_EXTS
+                        ):
+                            imported.append(self._register_image(img_p))
+                if not imported:
+                    raise ValueError(f"No images or PAGE XML pairs found in ZIP archive: {src}")
+                return imported
 
         if suffix == ".pdf":
             with tempfile.TemporaryDirectory() as td:
@@ -948,17 +994,7 @@ class TypolithProject:
         with tempfile.TemporaryDirectory() as td:
             work_dir = Path(td)
             if src.is_file() and src.suffix.lower() == ".zip":
-                with zipfile.ZipFile(src, "r") as zf:
-                    for member in zf.infolist():
-                        # Guard against zip slip
-                        member_path = (work_dir / member.filename).resolve()
-                        if not str(member_path).startswith(str(work_dir.resolve())):
-                            raise ValueError(f"Unsafe path in ZIP archive: {member.filename}")
-                        if member.is_dir():
-                            member_path.mkdir(parents=True, exist_ok=True)
-                        else:
-                            member_path.parent.mkdir(parents=True, exist_ok=True)
-                            member_path.write_bytes(zf.read(member.filename))
+                _extract_zip_safely(src, work_dir)
                 scan_root = work_dir
             elif src.is_dir():
                 scan_root = src
@@ -1051,14 +1087,7 @@ class TypolithProject:
 
             imported: list[Page] = []
             for zf_path in zip_files:
-                try:
-                    imported.extend(self.import_pagexml_bundle(zf_path, mark_verified=mark_verified))
-                except ValueError:
-                    # Try plain archive of images
-                    with tempfile.TemporaryDirectory() as ztd:
-                        with zipfile.ZipFile(zf_path, "r") as zf:
-                            zf.extractall(ztd)
-                        imported.extend(self.import_source(Path(ztd), dpi=dpi))
+                imported.extend(self.import_source(zf_path, dpi=dpi, mark_verified=mark_verified))
 
             for p in saved:
                 if p.suffix.lower() == ".zip":

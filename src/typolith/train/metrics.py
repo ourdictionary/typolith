@@ -6,6 +6,7 @@ import re
 import unicodedata
 
 _WS_RE = re.compile(r"\s+")
+_PRESERVED_PRECOMPOSED = frozenset("ўЎйЙёЁїЇ")
 
 
 def normalize_eval_text(text: str) -> str:
@@ -14,10 +15,16 @@ def normalize_eval_text(text: str) -> str:
 
 
 def strip_combining(text: str) -> str:
-    """Remove all Unicode combining non-spacing marks (category Mn) while keeping base characters."""
-    decomposed = unicodedata.normalize("NFD", normalize_eval_text(text))
-    base_only = "".join(ch for ch in decomposed if unicodedata.category(ch) != "Mn")
-    return unicodedata.normalize("NFC", base_only)
+    """Remove combining non-spacing marks (category Mn) while preserving composite East Slavic letters."""
+    nfc = normalize_eval_text(text)
+    out: list[str] = []
+    for ch in nfc:
+        if ch in _PRESERVED_PRECOMPOSED:
+            out.append(ch)
+        else:
+            decomposed = unicodedata.normalize("NFD", ch)
+            out.append("".join(c for c in decomposed if unicodedata.category(c) != "Mn"))
+    return unicodedata.normalize("NFC", "".join(out))
 
 
 def levenshtein(a: str, b: str) -> int:

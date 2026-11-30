@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import json
+import unicodedata
 import zipfile
 from pathlib import Path
 
+import pytest
 from PIL import Image, ImageDraw
 
+from typolith.cli import main as cli_main
 from typolith.exporters import export_project
 from typolith.ir.models import TextLine, TextRegion
 from typolith.storage.project import TypolithProject
@@ -101,3 +104,45 @@ def test_train_bundle_page_disjoint_split(tmp_path: Path) -> None:
             assert entry in names
             gt = entry.removesuffix(".png") + ".gt.txt"
             assert gt in names
+
+
+def test_strip_combining_preserves_east_slavic_letters() -> None:
+    sample = "ўЎйЙёЁїЇ"
+    assert strip_combining(sample) == sample
+    assert strip_combining(unicodedata.normalize("NFD", sample)) == sample
+    assert strip_combining("ў\u0301") == "ў"
+    assert strip_combining("гд\u2ded\u0487ъ сло\u0301во ἀλφάβητον") == "гдъ слово αλφαβητον"
+
+    bel_metrics = compute_cer(["слоўнік"], ["слоунік"])
+    assert bel_metrics["cer_full"] > 0.0
+    assert bel_metrics["cer_base"] > 0.0
+
+
+def test_eval_cli_tsv_headers_conf_and_mismatched_ids(tmp_path: Path, capsys) -> None:
+    refs_tsv = tmp_path / "refs.tsv"
+    preds_tsv = tmp_path / "preds.tsv"
+    refs_tsv.write_text("id\ttext\nl1\tслоўнік\nl2\tмова\n", encoding="utf-8")
+    preds_tsv.write_text("line_id\tprediction\tconf\nl1\tслоўнік\t0.98\nl2\t\t0.0\n", encoding="utf-8")
+
+    expected = compute_cer(["слоўнік", "мова"], ["слоўнік", ""])
+    capsys.readouterr()
+    assert cli_main(["eval", str(refs_tsv), str(preds_tsv)]) == 0
+    ev = json.loads(capsys.readouterr().out)
+    assert ev["n_lines"] == 2
+    assert ev["cer_full"] == expected["cer_full"]
+    assert ev["cer_base"] == expected["cer_base"]
+
+    refs_4col = tmp_path / "refs_4col.tsv"
+    preds_2col = tmp_path / "preds_2col.tsv"
+    refs_4col.write_text("page_id\tline_id\ttext\tconf\np0001\tp0001_l01\tслоўнік\t0.95\n", encoding="utf-8")
+    preds_2col.write_text("p0001_l01\tслоўнік\n", encoding="utf-8")
+    capsys.readouterr()
+    assert cli_main(["eval", str(refs_4col), str(preds_2col)]) == 0
+    ev4 = json.loads(capsys.readouterr().out)
+    assert ev4["n_lines"] == 1
+    assert ev4["cer_full"] == 0.0
+
+    bad_preds = tmp_path / "bad_preds.tsv"
+    bad_preds.write_text("id\ttext\nother_1\tслоўнік\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="No matching line IDs"):
+        cli_main(["eval", str(refs_tsv), str(bad_preds)])

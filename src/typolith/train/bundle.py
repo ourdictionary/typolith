@@ -27,6 +27,7 @@ import unicodedata
 from pathlib import Path
 
 WS_RE = re.compile(r"\\s+")
+PRESERVED_PRECOMPOSED = frozenset("ўЎйЙёЁїЇ")
 
 
 def norm(s: str) -> str:
@@ -34,10 +35,13 @@ def norm(s: str) -> str:
 
 
 def strip_mn(s: str) -> str:
-    return unicodedata.normalize(
-        "NFC",
-        "".join(c for c in unicodedata.normalize("NFD", norm(s)) if unicodedata.category(c) != "Mn"),
-    )
+    out = []
+    for ch in norm(s):
+        if ch in PRESERVED_PRECOMPOSED:
+            out.append(ch)
+        else:
+            out.append("".join(c for c in unicodedata.normalize("NFD", ch) if unicodedata.category(c) != "Mn"))
+    return unicodedata.normalize("NFC", "".join(out))
 
 
 def lev(a: str, b: str) -> int:

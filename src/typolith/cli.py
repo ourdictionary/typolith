@@ -35,7 +35,11 @@ def _cmd_init(args: argparse.Namespace) -> int:
 
 def _cmd_import(args: argparse.Namespace) -> int:
     proj = TypolithProject.open_project(Path(args.project))
-    pages = proj.import_source(Path(args.source), dpi=args.dpi)
+    src_path = Path(args.source)
+    if args.pagexml:
+        pages = proj.import_pagexml_bundle(src_path, mark_verified=args.mark_verified)
+    else:
+        pages = proj.import_source(src_path, dpi=args.dpi, mark_verified=args.mark_verified)
     print(f"Imported {len(pages)} page(s) into {proj.root}: {[p.id for p in pages]}")
     return 0
 
@@ -159,12 +163,50 @@ def _cmd_export(args: argparse.Namespace) -> int:
     return 0
 
 
+def _is_float_token(val: str) -> bool:
+    try:
+        float(val.strip())
+        return True
+    except ValueError:
+        return False
+
+
 def _load_eval_lines(path: Path) -> list[str] | dict[str, str]:
     raw_lines = [line for line in path.read_text(encoding="utf-8").splitlines() if line.strip() != ""]
     if raw_lines and all("\t" in line for line in raw_lines):
+        first_parts = [c.strip().lower() for c in raw_lines[0].split("\t")]
+        is_page_line = False
+        start_idx = 0
+        if len(first_parts) >= 3 and first_parts[0] == "page_id" and first_parts[1] in {"line_id", "id"}:
+            is_page_line = True
+            start_idx = 1
+        elif (
+            len(first_parts) >= 2
+            and first_parts[0] in {"id", "line_id", "key", "file", "filename", "image"}
+            and first_parts[1]
+            in {"text", "gt", "ref", "reference", "pred", "prediction", "hyp", "hypothesis", "transcription"}
+        ):
+            start_idx = 1
+
         mapping: dict[str, str] = {}
-        for line in raw_lines:
-            lid, txt = line.split("\t", 1)
+        for line in raw_lines[start_idx:]:
+            parts = line.split("\t")
+            if is_page_line and len(parts) >= 3:
+                pid = parts[0].strip()
+                raw_lid = parts[1].strip()
+                lid = raw_lid if raw_lid.startswith(pid + "_") else f"{pid}:{raw_lid}"
+                txt = parts[2]
+            elif (
+                not is_page_line
+                and len(parts) >= 3
+                and parts[1].strip().startswith(parts[0].strip() + "_")
+                and (not _is_float_token(parts[2]) or (len(parts) >= 4 and _is_float_token(parts[3])))
+            ):
+                lid = parts[1].strip()
+                txt = parts[2]
+            else:
+                lid = parts[0].strip()
+                txt = parts[1] if len(parts) >= 2 else ""
             mapping[lid] = txt
         return mapping
     return path.read_text(encoding="utf-8").splitlines()
@@ -175,6 +217,8 @@ def _cmd_eval(args: argparse.Namespace) -> int:
     preds_data = _load_eval_lines(Path(args.preds))
     if isinstance(refs_data, dict) and isinstance(preds_data, dict):
         common_ids = [lid for lid in refs_data if lid in preds_data]
+        if refs_data and preds_data and not common_ids:
+            raise ValueError("No matching line IDs between reference and prediction TSV files")
         refs = [refs_data[lid] for lid in common_ids]
         preds = [preds_data[lid] for lid in common_ids]
     elif isinstance(refs_data, list) and isinstance(preds_data, list):
@@ -290,10 +334,20 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_init.set_defaults(func=_cmd_init)
 
-    p_imp = sub.add_parser("import", help="Import image folder, PDF, or DjVu into project")
+    p_imp = sub.add_parser("import", help="Import image(s), PAGE XML folder/ZIP (Kraken/Transkribus), PDF, or DjVu into project")
     p_imp.add_argument("project", help="Existing Typolith project directory")
-    p_imp.add_argument("source", help="Image, folder of images, PDF, or DjVu path")
+    p_imp.add_argument("source", help="Image, image/PAGE XML folder, ZIP archive, PDF, or DjVu path")
     p_imp.add_argument("--dpi", type=int, default=300, help="Rasterization DPI for PDF")
+    p_imp.add_argument(
+        "--pagexml",
+        action="store_true",
+        help="Require PAGE XML + image bundle import (fail if no PAGE XML pairs found)",
+    )
+    p_imp.add_argument(
+        "--mark-verified",
+        action="store_true",
+        help="Mark imported non-empty PAGE XML lines as verified",
+    )
     p_imp.set_defaults(func=_cmd_import)
 
     p_st = sub.add_parser("stats", help="Print project index statistics as JSON")
@@ -363,8 +417,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_ex.set_defaults(func=_cmd_export)
 
     p_ev = sub.add_parser("eval", help="Compute honest CER with and without combining diacritics")
-    p_ev.add_argument("refs", help="Reference text or TSV file (id\\ttext)")
-    p_ev.add_argument("preds", help="Prediction text or TSV file (id\\ttext)")
+    p_ev.add_argument("refs", help="Reference text or TSV file (id\\ttext[\\tconf] or page_id\\tline_id\\ttext[\\tconf])")
+    p_ev.add_argument("preds", help="Prediction text or TSV file (id\\ttext[\\tconf] or page_id\\tline_id\\ttext[\\tconf])")
     p_ev.set_defaults(func=_cmd_eval)
 
     p_bat = sub.add_parser("batch", help="Run non-interactive import -> segment -> ocr -> export pipeline")

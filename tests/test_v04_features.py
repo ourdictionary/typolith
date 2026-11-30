@@ -290,3 +290,53 @@ def test_serve_auto_creates_missing_project(tmp_path: Path, monkeypatch) -> None
     assert rc == 0
     assert (missing_dir / "project.typolith.json").is_file()
     assert (missing_dir / "project.typolith.db").is_file()
+
+
+def test_cli_import_pagexml_folder_zip_and_plain_zip(tmp_path: Path) -> None:
+    bundle_dir = tmp_path / "xml_bundle"
+    bundle_dir.mkdir(parents=True)
+    _make_sample_image(bundle_dir / "0001.png")
+    xml_text = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<PcGts xmlns="http://schema.primaresearch.org/PAGE/gts/pagecontent/2019-07-15">
+  <Page imageFilename="0001.png" imageWidth="800" imageHeight="400">
+    <TextRegion id="r1" custom="readingOrder {index:0;}">
+      <Coords points="10,10 790,10 790,390 10,390"/>
+      <TextLine id="l1" custom="readingOrder {index:0;}">
+        <Coords points="20,40 700,40 700,90 20,90"/>
+        <Baseline points="20,85 700,85"/>
+        <TextEquiv><Unicode>Слоўнік беларускай мовы</Unicode></TextEquiv>
+      </TextLine>
+    </TextRegion>
+  </Page>
+</PcGts>
+"""
+    (bundle_dir / "0001.xml").write_text(xml_text, encoding="utf-8")
+
+    # 1. Auto-detect PAGE XML folder via CLI `typolith import`
+    proj_dir = TypolithProject.create_project(tmp_path / "proj_dir", name="Dir Import")
+    assert cli_main(["import", str(proj_dir.root), str(bundle_dir), "--mark-verified"]) == 0
+    p1 = TypolithProject.open_project(proj_dir.root).get_page("p0001")
+    assert p1.status == "verified"
+    assert p1.regions[0].lines[0].text == "Слоўнік беларускай мовы"
+    assert p1.regions[0].lines[0].status == "verified"
+
+    # 2. PAGE XML ZIP via CLI `typolith import --pagexml`
+    xml_zip = tmp_path / "xml_bundle.zip"
+    with zipfile.ZipFile(xml_zip, "w") as zf:
+        for child in bundle_dir.iterdir():
+            zf.write(child, child.name)
+    proj_zip = TypolithProject.create_project(tmp_path / "proj_zip", name="Zip XML Import")
+    assert cli_main(["import", str(proj_zip.root), str(xml_zip), "--pagexml", "--mark-verified"]) == 0
+    pz = TypolithProject.open_project(proj_zip.root).get_page("p0001")
+    assert pz.status == "verified"
+    assert pz.regions[0].lines[0].text == "Слоўнік беларускай мовы"
+
+    # 3. Plain image ZIP fallback via CLI `typolith import`
+    plain_zip = tmp_path / "plain_images.zip"
+    with zipfile.ZipFile(plain_zip, "w") as zf:
+        zf.write(bundle_dir / "0001.png", "scans/0001.png")
+    proj_plain = TypolithProject.create_project(tmp_path / "proj_plain", name="Plain Zip Import")
+    assert cli_main(["import", str(proj_plain.root), str(plain_zip)]) == 0
+    pp = TypolithProject.open_project(proj_plain.root).get_page("p0001")
+    assert pp.status == "new"
+    assert pp.regions == []
