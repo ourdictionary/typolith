@@ -1,17 +1,19 @@
 import { useVirtualizer } from "@tanstack/react-virtual";
-import { ArrowDown, ArrowUp, CheckCheck, ScanText } from "lucide-react";
+import { ArrowDown, ArrowUp, ArrowUpDown, CheckCheck, ScanText } from "lucide-react";
 import { type ReactNode, useEffect, useMemo, useRef } from "react";
 import type { Messages } from "../i18n";
-import type { ColorSpan, TextLine } from "../types";
+import type { ColorSpan, FlaggedSortMode, TextLine } from "../types";
 
 interface VirtualizedLineListProps {
   lines: TextLine[];
   selectedLineId: string | null;
   onlyFlagged: boolean;
+  flaggedSort: FlaggedSortMode;
   verifiableCount?: number;
   busy?: boolean;
   t: Messages;
   onToggleOnlyFlagged: (onlyFlagged: boolean) => void;
+  onToggleFlaggedSort: () => void;
   onSelectLine: (lineId: string) => void;
   onReorderLine: (lineId: string, direction: "up" | "down") => Promise<void>;
   onVerifyPage: () => Promise<void>;
@@ -62,10 +64,12 @@ export function VirtualizedLineList({
   lines,
   selectedLineId,
   onlyFlagged,
+  flaggedSort,
   verifiableCount = 0,
   busy = false,
   t,
   onToggleOnlyFlagged,
+  onToggleFlaggedSort,
   onSelectLine,
   onReorderLine,
   onVerifyPage,
@@ -75,8 +79,18 @@ export function VirtualizedLineList({
 
   const visibleLines = useMemo(() => {
     if (!onlyFlagged) return lines;
-    return lines.filter((l) => l.status === "low_conf" || l.status === "disagree");
-  }, [lines, onlyFlagged]);
+    const flagged = lines.filter((l) => l.status === "low_conf" || l.status === "disagree");
+    if (flaggedSort !== "worst") return flagged;
+    return flagged.slice().sort((a, b) => {
+      const rankA = a.status === "disagree" ? 0 : 1;
+      const rankB = b.status === "disagree" ? 0 : 1;
+      if (rankA !== rankB) return rankA - rankB;
+      const confA = a.conf ?? 0;
+      const confB = b.conf ?? 0;
+      if (confA !== confB) return confA - confB;
+      return a.reading_order - b.reading_order;
+    });
+  }, [lines, onlyFlagged, flaggedSort]);
 
   const rowVirtualizer = useVirtualizer({
     count: visibleLines.length,
@@ -113,6 +127,19 @@ export function VirtualizedLineList({
             >
               <CheckCheck size={14} />
               <span>{t.verifyPageBtn}</span>
+            </button>
+          )}
+          {onlyFlagged && (
+            <button
+              type="button"
+              className={
+                flaggedSort === "worst" ? "mini-action-btn sort-toggle-btn active" : "mini-action-btn sort-toggle-btn"
+              }
+              onClick={onToggleFlaggedSort}
+              title={flaggedSort === "worst" ? t.sortWorst : t.sortOrder}
+            >
+              <ArrowUpDown size={13} />
+              <span>{flaggedSort === "worst" ? t.sortWorst : t.sortOrder}</span>
             </button>
           )}
           <div className="filter-pills">

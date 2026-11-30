@@ -12,7 +12,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { computeSideDiff } from "../diff";
 import type { Messages } from "../i18n";
 import { lineCropUrl } from "../platform";
-import type { ColorSpan, LineStatus, TextLine } from "../types";
+import type { ColorSpan, LangCode, LineStatus, TextLine } from "../types";
 import { CodeMirrorLineEditor, type CodeMirrorLineEditorHandle } from "./CodeMirrorLineEditor";
 import { GraphemePalette } from "./GraphemePalette";
 
@@ -22,6 +22,7 @@ interface LineStripEditorProps {
   lineIndex: number;
   totalLines: number;
   scriptProfile?: string;
+  lang?: LangCode;
   heightPx: number;
   editorFontSize: number;
   t: Messages;
@@ -49,6 +50,7 @@ export function LineStripEditor({
   lineIndex,
   totalLines,
   scriptProfile,
+  lang = "ru",
   heightPx,
   editorFontSize,
   t,
@@ -355,6 +357,7 @@ export function LineStripEditor({
       {paletteOpen && (
         <GraphemePalette
           scriptProfile={scriptProfile}
+          lang={lang}
           onInsert={(snippet) => editorRef.current?.insertText(snippet)}
         />
       )}
@@ -369,9 +372,12 @@ export function LineStripEditor({
               type="button"
               className="hyp-pill"
               onClick={() => setDraft(optical.text)}
-              title="Alt+1"
+              title={optical.model_id ? `Alt+1 · ${optical.model_id}` : "Alt+1"}
             >
-              <span className="hyp-tag">{t.opticalLabel}:</span>{" "}
+              <span className="hyp-tag">
+                {t.opticalLabel}
+                {optical.model_id ? ` (${optical.model_id})` : ""}:
+              </span>{" "}
               <span className="archival-text">
                 {diffResult
                   ? diffResult.left.map((seg, i) => (
@@ -388,9 +394,12 @@ export function LineStripEditor({
               type="button"
               className="hyp-pill hyp-pill-vlm"
               onClick={() => setDraft(vlm.text)}
-              title="Alt+2"
+              title={vlm.model_id ? `Alt+2 · ${vlm.model_id}` : "Alt+2"}
             >
-              <span className="hyp-tag">{t.vlmLabel}:</span>{" "}
+              <span className="hyp-tag">
+                {t.vlmLabel}
+                {vlm.model_id ? ` (${vlm.model_id})` : ""}:
+              </span>{" "}
               <span className="archival-text">
                 {diffResult
                   ? diffResult.right.map((seg, i) => (

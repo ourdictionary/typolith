@@ -4,6 +4,7 @@ import { LineStripEditor } from "./components/LineStripEditor";
 import {
   ExportModal,
   ImportModal,
+  QaModal,
   ReplaceModal,
   SettingsDrawer,
   ShortcutsModal,
@@ -24,6 +25,7 @@ import type {
   ColorSpan,
   EnginesInfo,
   ExportFormat,
+  FlaggedSortMode,
   LangCode,
   LayoutBackend,
   LineStatus,
@@ -50,7 +52,7 @@ function isEditableFocus(target: EventTarget | null): boolean {
   return target.isContentEditable;
 }
 
-type ModalKind = "import" | "export" | "vlm" | "train" | "replace" | "settings" | "shortcuts" | null;
+type ModalKind = "import" | "export" | "vlm" | "train" | "replace" | "qa" | "settings" | "shortcuts" | null;
 
 export default function App() {
   const [theme, setTheme] = useState<ThemeMode>(() => {
@@ -99,6 +101,7 @@ export default function App() {
   const [layoutBackend, setLayoutBackend] = useState<LayoutBackend>("auto");
   const [selectedModel, setSelectedModel] = useState<string>("");
   const [onlyFlagged, setOnlyFlagged] = useState(false);
+  const [flaggedSort, setFlaggedSort] = useState<FlaggedSortMode>("order");
   const [busyAction, setBusyAction] = useState<string | null>(null);
 
   const [workspaceMode, setWorkspaceMode] = useState<WorkspaceMode>("studio");
@@ -254,6 +257,7 @@ export default function App() {
     const params = new URLSearchParams();
     if (activePageId) params.set("after_page_id", activePageId);
     if (selectedLineId) params.set("after_line_id", selectedLineId);
+    params.set("sort", flaggedSort);
     const res = await fetch(apiUrl(`/api/next-flagged?${params.toString()}`));
     if (!res.ok) return;
     const data = (await res.json()) as { item: SearchHit | null };
@@ -261,7 +265,7 @@ export default function App() {
       setActivePageId(data.item.page_id);
       setSelectedLineId(data.item.line_id);
     }
-  }, [activePageId, selectedLineId]);
+  }, [activePageId, selectedLineId, flaggedSort]);
 
   const applyLineUpdate = useCallback(
     async (
@@ -317,12 +321,15 @@ export default function App() {
       if (existing) {
         setHistoryStack((prev) =>
           pushCommand(prev, {
+            kind: "line",
             pageId: activePageId,
             lineId,
             prevText: existing.text,
             prevStatus: existing.status,
+            prevStyles: structuredClone(existing.styles),
             nextText: text,
             nextStatus: status,
+            nextStyles: structuredClone(styles ?? existing.styles),
           })
         );
       }
@@ -338,6 +345,7 @@ export default function App() {
       const params = new URLSearchParams();
       params.set("after_page_id", activePageId);
       params.set("after_line_id", lineId);
+      params.set("sort", flaggedSort);
       const res = await fetch(apiUrl(`/api/next-flagged?${params.toString()}`));
       if (res.ok) {
         const data = (await res.json()) as { item: SearchHit | null };
@@ -360,24 +368,80 @@ export default function App() {
         showNotice(t.pageVerifiedNotice);
       }
     },
-    [activePageId, handleSaveLine, pageLines, showNotice, t.pageVerifiedNotice]
+    [activePageId, flaggedSort, handleSaveLine, pageLines, showNotice, t.pageVerifiedNotice]
   );
 
   const handleUndo = useCallback(async () => {
     const { command, stack } = popUndo(historyStack);
     if (!command) return;
     setHistoryStack(stack);
-    await applyLineUpdate(command.pageId, command.lineId, command.prevText, command.prevStatus);
-    showNotice(`↩ ${command.lineId}`);
-  }, [historyStack, applyLineUpdate, showNotice]);
+    if (command.kind === "line") {
+      await applyLineUpdate(
+        command.pageId,
+        command.lineId,
+        command.prevText,
+        command.prevStatus,
+        command.prevStyles
+      );
+      showNotice(`↩ ${command.lineId}`);
+    } else {
+      const res = await fetch(
+        apiUrl(`/api/pages/${encodeURIComponent(command.pageId)}/snapshot`),
+        {
+          method: "PUT",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            regions: command.prevRegions,
+            status: command.prevPageStatus,
+          }),
+        }
+      );
+      if (res.ok) {
+        const data = (await res.json()) as { page: Page };
+        setActivePage(data.page);
+        setActivePageId(command.pageId);
+        if (command.focusLineId) setSelectedLineId(command.focusLineId);
+        await loadOverview();
+        showNotice(`↩ ${command.label}`);
+      }
+    }
+  }, [historyStack, applyLineUpdate, loadOverview, showNotice]);
 
   const handleRedo = useCallback(async () => {
     const { command, stack } = popRedo(historyStack);
     if (!command) return;
     setHistoryStack(stack);
-    await applyLineUpdate(command.pageId, command.lineId, command.nextText, command.nextStatus);
-    showNotice(`↪ ${command.lineId}`);
-  }, [historyStack, applyLineUpdate, showNotice]);
+    if (command.kind === "line") {
+      await applyLineUpdate(
+        command.pageId,
+        command.lineId,
+        command.nextText,
+        command.nextStatus,
+        command.nextStyles
+      );
+      showNotice(`↪ ${command.lineId}`);
+    } else {
+      const res = await fetch(
+        apiUrl(`/api/pages/${encodeURIComponent(command.pageId)}/snapshot`),
+        {
+          method: "PUT",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            regions: command.nextRegions,
+            status: command.nextPageStatus,
+          }),
+        }
+      );
+      if (res.ok) {
+        const data = (await res.json()) as { page: Page };
+        setActivePage(data.page);
+        setActivePageId(command.pageId);
+        if (command.focusLineId) setSelectedLineId(command.focusLineId);
+        await loadOverview();
+        showNotice(`↪ ${command.label}`);
+      }
+    }
+  }, [historyStack, applyLineUpdate, loadOverview, showNotice]);
 
   const handleSegmentCurrent = useCallback(async () => {
     if (!activePageId) return;
@@ -634,12 +698,32 @@ export default function App() {
     [loadOverview, showNotice]
   );
 
+  const pushPageUndo = useCallback(
+    (label: string, before: Page | null, after: Page, focusLineId?: string | null) => {
+      if (!before) return;
+      setHistoryStack((prev) =>
+        pushCommand(prev, {
+          kind: "page",
+          pageId: after.id,
+          label,
+          prevRegions: structuredClone(before.regions),
+          prevPageStatus: before.status,
+          nextRegions: structuredClone(after.regions),
+          nextPageStatus: after.status,
+          focusLineId,
+        })
+      );
+    },
+    []
+  );
+
   const handleUpdateGeometry = useCallback(
     async (
       lineId: string,
       payload: { polygon?: Point[]; baseline?: Point[]; raise_top_delta?: number }
     ) => {
       if (!activePageId) return;
+      const beforePage = activePage;
       try {
         const res = await fetch(
           apiUrl(
@@ -659,16 +743,18 @@ export default function App() {
         }
         const data = (await res.json()) as { page: Page };
         setActivePage(data.page);
+        pushPageUndo(lineId, beforePage, data.page, lineId);
       } catch (err) {
         setError(err instanceof Error ? err.message : String(err));
       }
     },
-    [activePageId]
+    [activePageId, activePage, pushPageUndo]
   );
 
   const handleAddLine = useCallback(
     async (polygon: Point[]) => {
       if (!activePageId) return;
+      const beforePage = activePage;
       try {
         const res = await fetch(
           apiUrl(`/api/pages/${encodeURIComponent(activePageId)}/lines`),
@@ -685,17 +771,19 @@ export default function App() {
         const data = (await res.json()) as { page: Page; line: TextLine };
         setActivePage(data.page);
         setSelectedLineId(data.line.id);
+        pushPageUndo(`+ ${data.line.id}`, beforePage, data.page, data.line.id);
         await loadOverview();
       } catch (err) {
         setError(err instanceof Error ? err.message : String(err));
       }
     },
-    [activePageId, loadOverview]
+    [activePageId, activePage, pushPageUndo, loadOverview]
   );
 
   const handleDeleteLine = useCallback(
     async (lineId: string) => {
       if (!activePageId) return;
+      const beforePage = activePage;
       try {
         const res = await fetch(
           apiUrl(
@@ -708,17 +796,19 @@ export default function App() {
         setActivePage(data.page);
         const allLines = data.page.regions.flatMap((r) => r.lines);
         setSelectedLineId(allLines[0]?.id ?? null);
+        pushPageUndo(`− ${lineId}`, beforePage, data.page, lineId);
         await loadOverview();
       } catch (err) {
         setError(err instanceof Error ? err.message : String(err));
       }
     },
-    [activePageId, loadOverview]
+    [activePageId, activePage, pushPageUndo, loadOverview]
   );
 
   const handleSplitLine = useCallback(
     async (lineId: string, axis: "horizontal" | "vertical") => {
       if (!activePageId) return;
+      const beforePage = activePage;
       try {
         const res = await fetch(
           apiUrl(
@@ -737,17 +827,19 @@ export default function App() {
         const data = (await res.json()) as { page: Page; second_line: TextLine };
         setActivePage(data.page);
         setSelectedLineId(data.second_line.id);
+        pushPageUndo(`split ${lineId}`, beforePage, data.page, lineId);
         await loadOverview();
       } catch (err) {
         setError(err instanceof Error ? err.message : String(err));
       }
     },
-    [activePageId, loadOverview]
+    [activePageId, activePage, pushPageUndo, loadOverview]
   );
 
   const handleMergeLine = useCallback(
     async (lineId: string) => {
       if (!activePageId) return;
+      const beforePage = activePage;
       try {
         const res = await fetch(
           apiUrl(
@@ -766,17 +858,19 @@ export default function App() {
         const data = (await res.json()) as { page: Page; line: TextLine };
         setActivePage(data.page);
         setSelectedLineId(data.line.id);
+        pushPageUndo(`merge ${lineId}`, beforePage, data.page, data.line.id);
         await loadOverview();
       } catch (err) {
         setError(err instanceof Error ? err.message : String(err));
       }
     },
-    [activePageId, loadOverview]
+    [activePageId, activePage, pushPageUndo, loadOverview]
   );
 
   const handleReorderLine = useCallback(
     async (lineId: string, direction: "up" | "down") => {
       if (!activePageId) return;
+      const beforePage = activePage;
       try {
         const res = await fetch(
           apiUrl(
@@ -795,16 +889,18 @@ export default function App() {
         const data = (await res.json()) as { page: Page };
         setActivePage(data.page);
         setSelectedLineId(lineId);
+        pushPageUndo(`order ${lineId}`, beforePage, data.page, lineId);
         await loadOverview();
       } catch (err) {
         setError(err instanceof Error ? err.message : String(err));
       }
     },
-    [activePageId, loadOverview]
+    [activePageId, activePage, pushPageUndo, loadOverview]
   );
 
   const handleVerifyPageLines = useCallback(async () => {
     if (!activePageId) return;
+    const beforePage = activePage;
     setBusyAction("verify");
     try {
       const res = await fetch(
@@ -821,6 +917,7 @@ export default function App() {
       }
       const data = (await res.json()) as { page: Page; updated: number };
       setActivePage(data.page);
+      pushPageUndo(`verify ${activePageId}`, beforePage, data.page, selectedLineId);
       await loadOverview();
       showNotice(`${t.verifiedOf}: +${data.updated}`);
     } catch (err) {
@@ -828,10 +925,15 @@ export default function App() {
     } finally {
       setBusyAction(null);
     }
-  }, [activePageId, loadOverview, showNotice, t.verifiedOf]);
+  }, [activePageId, activePage, selectedLineId, pushPageUndo, loadOverview, showNotice, t.verifiedOf]);
 
   const handleSaveProject = useCallback(
-    async (payload: { name: string; script_profile: ScriptProfile; raise_top_px: number }) => {
+    async (payload: {
+      name: string;
+      script_profile: ScriptProfile;
+      raise_top_px: number;
+      auto_raise_top: boolean;
+    }) => {
       setBusyAction("settings");
       try {
         const res = await fetch(apiUrl("/api/project"), {
@@ -879,6 +981,11 @@ export default function App() {
         setActiveModal("replace");
         return;
       }
+      if ((evt.metaKey || evt.ctrlKey) && evt.shiftKey && evt.key.toLowerCase() === "q") {
+        evt.preventDefault();
+        setActiveModal("qa");
+        return;
+      }
       if (evt.key === "F8") {
         evt.preventDefault();
         void handleNextFlagged();
@@ -891,6 +998,17 @@ export default function App() {
         return;
       }
       if (!isEditableFocus(document.activeElement) && !activeModal) {
+        if ((evt.metaKey || evt.ctrlKey) && !evt.altKey && evt.key.toLowerCase() === "z") {
+          evt.preventDefault();
+          if (evt.shiftKey) void handleRedo();
+          else void handleUndo();
+          return;
+        }
+        if (evt.ctrlKey && !evt.metaKey && !evt.altKey && evt.key.toLowerCase() === "y") {
+          evt.preventDefault();
+          void handleRedo();
+          return;
+        }
         const k = evt.key.toLowerCase();
         if (k === "v") setCanvasTool("select");
         else if (k === "e") setCanvasTool("edit");
@@ -1059,6 +1177,7 @@ export default function App() {
             onToggleCollapse={() => setSidebarCollapsed((c) => !c)}
             onOpenImport={() => setActiveModal("import")}
             onOpenReplace={() => setActiveModal("replace")}
+            onOpenQa={() => setActiveModal("qa")}
             searchInputRef={searchInputRef}
           />
         )}
@@ -1110,10 +1229,14 @@ export default function App() {
                     lines={pageLines}
                     selectedLineId={selectedLineId}
                     onlyFlagged={onlyFlagged}
+                    flaggedSort={flaggedSort}
                     verifiableCount={verifiablePageCount}
                     busy={busyAction !== null}
                     t={t}
                     onToggleOnlyFlagged={setOnlyFlagged}
+                    onToggleFlaggedSort={() =>
+                      setFlaggedSort((prev) => (prev === "order" ? "worst" : "order"))
+                    }
                     onSelectLine={setSelectedLineId}
                     onReorderLine={handleReorderLine}
                     onVerifyPage={handleVerifyPageLines}
@@ -1132,6 +1255,7 @@ export default function App() {
             lineIndex={selectedLineIndex}
             totalLines={pageLines.length}
             scriptProfile={project?.manifest.script_profile}
+            lang={lang}
             heightPx={stripHeight}
             editorFontSize={editorFontSize}
             t={t}
@@ -1236,6 +1360,17 @@ export default function App() {
               setActivePage(refreshed);
             }
             showNotice(`${t.replaceStatsTotal}: ${res.total_replacements} (${res.matched_lines})`);
+          }}
+          onClose={() => setActiveModal(null)}
+        />
+      )}
+
+      {activeModal === "qa" && (
+        <QaModal
+          t={t}
+          onJumpIssue={(pid, lid) => {
+            setActivePageId(pid);
+            if (lid) setSelectedLineId(lid);
           }}
           onClose={() => setActiveModal(null)}
         />

@@ -19,7 +19,7 @@ from typolith.engines.base import OpenAIVLMConfig
 from typolith.engines.layout import available_layout_backends
 from typolith.engines.optical import available_optical_backends
 from typolith.exporters import export_project
-from typolith.ir.models import ColorSpan, LineStatus, Point
+from typolith.ir.models import ColorSpan, LineStatus, PageStatus, Point, TextRegion
 from typolith.storage.project import TypolithProject
 
 
@@ -110,6 +110,18 @@ class ExportRequest(BaseModel):
     page_ids: list[str] | None = None
     dpi: int = 300
     only_verified: bool = True
+
+
+class PageSnapshotRequest(BaseModel):
+    regions: list[TextRegion]
+    status: PageStatus | None = None
+
+
+class ImportHypothesesRequest(BaseModel):
+    tsv_text: str
+    source: Literal["optical", "vlm", "manual"] = "vlm"
+    model_id: str | None = None
+    flag_disagree: bool = True
 
 
 def create_app(project_dir: Path | None = None, frontend_dist: Path | None = None) -> FastAPI:
@@ -391,6 +403,21 @@ def create_app(project_dir: Path | None = None, frontend_dist: Path | None = Non
             "stats": proj.index.get_stats(),
         }
 
+    @app.get("/api/project/qa")
+    def project_qa_endpoint(max_issues: int = Query(default=300, ge=1, le=2000)) -> dict:
+        proj = _project()
+        return proj.run_qa(max_issues=max_issues)
+
+    @app.post("/api/import-hypotheses")
+    def import_hypotheses_endpoint(body: ImportHypothesesRequest) -> dict:
+        proj = _project()
+        return proj.import_hypotheses_tsv(
+            body.tsv_text,
+            source=body.source,
+            model_id=body.model_id,
+            flag_disagree=body.flag_disagree,
+        )
+
     @app.get("/api/train-preview")
     def train_preview_endpoint(
         val_ratio: float = Query(default=0.15, gt=0.0, lt=0.8),
@@ -398,6 +425,17 @@ def create_app(project_dir: Path | None = None, frontend_dist: Path | None = Non
     ) -> dict:
         proj = _project()
         return proj.train_split_preview(val_ratio=val_ratio, only_verified=only_verified)
+
+    @app.put("/api/pages/{page_id}/snapshot")
+    def restore_page_snapshot(page_id: str, body: PageSnapshotRequest) -> dict:
+        proj = _project()
+        try:
+            page = proj.restore_page_regions(page_id=page_id, regions=body.regions, status=body.status)
+        except (KeyError, FileNotFoundError) as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {"page": page.model_dump(), "stats": proj.index.get_stats()}
 
     @app.get("/api/pages")
     def list_pages() -> list[dict]:
@@ -630,9 +668,14 @@ def create_app(project_dir: Path | None = None, frontend_dist: Path | None = Non
     def next_flagged(
         after_page_id: str | None = Query(default=None),
         after_line_id: str | None = Query(default=None),
+        sort: Literal["order", "worst"] = Query(default="order"),
     ) -> dict:
         proj = _project()
-        nxt = proj.index.next_flagged_line(after_page_id=after_page_id, after_line_id=after_line_id)
+        nxt = proj.index.next_flagged_line(
+            after_page_id=after_page_id,
+            after_line_id=after_line_id,
+            sort=sort,
+        )
         return {"item": nxt}
 
     @app.post("/api/import")

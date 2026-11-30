@@ -1,5 +1,6 @@
 import {
   BookOpen,
+  CheckCircle2,
   Code2,
   Cpu,
   Download,
@@ -10,6 +11,7 @@ import {
   GraduationCap,
   RefreshCw,
   ReplaceAll,
+  ShieldCheck,
   Sparkles,
   UploadCloud,
   X,
@@ -21,6 +23,8 @@ import type {
   EnginesInfo,
   ExportFormat,
   ProjectInfo,
+  QaIssueKind,
+  QaReport,
   ReplaceResponse,
   ScriptProfile,
   TrainPreview,
@@ -468,6 +472,60 @@ export function TrainModal({ t, busy, onDownloadBundle, onClose }: TrainModalPro
         </div>
       )}
 
+      {preview?.alphabet_coverage && preview.eligible_lines > 0 && (
+        <div className="alphabet-coverage-box">
+          <div className="coverage-head-row">
+            <strong>{t.trainAlphabetTitle}</strong>
+            <span className="mono-num muted">
+              {t.trainUniqueChars}: {preview.alphabet_coverage.unique_chars} · {t.trainReadyChars}:{" "}
+              {preview.alphabet_coverage.ready_chars}/{preview.alphabet_coverage.unique_chars}
+            </span>
+          </div>
+
+          {preview.alphabet_coverage.rare_chars.length > 0 && (
+            <div className="coverage-subblock">
+              <span className="coverage-label">{t.trainRareChars}</span>
+              <div className="char-chip-row">
+                {preview.alphabet_coverage.rare_chars.slice(0, 24).map((item) => (
+                  <span
+                    key={item.codepoint}
+                    className="char-chip char-chip-rare archival-text"
+                    title={item.codepoint}
+                  >
+                    {item.char} <small className="mono-num">×{item.count}</small>
+                  </span>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {preview.alphabet_coverage.missing_profile_chars.length > 0 && (
+            <div className="coverage-subblock">
+              <span className="coverage-label">{t.trainMissingProfile}</span>
+              <div className="char-chip-row">
+                {preview.alphabet_coverage.missing_profile_chars.map((item) => (
+                  <span
+                    key={item.codepoint}
+                    className="char-chip char-chip-missing archival-text"
+                    title={item.codepoint}
+                  >
+                    {item.char} <small className="mono-num">×0</small>
+                  </span>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {preview.alphabet_coverage.rare_chars.length === 0 &&
+            preview.alphabet_coverage.missing_profile_chars.length === 0 && (
+              <div className="coverage-ok-note">
+                <CheckCircle2 size={14} />
+                <span>{t.trainCoverageOk}</span>
+              </div>
+            )}
+        </div>
+      )}
+
       {preview?.warning === "single_page_no_val" && (
         <div className="warn-box">{t.trainSinglePageWarn}</div>
       )}
@@ -507,6 +565,7 @@ interface SettingsDrawerProps {
     name: string;
     script_profile: ScriptProfile;
     raise_top_px: number;
+    auto_raise_top: boolean;
   }) => Promise<void>;
   onReindex: () => Promise<void>;
   onClose: () => void;
@@ -526,12 +585,14 @@ export function SettingsDrawer({
     (project?.manifest.script_profile as ScriptProfile) || "cu-synodal"
   );
   const [raiseTop, setRaiseTop] = useState(project?.manifest.raise_top_px ?? 52);
+  const [autoRaiseTop, setAutoRaiseTop] = useState(project?.manifest.auto_raise_top ?? true);
 
   useEffect(() => {
     if (project) {
       setName(project.manifest.name);
       setProfile((project.manifest.script_profile as ScriptProfile) || "cu-synodal");
       setRaiseTop(project.manifest.raise_top_px);
+      setAutoRaiseTop(project.manifest.auto_raise_top ?? true);
     }
   }, [project]);
 
@@ -559,6 +620,7 @@ export function SettingsDrawer({
             >
               <option value="cu-synodal">cu-synodal (Church Slavonic)</option>
               <option value="pre-1918">pre-1918 (Pre-reform Cyrillic)</option>
+              <option value="belarusian-hist">belarusian-hist (Historical Belarusian / HSBM)</option>
               <option value="polytonic">polytonic (Ancient / Polytonic Greek)</option>
             </select>
           </label>
@@ -577,6 +639,15 @@ export function SettingsDrawer({
             <small className="muted">{t.raiseTopHelp}</small>
           </label>
 
+          <label className="checkbox-field" title={t.autoRaiseTopHelp}>
+            <input
+              type="checkbox"
+              checked={autoRaiseTop}
+              onChange={(e) => setAutoRaiseTop(e.target.checked)}
+            />
+            <span>{t.autoRaiseTopLabel}</span>
+          </label>
+
           <div className="drawer-actions">
             <button
               type="button"
@@ -587,6 +658,7 @@ export function SettingsDrawer({
                   name: name.trim(),
                   script_profile: profile,
                   raise_top_px: raiseTop,
+                  auto_raise_top: autoRaiseTop,
                 })
               }
             >
@@ -878,6 +950,154 @@ export function ReplaceModal({
         >
           <ReplaceAll size={15} />
           <span>{t.replaceApplyBtn}</span>
+        </button>
+      </div>
+    </ModalFrame>
+  );
+}
+
+/* ---------------- QA Diagnostics Modal ---------------- */
+
+interface QaModalProps {
+  t: Messages;
+  onJumpIssue: (pageId: string, lineId: string | null) => void;
+  onClose: () => void;
+}
+
+export function QaModal({ t, onJumpIssue, onClose }: QaModalProps) {
+  const [report, setReport] = useState<QaReport | null>(null);
+  const [kindFilter, setKindFilter] = useState<QaIssueKind | "all">("all");
+  const [loading, setLoading] = useState(false);
+
+  async function runScan() {
+    setLoading(true);
+    try {
+      const res = await fetch(apiUrl("/api/project/qa?max_issues=300"));
+      if (res.ok) {
+        const data = (await res.json()) as QaReport;
+        setReport(data);
+      }
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  useEffect(() => {
+    void runScan();
+  }, []);
+
+  const kindLabel = (kind: QaIssueKind): string => {
+    switch (kind) {
+      case "latin_homoglyph":
+        return t.qaKindHomoglyph;
+      case "dangling_combining":
+        return t.qaKindCombining;
+      case "empty_line":
+        return t.qaKindEmpty;
+      case "stub_line":
+        return t.qaKindStub;
+      case "unsegmented_page":
+        return t.qaKindUnsegmented;
+    }
+  };
+
+  const visibleIssues =
+    report?.issues.filter((item) => kindFilter === "all" || item.kind === kindFilter) ?? [];
+
+  const kindsOrder: QaIssueKind[] = [
+    "latin_homoglyph",
+    "dangling_combining",
+    "unsegmented_page",
+    "empty_line",
+    "stub_line",
+  ];
+
+  return (
+    <ModalFrame title={t.qaModalTitle} subtitle={t.qaModalSub} onClose={onClose} wide>
+      {report && (
+        <>
+          <div className="qa-summary-bar">
+            <span className="mono-num muted">
+              {t.qaScannedMeta}: {report.summary.pages_scanned} {t.pagesCount} ·{" "}
+              {report.summary.lines_scanned} {t.linesCount}
+            </span>
+            <strong className="mono-num">
+              {report.summary.total} {t.flaggedCount}
+            </strong>
+          </div>
+
+          {report.summary.total === 0 ? (
+            <div className="coverage-ok-note">
+              <ShieldCheck size={16} />
+              <span>{t.qaNoIssues}</span>
+            </div>
+          ) : (
+            <>
+              <div className="qa-filter-row">
+                <button
+                  type="button"
+                  className={kindFilter === "all" ? "filter-pill active" : "filter-pill"}
+                  onClick={() => setKindFilter("all")}
+                >
+                  {t.qaAllKinds} ({report.summary.total})
+                </button>
+                {kindsOrder.map((k) => {
+                  const cnt = report.summary.by_kind[k] ?? 0;
+                  if (cnt === 0) return null;
+                  return (
+                    <button
+                      key={k}
+                      type="button"
+                      className={kindFilter === k ? "filter-pill active" : "filter-pill"}
+                      onClick={() => setKindFilter(k)}
+                    >
+                      {kindLabel(k)} ({cnt})
+                    </button>
+                  );
+                })}
+              </div>
+
+              <div className="qa-list">
+                {visibleIssues.map((issue, idx) => (
+                  <button
+                    key={`${issue.page_id}-${issue.line_id ?? "page"}-${issue.kind}-${idx}`}
+                    type="button"
+                    className="qa-row"
+                    onClick={() => {
+                      onJumpIssue(issue.page_id, issue.line_id);
+                      onClose();
+                    }}
+                  >
+                    <div className="qa-row-top">
+                      <span className={`qa-severity-dot qa-severity-${issue.severity}`} />
+                      <span className="mono-num qa-loc">
+                        {issue.page_id}
+                        {issue.line_id ? ` · ${issue.line_id}` : ""}
+                      </span>
+                      <span className="qa-kind-tag">{kindLabel(issue.kind)}</span>
+                      <span className="qa-detail">{issue.detail}</span>
+                    </div>
+                    {issue.text && <div className="qa-snippet archival-text">{issue.text}</div>}
+                  </button>
+                ))}
+                {report.truncated > 0 && (
+                  <div className="muted mono-num">
+                    {t.replaceTruncatedNote} {report.truncated}
+                  </div>
+                )}
+              </div>
+            </>
+          )}
+        </>
+      )}
+
+      <div className="modal-actions-row">
+        <button type="button" className="tb-btn" onClick={() => void runScan()} disabled={loading}>
+          <RefreshCw size={14} />
+          <span>{t.qaRescanBtn}</span>
+        </button>
+        <button type="button" className="btn-primary" onClick={onClose}>
+          <span>{t.modalClose}</span>
         </button>
       </div>
     </ModalFrame>

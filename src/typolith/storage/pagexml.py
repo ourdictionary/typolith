@@ -280,13 +280,26 @@ def read_page_xml(path: Path, page_id: str | None = None, index: int = 0) -> Pag
                     offset = int(kv.get("offset", "0"))
                     length = int(kv.get("length", "0"))
                     if length > 0:
-                        raw_kind = kv.get("kind", "rubric")
-                        kind = raw_kind if raw_kind in _VALID_SPAN_KINDS else "rubric"
+                        raw_kind = kv.get("kind")
+                        if raw_kind in _VALID_SPAN_KINDS:
+                            kind = raw_kind
+                            color = kv.get("color", "#B22222")
+                        elif kv.get("italic", "").lower() == "true":
+                            kind = "italic"
+                            color = kv.get("color", "#333333")
+                        elif kv.get("bold", "").lower() == "true":
+                            kind = "bold"
+                            color = kv.get("color", "#111111")
+                        elif "color" in kv:
+                            kind = "rubric"
+                            color = kv["color"]
+                        else:
+                            continue
                         styles.append(
                             ColorSpan(
                                 offset=offset,
                                 length=length,
-                                color=kv.get("color", "#B22222"),
+                                color=color,
                                 kind=kind,  # type: ignore[arg-type]
                             )
                         )

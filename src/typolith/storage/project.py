@@ -11,6 +11,7 @@ import subprocess
 import tempfile
 import unicodedata
 import zipfile
+from collections import Counter
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -18,8 +19,10 @@ from PIL import Image, ImageDraw
 
 from typolith.ir.models import (
     ColorSpan,
+    Hypothesis,
     LineStatus,
     Page,
+    PageStatus,
     Point,
     ProjectManifest,
     TextLine,
@@ -32,7 +35,63 @@ from typolith.storage.index import ProjectIndex
 from typolith.storage.pagexml import read_page_xml, write_page_xml
 
 _IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".tif", ".tiff", ".bmp", ".webp"}
-_VALID_SCRIPT_PROFILES = {"cu-synodal", "pre-1918", "polytonic"}
+_VALID_SCRIPT_PROFILES = {"cu-synodal", "pre-1918", "belarusian-hist", "polytonic"}
+
+_PROFILE_KEY_CHARS: dict[str, list[str]] = {
+    "cu-synodal": ["ѣ", "ꙋ", "ѿ", "ѡ", "ѧ", "ꙗ", "ѯ", "ѱ", "ѕ", "\u0483", "\u0486", "\u0301"],
+    "pre-1918": ["ѣ", "і", "ѳ", "ѵ", "ъ"],
+    "belarusian-hist": ["ў", "і", "ѣ", "ꙋ", "ѿ", "ѡ", "ѧ", "ꙗ", "ˢ", "\u0483", "ł", "◊"],
+    "polytonic": ["ἀ", "ἁ", "ἐ", "ἡ", "ῖ", "ῦ", "ῶ", "ς", "\u0314", "\u0313", "\u0342"],
+}
+
+_LATIN_CONFUSABLES = set("aceopxyABCEHKMOPTX")
+_CYRILLIC_RE_MIN = 0x0400
+_STUB_SAFE_RE = re.compile(r"^[\dIVXLCDMivxlcdm.,;:—–\-()\[\]·]+$")
+_WORD_TOKEN_RE = re.compile(r"[^\s.,;:!?—–\-()\[\]\"'«»„“·/\\]+")
+_WS_COLLAPSE_RE = re.compile(r"\s+")
+
+
+def _is_cyrillic_char(ch: str) -> bool:
+    code = ord(ch)
+    return (0x0400 <= code <= 0x052F) or (0x2DE0 <= code <= 0x2DFF) or (0xA640 <= code <= 0xA69F)
+
+
+def compute_alphabet_coverage(
+    texts: list[str],
+    script_profile: str,
+    min_recommended: int = 10,
+) -> dict[str, Any]:
+    """Compute per-character occurrence counts and profile coverage for training diagnostics."""
+    counts: Counter[str] = Counter()
+    for txt in texts:
+        norm = unicodedata.normalize("NFC", txt)
+        for ch in norm:
+            if not ch.isspace():
+                counts[ch] += 1
+
+    ready_chars = sum(1 for cnt in counts.values() if cnt >= min_recommended)
+    all_rare = [
+        {"char": ch, "count": cnt, "codepoint": f"U+{ord(ch):04X}"}
+        for ch, cnt in counts.items()
+        if cnt < min_recommended
+    ]
+    all_rare.sort(key=lambda item: (int(item["count"]), str(item["char"])))
+    rare_capped = all_rare[:40]
+
+    missing_profile_chars = [
+        {"char": ch, "codepoint": f"U+{ord(ch):04X}"}
+        for ch in _PROFILE_KEY_CHARS.get(script_profile, [])
+        if counts.get(ch, 0) == 0
+    ]
+
+    return {
+        "unique_chars": len(counts),
+        "ready_chars": ready_chars,
+        "min_recommended": min_recommended,
+        "rare_chars": rare_capped,
+        "rare_chars_truncated": max(0, len(all_rare) - len(rare_capped)),
+        "missing_profile_chars": missing_profile_chars,
+    }
 
 
 class TypolithProject:
@@ -1018,6 +1077,7 @@ class TypolithProject:
             raise ValueError(f"val_ratio must be between 0.0 and 0.8, got {val_ratio}")
 
         pages_lines: dict[str, int] = {}
+        eligible_texts: list[str] = []
         for pid in self.manifest.pages:
             page = self.get_page(pid)
             cnt = 0
@@ -1029,8 +1089,11 @@ class TypolithProject:
                     if only_verified and line.status != "verified":
                         continue
                     cnt += 1
+                    eligible_texts.append(txt)
             if cnt > 0:
                 pages_lines[pid] = cnt
+
+        coverage = compute_alphabet_coverage(eligible_texts, self.manifest.script_profile)
 
         if not pages_lines:
             return {
@@ -1043,6 +1106,7 @@ class TypolithProject:
                 "only_verified": only_verified,
                 "val_ratio": val_ratio,
                 "warning": "no_eligible_lines",
+                "alphabet_coverage": coverage,
             }
 
         page_ids = list(pages_lines.keys())
@@ -1069,4 +1133,292 @@ class TypolithProject:
             "only_verified": only_verified,
             "val_ratio": val_ratio,
             "warning": warning,
+            "alphabet_coverage": coverage,
         }
+
+    def run_qa(self, max_issues: int = 300) -> dict[str, Any]:
+        """Run document-wide QA checks for homoglyphs, dangling marks, empty/stub lines, and unsegmented pages."""
+        issues: list[dict[str, Any]] = []
+        by_kind: dict[str, int] = {
+            "latin_homoglyph": 0,
+            "dangling_combining": 0,
+            "empty_line": 0,
+            "stub_line": 0,
+            "unsegmented_page": 0,
+        }
+        total_issues = 0
+        lines_scanned = 0
+
+        def _add_issue(
+            kind: str,
+            severity: str,
+            page_id: str,
+            line_id: str | None,
+            reading_order: int | None,
+            detail: str,
+            text: str,
+        ) -> None:
+            nonlocal total_issues
+            by_kind[kind] += 1
+            total_issues += 1
+            if len(issues) < max_issues:
+                issues.append(
+                    {
+                        "kind": kind,
+                        "severity": severity,
+                        "page_id": page_id,
+                        "line_id": line_id,
+                        "reading_order": reading_order,
+                        "detail": detail,
+                        "text": text,
+                    }
+                )
+
+        for pid in self.manifest.pages:
+            page = self.get_page(pid)
+            ordered_regs = sorted(page.regions, key=lambda r: r.reading_order)
+            page_lines = [
+                ln
+                for reg in ordered_regs
+                for ln in sorted(reg.lines, key=lambda item: item.reading_order)
+            ]
+            if not page_lines:
+                _add_issue(
+                    "unsegmented_page",
+                    "warning",
+                    pid,
+                    None,
+                    None,
+                    "No segmented lines",
+                    "",
+                )
+                continue
+
+            has_non_empty = any(ln.text.strip() for ln in page_lines)
+            for ln in page_lines:
+                lines_scanned += 1
+                raw_text = unicodedata.normalize("NFC", ln.text)
+                stripped = raw_text.strip()
+
+                if not stripped:
+                    if has_non_empty or page.status in {"ocr", "verified"}:
+                        _add_issue(
+                            "empty_line",
+                            "info",
+                            pid,
+                            ln.id,
+                            ln.reading_order,
+                            "Empty transcription",
+                            "",
+                        )
+                    continue
+
+                if len(stripped) <= 2 and not _STUB_SAFE_RE.fullmatch(stripped):
+                    _add_issue(
+                        "stub_line",
+                        "info",
+                        pid,
+                        ln.id,
+                        ln.reading_order,
+                        f"Very short line ({len(stripped)} ch.)",
+                        stripped,
+                    )
+
+                dangling_codes: list[str] = []
+                for idx, ch in enumerate(raw_text):
+                    if unicodedata.category(ch) == "Mn":
+                        if idx == 0:
+                            dangling_codes.append(f"U+{ord(ch):04X}")
+                        else:
+                            prev = raw_text[idx - 1]
+                            if prev.isspace() or unicodedata.category(prev).startswith(("P", "Z", "C")):
+                                dangling_codes.append(f"U+{ord(ch):04X}")
+                if dangling_codes:
+                    uniq = ", ".join(dict.fromkeys(dangling_codes))
+                    _add_issue(
+                        "dangling_combining",
+                        "error",
+                        pid,
+                        ln.id,
+                        ln.reading_order,
+                        f"Combining mark without base char: {uniq}",
+                        stripped,
+                    )
+
+                bad_tokens: list[str] = []
+                bad_chars: list[str] = []
+                for tok in _WORD_TOKEN_RE.findall(stripped):
+                    has_cyr = any(_is_cyrillic_char(c) for c in tok)
+                    if not has_cyr:
+                        continue
+                    lat_hits = [c for c in tok if c in _LATIN_CONFUSABLES]
+                    if lat_hits:
+                        bad_tokens.append(tok)
+                        bad_chars.extend(lat_hits)
+                if bad_tokens:
+                    chars_str = ", ".join(dict.fromkeys(bad_chars))
+                    toks_str = ", ".join(bad_tokens[:3])
+                    _add_issue(
+                        "latin_homoglyph",
+                        "error",
+                        pid,
+                        ln.id,
+                        ln.reading_order,
+                        f"Latin '{chars_str}' inside Cyrillic ({toks_str})",
+                        stripped,
+                    )
+
+        return {
+            "summary": {
+                "pages_scanned": len(self.manifest.pages),
+                "lines_scanned": lines_scanned,
+                "total": total_issues,
+                "by_kind": by_kind,
+            },
+            "issues": issues,
+            "truncated": max(0, total_issues - len(issues)),
+        }
+
+    def import_hypotheses_tsv(
+        self,
+        tsv_text: str,
+        *,
+        source: Literal["optical", "vlm", "manual"] = "vlm",
+        model_id: str | None = None,
+        flag_disagree: bool = True,
+    ) -> dict[str, Any]:
+        """Import secondary model readings from TSV and optionally flag disagreements."""
+        known_pages = set(self.manifest.pages)
+        parsed_rows: list[tuple[str | None, str, str, float | None]] = []
+
+        for raw_line in tsv_text.splitlines():
+            if not raw_line.strip():
+                continue
+            parts = raw_line.split("\t")
+            first = parts[0].strip()
+            if first.lower() in {"page_id", "line_id", "id"} and len(parts) >= 2:
+                continue
+
+            pid: str | None = None
+            lid: str
+            text: str
+            conf: float | None = None
+
+            if len(parts) >= 3 and first in known_pages:
+                pid = first
+                lid = parts[1].strip()
+                text = parts[2]
+                if len(parts) >= 4:
+                    try:
+                        val = float(parts[3].strip())
+                        if 0.0 <= val <= 1.0:
+                            conf = val
+                    except ValueError:
+                        conf = None
+            elif len(parts) >= 2:
+                lid = first
+                text = parts[1]
+                if "_" in lid:
+                    cand_pid = lid.split("_", 1)[0]
+                    if cand_pid in known_pages:
+                        pid = cand_pid
+                if len(parts) >= 3:
+                    try:
+                        val = float(parts[2].strip())
+                        if 0.0 <= val <= 1.0:
+                            conf = val
+                    except ValueError:
+                        conf = None
+            else:
+                continue
+
+            parsed_rows.append((pid, lid, unicodedata.normalize("NFC", text), conf))
+
+        by_page: dict[str, dict[str, tuple[str, float | None]]] = {}
+        unresolved: dict[str, tuple[str, float | None]] = {}
+        for pid, lid, txt, conf in parsed_rows:
+            if pid is not None:
+                by_page.setdefault(pid, {})[lid] = (txt, conf)
+            else:
+                unresolved[lid] = (txt, conf)
+
+        matched = 0
+        unmatched = 0
+        pages_updated = 0
+        disagree = 0
+        agreed = 0
+
+        candidate_pages = list(self.manifest.pages) if unresolved else list(by_page.keys())
+        for pid in candidate_pages:
+            if pid not in known_pages:
+                continue
+            page_targets = by_page.get(pid, {})
+            if not page_targets and not unresolved:
+                continue
+            page = self.get_page(pid)
+            page_dirty = False
+            for reg in page.regions:
+                for ln in reg.lines:
+                    hit = page_targets.pop(ln.id, None)
+                    if hit is None and ln.id in unresolved:
+                        hit = unresolved.pop(ln.id)
+                    if hit is None:
+                        continue
+
+                    imp_txt, imp_conf = hit
+                    matched += 1
+                    page_dirty = True
+
+                    if source == "vlm" and ln.text.strip() and not any(
+                        h.source == "optical" for h in ln.hypotheses
+                    ):
+                        ln.hypotheses.append(
+                            Hypothesis(source="optical", text=ln.text, conf=ln.conf)
+                        )
+
+                    ln.hypotheses = [h for h in ln.hypotheses if h.source != source]
+                    ln.hypotheses.append(
+                        Hypothesis(source=source, text=imp_txt, conf=imp_conf, model_id=model_id)
+                    )
+
+                    if flag_disagree and ln.status != "verified" and ln.text.strip():
+                        left = _WS_COLLAPSE_RE.sub(" ", unicodedata.normalize("NFC", ln.text)).strip()
+                        right = _WS_COLLAPSE_RE.sub(" ", imp_txt).strip()
+                        if left != right:
+                            ln.status = "disagree"
+                            disagree += 1
+                        else:
+                            agreed += 1
+
+            unmatched += len(page_targets)
+            if page_dirty:
+                self.save_page(page)
+                pages_updated += 1
+
+        unmatched += len(unresolved)
+        for pid, targets in by_page.items():
+            if pid not in known_pages:
+                unmatched += len(targets)
+
+        return {
+            "matched": matched,
+            "unmatched": unmatched,
+            "pages_updated": pages_updated,
+            "disagree": disagree,
+            "agreed": agreed,
+            "stats": self.index.get_stats(),
+        }
+
+    def restore_page_regions(
+        self,
+        page_id: str,
+        regions: list[TextRegion],
+        status: PageStatus | None = None,
+    ) -> Page:
+        """Replace a page's regions and optional status (used for page-level undo/redo)."""
+        page = self.get_page(page_id)
+        page.regions = regions
+        if status is not None:
+            page.status = status
+        self._renumber_page_lines(page)
+        return self.save_page(page)

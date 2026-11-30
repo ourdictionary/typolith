@@ -14,6 +14,8 @@ from typing import TYPE_CHECKING, Any
 if TYPE_CHECKING:
     from typolith.storage.project import TypolithProject
 
+from typolith.storage.project import compute_alphabet_coverage
+
 _EVAL_SCRIPT = '''#!/usr/bin/env python3
 """Evaluate honest CER (with and without diacritics) on line text pairs."""
 from __future__ import annotations
@@ -299,6 +301,9 @@ def export_train_bundle(
                         zf.writestr(f"{stem}.gt.txt", (text + "\n").encode("utf-8"))
                         target_list.append(f"{stem}.png")
 
+            all_texts = [t for lst in pages_lines.values() for _, t in lst]
+            coverage = compute_alphabet_coverage(all_texts, project.manifest.script_profile)
+
             manifest: dict[str, Any] = {
                 "project": project.manifest.name,
                 "script_profile": project.manifest.script_profile,
@@ -310,6 +315,7 @@ def export_train_bundle(
                 "val_pages": val_pages,
                 "train_lines": len(train_list),
                 "val_lines": len(val_list),
+                "alphabet_coverage": coverage,
             }
             if warning:
                 manifest["warning"] = warning
@@ -337,6 +343,7 @@ def export_train_bundle(
         "train_pages": train_pages,
         "val_pages": val_pages,
         "out_path": str(out),
+        "alphabet_coverage": coverage,
     }
     if warning:
         result["warning"] = warning

@@ -225,6 +225,26 @@ def _cmd_batch(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_qa(args: argparse.Namespace) -> int:
+    proj = TypolithProject.open_project(Path(args.project))
+    report = proj.run_qa(max_issues=args.max_issues)
+    print(json.dumps(report, ensure_ascii=False, indent=2))
+    return 0
+
+
+def _cmd_import_hypotheses(args: argparse.Namespace) -> int:
+    proj = TypolithProject.open_project(Path(args.project))
+    tsv_text = Path(args.tsv).read_text(encoding="utf-8")
+    res = proj.import_hypotheses_tsv(
+        tsv_text,
+        source=args.source,
+        model_id=args.model_id,
+        flag_disagree=not args.no_flag_disagree,
+    )
+    print(json.dumps(res, ensure_ascii=False, indent=2))
+    return 0
+
+
 def _cmd_serve(args: argparse.Namespace) -> int:
     project_path = Path(args.project).resolve()
     TypolithProject.open_project(project_path)
@@ -251,7 +271,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_init = sub.add_parser("init", help="Create a new Typolith project folder")
     p_init.add_argument("project", help="Target project directory")
     p_init.add_argument("--name", default=None, help="Human-readable project name")
-    p_init.add_argument("--profile", default="cu-synodal", help="Script profile (e.g. cu-synodal, pre-1918)")
+    p_init.add_argument(
+        "--profile",
+        default="cu-synodal",
+        help="Script profile (e.g. cu-synodal, pre-1918, belarusian-hist, polytonic)",
+    )
     p_init.add_argument("--raise-top", type=int, default=52, help="Default raise_top polygon shift in px")
     p_init.add_argument(
         "--auto-raise-top",
@@ -349,6 +373,19 @@ def build_parser() -> argparse.ArgumentParser:
     p_bat.add_argument("--export-docx", default=None, help="Optional DOCX output path")
     p_bat.add_argument("--export-md", default=None, help="Optional Markdown output path")
     p_bat.set_defaults(func=_cmd_batch)
+
+    p_qa = sub.add_parser("qa", help="Run document QA checks (homoglyphs, dangling marks, empty/stub lines)")
+    p_qa.add_argument("project", help="Existing Typolith project directory")
+    p_qa.add_argument("--max-issues", type=int, default=300, help="Maximum issues to include in output list")
+    p_qa.set_defaults(func=_cmd_qa)
+
+    p_ih = sub.add_parser("import-hypotheses", help="Import secondary model readings from TSV and flag disagreements")
+    p_ih.add_argument("project", help="Existing Typolith project directory")
+    p_ih.add_argument("tsv", help="Path to TSV file (line_id\\ttext[\\tconf] or page_id\\tline_id\\ttext[\\tconf])")
+    p_ih.add_argument("--source", default="vlm", choices=["vlm", "optical", "manual"], help="Hypothesis source slot")
+    p_ih.add_argument("--model-id", default=None, help="Optional model identifier label")
+    p_ih.add_argument("--no-flag-disagree", action="store_true", help="Store hypotheses without setting disagree status")
+    p_ih.set_defaults(func=_cmd_import_hypotheses)
 
     p_sv = sub.add_parser("serve", help="Run local Typolith HTTP API and UI server")
     p_sv.add_argument("project", help="Existing Typolith project directory")

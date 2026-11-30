@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import type { LangCode } from "../types";
 
 interface GraphemeItem {
   label: string;
@@ -69,8 +70,18 @@ const PALETTE_GROUPS: Record<string, GraphemeItem[]> = {
     { label: "Ѣ", insert: "Ѣ", title: "Ять заглавная (U+0462)" },
     { label: "ꙋ", insert: "ꙋ", title: "Ук (U+A64B)" },
     { label: "ѿ", insert: "ѿ", title: "От (U+047F)" },
+    { label: "ѡ", insert: "ѡ", title: "Омега (U+0461)" },
+    { label: "ѧ", insert: "ѧ", title: "Юс малый (U+0467)" },
+    { label: "ꙗ", insert: "ꙗ", title: "Аз йотированный (U+A657)" },
+    { label: "ѯ", insert: "ѯ", title: "Кси (U+046F)" },
+    { label: "ѳ", insert: "ѳ", title: "Фита (U+0473)" },
+    { label: "ѵ", insert: "ѵ", title: "Ижица (U+0475)" },
+    { label: "ˢ", insert: "\u02e2", title: "Выносное ˢ (U+02E2)" },
     { label: "◌҃", insert: "\u0483", title: "Титло (U+0483)" },
+    { label: "◌ⷭ", insert: "\u2ded", title: "Выносная С (U+2DED)" },
     { label: "◌́", insert: "\u0301", title: "Ударение (U+0301)" },
+    { label: "ł", insert: "ł", title: "L со штрихом (U+0142)" },
+    { label: "◊", insert: "◊", title: "Ромб / разделитель (U+25CA)" },
   ],
   "Греч.": [
     { label: "ἀ", insert: "ἀ", title: "Альфа с тонким придыханием (U+1F00)" },
@@ -92,18 +103,28 @@ const PALETTE_GROUPS: Record<string, GraphemeItem[]> = {
 
 const TABS = Object.keys(PALETTE_GROUPS);
 
+const TAB_LABELS_EN: Record<string, string> = {
+  Титла: "Titlos",
+  "ЦС буквы": "Slavonic",
+  "Дорев.": "Pre-1918",
+  "Бел./Ист.": "Bel./Hist.",
+  "Греч.": "Greek",
+};
+
 function defaultTabForProfile(profile?: string): string {
   if (profile === "polytonic") return "Греч.";
   if (profile === "pre-1918") return "Дорев.";
+  if (profile === "belarusian-hist") return "Бел./Ист.";
   return "Титла";
 }
 
 interface GraphemePaletteProps {
   scriptProfile?: string;
+  lang?: LangCode;
   onInsert: (snippet: string) => void;
 }
 
-export function GraphemePalette({ scriptProfile, onInsert }: GraphemePaletteProps) {
+export function GraphemePalette({ scriptProfile, lang = "ru", onInsert }: GraphemePaletteProps) {
   const [activeTab, setActiveTab] = useState<string>(() => defaultTabForProfile(scriptProfile));
 
   useEffect(() => {
@@ -123,7 +144,7 @@ export function GraphemePalette({ scriptProfile, onInsert }: GraphemePaletteProp
             onMouseDown={(e) => e.preventDefault()}
             onClick={() => setActiveTab(tab)}
           >
-            {tab}
+            {lang === "en" ? (TAB_LABELS_EN[tab] ?? tab) : tab}
           </button>
         ))}
       </div>

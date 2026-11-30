@@ -2,7 +2,8 @@ export type Point = [number, number];
 export type LineStatus = "ok" | "low_conf" | "disagree" | "verified";
 export type PageStatus = "new" | "segmented" | "ocr" | "verified";
 export type LayoutBackend = "auto" | "projection" | "blla";
-export type ScriptProfile = "cu-synodal" | "pre-1918" | "polytonic";
+export type ScriptProfile = "cu-synodal" | "pre-1918" | "belarusian-hist" | "polytonic";
+export type FlaggedSortMode = "order" | "worst";
 export type WorkspaceMode = "studio" | "focus" | "reading";
 export type CanvasTool = "select" | "edit" | "draw";
 export type ThemeMode = "light" | "dark";
@@ -79,6 +80,7 @@ export interface ProjectManifest {
   name: string;
   script_profile: string;
   raise_top_px: number;
+  auto_raise_top?: boolean;
   pages: string[];
 }
 
@@ -159,6 +161,26 @@ export interface VerifyResponse {
   stats: ProjectStats;
 }
 
+export interface AlphabetCharCount {
+  char: string;
+  count: number;
+  codepoint: string;
+}
+
+export interface AlphabetMissingChar {
+  char: string;
+  codepoint: string;
+}
+
+export interface AlphabetCoverage {
+  unique_chars: number;
+  ready_chars: number;
+  min_recommended: number;
+  rare_chars: AlphabetCharCount[];
+  rare_chars_truncated: number;
+  missing_profile_chars: AlphabetMissingChar[];
+}
+
 export interface TrainPreview {
   eligible_pages: number;
   eligible_lines: number;
@@ -169,6 +191,35 @@ export interface TrainPreview {
   only_verified: boolean;
   val_ratio: number;
   warning: string | null;
+  alphabet_coverage?: AlphabetCoverage;
+}
+
+export type QaIssueKind =
+  | "latin_homoglyph"
+  | "dangling_combining"
+  | "empty_line"
+  | "stub_line"
+  | "unsegmented_page";
+
+export interface QaIssue {
+  kind: QaIssueKind;
+  severity: "error" | "warning" | "info";
+  page_id: string;
+  line_id: string | null;
+  reading_order: number | null;
+  detail: string;
+  text: string;
+}
+
+export interface QaReport {
+  summary: {
+    pages_scanned: number;
+    lines_scanned: number;
+    total: number;
+    by_kind: Record<QaIssueKind, number>;
+  };
+  issues: QaIssue[];
+  truncated: number;
 }
 
 export type ExportFormat =

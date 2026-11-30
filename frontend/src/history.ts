@@ -1,13 +1,27 @@
-import type { LineStatus } from "./types";
+import type { ColorSpan, LineStatus, PageStatus, TextRegion } from "./types";
 
-export interface EditCommand {
-  pageId: string;
-  lineId: string;
-  prevText: string;
-  prevStatus: LineStatus;
-  nextText: string;
-  nextStatus: LineStatus;
-}
+export type EditCommand =
+  | {
+      kind: "line";
+      pageId: string;
+      lineId: string;
+      prevText: string;
+      prevStatus: LineStatus;
+      prevStyles: ColorSpan[];
+      nextText: string;
+      nextStatus: LineStatus;
+      nextStyles: ColorSpan[];
+    }
+  | {
+      kind: "page";
+      pageId: string;
+      label: string;
+      prevRegions: TextRegion[];
+      prevPageStatus: PageStatus;
+      nextRegions: TextRegion[];
+      nextPageStatus: PageStatus;
+      focusLineId?: string | null;
+    };
 
 export interface UndoRedoStack {
   past: EditCommand[];
@@ -18,8 +32,13 @@ export function createUndoRedoStack(): UndoRedoStack {
   return { past: [], future: [] };
 }
 
-export function pushCommand(stack: UndoRedoStack, cmd: EditCommand, maxSize = 200): UndoRedoStack {
-  if (cmd.prevText === cmd.nextText && cmd.prevStatus === cmd.nextStatus) {
+export function pushCommand(stack: UndoRedoStack, cmd: EditCommand, maxSize = 100): UndoRedoStack {
+  if (
+    cmd.kind === "line" &&
+    cmd.prevText === cmd.nextText &&
+    cmd.prevStatus === cmd.nextStatus &&
+    JSON.stringify(cmd.prevStyles) === JSON.stringify(cmd.nextStyles)
+  ) {
     return stack;
   }
   const nextPast = [...stack.past, cmd];

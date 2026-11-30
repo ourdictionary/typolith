@@ -225,9 +225,30 @@ class ProjectIndex:
         self,
         after_page_id: str | None = None,
         after_line_id: str | None = None,
+        sort: str = "order",
     ) -> dict[str, Any] | None:
-        """Return next line with status low_conf or disagree in document reading order (wraps around)."""
+        """Return next line with status low_conf or disagree (in reading order or worst-first)."""
         with self._connect() as conn:
+            if sort == "worst":
+                rows = conn.execute(
+                    """
+                    SELECT page_id, line_id, page_index, reading_order, text, conf, status
+                    FROM lines
+                    WHERE status IN ('low_conf', 'disagree')
+                    ORDER BY CASE WHEN status = 'disagree' THEN 0 ELSE 1 END ASC,
+                             COALESCE(conf, 0.0) ASC,
+                             page_index ASC,
+                             reading_order ASC
+                    """
+                ).fetchall()
+                if not rows:
+                    return None
+                if after_page_id and after_line_id:
+                    for idx, row in enumerate(rows):
+                        if row["page_id"] == after_page_id and row["line_id"] == after_line_id:
+                            return dict(rows[(idx + 1) % len(rows)])
+                return dict(rows[0])
+
             cursor_pos: tuple[int, int] | None = None
             if after_page_id and after_line_id:
                 row = conn.execute(
