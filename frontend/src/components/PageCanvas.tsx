@@ -3,6 +3,8 @@ import {
   ArrowUpFromLine,
   ChevronLeft,
   ChevronRight,
+  Columns2,
+  Combine,
   Contrast,
   Eye,
   Hash,
@@ -11,6 +13,7 @@ import {
   MoveHorizontal,
   PenTool,
   PlusSquare,
+  Rows2,
   Spline,
   Trash2,
   ZoomIn,
@@ -40,6 +43,8 @@ interface PageCanvasProps {
   ) => Promise<void>;
   onAddLine: (polygon: Point[]) => Promise<void>;
   onDeleteLine: (lineId: string) => Promise<void>;
+  onSplitLine: (lineId: string, axis: "horizontal" | "vertical") => Promise<void>;
+  onMergeLine: (lineId: string) => Promise<void>;
   onOpenImport: () => void;
 }
 
@@ -82,6 +87,8 @@ export function PageCanvas({
   onUpdateGeometry,
   onAddLine,
   onDeleteLine,
+  onSplitLine,
+  onMergeLine,
   onOpenImport,
 }: PageCanvasProps) {
   const scrollRef = useRef<HTMLDivElement | null>(null);
@@ -96,6 +103,7 @@ export function PageCanvas({
 
   const [spaceDown, setSpaceDown] = useState(false);
   const [draftPoly, setDraftPoly] = useState<Point[] | null>(null);
+  const [draftBaseline, setDraftBaseline] = useState<Point[] | null>(null);
   const [drawBox, setDrawBox] = useState<{ x0: number; y0: number; x1: number; y1: number } | null>(
     null
   );
@@ -103,6 +111,7 @@ export function PageCanvas({
   const dragRef = useRef<
     | { kind: "pan"; startX: number; startY: number; scrollL: number; scrollT: number }
     | { kind: "vertex"; lineId: string; vertexIdx: number; poly: Point[] }
+    | { kind: "baseline"; lineId: string; pointIdx: number; pts: Point[] }
     | { kind: "draw"; startX: number; startY: number }
     | null
   >(null);
@@ -119,6 +128,7 @@ export function PageCanvas({
 
   useEffect(() => {
     setDraftPoly(null);
+    setDraftBaseline(null);
   }, [selectedLineId, page?.id]);
 
   // Space-to-pan modifier listener
@@ -239,9 +249,37 @@ export function PageCanvas({
     ctx.scale(zoom, zoom);
 
     for (const region of page.regions) {
+      if (showOrder && page.regions.length > 1 && region.polygon.length >= 3) {
+        const rxs = region.polygon.map((p) => p[0]);
+        const rys = region.polygon.map((p) => p[1]);
+        const rx0 = Math.min(...rxs);
+        const ry0 = Math.min(...rys);
+        const rx1 = Math.max(...rxs);
+        const ry1 = Math.max(...rys);
+        ctx.save();
+        ctx.setLineDash([7 / zoom, 5 / zoom]);
+        ctx.lineWidth = 1.4 / zoom;
+        ctx.strokeStyle = "rgba(91, 143, 217, 0.55)";
+        ctx.strokeRect(rx0, ry0, Math.max(1, rx1 - rx0), Math.max(1, ry1 - ry0));
+        ctx.setLineDash([]);
+        const rfSize = Math.max(11, Math.round(12 / zoom));
+        ctx.font = `700 ${rfSize}px -apple-system, BlinkMacSystemFont, sans-serif`;
+        const regLabel =
+          region.region_type === "header" ? "Header" : `Col ${region.reading_order + 1}`;
+        const rPad = 4 / zoom;
+        const rtw = ctx.measureText(regLabel).width + rPad * 2;
+        const rth = rfSize + rPad;
+        ctx.fillStyle = "rgba(31, 68, 110, 0.85)";
+        ctx.fillRect(rx0, ry0, rtw, rth);
+        ctx.fillStyle = "#FFFFFF";
+        ctx.fillText(regLabel, rx0 + rPad, ry0 + rfSize);
+        ctx.restore();
+      }
+
       for (const line of region.lines) {
         const isSelected = line.id === selectedLineId;
         const poly = isSelected && draftPoly ? draftPoly : line.polygon;
+        const basePts = isSelected && draftBaseline ? draftBaseline : line.baseline;
         const palette = STATUS_STYLE[line.status] ?? STATUS_STYLE.ok;
 
         if (showPolygons && poly.length >= 2) {
@@ -258,11 +296,11 @@ export function PageCanvas({
           ctx.stroke();
         }
 
-        if (showBaselines && line.baseline.length >= 2) {
+        if (showBaselines && basePts.length >= 2) {
           ctx.beginPath();
-          ctx.moveTo(line.baseline[0][0], line.baseline[0][1]);
-          for (let i = 1; i < line.baseline.length; i++) {
-            ctx.lineTo(line.baseline[i][0], line.baseline[i][1]);
+          ctx.moveTo(basePts[0][0], basePts[0][1]);
+          for (let i = 1; i < basePts.length; i++) {
+            ctx.lineTo(basePts[i][0], basePts[i][1]);
           }
           ctx.lineWidth = (isSelected ? 2.4 : 1.4) / zoom;
           ctx.strokeStyle = isSelected ? "#A92626" : "rgba(169, 38, 38, 0.55)";
@@ -284,17 +322,29 @@ export function PageCanvas({
           ctx.fillText(label, lx + pad, Math.max(fontSize, ly - pad * 0.5));
         }
 
-        // Vertex handles in Edit mode
-        if (isSelected && tool === "edit" && poly.length >= 3) {
-          const r = 5.5 / zoom;
-          for (const [vx, vy] of poly) {
-            ctx.beginPath();
-            ctx.arc(vx, vy, r, 0, Math.PI * 2);
-            ctx.fillStyle = "#FFFFFF";
-            ctx.fill();
-            ctx.lineWidth = 2 / zoom;
-            ctx.strokeStyle = "#A92626";
-            ctx.stroke();
+        // Vertex and baseline handles in Edit mode
+        if (isSelected && tool === "edit") {
+          if (poly.length >= 3) {
+            const r = 5.5 / zoom;
+            for (const [vx, vy] of poly) {
+              ctx.beginPath();
+              ctx.arc(vx, vy, r, 0, Math.PI * 2);
+              ctx.fillStyle = "#FFFFFF";
+              ctx.fill();
+              ctx.lineWidth = 2 / zoom;
+              ctx.strokeStyle = "#A92626";
+              ctx.stroke();
+            }
+          }
+          if (basePts.length >= 2) {
+            const hs = 9 / zoom;
+            for (const [bx, by] of basePts) {
+              ctx.fillStyle = "#A92626";
+              ctx.fillRect(bx - hs / 2, by - hs / 2, hs, hs);
+              ctx.lineWidth = 1.6 / zoom;
+              ctx.strokeStyle = "#FFFFFF";
+              ctx.strokeRect(bx - hs / 2, by - hs / 2, hs, hs);
+            }
           }
         }
       }
@@ -361,20 +411,37 @@ export function PageCanvas({
       return;
     }
 
-    if (tool === "edit" && selectedLine && selectedLine.polygon.length >= 3) {
+    if (tool === "edit" && selectedLine) {
       const hitRadius = 11 / zoom;
-      const idx = selectedLine.polygon.findIndex(
-        ([vx, vy]) => Math.hypot(vx - px, vy - py) <= hitRadius
-      );
-      if (idx >= 0) {
-        dragRef.current = {
-          kind: "vertex",
-          lineId: selectedLine.id,
-          vertexIdx: idx,
-          poly: selectedLine.polygon.map((pt) => [pt[0], pt[1]] as Point),
-        };
-        setDraftPoly(selectedLine.polygon);
-        return;
+      if (selectedLine.baseline.length >= 2) {
+        const bIdx = selectedLine.baseline.findIndex(
+          ([bx, by]) => Math.hypot(bx - px, by - py) <= hitRadius
+        );
+        if (bIdx >= 0) {
+          dragRef.current = {
+            kind: "baseline",
+            lineId: selectedLine.id,
+            pointIdx: bIdx,
+            pts: selectedLine.baseline.map((pt) => [pt[0], pt[1]] as Point),
+          };
+          setDraftBaseline(selectedLine.baseline);
+          return;
+        }
+      }
+      if (selectedLine.polygon.length >= 3) {
+        const idx = selectedLine.polygon.findIndex(
+          ([vx, vy]) => Math.hypot(vx - px, vy - py) <= hitRadius
+        );
+        if (idx >= 0) {
+          dragRef.current = {
+            kind: "vertex",
+            lineId: selectedLine.id,
+            vertexIdx: idx,
+            poly: selectedLine.polygon.map((pt) => [pt[0], pt[1]] as Point),
+          };
+          setDraftPoly(selectedLine.polygon);
+          return;
+        }
       }
     }
 
@@ -404,6 +471,13 @@ export function PageCanvas({
       const next = d.poly.map((pt, idx) => (idx === d.vertexIdx ? ([px, py] as Point) : pt));
       d.poly = next;
       setDraftPoly(next);
+      return;
+    }
+    if (d.kind === "baseline") {
+      const [px, py] = toPageCoords(evt);
+      const next = d.pts.map((pt, idx) => (idx === d.pointIdx ? ([px, py] as Point) : pt));
+      d.pts = next;
+      setDraftBaseline(next);
     }
   }
 
@@ -416,6 +490,13 @@ export function PageCanvas({
       const finalPoly = d.poly;
       setDraftPoly(null);
       await onUpdateGeometry(d.lineId, { polygon: finalPoly });
+      return;
+    }
+
+    if (d.kind === "baseline") {
+      const finalBaseline = d.pts;
+      setDraftBaseline(null);
+      await onUpdateGeometry(d.lineId, { baseline: finalBaseline });
       return;
     }
 
@@ -525,6 +606,34 @@ export function PageCanvas({
             >
               <ArrowDownFromLine size={15} />
               <span>{t.lowerTopBtn}</span>
+            </button>
+            <button
+              type="button"
+              className="mini-action-btn"
+              onClick={() => void onSplitLine(selectedLine.id, "horizontal")}
+              title={t.splitHorizBtn}
+              aria-label={t.splitHorizBtn}
+            >
+              <Rows2 size={15} />
+            </button>
+            <button
+              type="button"
+              className="mini-action-btn"
+              onClick={() => void onSplitLine(selectedLine.id, "vertical")}
+              title={t.splitVertBtn}
+              aria-label={t.splitVertBtn}
+            >
+              <Columns2 size={15} />
+            </button>
+            <button
+              type="button"
+              className="mini-action-btn"
+              disabled={allLines[allLines.length - 1]?.id === selectedLine.id}
+              onClick={() => void onMergeLine(selectedLine.id)}
+              title={t.mergeNextBtn}
+              aria-label={t.mergeNextBtn}
+            >
+              <Combine size={15} />
             </button>
             <button
               type="button"

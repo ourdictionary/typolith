@@ -4,6 +4,7 @@ import { LineStripEditor } from "./components/LineStripEditor";
 import {
   ExportModal,
   ImportModal,
+  ReplaceModal,
   SettingsDrawer,
   ShortcutsModal,
   TrainModal,
@@ -31,6 +32,7 @@ import type {
   Point,
   ProjectInfo,
   RecognizeResponse,
+  ReplaceResponse,
   ScriptProfile,
   SearchHit,
   SegmentResponse,
@@ -48,7 +50,7 @@ function isEditableFocus(target: EventTarget | null): boolean {
   return target.isContentEditable;
 }
 
-type ModalKind = "import" | "export" | "vlm" | "train" | "settings" | "shortcuts" | null;
+type ModalKind = "import" | "export" | "vlm" | "train" | "replace" | "settings" | "shortcuts" | null;
 
 export default function App() {
   const [theme, setTheme] = useState<ThemeMode>(() => {
@@ -216,6 +218,11 @@ export default function App() {
 
   const pageFlaggedCount = useMemo(
     () => pageLines.filter((l) => l.status === "low_conf" || l.status === "disagree").length,
+    [pageLines]
+  );
+
+  const verifiablePageCount = useMemo(
+    () => pageLines.filter((l) => l.status === "ok" && l.text.trim().length > 0).length,
     [pageLines]
   );
 
@@ -709,6 +716,120 @@ export default function App() {
     [activePageId, loadOverview]
   );
 
+  const handleSplitLine = useCallback(
+    async (lineId: string, axis: "horizontal" | "vertical") => {
+      if (!activePageId) return;
+      try {
+        const res = await fetch(
+          apiUrl(
+            `/api/pages/${encodeURIComponent(activePageId)}/lines/${encodeURIComponent(lineId)}/split`
+          ),
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ axis }),
+          }
+        );
+        if (!res.ok) {
+          const body = (await res.json().catch(() => ({}))) as { detail?: string };
+          throw new Error(body.detail || "Split line failed");
+        }
+        const data = (await res.json()) as { page: Page; second_line: TextLine };
+        setActivePage(data.page);
+        setSelectedLineId(data.second_line.id);
+        await loadOverview();
+      } catch (err) {
+        setError(err instanceof Error ? err.message : String(err));
+      }
+    },
+    [activePageId, loadOverview]
+  );
+
+  const handleMergeLine = useCallback(
+    async (lineId: string) => {
+      if (!activePageId) return;
+      try {
+        const res = await fetch(
+          apiUrl(
+            `/api/pages/${encodeURIComponent(activePageId)}/lines/${encodeURIComponent(lineId)}/merge`
+          ),
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({}),
+          }
+        );
+        if (!res.ok) {
+          const body = (await res.json().catch(() => ({}))) as { detail?: string };
+          throw new Error(body.detail || "Merge line failed");
+        }
+        const data = (await res.json()) as { page: Page; line: TextLine };
+        setActivePage(data.page);
+        setSelectedLineId(data.line.id);
+        await loadOverview();
+      } catch (err) {
+        setError(err instanceof Error ? err.message : String(err));
+      }
+    },
+    [activePageId, loadOverview]
+  );
+
+  const handleReorderLine = useCallback(
+    async (lineId: string, direction: "up" | "down") => {
+      if (!activePageId) return;
+      try {
+        const res = await fetch(
+          apiUrl(
+            `/api/pages/${encodeURIComponent(activePageId)}/lines/${encodeURIComponent(lineId)}/reorder`
+          ),
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ direction }),
+          }
+        );
+        if (!res.ok) {
+          const body = (await res.json().catch(() => ({}))) as { detail?: string };
+          throw new Error(body.detail || "Reorder line failed");
+        }
+        const data = (await res.json()) as { page: Page };
+        setActivePage(data.page);
+        setSelectedLineId(lineId);
+        await loadOverview();
+      } catch (err) {
+        setError(err instanceof Error ? err.message : String(err));
+      }
+    },
+    [activePageId, loadOverview]
+  );
+
+  const handleVerifyPageLines = useCallback(async () => {
+    if (!activePageId) return;
+    setBusyAction("verify");
+    try {
+      const res = await fetch(
+        apiUrl(`/api/pages/${encodeURIComponent(activePageId)}/verify-all`),
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ include_flagged: false }),
+        }
+      );
+      if (!res.ok) {
+        const body = (await res.json().catch(() => ({}))) as { detail?: string };
+        throw new Error(body.detail || "Verify page failed");
+      }
+      const data = (await res.json()) as { page: Page; updated: number };
+      setActivePage(data.page);
+      await loadOverview();
+      showNotice(`${t.verifiedOf}: +${data.updated}`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusyAction(null);
+    }
+  }, [activePageId, loadOverview, showNotice, t.verifiedOf]);
+
   const handleSaveProject = useCallback(
     async (payload: { name: string; script_profile: ScriptProfile; raise_top_px: number }) => {
       setBusyAction("settings");
@@ -751,6 +872,11 @@ export default function App() {
         evt.preventDefault();
         setSidebarCollapsed(false);
         window.setTimeout(() => searchInputRef.current?.focus(), 20);
+        return;
+      }
+      if ((evt.metaKey || evt.ctrlKey) && evt.key.toLowerCase() === "h") {
+        evt.preventDefault();
+        setActiveModal("replace");
         return;
       }
       if (evt.key === "F8") {
@@ -932,6 +1058,7 @@ export default function App() {
             }}
             onToggleCollapse={() => setSidebarCollapsed((c) => !c)}
             onOpenImport={() => setActiveModal("import")}
+            onOpenReplace={() => setActiveModal("replace")}
             searchInputRef={searchInputRef}
           />
         )}
@@ -969,6 +1096,8 @@ export default function App() {
                 onUpdateGeometry={handleUpdateGeometry}
                 onAddLine={handleAddLine}
                 onDeleteLine={handleDeleteLine}
+                onSplitLine={handleSplitLine}
+                onMergeLine={handleMergeLine}
                 onOpenImport={() => setActiveModal("import")}
               />
             )}
@@ -981,10 +1110,13 @@ export default function App() {
                     lines={pageLines}
                     selectedLineId={selectedLineId}
                     onlyFlagged={onlyFlagged}
+                    verifiableCount={verifiablePageCount}
                     busy={busyAction !== null}
                     t={t}
                     onToggleOnlyFlagged={setOnlyFlagged}
                     onSelectLine={setSelectedLineId}
+                    onReorderLine={handleReorderLine}
+                    onVerifyPage={handleVerifyPageLines}
                     onSegmentCurrent={() => void handleSegmentCurrent()}
                   />
                 </div>
@@ -1087,6 +1219,24 @@ export default function App() {
           t={t}
           busy={busyAction !== null}
           onDownloadBundle={(onlyVer) => handleExportDownload("train-bundle", 300, onlyVer)}
+          onClose={() => setActiveModal(null)}
+        />
+      )}
+
+      {activeModal === "replace" && (
+        <ReplaceModal
+          t={t}
+          activePageId={activePageId}
+          onAfterApply={async (updated, res) => {
+            await loadOverview();
+            if (updated && activePageId) {
+              const refreshed = (await fetch(
+                apiUrl(`/api/pages/${encodeURIComponent(activePageId)}`)
+              ).then((r) => r.json())) as Page;
+              setActivePage(refreshed);
+            }
+            showNotice(`${t.replaceStatsTotal}: ${res.total_replacements} (${res.matched_lines})`);
+          }}
           onClose={() => setActiveModal(null)}
         />
       )}

@@ -5,13 +5,14 @@ from __future__ import annotations
 import io
 import os
 import random
+import re
 import statistics
 import subprocess
 import tempfile
 import unicodedata
 import zipfile
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 from PIL import Image, ImageDraw
 
@@ -477,6 +478,24 @@ class TypolithProject:
         for idx, ln in enumerate(region.lines):
             ln.reading_order = idx
 
+    def _renumber_page_lines(self, page: Page) -> None:
+        """Assign contiguous 0..N-1 reading_order across all regions on a page."""
+        seq = 0
+        for reg in sorted(page.regions, key=lambda r: r.reading_order):
+            for ln in reg.lines:
+                ln.reading_order = seq
+                seq += 1
+
+    def _next_line_id(self, page: Page) -> str:
+        existing_nums = []
+        for reg in page.regions:
+            for ln in reg.lines:
+                tail = ln.id.rsplit("_l", 1)[-1]
+                if tail.isdigit():
+                    existing_nums.append(int(tail))
+        next_num = (max(existing_nums) + 1) if existing_nums else 1
+        return f"{page.id}_l{next_num:03d}"
+
     def add_line(
         self,
         page_id: str,
@@ -510,13 +529,6 @@ class TypolithProject:
         else:
             target_reg = page.regions[0]
 
-        existing_nums = []
-        for reg in page.regions:
-            for ln in reg.lines:
-                tail = ln.id.rsplit("_l", 1)[-1]
-                if tail.isdigit():
-                    existing_nums.append(int(tail))
-        next_num = (max(existing_nums) + 1) if existing_nums else 1
         clamped_poly = self._clamp_points(polygon, page.width, page.height)
 
         if baseline and len(baseline) >= 2:
@@ -530,7 +542,7 @@ class TypolithProject:
             clamped_base = [(x0, by), (x1, by)]
 
         new_line = TextLine(
-            id=f"{page.id}_l{next_num:03d}",
+            id=self._next_line_id(page),
             reading_order=len(target_reg.lines),
             baseline=clamped_base,
             polygon=clamped_poly,
@@ -539,6 +551,7 @@ class TypolithProject:
         )
         target_reg.lines.append(new_line)
         self._renumber_region_lines(target_reg)
+        self._renumber_page_lines(page)
         if page.status == "new":
             page.status = "segmented"
         self.save_page(page)
@@ -552,8 +565,312 @@ class TypolithProject:
                 if line.id == line_id:
                     region.lines.pop(idx)
                     self._renumber_region_lines(region)
+                    self._renumber_page_lines(page)
                     return self.save_page(page)
         raise KeyError(f"Line {line_id} not found on page {page_id}")
+
+    def split_line(
+        self,
+        page_id: str,
+        line_id: str,
+        axis: Literal["horizontal", "vertical"] = "horizontal",
+        split_pos: int | None = None,
+    ) -> tuple[Page, TextLine, TextLine]:
+        """Split a line bounding box into two non-overlapping lines along horizontal or vertical axis."""
+        page = self.get_page(page_id)
+        for region in page.regions:
+            for idx, line in enumerate(region.lines):
+                if line.id != line_id:
+                    continue
+                pts = line.polygon or line.baseline
+                if not pts:
+                    raise ValueError(f"Line {line_id} has no geometry to split")
+                xs = [p[0] for p in pts]
+                ys = [p[1] for p in pts]
+                x0, x1 = min(xs), max(xs)
+                y0, y1 = min(ys), max(ys)
+
+                if axis == "horizontal":
+                    if (y1 - y0) < 8:
+                        raise ValueError("Line is too short vertically to split")
+                    mid = (y0 + y1) // 2 if split_pos is None else int(split_pos)
+                    if not (y0 + 3 <= mid <= y1 - 3):
+                        raise ValueError(f"split_pos {mid} outside valid vertical range [{y0 + 3}, {y1 - 3}]")
+                    poly1 = self._clamp_points([(x0, y0), (x1, y0), (x1, mid), (x0, mid)], page.width, page.height)
+                    poly2 = self._clamp_points([(x0, mid + 1), (x1, mid + 1), (x1, y1), (x0, y1)], page.width, page.height)
+                    by1 = max(y0, min(mid, int(round(y0 + 0.78 * (mid - y0)))))
+                    by2 = max(mid + 1, min(y1, int(round((mid + 1) + 0.78 * (y1 - (mid + 1))))))
+                    base1 = self._clamp_points([(x0, by1), (x1, by1)], page.width, page.height)
+                    base2 = self._clamp_points([(x0, by2), (x1, by2)], page.width, page.height)
+                elif axis == "vertical":
+                    if (x1 - x0) < 12:
+                        raise ValueError("Line is too narrow horizontally to split")
+                    mid = (x0 + x1) // 2 if split_pos is None else int(split_pos)
+                    if not (x0 + 5 <= mid <= x1 - 5):
+                        raise ValueError(f"split_pos {mid} outside valid horizontal range [{x0 + 5}, {x1 - 5}]")
+                    poly1 = self._clamp_points([(x0, y0), (mid, y0), (mid, y1), (x0, y1)], page.width, page.height)
+                    poly2 = self._clamp_points([(mid + 1, y0), (x1, y0), (x1, y1), (mid + 1, y1)], page.width, page.height)
+                    if line.baseline:
+                        by_avg = int(round(sum(p[1] for p in line.baseline) / len(line.baseline)))
+                    else:
+                        by_avg = int(round(y0 + 0.78 * (y1 - y0)))
+                    by_avg = max(y0, min(y1, by_avg))
+                    base1 = self._clamp_points([(x0, by_avg), (mid, by_avg)], page.width, page.height)
+                    base2 = self._clamp_points([(mid + 1, by_avg), (x1, by_avg)], page.width, page.height)
+                else:
+                    raise ValueError(f"Invalid split axis: {axis}")
+
+                line.polygon = poly1
+                line.raw_polygon = None
+                line.baseline = base1
+
+                second_line = TextLine(
+                    id=self._next_line_id(page),
+                    reading_order=line.reading_order + 1,
+                    baseline=base2,
+                    polygon=poly2,
+                    text="",
+                    conf=None,
+                    status="ok",
+                    hypotheses=[],
+                    styles=[],
+                )
+                region.lines.insert(idx + 1, second_line)
+                self._renumber_page_lines(page)
+                self.save_page(page)
+                return page, line, second_line
+        raise KeyError(f"Line {line_id} not found on page {page_id}")
+
+    def merge_lines(
+        self,
+        page_id: str,
+        line_id: str,
+        target_line_id: str | None = None,
+    ) -> tuple[Page, TextLine]:
+        """Merge a line with target_line_id (or the next line in reading order)."""
+        page = self.get_page(page_id)
+        flat: list[tuple[TextRegion, int, TextLine]] = []
+        for reg in sorted(page.regions, key=lambda r: r.reading_order):
+            for idx, ln in enumerate(reg.lines):
+                flat.append((reg, idx, ln))
+
+        first_pos = next((i for i, (_, _, ln) in enumerate(flat) if ln.id == line_id), None)
+        if first_pos is None:
+            raise KeyError(f"Line {line_id} not found on page {page_id}")
+
+        if target_line_id is None:
+            if first_pos + 1 >= len(flat):
+                raise ValueError("No next line on page to merge with")
+            second_pos = first_pos + 1
+        else:
+            if target_line_id == line_id:
+                raise ValueError("Cannot merge a line with itself")
+            second_pos = next((i for i, (_, _, ln) in enumerate(flat) if ln.id == target_line_id), None)
+            if second_pos is None:
+                raise KeyError(f"Target line {target_line_id} not found on page {page_id}")
+
+        reg1, _, first_line = flat[first_pos]
+        reg2, idx2, second_line = flat[second_pos]
+
+        pts1 = first_line.polygon or first_line.baseline
+        pts2 = second_line.polygon or second_line.baseline
+        all_pts = pts1 + pts2
+        if all_pts:
+            xs = [p[0] for p in all_pts]
+            ys = [p[1] for p in all_pts]
+            x0, x1 = min(xs), max(xs)
+            y0, y1 = min(ys), max(ys)
+            first_line.polygon = self._clamp_points([(x0, y0), (x1, y0), (x1, y1), (x0, y1)], page.width, page.height)
+            first_line.raw_polygon = None
+            b_pts = first_line.baseline + second_line.baseline
+            if b_pts:
+                by = int(round(sum(p[1] for p in b_pts) / len(b_pts)))
+            else:
+                by = int(round(y0 + 0.78 * (y1 - y0)))
+            by = max(y0, min(y1, by))
+            first_line.baseline = self._clamp_points([(x0, by), (x1, by)], page.width, page.height)
+
+        t1 = unicodedata.normalize("NFC", first_line.text.strip())
+        t2 = unicodedata.normalize("NFC", second_line.text.strip())
+        if t1 and t2:
+            merged_text = unicodedata.normalize("NFC", f"{t1} {t2}")
+            shift = len(t1) + 1
+        elif t1:
+            merged_text = t1
+            shift = 0
+        else:
+            merged_text = t2
+            shift = 0
+
+        merged_styles = list(first_line.styles)
+        for sp in second_line.styles:
+            merged_styles.append(
+                ColorSpan(
+                    offset=sp.offset + shift,
+                    length=sp.length,
+                    color=sp.color,
+                    kind=sp.kind,
+                )
+            )
+
+        first_line.text = merged_text
+        first_line.styles = merged_styles
+        first_line.hypotheses = []
+        if first_line.status == "verified" and second_line.status == "verified":
+            first_line.status = "verified"
+        else:
+            first_line.status = "ok"
+
+        # Remove second line from its actual region list
+        reg2.lines = [ln for ln in reg2.lines if ln.id != second_line.id]
+        if reg2 is not reg1:
+            _ = idx2
+        self._renumber_page_lines(page)
+        self.save_page(page)
+        return page, first_line
+
+    def reorder_line(
+        self,
+        page_id: str,
+        line_id: str,
+        direction: Literal["up", "down"],
+    ) -> Page:
+        """Move a line up or down by one step in page reading order (across regions if at boundary)."""
+        page = self.get_page(page_id)
+        ordered_regions = sorted(page.regions, key=lambda r: r.reading_order)
+        for r_idx, reg in enumerate(ordered_regions):
+            for l_idx, _ in enumerate(reg.lines):
+                if reg.lines[l_idx].id != line_id:
+                    continue
+                if direction == "up":
+                    if l_idx > 0:
+                        reg.lines[l_idx - 1], reg.lines[l_idx] = reg.lines[l_idx], reg.lines[l_idx - 1]
+                    elif r_idx > 0:
+                        ln = reg.lines.pop(l_idx)
+                        ordered_regions[r_idx - 1].lines.append(ln)
+                    else:
+                        raise ValueError("Line is already first in reading order")
+                elif direction == "down":
+                    if l_idx + 1 < len(reg.lines):
+                        reg.lines[l_idx], reg.lines[l_idx + 1] = reg.lines[l_idx + 1], reg.lines[l_idx]
+                    elif r_idx + 1 < len(ordered_regions):
+                        ln = reg.lines.pop(l_idx)
+                        ordered_regions[r_idx + 1].lines.insert(0, ln)
+                    else:
+                        raise ValueError("Line is already last in reading order")
+                else:
+                    raise ValueError(f"Invalid reorder direction: {direction}")
+
+                self._renumber_page_lines(page)
+                return self.save_page(page)
+        raise KeyError(f"Line {line_id} not found on page {page_id}")
+
+    def verify_page_lines(self, page_id: str, include_flagged: bool = False) -> tuple[Page, int]:
+        """Mark eligible non-empty lines on a page as verified."""
+        page = self.get_page(page_id)
+        updated = 0
+        all_lines = [ln for r in page.regions for ln in r.lines]
+        for ln in all_lines:
+            if not ln.text.strip() or ln.status == "verified":
+                continue
+            if not include_flagged and ln.status in {"low_conf", "disagree"}:
+                continue
+            ln.status = "verified"
+            updated += 1
+
+        if all_lines and all(ln.status == "verified" for ln in all_lines):
+            page.status = "verified"
+        self.save_page(page)
+        return page, updated
+
+    def find_and_replace(
+        self,
+        find: str,
+        replace: str,
+        *,
+        regex: bool = False,
+        case_sensitive: bool = True,
+        scope: Literal["page", "project"] = "project",
+        page_id: str | None = None,
+        include_verified: bool = False,
+        dry_run: bool = True,
+        max_previews: int = 30,
+    ) -> dict[str, Any]:
+        """Search and optionally replace text across one page or the entire project."""
+        if not find:
+            raise ValueError("Search pattern cannot be empty")
+        if scope == "page":
+            if not page_id:
+                raise ValueError("page_id is required when scope='page'")
+            if page_id not in self.manifest.pages:
+                raise KeyError(f"Unknown page_id: {page_id}")
+            target_pages = [page_id]
+        else:
+            target_pages = list(self.manifest.pages)
+
+        flags = 0 if case_sensitive else re.IGNORECASE
+        try:
+            pattern = re.compile(find if regex else re.escape(find), flags)
+        except re.error as exc:
+            raise ValueError(f"Invalid regex pattern: {exc}") from exc
+
+        norm_replace = unicodedata.normalize("NFC", replace)
+        matched_lines = 0
+        total_replacements = 0
+        skipped_verified = 0
+        pages_affected = 0
+        previews: list[dict[str, str]] = []
+
+        for pid in target_pages:
+            page = self.get_page(pid)
+            page_changed = False
+            for reg in sorted(page.regions, key=lambda r: r.reading_order):
+                for ln in sorted(reg.lines, key=lambda l: l.reading_order):
+                    if not ln.text:
+                        continue
+                    if not regex:
+                        new_text, count = pattern.subn(lambda _m: norm_replace, ln.text)
+                    else:
+                        try:
+                            new_text, count = pattern.subn(norm_replace, ln.text)
+                        except re.error as exc:
+                            raise ValueError(f"Invalid replacement template: {exc}") from exc
+                    if count == 0:
+                        continue
+                    if ln.status == "verified" and not include_verified:
+                        skipped_verified += 1
+                        continue
+                    new_nfc = unicodedata.normalize("NFC", new_text)
+                    matched_lines += 1
+                    total_replacements += count
+                    if not page_changed:
+                        pages_affected += 1
+                        page_changed = True
+                    if len(previews) < max_previews:
+                        previews.append(
+                            {
+                                "page_id": pid,
+                                "line_id": ln.id,
+                                "status": ln.status,
+                                "before": ln.text,
+                                "after": new_nfc,
+                            }
+                        )
+                    if not dry_run:
+                        ln.text = new_nfc
+            if page_changed and not dry_run:
+                self.save_page(page)
+
+        return {
+            "dry_run": dry_run,
+            "matched_lines": matched_lines,
+            "total_replacements": total_replacements,
+            "pages_affected": pages_affected,
+            "skipped_verified": skipped_verified,
+            "previews": previews,
+            "truncated_previews": max(0, matched_lines - len(previews)),
+            "stats": self.index.get_stats(),
+        }
 
     def import_pagexml_bundle(self, source: Path, mark_verified: bool = False) -> list[Page]:
         """Import a folder or ZIP containing page images and matching PAGE XML files (e.g. Transkribus export)."""

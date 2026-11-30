@@ -44,21 +44,85 @@ def _otsu_threshold(gray: np.ndarray) -> int:
     return thresh
 
 
-def _find_columns(ink: np.ndarray) -> list[tuple[int, int]]:
+def _detect_layout_columns(ink: np.ndarray) -> tuple[int | None, list[tuple[int, int]]]:
+    """Detect optional header boundary and 1 or 2 columns (white gutter or vertical divider rule)."""
     h, w = ink.shape
     total_ink = int(ink.sum())
     if w < 100 or total_ink == 0:
-        return [(0, w)]
+        return None, [(0, w)]
 
-    col_density = ink.sum(axis=0).astype(np.float64) / float(max(1, h))
+    body = ink[int(0.10 * h) : int(0.90 * h), :] if h >= 120 else ink
+    bh = max(1, body.shape[0])
+    col_density = body.sum(axis=0).astype(np.float64) / float(bh)
     band_start = int(0.35 * w)
     band_end = int(0.65 * w)
     min_valley_w = max(4, int(0.02 * w))
 
+    # Case A: vertical divider rule (19th-century dictionaries/lexicons), checked before white valley
+    # so wide margins beside a divider line don't mask the rule and split running headers in half.
+    max_core_w = max(20, int(0.025 * w))
+    max_exp_w = max(28, int(0.035 * w))
+    rule_runs: list[tuple[int, int, float]] = []
+    r_start: int | None = None
+    for x in range(band_start, band_end):
+        if col_density[x] >= 0.25:
+            if r_start is None:
+                r_start = x
+        elif r_start is not None:
+            rw = x - r_start
+            if 1 <= rw <= max_core_w:
+                peak = float(col_density[r_start:x].max())
+                rule_runs.append((r_start, x - 1, peak))
+            r_start = None
+    if r_start is not None:
+        rw = band_end - r_start
+        if 1 <= rw <= max_core_w:
+            peak = float(col_density[r_start:band_end].max())
+            rule_runs.append((r_start, band_end - 1, peak))
+
+    rule_runs.sort(key=lambda item: item[2], reverse=True)
+    for rl_init, rr_init, _ in rule_runs:
+        rule_l, rule_r = rl_init, rr_init
+        while rule_l > 0 and col_density[rule_l - 1] >= 0.05:
+            rule_l -= 1
+        while rule_r + 1 < w and col_density[rule_r + 1] >= 0.05:
+            rule_r += 1
+        if (rule_r - rule_l + 1) > max_exp_w:
+            continue
+
+        left_slice = col_density[max(0, rule_l - 28) : rule_l]
+        right_slice = col_density[rule_r + 1 : min(w, rule_r + 29)]
+        if len(left_slice) == 0 or len(right_slice) == 0:
+            continue
+        if float(left_slice.min()) >= 0.025 or float(right_slice.min()) >= 0.025:
+            continue
+
+        left_mass = float(ink[:, :rule_l].sum()) / float(total_ink)
+        right_mass = float(ink[:, rule_r + 1 :].sum()) / float(total_ink)
+        if left_mass < 0.08 or right_mass < 0.08:
+            continue
+
+        rule_row = ink[:, max(0, rule_l - 1) : min(w, rule_r + 2)].any(axis=1)
+        win = min(80, max(36, h // 15))
+        y_limit = int(0.45 * h)
+        header_y_end: int | None = None
+        min_header_y = max(24, int(0.04 * h))
+        for y in range(0, max(1, y_limit - win + 1)):
+            if float(rule_row[y : y + win].mean()) >= 0.75:
+                if y >= min_header_y and int(ink[: max(0, y - 4), :].sum()) > 0:
+                    header_y_end = y - 4
+                break
+
+        left_end = max(1, rule_l - 2)
+        right_start = min(w - 1, rule_r + 3)
+        if left_end > 0 and right_start < w:
+            return header_y_end, [(0, left_end), (right_start, w)]
+
+    # Case B: white gutter valley (clean 2-column layout without a divider line)
     best_span: tuple[int, int] | None = None
     run_start: int | None = None
     for x in range(band_start, band_end):
-        if col_density[x] < 0.01:
+        if col_density[x] < 0.015:
             if run_start is None:
                 run_start = x
         elif run_start is not None:
@@ -74,8 +138,61 @@ def _find_columns(ink: np.ndarray) -> list[tuple[int, int]]:
         left_mass = float(ink[:, :split_x].sum()) / float(total_ink)
         right_mass = float(ink[:, split_x:].sum()) / float(total_ink)
         if left_mass >= 0.05 and right_mass >= 0.05:
-            return [(0, split_x), (split_x, w)]
-    return [(0, w)]
+            return None, [(0, split_x), (split_x, w)]
+
+    return None, [(0, w)]
+
+
+def _find_columns(ink: np.ndarray) -> list[tuple[int, int]]:
+    """Backward-compatible wrapper returning detected column X spans."""
+    _, columns = _detect_layout_columns(ink)
+    return columns
+
+
+def _trim_band(row_counts: np.ndarray, y0: int, y1: int) -> tuple[int, int] | None:
+    while y0 <= y1 and row_counts[y0] <= 0:
+        y0 += 1
+    while y1 >= y0 and row_counts[y1] <= 0:
+        y1 -= 1
+    return (y0, y1) if y0 <= y1 else None
+
+
+def _split_tall_band(
+    row_counts: np.ndarray,
+    y0: int,
+    y1: int,
+    med_h: float,
+    depth: int = 0,
+) -> list[tuple[int, int]]:
+    bh = y1 - y0 + 1
+    if depth >= 8 or bh < max(26, int(round(1.85 * med_h))):
+        return [(y0, y1)]
+
+    seg = row_counts[y0 : y1 + 1].astype(np.float64)
+    if len(seg) < 5:
+        return [(y0, y1)]
+    smoothed = np.convolve(seg, np.array([0.25, 0.5, 0.25]), mode="same")
+
+    pad = max(8, int(round(0.60 * med_h)))
+    if pad >= len(smoothed) - pad:
+        return [(y0, y1)]
+
+    interior = smoothed[pad : len(smoothed) - pad]
+    rel_min = pad + int(np.argmin(interior))
+    left_max = float(smoothed[:rel_min].max()) if rel_min > 0 else 0.0
+    right_max = float(smoothed[rel_min + 1 :].max()) if rel_min + 1 < len(smoothed) else 0.0
+    lower_peak = min(left_max, right_max)
+    if lower_peak <= 0.0 or float(smoothed[rel_min]) > 0.42 * lower_peak:
+        return [(y0, y1)]
+
+    top_band = _trim_band(row_counts, y0, y0 + rel_min - 1)
+    bot_band = _trim_band(row_counts, y0 + rel_min + 1, y1)
+    out: list[tuple[int, int]] = []
+    if top_band is not None:
+        out.extend(_split_tall_band(row_counts, top_band[0], top_band[1], med_h, depth + 1))
+    if bot_band is not None:
+        out.extend(_split_tall_band(row_counts, bot_band[0], bot_band[1], med_h, depth + 1))
+    return out or [(y0, y1)]
 
 
 def _segment_line_bands(col_ink: np.ndarray) -> list[tuple[int, int]]:
@@ -125,13 +242,100 @@ def _segment_line_bands(col_ink: np.ndarray) -> list[tuple[int, int]]:
             merged.append((y0, y1))
         i += 1
 
-    return [(y0, y1) for y0, y1 in merged if (y1 - y0 + 1) >= 6]
+    filtered = [(y0, y1) for y0, y1 in merged if (y1 - y0 + 1) >= 6]
+    if not filtered:
+        return []
+
+    normal_heights = [y1 - y0 + 1 for y0, y1 in filtered if 8 <= (y1 - y0 + 1) <= 95]
+    med_h = float(np.median(normal_heights)) if normal_heights else med_h
+
+    split_bands: list[tuple[int, int]] = []
+    for y0, y1 in filtered:
+        split_bands.extend(_split_tall_band(row_counts, y0, y1, med_h))
+    return [(y0, y1) for y0, y1 in split_bands if (y1 - y0 + 1) >= 6]
 
 
 class ProjectionLayoutEngine:
-    """Self-contained Otsu + column-valley + projection layout segmenter."""
+    """Self-contained Otsu + column-valley/rule + projection layout segmenter."""
 
     name = "projection"
+
+    def _extract_region_lines(
+        self,
+        sub_ink: np.ndarray,
+        page_id: str,
+        x_offset: int,
+        y_offset: int,
+        image_height: int,
+        raise_top_px: int,
+        global_line_counter: list[int],
+        region_id: str,
+        region_order: int,
+        region_type: str,
+    ) -> TextRegion | None:
+        bands = _segment_line_bands(sub_ink)
+        lines: list[TextLine] = []
+        reg_xs: list[int] = []
+        reg_ys: list[int] = []
+
+        for y0_rel, y1_rel in bands:
+            band_ink = sub_ink[y0_rel : y1_rel + 1, :]
+            ys_rel, xs_rel = np.nonzero(band_ink)
+            if len(xs_rel) == 0:
+                continue
+            lx0 = x_offset + int(xs_rel.min())
+            lx1 = x_offset + int(xs_rel.max())
+            if (lx1 - lx0 + 1) < 12:
+                continue
+
+            y0 = y_offset + y0_rel
+            y1 = y_offset + y1_rel
+            by = int(round(float(y0) + float(np.percentile(ys_rel, 78))))
+            by = max(y0, min(y1, by))
+
+            baseline = [(lx0, by), (lx1, by)]
+            raw_poly = [(lx0, y0), (lx1, y0), (lx1, y1), (lx0, y1)]
+            raised_poly = raise_polygon_top(
+                raw_poly,
+                baseline,
+                min_above_baseline_px=raise_top_px,
+                image_height=image_height,
+            )
+
+            global_line_counter[0] += 1
+            lnum = global_line_counter[0]
+            lines.append(
+                TextLine(
+                    id=f"{page_id}_l{lnum:03d}",
+                    reading_order=lnum - 1,
+                    baseline=baseline,
+                    polygon=raised_poly,
+                    raw_polygon=raw_poly,
+                    text="",
+                    conf=None,
+                    status="ok",
+                )
+            )
+            for px, py in raised_poly:
+                reg_xs.append(px)
+                reg_ys.append(py)
+
+        if not lines:
+            return None
+
+        reg_poly = [
+            (min(reg_xs), min(reg_ys)),
+            (max(reg_xs), min(reg_ys)),
+            (max(reg_xs), max(reg_ys)),
+            (min(reg_xs), max(reg_ys)),
+        ]
+        return TextRegion(
+            id=region_id,
+            reading_order=region_order,
+            region_type=region_type,
+            polygon=reg_poly,
+            lines=lines,
+        )
 
     def segment_page(
         self,
@@ -162,72 +366,45 @@ class ProjectionLayoutEngine:
         if int(ink.sum()) == 0:
             return []
 
-        columns = _find_columns(ink)
+        header_y_end, columns = _detect_layout_columns(ink)
         regions: list[TextRegion] = []
-        global_line_idx = 0
+        global_line_counter = [0]
+        region_order = 0
 
+        if header_y_end is not None and header_y_end > margin_y:
+            hdr_reg = self._extract_region_lines(
+                sub_ink=ink[:header_y_end, :],
+                page_id=page_id,
+                x_offset=0,
+                y_offset=0,
+                image_height=h,
+                raise_top_px=raise_top_px,
+                global_line_counter=global_line_counter,
+                region_id="r0",
+                region_order=region_order,
+                region_type="header",
+            )
+            if hdr_reg is not None:
+                regions.append(hdr_reg)
+                region_order += 1
+
+        y_offset = header_y_end if header_y_end is not None else 0
         for r_idx, (cx0, cx1) in enumerate(columns, start=1):
-            col_ink = ink[:, cx0:cx1]
-            bands = _segment_line_bands(col_ink)
-            lines: list[TextLine] = []
-            reg_xs: list[int] = []
-            reg_ys: list[int] = []
-
-            for y0, y1 in bands:
-                band_ink = col_ink[y0 : y1 + 1, :]
-                ys_rel, xs_rel = np.nonzero(band_ink)
-                if len(xs_rel) == 0:
-                    continue
-                lx0 = cx0 + int(xs_rel.min())
-                lx1 = cx0 + int(xs_rel.max())
-                if (lx1 - lx0 + 1) < 12:
-                    continue
-
-                by = int(round(float(y0) + float(np.percentile(ys_rel, 78))))
-                by = max(y0, min(y1, by))
-
-                baseline = [(lx0, by), (lx1, by)]
-                raw_poly = [(lx0, y0), (lx1, y0), (lx1, y1), (lx0, y1)]
-                raised_poly = raise_polygon_top(
-                    raw_poly,
-                    baseline,
-                    min_above_baseline_px=raise_top_px,
-                    image_height=h,
-                )
-
-                global_line_idx += 1
-                lines.append(
-                    TextLine(
-                        id=f"{page_id}_l{global_line_idx:03d}",
-                        reading_order=global_line_idx - 1,
-                        baseline=baseline,
-                        polygon=raised_poly,
-                        raw_polygon=raw_poly,
-                        text="",
-                        conf=None,
-                        status="ok",
-                    )
-                )
-                for px, py in raised_poly:
-                    reg_xs.append(px)
-                    reg_ys.append(py)
-
-            if lines:
-                reg_poly = [
-                    (min(reg_xs), min(reg_ys)),
-                    (max(reg_xs), min(reg_ys)),
-                    (max(reg_xs), max(reg_ys)),
-                    (min(reg_xs), max(reg_ys)),
-                ]
-                regions.append(
-                    TextRegion(
-                        id=f"r{r_idx}",
-                        reading_order=r_idx - 1,
-                        region_type="paragraph",
-                        polygon=reg_poly,
-                        lines=lines,
-                    )
-                )
+            col_reg = self._extract_region_lines(
+                sub_ink=ink[y_offset:, cx0:cx1],
+                page_id=page_id,
+                x_offset=cx0,
+                y_offset=y_offset,
+                image_height=h,
+                raise_top_px=raise_top_px,
+                global_line_counter=global_line_counter,
+                region_id=f"r{r_idx}",
+                region_order=region_order,
+                region_type="paragraph",
+            )
+            if col_reg is not None:
+                regions.append(col_reg)
+                region_order += 1
 
         return regions
 

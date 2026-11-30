@@ -48,6 +48,34 @@ class AddLineRequest(BaseModel):
     region_id: str | None = None
 
 
+class SplitLineRequest(BaseModel):
+    axis: Literal["horizontal", "vertical"] = "horizontal"
+    split_pos: int | None = None
+
+
+class MergeLineRequest(BaseModel):
+    target_line_id: str | None = None
+
+
+class ReorderLineRequest(BaseModel):
+    direction: Literal["up", "down"]
+
+
+class VerifyAllRequest(BaseModel):
+    include_flagged: bool = False
+
+
+class ReplaceRequest(BaseModel):
+    find: str
+    replace: str = ""
+    regex: bool = False
+    case_sensitive: bool = True
+    scope: Literal["page", "project"] = "project"
+    page_id: str | None = None
+    include_verified: bool = False
+    dry_run: bool = True
+
+
 class ImportRequest(BaseModel):
     source_path: str
     dpi: int = 300
@@ -447,6 +475,107 @@ def create_app(project_dir: Path | None = None, frontend_dist: Path | None = Non
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         return {"page": page.model_dump(), "stats": proj.index.get_stats()}
+
+    @app.post("/api/pages/{page_id}/lines/{line_id}/split")
+    def split_line_endpoint(
+        page_id: str,
+        line_id: str,
+        body: SplitLineRequest | None = None,
+    ) -> dict:
+        proj = _project()
+        req = body or SplitLineRequest()
+        try:
+            page, first_line, second_line = proj.split_line(
+                page_id=page_id,
+                line_id=line_id,
+                axis=req.axis,
+                split_pos=req.split_pos,
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {
+            "page": page.model_dump(),
+            "first_line": first_line.model_dump(),
+            "second_line": second_line.model_dump(),
+            "stats": proj.index.get_stats(),
+        }
+
+    @app.post("/api/pages/{page_id}/lines/{line_id}/merge")
+    def merge_line_endpoint(
+        page_id: str,
+        line_id: str,
+        body: MergeLineRequest | None = None,
+    ) -> dict:
+        proj = _project()
+        req = body or MergeLineRequest()
+        try:
+            page, merged = proj.merge_lines(
+                page_id=page_id,
+                line_id=line_id,
+                target_line_id=req.target_line_id,
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {
+            "page": page.model_dump(),
+            "line": merged.model_dump(),
+            "stats": proj.index.get_stats(),
+        }
+
+    @app.post("/api/pages/{page_id}/lines/{line_id}/reorder")
+    def reorder_line_endpoint(page_id: str, line_id: str, body: ReorderLineRequest) -> dict:
+        proj = _project()
+        try:
+            page = proj.reorder_line(
+                page_id=page_id,
+                line_id=line_id,
+                direction=body.direction,
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {"page": page.model_dump(), "stats": proj.index.get_stats()}
+
+    @app.post("/api/pages/{page_id}/verify-all")
+    def verify_all_endpoint(page_id: str, body: VerifyAllRequest | None = None) -> dict:
+        proj = _project()
+        req = body or VerifyAllRequest()
+        try:
+            page, updated = proj.verify_page_lines(
+                page_id=page_id,
+                include_flagged=req.include_flagged,
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        return {
+            "page": page.model_dump(),
+            "updated": updated,
+            "stats": proj.index.get_stats(),
+        }
+
+    @app.post("/api/replace")
+    def replace_endpoint(body: ReplaceRequest) -> dict:
+        proj = _project()
+        try:
+            return proj.find_and_replace(
+                find=body.find,
+                replace=body.replace,
+                regex=body.regex,
+                case_sensitive=body.case_sensitive,
+                scope=body.scope,
+                page_id=body.page_id,
+                include_verified=body.include_verified,
+                dry_run=body.dry_run,
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.get("/api/pages/{page_id}/image")
     def get_page_image(page_id: str) -> FileResponse:

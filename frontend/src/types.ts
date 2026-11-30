@@ -179,3 +179,22 @@ export type ExportFormat =
   | "markdown"
   | "pagexml"
   | "train-bundle";
+
+export interface ReplacePreviewItem {
+  page_id: string;
+  line_id: string;
+  status: LineStatus;
+  before: string;
+  after: string;
+}
+
+export interface ReplaceResponse {
+  dry_run: boolean;
+  matched_lines: number;
+  total_replacements: number;
+  pages_affected: number;
+  skipped_verified: number;
+  previews: ReplacePreviewItem[];
+  truncated_previews: number;
+  stats: ProjectStats;
+}

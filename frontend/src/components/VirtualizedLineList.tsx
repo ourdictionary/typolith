@@ -1,5 +1,5 @@
 import { useVirtualizer } from "@tanstack/react-virtual";
-import { ScanText } from "lucide-react";
+import { ArrowDown, ArrowUp, CheckCheck, ScanText } from "lucide-react";
 import { type ReactNode, useEffect, useMemo, useRef } from "react";
 import type { Messages } from "../i18n";
 import type { ColorSpan, TextLine } from "../types";
@@ -8,10 +8,13 @@ interface VirtualizedLineListProps {
   lines: TextLine[];
   selectedLineId: string | null;
   onlyFlagged: boolean;
+  verifiableCount?: number;
   busy?: boolean;
   t: Messages;
   onToggleOnlyFlagged: (onlyFlagged: boolean) => void;
   onSelectLine: (lineId: string) => void;
+  onReorderLine: (lineId: string, direction: "up" | "down") => Promise<void>;
+  onVerifyPage: () => Promise<void>;
   onSegmentCurrent?: () => void;
 }
 
@@ -59,10 +62,13 @@ export function VirtualizedLineList({
   lines,
   selectedLineId,
   onlyFlagged,
+  verifiableCount = 0,
   busy = false,
   t,
   onToggleOnlyFlagged,
   onSelectLine,
+  onReorderLine,
+  onVerifyPage,
   onSegmentCurrent,
 }: VirtualizedLineListProps) {
   const scrollRef = useRef<HTMLDivElement | null>(null);
@@ -96,21 +102,35 @@ export function VirtualizedLineList({
             {visibleLines.length}/{lines.length}
           </span>
         </span>
-        <div className="filter-pills">
-          <button
-            type="button"
-            className={!onlyFlagged ? "filter-pill active" : "filter-pill"}
-            onClick={() => onToggleOnlyFlagged(false)}
-          >
-            {t.linesAll}
-          </button>
-          <button
-            type="button"
-            className={onlyFlagged ? "filter-pill active" : "filter-pill"}
-            onClick={() => onToggleOnlyFlagged(true)}
-          >
-            {t.linesFlagged}
-          </button>
+        <div className="line-list-header-right">
+          {verifiableCount > 0 && (
+            <button
+              type="button"
+              className="mini-action-btn verify-batch-btn"
+              disabled={busy}
+              onClick={() => void onVerifyPage()}
+              title={t.verifyPageConfirmTitle}
+            >
+              <CheckCheck size={14} />
+              <span>{t.verifyPageBtn}</span>
+            </button>
+          )}
+          <div className="filter-pills">
+            <button
+              type="button"
+              className={!onlyFlagged ? "filter-pill active" : "filter-pill"}
+              onClick={() => onToggleOnlyFlagged(false)}
+            >
+              {t.linesAll}
+            </button>
+            <button
+              type="button"
+              className={onlyFlagged ? "filter-pill active" : "filter-pill"}
+              onClick={() => onToggleOnlyFlagged(true)}
+            >
+              {t.linesFlagged}
+            </button>
+          </div>
         </div>
       </div>
 
@@ -161,6 +181,36 @@ export function VirtualizedLineList({
                     <span className="line-num mono-num">#{item.reading_order + 1}</span>
                     <span className="line-id mono-num">{shortId}</span>
                     {item.styles.length > 0 && <span className="rubric-dot" title={t.rubricCount} />}
+                    {isSelected && !onlyFlagged && (
+                      <div className="line-reorder-group">
+                        <button
+                          type="button"
+                          className="tiny-icon-btn"
+                          disabled={vRow.index === 0 || busy}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            void onReorderLine(item.id, "up");
+                          }}
+                          title={t.moveLineUp}
+                          aria-label={t.moveLineUp}
+                        >
+                          <ArrowUp size={12} />
+                        </button>
+                        <button
+                          type="button"
+                          className="tiny-icon-btn"
+                          disabled={vRow.index >= lines.length - 1 || busy}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            void onReorderLine(item.id, "down");
+                          }}
+                          title={t.moveLineDown}
+                          aria-label={t.moveLineDown}
+                        >
+                          <ArrowDown size={12} />
+                        </button>
+                      </div>
+                    )}
                     {item.conf !== null && (
                       <span className="conf-mini mono-num">{(item.conf * 100).toFixed(0)}%</span>
                     )}

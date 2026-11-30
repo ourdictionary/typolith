@@ -85,9 +85,12 @@ _KETOS_SH = """#!/usr/bin/env bash
 set -euo pipefail
 
 # Fine-tune or train a Kraken recognition model from Typolith exported lines.
-# Pass BASE_MODEL=/path/to/base.mlmodel to fine-tune, or leave empty to train from scratch.
+# Pass BASE_MODEL=/path/to/base.mlmodel (or .safetensors) to fine-tune, or leave empty to train from scratch.
 BASE_MODEL="${BASE_MODEL:-}"
 OUTPUT_PREFIX="${OUTPUT_PREFIX:-models/typolith_rec}"
+RESIZE_MODE="${RESIZE_MODE:-add}"
+LEARNING_RATE="${LEARNING_RATE:-0.0005}"
+EPOCHS="${EPOCHS:-40}"
 mkdir -p "$(dirname "$OUTPUT_PREFIX")"
 
 if [[ ! -s val_list.txt ]]; then
@@ -96,10 +99,36 @@ if [[ ! -s val_list.txt ]]; then
 fi
 
 if [[ -n "$BASE_MODEL" ]]; then
-  ketos train -f path -t train_list.txt -e val_list.txt -i "$BASE_MODEL" -o "$OUTPUT_PREFIX" --resize new -u NFC
+  ketos train -f path -t train_list.txt -e val_list.txt -i "$BASE_MODEL" -o "$OUTPUT_PREFIX" --resize "$RESIZE_MODE" -r "$LEARNING_RATE" -N "$EPOCHS" -u NFC
 else
-  ketos train -f path -t train_list.txt -e val_list.txt -o "$OUTPUT_PREFIX" -u NFC
+  ketos train -f path -t train_list.txt -e val_list.txt -o "$OUTPUT_PREFIX" -r "$LEARNING_RATE" -N "$EPOCHS" -u NFC
 fi
+"""
+
+_README_TRAIN = """# Typolith Training Bundle
+
+This archive contains a page-disjoint dataset exported from Typolith:
+
+- `lines/` — cropped line images (`*.png`) and NFC-normalized ground-truth files (`*.gt.txt`)
+- `train_list.txt` / `val_list.txt` — page-disjoint train and validation file lists
+- `manifest.json` — project metadata, split policy, and line counts
+- `train_ketos.sh` — configurable Kraken fine-tuning / training runner
+- `evaluate_cer.py` — honest CER evaluator (with and without combining marks)
+- `colab_train.ipynb` — 5-step Google Colab GPU fine-tuning notebook
+
+## Quick Start (Local GPU / CLI)
+
+Fine-tune an existing base model while preserving learned glyph weights:
+
+```bash
+BASE_MODEL=/path/to/base.mlmodel RESIZE_MODE=add bash train_ketos.sh
+```
+
+Or train a fresh model from scratch:
+
+```bash
+bash train_ketos.sh
+```
 """
 
 
@@ -119,7 +148,9 @@ def _build_colab_notebook(project_name: str, script_profile: str) -> str:
                 "source": [
                     f"# Typolith Fine-Tuning: {project_name} ({script_profile})\n",
                     "\n",
-                    "Upload `typolith-train-bundle.zip` next to this notebook and run cells top to bottom.\n",
+                    "1. Upload `typolith-train-bundle.zip` (and optionally a base `.mlmodel` / `.safetensors` checkpoint) into the Colab working directory.\n",
+                    "2. Enable GPU (`Runtime -> Change runtime type -> T4 / L4 / A100 GPU`).\n",
+                    "3. Run cells 1–5 top to bottom.\n",
                 ],
             },
             {
@@ -128,10 +159,17 @@ def _build_colab_notebook(project_name: str, script_profile: str) -> str:
                 "metadata": {},
                 "outputs": [],
                 "source": [
+                    "!nvidia-smi\n",
                     "!pip install -q kraken\n",
                     "!unzip -q -o typolith-train-bundle.zip -d bundle\n",
                     "%cd bundle\n",
-                    "!cat manifest.json\n",
+                    "import json, pathlib\n",
+                    "manifest = json.loads(pathlib.Path('manifest.json').read_text(encoding='utf-8'))\n",
+                    "print('Manifest:', json.dumps(manifest, ensure_ascii=False, indent=2))\n",
+                    "chars = set()\n",
+                    "for p in pathlib.Path('lines').glob('*.gt.txt'):\n",
+                    "    chars.update(p.read_text(encoding='utf-8').strip())\n",
+                    "print(f'Unique characters ({len(chars)}):', ''.join(sorted(chars)))\n",
                 ],
             },
             {
@@ -140,7 +178,50 @@ def _build_colab_notebook(project_name: str, script_profile: str) -> str:
                 "metadata": {},
                 "outputs": [],
                 "source": [
+                    "import os\n",
+                    "# Optional: set path to base Kraken checkpoint to fine-tune with --resize add\n",
+                    "os.environ['BASE_MODEL'] = os.environ.get('BASE_MODEL', '')\n",
+                    "os.environ['RESIZE_MODE'] = 'add'\n",
+                    "os.environ['LEARNING_RATE'] = '0.0005'\n",
+                    "os.environ['EPOCHS'] = '40'\n",
+                    "os.environ['OUTPUT_PREFIX'] = 'models/typolith_rec'\n",
                     "!bash train_ketos.sh\n",
+                ],
+            },
+            {
+                "cell_type": "code",
+                "execution_count": None,
+                "metadata": {},
+                "outputs": [],
+                "source": [
+                    "import glob, pathlib, subprocess\n",
+                    "ckpts = sorted(glob.glob('models/typolith_rec_best*')) or sorted(glob.glob('models/typolith_rec*'))\n",
+                    "print('Trained checkpoints:', ckpts)\n",
+                    "best_ckpt = ckpts[-1]\n",
+                    "val_imgs = [ln.strip() for ln in pathlib.Path('val_list.txt').read_text(encoding='utf-8').splitlines() if ln.strip()]\n",
+                    "refs, preds = [], []\n",
+                    "for img in val_imgs:\n",
+                    "    gt_path = pathlib.Path(img).with_suffix('.gt.txt')\n",
+                    "    refs.append(gt_path.read_text(encoding='utf-8').strip())\n",
+                    "    out_txt = pathlib.Path('/tmp/pred.txt')\n",
+                    "    subprocess.run(['kraken', '-i', img, str(out_txt), 'ocr', '-m', best_ckpt, '--no-segmentation'], check=True)\n",
+                    "    preds.append(out_txt.read_text(encoding='utf-8').strip())\n",
+                    "pathlib.Path('val_refs.txt').write_text('\\n'.join(refs) + '\\n', encoding='utf-8')\n",
+                    "pathlib.Path('val_preds.txt').write_text('\\n'.join(preds) + '\\n', encoding='utf-8')\n",
+                    "!python evaluate_cer.py val_refs.txt val_preds.txt\n",
+                ],
+            },
+            {
+                "cell_type": "code",
+                "execution_count": None,
+                "metadata": {},
+                "outputs": [],
+                "source": [
+                    "# Download the best checkpoint back to your workstation\n",
+                    "from google.colab import files\n",
+                    "files.download(best_ckpt)\n",
+                    "# Optional ONNX export for Typolith local studio:\n",
+                    "# typolith export-onnx <checkpoint.safetensors> models/typolith_rec.onnx\n",
                 ],
             },
         ],
@@ -238,6 +319,7 @@ def export_train_bundle(
             zf.writestr("manifest.json", (json.dumps(manifest, ensure_ascii=False, indent=2) + "\n").encode("utf-8"))
             zf.writestr("train_ketos.sh", _KETOS_SH.encode("utf-8"))
             zf.writestr("evaluate_cer.py", _EVAL_SCRIPT.encode("utf-8"))
+            zf.writestr("README_TRAIN.md", _README_TRAIN.encode("utf-8"))
             zf.writestr(
                 "colab_train.ipynb",
                 _build_colab_notebook(project.manifest.name, project.manifest.script_profile).encode("utf-8"),

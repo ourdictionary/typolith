@@ -9,6 +9,7 @@ import {
   FolderUp,
   GraduationCap,
   RefreshCw,
+  ReplaceAll,
   Sparkles,
   UploadCloud,
   X,
@@ -20,6 +21,7 @@ import type {
   EnginesInfo,
   ExportFormat,
   ProjectInfo,
+  ReplaceResponse,
   ScriptProfile,
   TrainPreview,
 } from "../types";
@@ -671,6 +673,212 @@ export function ShortcutsModal({ t, onClose }: { t: Messages; onClose: () => voi
             <span>{desc}</span>
           </div>
         ))}
+      </div>
+    </ModalFrame>
+  );
+}
+
+/* ---------------- Find & Replace Modal ---------------- */
+
+interface ReplaceModalProps {
+  t: Messages;
+  activePageId: string | null;
+  onAfterApply: (affectedPageUpdated: boolean, res: ReplaceResponse) => Promise<void>;
+  onClose: () => void;
+}
+
+export function ReplaceModal({
+  t,
+  activePageId,
+  onAfterApply,
+  onClose,
+}: ReplaceModalProps) {
+  const [find, setFind] = useState("");
+  const [replace, setReplace] = useState("");
+  const [scope, setScope] = useState<"page" | "project">(activePageId ? "project" : "project");
+  const [caseSensitive, setCaseSensitive] = useState(true);
+  const [regex, setRegex] = useState(false);
+  const [includeVerified, setIncludeVerified] = useState(false);
+  const [running, setRunning] = useState(false);
+  const [errMsg, setErrMsg] = useState<string | null>(null);
+  const [preview, setPreview] = useState<ReplaceResponse | null>(null);
+
+  async function runReplace(dryRun: boolean) {
+    if (!find) return;
+    setRunning(true);
+    setErrMsg(null);
+    try {
+      const res = await fetch(apiUrl("/api/replace"), {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          find,
+          replace,
+          regex,
+          case_sensitive: caseSensitive,
+          scope,
+          page_id: scope === "page" ? activePageId : null,
+          include_verified: includeVerified,
+          dry_run: dryRun,
+        }),
+      });
+      const data = (await res.json()) as ReplaceResponse & { detail?: string };
+      if (!res.ok) {
+        throw new Error(data.detail || `Replace failed (${res.status})`);
+      }
+      setPreview(data);
+      if (!dryRun) {
+        await onAfterApply(data.matched_lines > 0, data);
+        onClose();
+      }
+    } catch (err) {
+      setErrMsg(err instanceof Error ? err.message : String(err));
+    } finally {
+      setRunning(false);
+    }
+  }
+
+  return (
+    <ModalFrame title={t.replaceTitle} onClose={onClose} wide>
+      <div className="form-grid-2">
+        <label className="field">
+          <span>{t.replaceFind}</span>
+          <input
+            type="text"
+            autoFocus
+            value={find}
+            onChange={(e) => setFind(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter") {
+                e.preventDefault();
+                void runReplace(true);
+              }
+            }}
+          />
+        </label>
+        <label className="field">
+          <span>{t.replaceWith}</span>
+          <input
+            type="text"
+            value={replace}
+            onChange={(e) => setReplace(e.target.value)}
+          />
+        </label>
+      </div>
+
+      <div className="replace-options-row">
+        <div className="segmented-control">
+          <button
+            type="button"
+            disabled={!activePageId}
+            className={scope === "page" ? "seg-btn active" : "seg-btn"}
+            onClick={() => setScope("page")}
+          >
+            {t.replaceScopePage}
+          </button>
+          <button
+            type="button"
+            className={scope === "project" ? "seg-btn active" : "seg-btn"}
+            onClick={() => setScope("project")}
+          >
+            {t.replaceScopeProject}
+          </button>
+        </div>
+
+        <label className="checkbox-field">
+          <input
+            type="checkbox"
+            checked={caseSensitive}
+            onChange={(e) => setCaseSensitive(e.target.checked)}
+          />
+          <span>{t.replaceCaseSensitive}</span>
+        </label>
+        <label className="checkbox-field">
+          <input
+            type="checkbox"
+            checked={regex}
+            onChange={(e) => setRegex(e.target.checked)}
+          />
+          <span>{t.replaceRegex}</span>
+        </label>
+        <label className="checkbox-field">
+          <input
+            type="checkbox"
+            checked={includeVerified}
+            onChange={(e) => setIncludeVerified(e.target.checked)}
+          />
+          <span>{t.replaceIncludeVerified}</span>
+        </label>
+      </div>
+
+      {errMsg && <div className="warn-box">{errMsg}</div>}
+
+      {preview && (
+        <>
+          <div className="replace-stats-grid">
+            <div className="metric-box">
+              <span className="metric-label">{t.replaceStatsMatched}</span>
+              <strong className="mono-num">{preview.matched_lines}</strong>
+            </div>
+            <div className="metric-box">
+              <span className="metric-label">{t.replaceStatsTotal}</span>
+              <strong className="mono-num">{preview.total_replacements}</strong>
+            </div>
+            <div className="metric-box">
+              <span className="metric-label">{t.replaceStatsPages}</span>
+              <strong className="mono-num">{preview.pages_affected}</strong>
+            </div>
+            <div className="metric-box">
+              <span className="metric-label">{t.replaceStatsSkipped}</span>
+              <strong className="mono-num">{preview.skipped_verified}</strong>
+            </div>
+          </div>
+
+          {preview.previews.length === 0 ? (
+            <p className="muted">{t.replaceNoMatches}</p>
+          ) : (
+            <div className="replace-preview-list">
+              {preview.previews.map((item) => (
+                <div key={`${item.page_id}-${item.line_id}`} className="replace-preview-row">
+                  <div className="replace-preview-meta mono-num">
+                    <span>{item.page_id}</span>
+                    <span>{item.line_id}</span>
+                  </div>
+                  <div className="replace-before archival-text">{item.before}</div>
+                  <div className="replace-after archival-text">{item.after}</div>
+                </div>
+              ))}
+              {preview.truncated_previews > 0 && (
+                <div className="muted mono-num">
+                  {t.replaceTruncatedNote} {preview.truncated_previews}
+                </div>
+              )}
+            </div>
+          )}
+        </>
+      )}
+
+      <div className="modal-actions-row">
+        <button type="button" className="tb-btn" onClick={onClose}>
+          {t.modalClose}
+        </button>
+        <button
+          type="button"
+          className="tb-btn"
+          disabled={running || !find}
+          onClick={() => void runReplace(true)}
+        >
+          <span>{t.replacePreviewBtn}</span>
+        </button>
+        <button
+          type="button"
+          className="btn-primary"
+          disabled={running || !find}
+          onClick={() => void runReplace(false)}
+        >
+          <ReplaceAll size={15} />
+          <span>{t.replaceApplyBtn}</span>
+        </button>
       </div>
     </ModalFrame>
   );

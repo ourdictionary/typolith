@@ -5,6 +5,7 @@ import {
   List,
   PanelLeftClose,
   PanelLeftOpen,
+  ReplaceAll,
   Search,
 } from "lucide-react";
 import { useMemo, useRef, useState } from "react";
@@ -27,6 +28,7 @@ interface PageSidebarProps {
   onSelectHit: (hit: SearchHit) => void;
   onToggleCollapse: () => void;
   onOpenImport: () => void;
+  onOpenReplace: () => void;
   searchInputRef: React.RefObject<HTMLInputElement | null>;
 }
 
@@ -42,6 +44,7 @@ export function PageSidebar({
   onSelectHit,
   onToggleCollapse,
   onOpenImport,
+  onOpenReplace,
   searchInputRef,
 }: PageSidebarProps) {
   const [filter, setFilter] = useState<PageFilter>("all");
@@ -92,6 +95,15 @@ export function PageSidebar({
             placeholder={t.searchPlaceholder}
           />
         </div>
+        <button
+          type="button"
+          className="tb-icon-btn"
+          onClick={onOpenReplace}
+          title={t.replaceTitle}
+          aria-label={t.replaceTitle}
+        >
+          <ReplaceAll size={16} />
+        </button>
         <button
           type="button"
           className="tb-icon-btn"
