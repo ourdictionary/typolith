@@ -1013,7 +1013,13 @@ export default function App() {
         if (k === "v") setCanvasTool("select");
         else if (k === "e") setCanvasTool("edit");
         else if (k === "n") setCanvasTool("draw");
-        else if (evt.key === "?") setActiveModal("shortcuts");
+        else if (evt.key === "1") setWorkspaceMode("studio");
+        else if (evt.key === "2") setWorkspaceMode("focus");
+        else if (evt.key === "3") setWorkspaceMode("reading");
+        else if (evt.key === "Delete" && selectedLineId) {
+          evt.preventDefault();
+          void handleDeleteLine(selectedLineId);
+        } else if (evt.key === "?") setActiveModal("shortcuts");
         else if (evt.key === "[") {
           evt.preventDefault();
           handlePrevPage();
@@ -1042,6 +1048,8 @@ export default function App() {
     handleNextPage,
     handlePrevLine,
     handleNextLine,
+    handleDeleteLine,
+    selectedLineId,
     activeModal,
   ]);
 
@@ -1196,6 +1204,10 @@ export default function App() {
                 onPrevPage={handlePrevPage}
                 onNextPage={handleNextPage}
                 onSelectLine={setSelectedLineId}
+                onOpenLineInStudio={(lid) => {
+                  setSelectedLineId(lid);
+                  setWorkspaceMode("studio");
+                }}
                 onCopySuccess={showNotice}
               />
             ) : (
@@ -1217,6 +1229,7 @@ export default function App() {
                 onDeleteLine={handleDeleteLine}
                 onSplitLine={handleSplitLine}
                 onMergeLine={handleMergeLine}
+                onSegmentCurrent={() => void handleSegmentCurrent()}
                 onOpenImport={() => setActiveModal("import")}
               />
             )}

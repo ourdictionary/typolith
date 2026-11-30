@@ -67,9 +67,30 @@ export function LineStripEditor({
   const [saving, setSaving] = useState(false);
 
   const [paletteOpen, setPaletteOpen] = useState(false);
-  const [cropScale, setCropScale] = useState<1 | 1.5 | 2>(1);
-  const [cropContrast, setCropContrast] = useState(false);
-  const [cropInvert, setCropInvert] = useState(false);
+  const [cropScale, setCropScale] = useState<1 | 1.5 | 2>(() => {
+    const saved = localStorage.getItem("typolith_crop_scale");
+    if (saved === "1.5") return 1.5;
+    if (saved === "2") return 2;
+    return 1;
+  });
+  const [cropContrast, setCropContrast] = useState<boolean>(
+    () => localStorage.getItem("typolith_crop_contrast") === "1"
+  );
+  const [cropInvert, setCropInvert] = useState<boolean>(
+    () => localStorage.getItem("typolith_crop_invert") === "1"
+  );
+
+  useEffect(() => {
+    localStorage.setItem("typolith_crop_scale", String(cropScale));
+  }, [cropScale]);
+
+  useEffect(() => {
+    localStorage.setItem("typolith_crop_contrast", cropContrast ? "1" : "0");
+  }, [cropContrast]);
+
+  useEffect(() => {
+    localStorage.setItem("typolith_crop_invert", cropInvert ? "1" : "0");
+  }, [cropInvert]);
 
   const editorRef = useRef<CodeMirrorLineEditorHandle | null>(null);
   const snapshotRef = useRef<{
@@ -185,6 +206,11 @@ export function LineStripEditor({
       </div>
     );
   }
+
+  const cropVersion = useMemo(
+    () => line.polygon.map((p) => `${p[0]},${p[1]}`).join(";"),
+    [line.polygon]
+  );
 
   const filterCss = [
     cropContrast ? "contrast(1.45) brightness(1.05)" : "",
@@ -328,7 +354,7 @@ export function LineStripEditor({
 
       <div className="strip-image-box">
         <img
-          src={lineCropUrl(pageId, line.id)}
+          src={lineCropUrl(pageId, line.id, 8, cropVersion)}
           alt={line.id}
           style={{
             height: `${Math.round(74 * cropScale)}px`,

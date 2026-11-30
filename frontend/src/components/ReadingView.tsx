@@ -15,6 +15,7 @@ interface ReadingViewProps {
   onPrevPage: () => void;
   onNextPage: () => void;
   onSelectLine: (lineId: string) => void;
+  onOpenLineInStudio?: (lineId: string) => void;
   onCopySuccess: (msg: string) => void;
 }
 
@@ -29,6 +30,7 @@ export function ReadingView({
   onPrevPage,
   onNextPage,
   onSelectLine,
+  onOpenLineInStudio,
   onCopySuccess,
 }: ReadingViewProps) {
   const [copied, setCopied] = useState(false);
@@ -123,6 +125,8 @@ export function ReadingView({
                 <div
                   key={line.id}
                   onClick={() => onSelectLine(line.id)}
+                  onDoubleClick={() => onOpenLineInStudio?.(line.id)}
+                  title={onOpenLineInStudio ? t.readingDoubleClickHint : undefined}
                   className={
                     line.id === selectedLineId ? "reading-line selected archival-text" : "reading-line archival-text"
                   }
@@ -131,7 +135,7 @@ export function ReadingView({
                     {line.reading_order + 1}
                   </span>
                   <span className="reading-line-body">
-                    {renderStyledLineText(line.text, line.styles)}
+                    {renderStyledLineText(line.text, line.styles, t.emptyLinePlaceholder)}
                   </span>
                 </div>
               ))}

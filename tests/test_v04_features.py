@@ -270,3 +270,23 @@ def test_transkribus_2013_zip_import_and_italic_not_rubric(tmp_path: Path) -> No
     assert line.text == "Первая строка курса"
     assert line.styles[0].kind == "italic"
     assert not any(s.kind == "rubric" for s in line.styles)
+
+
+def test_bundled_static_ui_served_by_default(tmp_path: Path) -> None:
+    proj = TypolithProject.create_project(tmp_path / "ui_proj", name="Bundled UI Test")
+    client = TestClient(create_app(project_dir=proj.root))
+    res = client.get("/")
+    assert res.status_code == 200
+    assert "text/html" in res.headers.get("content-type", "")
+    assert '<div id="root">' in res.text
+
+
+def test_serve_auto_creates_missing_project(tmp_path: Path, monkeypatch) -> None:
+    import uvicorn
+
+    monkeypatch.setattr(uvicorn.Server, "run", lambda self, sockets=None: None)
+    missing_dir = tmp_path / "fresh_book"
+    rc = cli_main(["serve", str(missing_dir), "--port", "0"])
+    assert rc == 0
+    assert (missing_dir / "project.typolith.json").is_file()
+    assert (missing_dir / "project.typolith.db").is_file()

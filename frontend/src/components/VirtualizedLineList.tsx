@@ -20,34 +20,41 @@ interface VirtualizedLineListProps {
   onSegmentCurrent?: () => void;
 }
 
-export function renderStyledLineText(text: string, styles: ColorSpan[]): ReactNode {
+export function renderStyledLineText(
+  text: string,
+  styles: ColorSpan[],
+  emptyLabel = "(empty line)"
+): ReactNode {
   if (!text) {
-    return <span className="muted-placeholder">(пустая строка)</span>;
+    return <span className="muted-placeholder">{emptyLabel}</span>;
   }
-  const rubricSpans = styles
+  const activeSpans = styles
     .filter((s) => s.length > 0 && s.offset < text.length)
     .slice()
     .sort((a, b) => a.offset - b.offset);
 
-  if (rubricSpans.length === 0) {
+  if (activeSpans.length === 0) {
     return text;
   }
 
   const parts: ReactNode[] = [];
   let cursor = 0;
-  for (let i = 0; i < rubricSpans.length; i += 1) {
-    const span = rubricSpans[i];
+  for (let i = 0; i < activeSpans.length; i += 1) {
+    const span = activeSpans[i];
     const start = Math.max(cursor, span.offset);
     const end = Math.min(text.length, span.offset + span.length);
     if (start > cursor) {
       parts.push(text.slice(cursor, start));
     }
     if (end > start) {
+      const spanStyle =
+        span.kind === "italic"
+          ? { fontStyle: "italic" as const }
+          : span.kind === "bold"
+            ? { fontWeight: 700 }
+            : { color: span.color || "var(--rubric)", fontWeight: 600 };
       parts.push(
-        <span
-          key={`rubric-${i}-${start}`}
-          style={{ color: span.color || "var(--rubric)", fontWeight: 600 }}
-        >
+        <span key={`span-${i}-${start}`} style={spanStyle}>
           {text.slice(start, end)}
         </span>
       );
@@ -243,7 +250,7 @@ export function VirtualizedLineList({
                     )}
                   </div>
                   <div className="line-row-text archival-text">
-                    {renderStyledLineText(item.text, item.styles)}
+                    {renderStyledLineText(item.text, item.styles, t.emptyLinePlaceholder)}
                   </div>
                 </div>
               );

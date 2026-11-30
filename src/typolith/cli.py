@@ -247,16 +247,21 @@ def _cmd_import_hypotheses(args: argparse.Namespace) -> int:
 
 def _cmd_serve(args: argparse.Namespace) -> int:
     project_path = Path(args.project).resolve()
-    TypolithProject.open_project(project_path)
+    if not (project_path / "project.typolith.json").is_file():
+        proj = TypolithProject.create_project(project_path, name=project_path.name)
+        print(f"Initialized Typolith project '{proj.manifest.name}' at {proj.root}", flush=True)
+    else:
+        TypolithProject.open_project(project_path)
     app = create_app(project_dir=project_path)
 
     sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     sock.bind((args.host, args.port))
     bound_port = int(sock.getsockname()[1])
+    url = f"http://{args.host}:{bound_port}/"
     print(f"TYPOLITH_PORT={bound_port}", flush=True)
+    print(f"Typolith studio: {url}", flush=True)
     if getattr(args, "open", False):
-        url = f"http://{args.host}:{bound_port}/"
         threading.Timer(0.9, lambda: webbrowser.open(url)).start()
     config = uvicorn.Config(app, host=args.host, port=bound_port, log_level="info")
     server = uvicorn.Server(config)

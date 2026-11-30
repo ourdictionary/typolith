@@ -596,6 +596,14 @@ export function SettingsDrawer({
     }
   }, [project]);
 
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") onClose();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [onClose]);
+
   return (
     <div className="drawer-backdrop" onMouseDown={onClose}>
       <aside className="settings-drawer" onMouseDown={(e) => e.stopPropagation()}>

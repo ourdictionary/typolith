@@ -14,6 +14,7 @@ import {
   PenTool,
   PlusSquare,
   Rows2,
+  ScanText,
   Spline,
   Trash2,
   ZoomIn,
@@ -45,6 +46,7 @@ interface PageCanvasProps {
   onDeleteLine: (lineId: string) => Promise<void>;
   onSplitLine: (lineId: string, axis: "horizontal" | "vertical") => Promise<void>;
   onMergeLine: (lineId: string) => Promise<void>;
+  onSegmentCurrent?: () => void;
   onOpenImport: () => void;
 }
 
@@ -89,6 +91,7 @@ export function PageCanvas({
   onDeleteLine,
   onSplitLine,
   onMergeLine,
+  onSegmentCurrent,
   onOpenImport,
 }: PageCanvasProps) {
   const scrollRef = useRef<HTMLDivElement | null>(null);
@@ -102,6 +105,7 @@ export function PageCanvas({
   const [dimScan, setDimScan] = useState(false);
 
   const [spaceDown, setSpaceDown] = useState(false);
+  const [hoveredLineId, setHoveredLineId] = useState<string | null>(null);
   const [draftPoly, setDraftPoly] = useState<Point[] | null>(null);
   const [draftBaseline, setDraftBaseline] = useState<Point[] | null>(null);
   const [drawBox, setDrawBox] = useState<{ x0: number; y0: number; x1: number; y1: number } | null>(
@@ -126,9 +130,15 @@ export function PageCanvas({
     [allLines, selectedLineId]
   );
 
+  const hoveredLine = useMemo(
+    () => (hoveredLineId ? allLines.find((l) => l.id === hoveredLineId) ?? null : null),
+    [allLines, hoveredLineId]
+  );
+
   useEffect(() => {
     setDraftPoly(null);
     setDraftBaseline(null);
+    setHoveredLineId(null);
   }, [selectedLineId, page?.id]);
 
   // Space-to-pan modifier listener
@@ -219,7 +229,7 @@ export function PageCanvas({
         behavior: "smooth",
       });
     }
-  }, [selectedLineId]);
+  }, [selectedLineId, page?.id]);
 
   // Retina HiDPI rendering
   useEffect(() => {
@@ -370,6 +380,7 @@ export function PageCanvas({
     bitmap,
     selectedLineId,
     draftPoly,
+    draftBaseline,
     drawBox,
     zoom,
     tool,
@@ -455,7 +466,18 @@ export function PageCanvas({
 
   function handleMouseMove(evt: React.MouseEvent<HTMLCanvasElement>) {
     const d = dragRef.current;
-    if (!d || !page) return;
+    if (!page) return;
+    if (!d) {
+      if (tool === "select" && !spaceDown) {
+        const [px, py] = toPageCoords(evt);
+        const hit = allLines.find((line) => pointInPolygon(px, py, line.polygon));
+        const nextHit = hit?.id ?? null;
+        setHoveredLineId((prev) => (prev === nextHit ? prev : nextHit));
+      } else if (hoveredLineId !== null) {
+        setHoveredLineId(null);
+      }
+      return;
+    }
     if (d.kind === "pan" && scrollRef.current) {
       scrollRef.current.scrollLeft = d.scrollL - (evt.clientX - d.startX);
       scrollRef.current.scrollTop = d.scrollT - (evt.clientY - d.startY);
@@ -532,6 +554,11 @@ export function PageCanvas({
         <div className="empty-card">
           <h3>{t.noPagesTitle}</h3>
           <p>{t.noPagesHint}</p>
+          <div className="empty-steps">
+            <span className="empty-step">{t.onboardStep1}</span>
+            <span className="empty-step">{t.onboardStep2}</span>
+            <span className="empty-step">{t.onboardStep3}</span>
+          </div>
           <button type="button" className="btn-primary" onClick={onOpenImport}>
             {t.importMore}
           </button>
@@ -655,10 +682,27 @@ export function PageCanvas({
           onMouseMove={handleMouseMove}
           onMouseUp={() => void handleMouseUp()}
           onMouseLeave={() => {
+            setHoveredLineId(null);
             if (dragRef.current?.kind === "pan") dragRef.current = null;
           }}
         />
       </div>
+
+      {allLines.length === 0 && onSegmentCurrent && (
+        <button type="button" className="btn-primary canvas-empty-cta" onClick={onSegmentCurrent}>
+          <ScanText size={16} />
+          <span>{t.segmentNowBtn}</span>
+        </button>
+      )}
+
+      {hoveredLine && !drawBox && (
+        <div className="canvas-hover-pill" aria-hidden="true">
+          <span className="mono-num muted">#{hoveredLine.reading_order + 1}</span>
+          <span className="archival-text canvas-hover-text">
+            {hoveredLine.text || t.emptyLinePlaceholder}
+          </span>
+        </div>
+      )}
 
       {/* Floating glass bottom HUD */}
       <div className="canvas-floating-hud">

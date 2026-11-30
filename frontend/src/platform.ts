@@ -21,8 +21,12 @@ export function pageThumbUrl(pageId: string, maxWidth = 180): string {
   return apiUrl(`/api/pages/${encodeURIComponent(pageId)}/thumb?max_width=${maxWidth}`);
 }
 
-export function lineCropUrl(pageId: string, lineId: string, pad = 8): string {
-  return apiUrl(
-    `/api/pages/${encodeURIComponent(pageId)}/lines/${encodeURIComponent(lineId)}/crop?pad=${pad}`
-  );
+export function lineCropUrl(
+  pageId: string,
+  lineId: string,
+  pad = 8,
+  version?: string
+): string {
+  const base = `/api/pages/${encodeURIComponent(pageId)}/lines/${encodeURIComponent(lineId)}/crop?pad=${pad}`;
+  return apiUrl(version ? `${base}&v=${encodeURIComponent(version)}` : base);
 }

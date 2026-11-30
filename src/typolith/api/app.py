@@ -10,7 +10,7 @@ from typing import Literal
 
 from fastapi import FastAPI, File, Form, HTTPException, Query, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, Response
+from fastapi.responses import FileResponse, HTMLResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
@@ -715,8 +715,28 @@ def create_app(project_dir: Path | None = None, frontend_dist: Path | None = Non
         res = proj.reindex()
         return {"reindexed": res, "stats": proj.index.get_stats()}
 
-    dist_dir = frontend_dist or (Path(__file__).resolve().parents[3] / "frontend" / "dist")
-    if dist_dir.is_dir():
-        app.mount("/", StaticFiles(directory=str(dist_dir), html=True), name="static-ui")
+    candidates: list[Path] = []
+    if frontend_dist is not None:
+        candidates.append(frontend_dist)
+    candidates.append(Path(__file__).resolve().parents[1] / "static")
+    candidates.append(Path(__file__).resolve().parents[3] / "frontend" / "dist")
+    resolved_ui = next((p for p in candidates if p.is_dir() and (p / "index.html").is_file()), None)
+    if resolved_ui is not None:
+        app.mount("/", StaticFiles(directory=str(resolved_ui), html=True), name="static-ui")
+    else:
+
+        @app.get("/", response_class=HTMLResponse)
+        def missing_ui() -> HTMLResponse:
+            return HTMLResponse(
+                content=(
+                    "<!doctype html><html><head><meta charset='utf-8'><title>Typolith</title></head>"
+                    "<body style='font-family:system-ui,sans-serif;max-width:600px;margin:64px auto;padding:0 20px;line-height:1.5'>"
+                    "<h2>Typolith UI assets not built</h2>"
+                    "<p>Static frontend files were not found in <code>src/typolith/static</code> or <code>frontend/dist</code>.</p>"
+                    "<pre style='background:#f4f4f5;padding:12px;border-radius:6px'>cd frontend &amp;&amp; npm install &amp;&amp; npm run build</pre>"
+                    "</body></html>"
+                ),
+                status_code=200,
+            )
 
     return app

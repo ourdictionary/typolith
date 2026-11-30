@@ -9,7 +9,9 @@ Compact open-source (`Apache-2.0`) local OCR/HTR studio and batch pipeline for h
 - **Training readiness at a glance:** Built-in `page-disjoint` train/validation bundle export (`typolith-train-bundle.zip`) with per-character alphabet coverage diagnostics flagging rare (`< 10`) and missing profile glyphs before fine-tuning.
 - **Archival & reading exports:** Two-layer `Searchable PDF` (`/ActualText` + subsetted Unicode fonts), `ALTO 4.4`, `TEI P5 XML`, `DOCX`, `Markdown`, `PAGE XML 2019`, plus full Transkribus `PAGE XML 2013/2019` ZIP import.
 
-## 30-Second Quick Start (`v0.4.0`)
+## 30-Second Quick Start (`v0.4.1`)
+
+No Node.js required — the web studio is bundled directly inside the Python package, and `typolith serve` automatically initializes a new project folder if it does not exist yet.
 
 ### macOS / Linux
 ```bash
@@ -17,10 +19,9 @@ python3 -m venv .venv
 source .venv/bin/activate
 pip install -e ".[all]"
 
-typolith init ./my-book --name "Example Volume" --profile cu-synodal
-typolith import ./my-book ./scans/
-typolith segment ./my-book
-typolith serve ./my-book --port 8765 --open
+# Creates ./my-book automatically and opens the studio in your browser
+# Drop scans (PNG/JPG/TIFF), PDF, DjVu, or Transkribus ZIP right into the window
+typolith serve ./my-book --open
 ```
 
 ### Windows (PowerShell)
@@ -29,10 +30,14 @@ python -m venv .venv
 .venv\Scripts\Activate.ps1
 pip install -e ".[all]"
 
-typolith init .\my-book --name "Example Volume" --profile cu-synodal
-typolith import .\my-book .\scans\
-typolith segment .\my-book
-typolith serve .\my-book --port 8765 --open
+typolith serve .\my-book --open
+```
+
+### Batch CLI Workflow (Optional)
+```bash
+typolith init ./my-book --name "Example Volume" --profile cu-synodal
+typolith import ./my-book ./scans/
+typolith segment ./my-book
 ```
 
 ### Batch OCR, QA & Multi-Model Import

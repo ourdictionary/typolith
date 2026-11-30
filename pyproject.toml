@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "typolith"
-version = "0.4.0"
+version = "0.4.1"
 description = "Compact local OCR/HTR studio for historical, Church Slavonic, and polytonic editions."
 readme = "README.md"
 license = { file = "LICENSE" }
@@ -51,6 +51,9 @@ all = [
 
 [project.scripts]
 typolith = "typolith.cli:main"
+
+[tool.hatch.build]
+artifacts = ["src/typolith/static/**"]
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/typolith"]
