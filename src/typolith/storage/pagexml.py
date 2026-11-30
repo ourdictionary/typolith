@@ -1,0 +1,351 @@
+"""Lossless PAGE XML 2019-07-15 serializer and parser for Typolith Document IR."""
+
+from __future__ import annotations
+
+import os
+import re
+import unicodedata
+from pathlib import Path
+from typing import Iterable
+
+from lxml import etree
+
+from typolith.ir.models import (
+    ColorSpan,
+    Hypothesis,
+    LineStatus,
+    Page,
+    PageStatus,
+    Point,
+    RegionType,
+    TextLine,
+    TextRegion,
+)
+
+PAGE_NS = "http://schema.primaresearch.org/PAGE/gts/pagecontent/2019-07-15"
+XSI_NS = "http://www.w3.org/2001/XMLSchema-instance"
+SCHEMA_LOC = f"{PAGE_NS} {PAGE_NS}/pagecontent.xsd"
+
+_CUSTOM_BLOCK_RE = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)\s*\{([^}]*)\}")
+_VALID_LINE_STATUSES: set[str] = {"ok", "low_conf", "disagree", "verified"}
+_VALID_PAGE_STATUSES: set[str] = {"new", "segmented", "ocr", "verified"}
+_VALID_REGION_TYPES: set[str] = {
+    "paragraph",
+    "heading",
+    "header",
+    "page-number",
+    "marginalia",
+    "footnote",
+    "other",
+}
+_VALID_SPAN_KINDS: set[str] = {"rubric", "bold", "italic", "cs"}
+
+
+def _tag(name: str) -> str:
+    return f"{{{PAGE_NS}}}{name}"
+
+
+def _encode_points(points: Iterable[Point]) -> str:
+    return " ".join(f"{x},{y}" for x, y in points)
+
+
+def _decode_points(raw: str | None) -> list[Point]:
+    if not raw:
+        return []
+    pts: list[Point] = []
+    for token in raw.strip().split():
+        if "," not in token:
+            continue
+        x_s, y_s = token.split(",", 1)
+        pts.append((int(round(float(x_s))), int(round(float(y_s)))))
+    return pts
+
+
+def _parse_custom_attr(raw: str | None) -> list[tuple[str, dict[str, str]]]:
+    """Parse Transkribus/PAGE-style custom blocks `name {k:v; k2:v2;}`."""
+    if not raw:
+        return []
+    blocks: list[tuple[str, dict[str, str]]] = []
+    for match in _CUSTOM_BLOCK_RE.finditer(raw):
+        name = match.group(1)
+        body = match.group(2)
+        kv: dict[str, str] = {}
+        for part in body.split(";"):
+            part = part.strip()
+            if not part or ":" not in part:
+                continue
+            k, v = part.split(":", 1)
+            kv[k.strip()] = v.strip()
+        blocks.append((name, kv))
+    return blocks
+
+
+def _format_custom_attr(blocks: list[tuple[str, dict[str, str]]]) -> str:
+    parts = []
+    for name, kv in blocks:
+        inner = " ".join(f"{k}:{v};" for k, v in kv.items())
+        parts.append(f"{name} {{{inner}}}")
+    return " ".join(parts)
+
+
+def _sync_hypotheses(line: TextLine) -> list[Hypothesis]:
+    """Ensure active text is reflected in index=0 and keep optical/vlm/manual hypotheses."""
+    others = [h for h in line.hypotheses if h.source != "active"]
+    active_text = unicodedata.normalize("NFC", line.text)
+    active = Hypothesis(source="active", text=active_text, conf=line.conf)
+    return [active, *others]
+
+
+def _encode_line_custom(line: TextLine) -> str:
+    blocks: list[tuple[str, dict[str, str]]] = [
+        ("readingOrder", {"index": str(line.reading_order)}),
+        ("typolith_status", {"state": line.status}),
+    ]
+    if line.raw_polygon:
+        blocks.append(("typolith_raw_coords", {"points": _encode_points(line.raw_polygon)}))
+    for span in line.styles:
+        blocks.append(
+            (
+                "textStyle",
+                {
+                    "offset": str(span.offset),
+                    "length": str(span.length),
+                    "color": span.color,
+                    "kind": span.kind,
+                },
+            )
+        )
+    return _format_custom_attr(blocks)
+
+
+def write_page_xml(page: Page, path: Path) -> None:
+    """Atomically write a Page IR to canonical PAGE XML 2019-07-15."""
+    nsmap = {None: PAGE_NS, "xsi": XSI_NS}
+    root = etree.Element(_tag("PcGts"), nsmap=nsmap)
+    root.set(f"{{{XSI_NS}}}schemaLocation", SCHEMA_LOC)
+
+    meta = etree.SubElement(root, _tag("Metadata"))
+    creator = etree.SubElement(meta, _tag("Creator"))
+    creator.text = "Typolith"
+
+    page_el = etree.SubElement(
+        root,
+        _tag("Page"),
+        imageFilename=page.image_filename,
+        imageWidth=str(page.width),
+        imageHeight=str(page.height),
+        custom=_format_custom_attr([("typolith_page_status", {"state": page.status})]),
+    )
+
+    regions = sorted(page.regions, key=lambda r: r.reading_order)
+    if regions:
+        ro_el = etree.SubElement(page_el, _tag("ReadingOrder"))
+        og_el = etree.SubElement(ro_el, _tag("OrderedGroup"), id=f"ro_{page.id}")
+        for idx, region in enumerate(regions):
+            etree.SubElement(
+                og_el,
+                _tag("RegionRefIndexed"),
+                index=str(idx),
+                regionRef=region.id,
+            )
+
+    for region in regions:
+        reg_custom = _format_custom_attr([("readingOrder", {"index": str(region.reading_order)})])
+        reg_el = etree.SubElement(
+            page_el,
+            _tag("TextRegion"),
+            id=region.id,
+            type=region.region_type,
+            custom=reg_custom,
+        )
+        if region.polygon:
+            etree.SubElement(reg_el, _tag("Coords"), points=_encode_points(region.polygon))
+
+        for line in sorted(region.lines, key=lambda ln: ln.reading_order):
+            tl_el = etree.SubElement(
+                reg_el,
+                _tag("TextLine"),
+                id=line.id,
+                custom=_encode_line_custom(line),
+            )
+            if line.polygon:
+                etree.SubElement(tl_el, _tag("Coords"), points=_encode_points(line.polygon))
+            if line.baseline:
+                etree.SubElement(tl_el, _tag("Baseline"), points=_encode_points(line.baseline))
+
+            hyps = _sync_hypotheses(line)
+            for h_idx, hyp in enumerate(hyps):
+                te_attrs = {"index": str(h_idx)}
+                if hyp.conf is not None:
+                    te_attrs["conf"] = f"{hyp.conf:.4f}"
+                if hyp.source != "active" or hyp.model_id:
+                    comment_parts = [f"source={hyp.source}"]
+                    if hyp.model_id:
+                        comment_parts.append(f"model={hyp.model_id}")
+                    te_attrs["comments"] = ";".join(comment_parts)
+                te_el = etree.SubElement(tl_el, _tag("TextEquiv"), **te_attrs)
+                u_el = etree.SubElement(te_el, _tag("Unicode"))
+                u_el.text = unicodedata.normalize("NFC", hyp.text)
+
+    xml_bytes = etree.tostring(
+        root,
+        encoding="utf-8",
+        xml_declaration=True,
+        pretty_print=True,
+    )
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.with_name(f".{path.name}.tmp")
+    tmp_path.write_bytes(xml_bytes)
+    os.replace(tmp_path, path)
+
+
+def _parse_textequiv_comments(comments: str | None) -> tuple[str | None, str | None]:
+    if not comments:
+        return None, None
+    source: str | None = None
+    model_id: str | None = None
+    for part in comments.split(";"):
+        if "=" not in part:
+            continue
+        k, v = part.split("=", 1)
+        if k.strip() == "source":
+            source = v.strip()
+        elif k.strip() == "model":
+            model_id = v.strip()
+    return source, model_id
+
+
+def read_page_xml(path: Path, page_id: str | None = None, index: int = 0) -> Page:
+    """Parse a PAGE XML 2019-07-15 file into Typolith Document IR."""
+    tree = etree.parse(str(path))
+    root = tree.getroot()
+    page_el = root.find(f".//{_tag('Page')}")
+    if page_el is None:
+        # Fallback for PAGE XML files with an older namespace
+        page_el = root.find(".//{*}Page")
+    if page_el is None:
+        raise ValueError(f"Missing <Page> element in {path}")
+
+    resolved_id = page_id or path.stem
+    image_filename = page_el.get("imageFilename") or f"{resolved_id}.png"
+    width = int(page_el.get("imageWidth") or 1)
+    height = int(page_el.get("imageHeight") or 1)
+
+    page_status: PageStatus = "new"
+    for name, kv in _parse_custom_attr(page_el.get("custom")):
+        if name == "typolith_page_status" and kv.get("state") in _VALID_PAGE_STATUSES:
+            page_status = kv["state"]  # type: ignore[assignment]
+
+    regions: list[TextRegion] = []
+    for r_idx, reg_el in enumerate(page_el.findall("{*}TextRegion")):
+        reg_id = reg_el.get("id") or f"{resolved_id}_r{r_idx + 1}"
+        raw_rtype = reg_el.get("type") or "paragraph"
+        rtype: RegionType = raw_rtype if raw_rtype in _VALID_REGION_TYPES else "other"  # type: ignore[assignment]
+        reg_order = r_idx
+        for name, kv in _parse_custom_attr(reg_el.get("custom")):
+            if name == "readingOrder" and "index" in kv:
+                reg_order = int(kv["index"])
+
+        reg_coords_el = reg_el.find("{*}Coords")
+        reg_poly = _decode_points(reg_coords_el.get("points") if reg_coords_el is not None else None)
+
+        lines: list[TextLine] = []
+        for l_idx, tl_el in enumerate(reg_el.findall("{*}TextLine")):
+            line_id = tl_el.get("id") or f"{resolved_id}_l{l_idx + 1}"
+            line_order = l_idx
+            line_status: LineStatus = "ok"
+            raw_poly: list[Point] | None = None
+            styles: list[ColorSpan] = []
+
+            for name, kv in _parse_custom_attr(tl_el.get("custom")):
+                if name == "readingOrder" and "index" in kv:
+                    line_order = int(kv["index"])
+                elif name == "typolith_status" and kv.get("state") in _VALID_LINE_STATUSES:
+                    line_status = kv["state"]  # type: ignore[assignment]
+                elif name == "typolith_raw_coords" and "points" in kv:
+                    raw_poly = _decode_points(kv["points"])
+                elif name == "textStyle":
+                    offset = int(kv.get("offset", "0"))
+                    length = int(kv.get("length", "0"))
+                    if length > 0:
+                        raw_kind = kv.get("kind", "rubric")
+                        kind = raw_kind if raw_kind in _VALID_SPAN_KINDS else "rubric"
+                        styles.append(
+                            ColorSpan(
+                                offset=offset,
+                                length=length,
+                                color=kv.get("color", "#B22222"),
+                                kind=kind,  # type: ignore[arg-type]
+                            )
+                        )
+
+            coords_el = tl_el.find("{*}Coords")
+            poly = _decode_points(coords_el.get("points") if coords_el is not None else None)
+            base_el = tl_el.find("{*}Baseline")
+            baseline = _decode_points(base_el.get("points") if base_el is not None else None)
+
+            te_els = sorted(
+                tl_el.findall("{*}TextEquiv"),
+                key=lambda el: int(el.get("index") or 0),
+            )
+            active_text = ""
+            active_conf: float | None = None
+            hyps: list[Hypothesis] = []
+            for pos, te_el in enumerate(te_els):
+                u_el = te_el.find("{*}Unicode")
+                txt = unicodedata.normalize("NFC", (u_el.text or "") if u_el is not None else "")
+                conf_raw = te_el.get("conf")
+                conf = float(conf_raw) if conf_raw is not None else None
+                te_index = int(te_el.get("index") or pos)
+                src_hint, model_id = _parse_textequiv_comments(te_el.get("comments"))
+                if te_index == 0 and src_hint is None:
+                    source = "active"
+                elif src_hint in {"active", "optical", "vlm", "manual"}:
+                    source = src_hint
+                elif te_index == 1:
+                    source = "optical"
+                elif te_index == 2:
+                    source = "vlm"
+                else:
+                    source = "manual"
+                hyps.append(Hypothesis(source=source, text=txt, conf=conf, model_id=model_id))  # type: ignore[arg-type]
+                if te_index == 0 or pos == 0:
+                    active_text = txt
+                    active_conf = conf
+
+            lines.append(
+                TextLine(
+                    id=line_id,
+                    reading_order=line_order,
+                    baseline=baseline,
+                    polygon=poly,
+                    raw_polygon=raw_poly,
+                    text=active_text,
+                    conf=active_conf,
+                    status=line_status,
+                    hypotheses=hyps,
+                    styles=styles,
+                )
+            )
+
+        lines.sort(key=lambda ln: ln.reading_order)
+        regions.append(
+            TextRegion(
+                id=reg_id,
+                reading_order=reg_order,
+                region_type=rtype,
+                polygon=reg_poly,
+                lines=lines,
+            )
+        )
+
+    regions.sort(key=lambda rg: rg.reading_order)
+    return Page(
+        id=resolved_id,
+        index=index,
+        image_filename=image_filename,
+        width=width,
+        height=height,
+        regions=regions,
+        status=page_status,
+    )

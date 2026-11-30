@@ -1,0 +1,13 @@
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.pytest_cache/
+node_modules/
+frontend/dist/
+*.typolith.db
+*.typolith.db-*
+.DS_Store
+models/weights/

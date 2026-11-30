@@ -1,0 +1,7 @@
+Typolith
+Copyright 2026 Alexander Masenkov
+
+This product includes software and standards compatibility developed around:
+- PAGE XML 2019-07-15 (PRImA Research Lab, University of Salford)
+- Kraken / blla layout analysis and line segmentation architecture (Benjamin Kiessling, Apache-2.0)
+- Ponomar Unicode / Monomakh Unicode fonts (The Ponomar Project, OFL-1.1) and Gentium Plus (SIL International, OFL-1.1) for historical Church Slavonic and polytonic Greek Searchable PDF rendering.

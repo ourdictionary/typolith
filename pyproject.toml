@@ -1,0 +1,44 @@
+[build-system]
+requires = ["hatchling>=1.25"]
+build-backend = "hatchling.build"
+
+[project]
+name = "typolith"
+version = "0.1.0a0"
+description = "Compact local OCR/HTR studio for historical, Church Slavonic, and polytonic editions."
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.11"
+authors = [{ name = "Alexander Masenkov" }]
+dependencies = [
+    "fastapi>=0.115",
+    "uvicorn[standard]>=0.30",
+    "pydantic>=2.6",
+    "lxml>=5.2",
+    "Pillow>=10.0",
+    "python-multipart>=0.0.9",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+    "httpx>=0.27",
+]
+pdf = [
+    "pymupdf>=1.24",
+    "pikepdf>=9.0",
+    "fonttools>=4.53",
+]
+onnx = [
+    "onnxruntime>=1.19",
+]
+
+[project.scripts]
+typolith = "typolith.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/typolith"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
