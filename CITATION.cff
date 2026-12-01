@@ -7,7 +7,7 @@ authors:
     given-names: Aleksandr
 repository-code: "https://github.com/ourdictionary/typolith"
 license: Apache-2.0
-version: "0.4.2"
+version: "0.4.3"
 date-released: "2026-12-01"
 keywords:
   - ocr

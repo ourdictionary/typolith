@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
 import shutil
 import subprocess
 import tempfile
@@ -34,6 +35,11 @@ class OnnxModelMeta(BaseModel):
     input_layout: Literal["NCHW", "NHWC"] = "NCHW"
     normalize_unicode: Literal["NFC", "NFD"] = "NFC"
     max_width: int = Field(default=2048, gt=8)
+    invert: bool = False
+    pad_x: int = Field(default=0, ge=0)
+    pad_y: int = Field(default=0, ge=0)
+    pad_value: float | None = None
+    width_multiple: int = Field(default=1, ge=1)
 
 
 def _softmax(logits: np.ndarray) -> np.ndarray:
@@ -92,16 +98,23 @@ def ctc_greedy_decode(
 
 
 def select_onnx_providers(available: list[str] | None = None) -> list[str]:
-    """Order ONNX Runtime execution providers from local hardware accelerators to CPU."""
+    """Order ONNX Runtime execution providers from compatible accelerators to CPU.
+
+    CoreMLExecutionProvider is excluded by default because variable-width CTC crops
+    trigger per-width CoreML subgraph recompilation stalls on macOS; set
+    ``TYPOLITH_ONNX_USE_COREML=1`` to opt in explicitly.
+    """
     if available is None:
         import onnxruntime as ort
 
         available = list(ort.get_available_providers())
-    preferred = ["CoreMLExecutionProvider", "DmlExecutionProvider", "CPUExecutionProvider"]
+    preferred = ["CUDAExecutionProvider", "DmlExecutionProvider", "CPUExecutionProvider"]
+    if os.environ.get("TYPOLITH_ONNX_USE_COREML") == "1":
+        preferred.insert(0, "CoreMLExecutionProvider")
     chosen = [p for p in preferred if p in available]
     if "CPUExecutionProvider" not in chosen and "CPUExecutionProvider" in available:
         chosen.append("CPUExecutionProvider")
-    return chosen or list(available)
+    return chosen or [p for p in available if p != "CoreMLExecutionProvider"] or list(available)
 
 
 def resolve_model_meta_path(model_path: Path, meta_path: Path | None = None) -> Path:
@@ -182,7 +195,28 @@ class OnnxCtcOpticalEngine:
         target_w = max(8, min(self.meta.max_width, int(round(cw * scale))))
         resized = converted.resize((target_w, target_h), Image.Resampling.BILINEAR)
         arr = np.asarray(resized, dtype=np.float32) / 255.0
+        if self.meta.invert:
+            arr = 1.0 - arr
         arr = (arr - float(self.meta.mean)) / float(self.meta.std)
+        pad_x = int(self.meta.pad_x)
+        pad_y = int(self.meta.pad_y)
+        right_extra = 0
+        if self.meta.width_multiple > 1:
+            padded_w = target_w + 2 * pad_x
+            rem = padded_w % self.meta.width_multiple
+            if rem != 0:
+                right_extra = self.meta.width_multiple - rem
+        if pad_x > 0 or pad_y > 0 or right_extra > 0:
+            if self.meta.pad_value is not None:
+                fill = float(self.meta.pad_value)
+            else:
+                fill = ((0.0 if self.meta.invert else 1.0) - float(self.meta.mean)) / float(self.meta.std)
+            pad_spec = (
+                ((pad_y, pad_y), (pad_x, pad_x + right_extra))
+                if self.meta.channels == 1
+                else ((pad_y, pad_y), (pad_x, pad_x + right_extra), (0, 0))
+            )
+            arr = np.pad(arr, pad_spec, mode="constant", constant_values=fill)
         if self.meta.channels == 1:
             if self.meta.input_layout == "NCHW":
                 return arr[np.newaxis, np.newaxis, :, :]

@@ -13,8 +13,9 @@ from PIL import Image, ImageDraw
 
 from typolith.api.app import create_app
 from typolith.cli import main as cli_main
+from typolith.engines.export_onnx import _build_alphabet_from_codec
 from typolith.engines.layout import ProjectionLayoutEngine
-from typolith.engines.optical import OnnxCtcOpticalEngine
+from typolith.engines.optical import OnnxCtcOpticalEngine, select_onnx_providers
 from typolith.ir.models import Hypothesis
 from typolith.storage.project import TypolithProject
 
@@ -235,3 +236,57 @@ def test_api_segment_recognize_guard_and_cli(tmp_path: Path) -> None:
     )
     assert rec.status_code == 200
     assert rec.json()["engine"] == "onnx-ctc"
+
+
+def test_kraken_codec_alphabet_and_onnx_preprocessing_options(tmp_path: Path, monkeypatch) -> None:
+    class _CodecL2C:
+        l2c = {1: "а", (2,): "б"}
+
+    class _CodecC2L:
+        l2c: dict[object, object] = {}
+        c2l = {"а": (1,), "б": (2,)}
+
+    class _CodecLegacy:
+        l2c = {"а": 1, "б": 2}
+
+    for cls in (_CodecL2C, _CodecC2L, _CodecLegacy):
+        assert _build_alphabet_from_codec(cls(), num_classes=4) == ["", "а", "б", ""]
+
+    monkeypatch.delenv("TYPOLITH_ONNX_USE_COREML", raising=False)
+    assert select_onnx_providers(["CoreMLExecutionProvider", "CPUExecutionProvider"]) == ["CPUExecutionProvider"]
+    monkeypatch.setenv("TYPOLITH_ONNX_USE_COREML", "1")
+    assert select_onnx_providers(["CoreMLExecutionProvider", "CPUExecutionProvider"]) == [
+        "CoreMLExecutionProvider",
+        "CPUExecutionProvider",
+    ]
+    monkeypatch.delenv("TYPOLITH_ONNX_USE_COREML", raising=False)
+
+    onnx_path = _build_synthetic_ctc_onnx(
+        tmp_path / "prep.onnx",
+        alphabet=["", "а"],
+        sequence_indices=[1],
+    )
+    meta_path = onnx_path.with_name("prep.typolith-model.json")
+    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    meta.update(
+        {
+            "channels": 3,
+            "input_height": 96,
+            "mean": 0.0,
+            "std": 1.0,
+            "invert": True,
+            "pad_x": 16,
+            "pad_y": 0,
+            "pad_value": 0.0,
+            "width_multiple": 32,
+        }
+    )
+    meta_path.write_text(json.dumps(meta), encoding="utf-8")
+
+    eng = OnnxCtcOpticalEngine(onnx_path)
+    white_crop = Image.new("RGB", (100, 50), (255, 255, 255))
+    ten = eng._prepare_tensor(white_crop)
+    assert ten.shape[0] == 1 and ten.shape[1] == 3 and ten.shape[2] == 96
+    assert ten.shape[3] >= int(round(100 * 96 / 50)) + 32
+    assert ten.shape[3] % 32 == 0
+    assert float(ten.max()) == 0.0 and float(ten.min()) == 0.0

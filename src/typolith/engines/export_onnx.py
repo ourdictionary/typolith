@@ -4,70 +4,253 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from typing import Any
 
 
-def export_kraken_to_onnx(weights_path: Path, out_onnx: Path, opset: int = 17) -> tuple[Path, Path]:
+def _unwrap_index(val: object) -> int:
+    if isinstance(val, (tuple, list)):
+        if len(val) != 1:
+            raise ValueError(f"Expected single codec index, got {val!r}")
+        val = val[0]
+    return int(val)  # type: ignore[arg-type]
+
+
+def _build_alphabet_from_codec(codec: Any, num_classes: int = 0) -> list[str]:
+    """Build CTC alphabet list (index -> char) from Kraken codec across API versions."""
+    l2c = dict(getattr(codec, "l2c", {}) or {})
+    c2l = dict(getattr(codec, "c2l", {}) or {})
+    idx_to_char: dict[int, str] = {}
+
+    if l2c:
+        sample_k, sample_v = next(iter(l2c.items()))
+        if isinstance(sample_k, (int, tuple, list)) and isinstance(sample_v, str):
+            for k, ch in l2c.items():
+                idx_to_char[_unwrap_index(k)] = str(ch)
+        elif isinstance(sample_k, str) and isinstance(sample_v, (int, tuple, list)):
+            for ch, v in l2c.items():
+                idx_to_char[_unwrap_index(v)] = str(ch)
+
+    if not idx_to_char and c2l:
+        for ch, v in c2l.items():
+            idx_to_char[_unwrap_index(v)] = str(ch)
+
+    max_idx = max(list(idx_to_char.keys()) + [max(0, num_classes - 1)], default=0)
+    alphabet = [""] * (max_idx + 1)
+    for idx, ch in idx_to_char.items():
+        if 0 <= idx < len(alphabet):
+            alphabet[idx] = ch
+    return alphabet
+
+
+def _load_kraken_checkpoint(weights: Path) -> Any:
+    try:
+        from kraken.models import load_models  # type: ignore
+
+        loaded = load_models(str(weights))
+        if isinstance(loaded, (list, tuple)):
+            if loaded:
+                return loaded[0]
+        elif loaded is not None:
+            return loaded
+    except Exception:
+        pass
+    from kraken.lib import models as kraken_models
+
+    return kraken_models.load_any(str(weights))
+
+
+def export_kraken_to_onnx(weights_path: Path, out_onnx: Path, opset: int = 18) -> tuple[Path, Path]:
     """Export a Kraken recognition model (``.safetensors``/``.mlmodel``) to ONNX CTC.
 
-    Requires optional ``torch`` and ``kraken`` dependencies. Writes both ``out_onnx``
-    and a companion ``<stem>.typolith-model.json`` metadata file containing the CTC
-    alphabet and normalization parameters.
+    Supports both classic Kraken VGSL checkpoints and Kraken 7.1 ``PPOCRv6Model``
+    recognizers. Requires optional ``torch`` and ``kraken`` dependencies (and
+    ``onnxscript`` on PyTorch >= 2.6 for ``dynamo=True``). Writes both ``out_onnx``
+    and a companion ``<stem>.typolith-model.json`` metadata file.
     """
     weights = Path(weights_path).resolve()
     if not weights.is_file():
         raise FileNotFoundError(f"Kraken checkpoint not found: {weights}")
 
     try:
+        import onnx
         import torch
-        from kraken.lib import models as kraken_models
+        import torch.nn as nn
     except ImportError as exc:
         raise RuntimeError(
-            "Exporting Kraken weights to ONNX requires `torch` and `kraken`. "
-            "Install them in an export environment or run inside Colab."
+            "Exporting Kraken weights to ONNX requires `torch`, `kraken`, and `onnx`."
         ) from exc
 
-    nn_seq = kraken_models.load_any(str(weights))
-    nn_seq.eval()
+    nn_seq = _load_kraken_checkpoint(weights)
+    if hasattr(nn_seq, "eval"):
+        nn_seq.eval()
+    inner_nn = getattr(nn_seq, "nn", nn_seq)
+    inner_nn.eval()
+    if hasattr(inner_nn, "cpu"):
+        inner_nn.cpu()
 
-    codec = nn_seq.codec
-    l2c = getattr(codec, "l2c", {})
-    max_idx = max(l2c.values(), default=0)
-    alphabet = [""] * (max_idx + 1)
-    for char, idx in l2c.items():
-        alphabet[int(idx)] = str(char)
+    raw_input = getattr(nn_seq, "input", None)
+    input_shape = tuple(int(x) for x in raw_input) if isinstance(raw_input, (tuple, list)) else ()
+    one_ch_mode = getattr(nn_seq, "one_channel_mode", None)
+    first_4d_in = next((int(p.shape[1]) for p in inner_nn.parameters() if p.ndim == 4), None)
+    if first_4d_in in (1, 3):
+        in_channels = first_4d_in
+    elif one_ch_mode == "RGB":
+        in_channels = 3
+    elif one_ch_mode in ("L", "1"):
+        in_channels = 1
+    elif input_shape and input_shape[0] in (1, 3):
+        in_channels = input_shape[0]
+    else:
+        in_channels = 1
 
-    in_channels = int(getattr(nn_seq, "input", (1, 48, 0, 1))[0]) if hasattr(nn_seq, "input") else 1
-    in_height = int(getattr(nn_seq, "input", (1, 48, 0, 1))[1]) if hasattr(nn_seq, "input") else 48
-    if in_height <= 0:
-        in_height = 48
+    attr_h = getattr(nn_seq, "height", None)
+    if isinstance(attr_h, (int, float)) and int(attr_h) >= 16:
+        in_height = int(attr_h)
+    elif len(input_shape) >= 2 and input_shape[1] >= 16:
+        in_height = input_shape[1]
+    else:
+        cand_hs = [x for x in input_shape if x >= 16]
+        in_height = cand_hs[0] if cand_hs else (96 if in_channels == 3 else 48)
+
+    codec = getattr(nn_seq, "codec", None)
+    fc_layer = getattr(getattr(inner_nn, "head", None), "fc", None)
+    num_classes_guess = int(fc_layer.out_features) if fc_layer is not None and hasattr(fc_layer, "out_features") else 0
+    alphabet = _build_alphabet_from_codec(codec, num_classes=num_classes_guess)
 
     dummy_input = torch.zeros((1, in_channels, in_height, 256), dtype=torch.float32)
+    with torch.no_grad():
+        raw_out = inner_nn(dummy_input)
+    is_tuple = isinstance(raw_out, (tuple, list))
+    first_tensor = raw_out[0] if is_tuple else raw_out
+    raw_shape = list(first_tensor.shape)
+
+    squeeze_dim2 = False
+    transpose_ct = False
+    num_classes = len(alphabet)
+    if len(raw_shape) == 4 and raw_shape[1] == num_classes and raw_shape[2] == 1:
+        squeeze_dim2 = True
+        transpose_ct = True
+    elif len(raw_shape) == 3:
+        if raw_shape[2] == num_classes:
+            transpose_ct = False
+        elif raw_shape[1] == num_classes:
+            transpose_ct = True
+        else:
+            raise RuntimeError(f"Unexpected output shape {raw_shape} for {num_classes} classes")
+    else:
+        raise RuntimeError(f"Unsupported output tensor shape {raw_shape} for ONNX CTC export")
+
+    class _ExportWrapper(nn.Module):
+        def __init__(self, core: nn.Module) -> None:
+            super().__init__()
+            self.core = core
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            out = self.core(x)
+            if is_tuple:
+                out = out[0]
+            if squeeze_dim2:
+                out = out.squeeze(2)
+            if transpose_ct:
+                out = out.permute(0, 2, 1)
+            return out.float()
+
+    wrapper = _ExportWrapper(inner_nn)
+    wrapper.eval()
 
     out_path = Path(out_onnx).resolve()
     out_path.parent.mkdir(parents=True, exist_ok=True)
+    ext_data = Path(f"{out_path}.data")
 
-    torch.onnx.export(
-        nn_seq.nn,
-        dummy_input,
-        str(out_path),
-        input_names=["input"],
-        output_names=["logits"],
-        dynamic_axes={"input": {3: "width"}, "logits": {2: "time"}},
-        opset_version=opset,
-    )
+    def _finalize_single_file(prog: Any) -> None:
+        if (not out_path.is_file() or out_path.stat().st_size == 0) and prog is not None and hasattr(prog, "save"):
+            prog.save(str(out_path))
+        data_files = [p for p in [ext_data, *out_path.parent.glob(f"{out_path.name}*.data")] if p.is_file()]
+        if data_files:
+            loaded = onnx.load(str(out_path), load_external_data=True)
+            onnx.save_model(loaded, str(out_path), save_as_external_data=False)
+            for p in data_files:
+                if p.is_file():
+                    p.unlink()
+        onnx.checker.check_model(str(out_path))
 
+    exported = False
+    last_exc: Exception | None = None
+    try:
+        from torch.export import Dim
+
+        dyn_candidates = [
+            {"x": {3: Dim("width", min=32, max=4096)}},
+            {"x": {3: Dim("w32", min=1, max=128) * 32}},
+            {"x": {3: Dim.AUTO}},
+        ]
+        for dyn_shapes in dyn_candidates:
+            for stale in (out_path, ext_data):
+                if stale.is_file():
+                    stale.unlink()
+            try:
+                kwargs: dict[str, Any] = {
+                    "input_names": ["input"],
+                    "output_names": ["logits"],
+                    "dynamic_shapes": dyn_shapes,
+                    "opset_version": max(opset, 18),
+                    "dynamo": True,
+                    "external_data": False,
+                }
+                try:
+                    prog = torch.onnx.export(wrapper, (dummy_input,), str(out_path), **kwargs)
+                except TypeError:
+                    kwargs.pop("external_data", None)
+                    prog = torch.onnx.export(wrapper, (dummy_input,), str(out_path), **kwargs)
+                _finalize_single_file(prog)
+                exported = True
+                break
+            except Exception as exc:
+                last_exc = exc
+    except ImportError as exc:
+        last_exc = exc
+
+    if not exported:
+        for stale in (out_path, ext_data):
+            if stale.is_file():
+                stale.unlink()
+        try:
+            legacy_kwargs: dict[str, Any] = {
+                "input_names": ["input"],
+                "output_names": ["logits"],
+                "dynamic_axes": {"input": {3: "width"}, "logits": {1: "time"}},
+                "opset_version": opset,
+                "do_constant_folding": True,
+            }
+            try:
+                torch.onnx.export(wrapper, dummy_input, str(out_path), dynamo=False, **legacy_kwargs)
+            except TypeError:
+                torch.onnx.export(wrapper, dummy_input, str(out_path), **legacy_kwargs)
+            _finalize_single_file(None)
+        except Exception as exc:
+            if last_exc is not None:
+                raise RuntimeError(f"ONNX export failed (dynamo={last_exc!r}, legacy={exc!r})") from exc
+            raise
+
+    is_ppocr = "ppocr" in str(type(nn_seq)).lower()
     meta = {
         "model_id": weights.stem,
         "alphabet": alphabet,
         "blank_index": 0,
         "input_height": in_height,
         "channels": 3 if in_channels == 3 else 1,
-        "mean": 0.5,
-        "std": 0.5,
+        "mean": 0.0 if is_ppocr else 0.5,
+        "std": 1.0 if is_ppocr else 0.5,
         "input_layout": "NCHW",
         "normalize_unicode": "NFC",
-        "max_width": 2048,
+        "max_width": 4096,
+        "invert": bool(is_ppocr),
+        "pad_x": 16 if is_ppocr else 0,
+        "pad_y": 0,
+        "pad_value": 0.0 if is_ppocr else None,
+        "width_multiple": 1,
     }
+    meta = {k: v for k, v in meta.items() if v is not None}
     meta_path = out_path.with_name(f"{out_path.stem}.typolith-model.json")
     meta_path.write_text(json.dumps(meta, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     return out_path, meta_path
