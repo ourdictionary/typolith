@@ -39,7 +39,7 @@ onnx = [
     "onnxruntime>=1.19",
 ]
 kraken = [
-    "kraken>=5.0",
+    "kraken>=7.1",
 ]
 all = [
     "onnxruntime>=1.19",
@@ -48,6 +48,11 @@ all = [
     "fonttools>=4.53",
     "python-docx>=1.1",
 ]
+
+[project.urls]
+Homepage = "https://github.com/ourdictionary/typolith"
+Repository = "https://github.com/ourdictionary/typolith"
+Issues = "https://github.com/ourdictionary/typolith/issues"
 
 [project.scripts]
 typolith = "typolith.cli:main"
