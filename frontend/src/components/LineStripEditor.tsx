@@ -367,7 +367,9 @@ export function LineStripEditor({
           src={lineCropUrl(pageId, line.id, 8, cropVersion)}
           alt={line.id}
           style={{
-            height: `${Math.round(74 * cropScale)}px`,
+            maxWidth: cropScale === 1 ? "100%" : "none",
+            maxHeight: cropScale === 1 ? "74px" : undefined,
+            height: cropScale === 1 ? "auto" : `${Math.round(74 * cropScale)}px`,
             filter: filterCss || undefined,
           }}
         />

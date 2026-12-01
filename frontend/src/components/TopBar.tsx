@@ -166,6 +166,7 @@ export function TopBar({
           className="tb-btn"
           disabled={busyAction !== null}
           onClick={onOpenImport}
+          title={t.importBtn}
         >
           <FilePlus2 size={16} />
           <span>{t.importBtn}</span>
@@ -177,6 +178,7 @@ export function TopBar({
             className="tb-btn tb-btn-accent"
             disabled={busyAction !== null}
             onClick={() => setOpenMenu((m) => (m === "segment" ? null : "segment"))}
+            title={t.segmentBtn}
           >
             <ScanText size={16} />
             <span>{busyAction === "segment" ? "..." : t.segmentBtn}</span>
@@ -230,6 +232,7 @@ export function TopBar({
             className="tb-btn"
             disabled={busyAction !== null}
             onClick={() => setOpenMenu((m) => (m === "recognize" ? null : "recognize"))}
+            title={t.recognizeBtn}
           >
             <Cpu size={16} />
             <span>{busyAction === "ocr" || busyAction === "verify" ? "..." : t.recognizeBtn}</span>
@@ -312,6 +315,7 @@ export function TopBar({
           className="tb-btn"
           disabled={(project?.stats.pages ?? 0) === 0 || busyAction !== null}
           onClick={onOpenExport}
+          title={t.exportBtn}
         >
           <Download size={16} />
           <span>{t.exportBtn}</span>
@@ -322,6 +326,7 @@ export function TopBar({
           className="tb-btn"
           disabled={(project?.stats.pages ?? 0) === 0 || busyAction !== null}
           onClick={onOpenTrain}
+          title={t.trainBtn}
         >
           <GraduationCap size={16} />
           <span>{t.trainBtn}</span>

@@ -134,7 +134,7 @@ export default function App() {
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [canvasTool, setCanvasTool] = useState<CanvasTool>("select");
 
-  const [lineListWidth, setLineListWidth] = useState(390);
+  const [lineListWidth, setLineListWidth] = useState(320);
   const [stripHeight, setStripHeight] = useState(265);
 
   const [query, setQuery] = useState("");
@@ -1134,7 +1134,7 @@ export default function App() {
     const startX = evt.clientX;
     const startW = lineListWidth;
     const onMove = (e: MouseEvent) => {
-      const next = Math.max(280, Math.min(600, startW - (e.clientX - startX)));
+      const next = Math.max(220, Math.min(560, startW - (e.clientX - startX)));
       setLineListWidth(next);
     };
     const onUp = () => {
@@ -1273,7 +1273,7 @@ export default function App() {
             {showLineList && (
               <>
                 <div className="resizer-v" onMouseDown={startHorizontalResize} />
-                <div style={{ width: `${lineListWidth}px`, minWidth: `${lineListWidth}px` }} className="line-list-shell">
+                <div style={{ "--line-list-width": `${lineListWidth}px` } as React.CSSProperties} className="line-list-shell">
                   <VirtualizedLineList
                     lines={pageLines}
                     selectedLineId={selectedLineId}

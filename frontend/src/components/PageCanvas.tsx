@@ -169,12 +169,14 @@ export function PageCanvas({
 
   const fitWidth = useCallback(() => {
     if (!page || !scrollRef.current) return;
+    if (scrollRef.current.clientWidth < 100) return;
     const availW = Math.max(240, scrollRef.current.clientWidth - 40);
     setZoom(clamp(+(availW / page.width).toFixed(3), 0.15, 3.0));
   }, [page]);
 
   const fitPage = useCallback(() => {
     if (!page || !scrollRef.current) return;
+    if (scrollRef.current.clientWidth < 100 || scrollRef.current.clientHeight < 100) return;
     const availW = Math.max(240, scrollRef.current.clientWidth - 40);
     const availH = Math.max(240, scrollRef.current.clientHeight - 40);
     setZoom(clamp(+Math.min(availW / page.width, availH / page.height).toFixed(3), 0.15, 3.0));
@@ -214,9 +216,11 @@ export function PageCanvas({
 
   // Auto-fit width when switching pages
   useEffect(() => {
-    if (page && scrollRef.current) {
+    if (!page || !scrollRef.current) return;
+    const raf = window.requestAnimationFrame(() => {
       fitWidth();
-    }
+    });
+    return () => window.cancelAnimationFrame(raf);
   }, [page?.id, fitWidth]);
 
   // Auto-scroll selected line into view smoothly
@@ -602,7 +606,7 @@ export function PageCanvas({
             </button>
           </div>
           <strong className="mono-num">{page.id}</strong>
-          <span className="muted mono-num">
+          <span className="muted mono-num canvas-page-dims">
             {page.width}×{page.height}
           </span>
           {allLines.length > 0 && (
