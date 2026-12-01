@@ -97,7 +97,8 @@ export function PageCanvas({
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
 
-  const [bitmap, setBitmap] = useState<ImageBitmap | null>(null);
+  const [bitmapEntry, setBitmapEntry] = useState<{ pageId: string; bmp: ImageBitmap } | null>(null);
+  const bitmap = page && bitmapEntry?.pageId === page.id ? bitmapEntry.bmp : null;
   const [zoom, setZoom] = useState<number>(1.0);
   const [showPolygons, setShowPolygons] = useState(true);
   const [showBaselines, setShowBaselines] = useState(true);
@@ -182,12 +183,13 @@ export function PageCanvas({
   // Load bitmap for active page
   useEffect(() => {
     let cancelled = false;
-    let currentBitmap: ImageBitmap | null = null;
+    let loaded: ImageBitmap | null = null;
+    setBitmapEntry(null);
     if (!page) {
-      setBitmap(null);
       return;
     }
-    fetch(pageImageUrl(page.id))
+    const targetPageId = page.id;
+    fetch(pageImageUrl(targetPageId))
       .then((res) => res.blob())
       .then((blob) => createImageBitmap(blob))
       .then((bmp) => {
@@ -195,15 +197,18 @@ export function PageCanvas({
           bmp.close();
           return;
         }
-        currentBitmap = bmp;
-        setBitmap(bmp);
+        loaded = bmp;
+        setBitmapEntry({ pageId: targetPageId, bmp });
       })
       .catch(() => {
-        if (!cancelled) setBitmap(null);
+        if (!cancelled) setBitmapEntry(null);
       });
     return () => {
       cancelled = true;
-      currentBitmap?.close();
+      if (loaded) {
+        loaded.close();
+        loaded = null;
+      }
     };
   }, [page?.id]);
 
@@ -234,7 +239,7 @@ export function PageCanvas({
   // Retina HiDPI rendering
   useEffect(() => {
     const canvas = canvasRef.current;
-    if (!canvas || !page || !bitmap) return;
+    if (!canvas || !page || !bitmap || bitmap.width === 0 || bitmap.height === 0) return;
     const dpr = Math.min(2.5, window.devicePixelRatio || 1);
     const cssW = Math.max(1, Math.round(page.width * zoom));
     const cssH = Math.max(1, Math.round(page.height * zoom));

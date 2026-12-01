@@ -164,6 +164,7 @@ export default function App() {
   }, [loadOverview]);
 
   useEffect(() => {
+    let cancelled = false;
     if (!activePageId) {
       setActivePage(null);
       return;
@@ -171,13 +172,19 @@ export default function App() {
     fetch(apiUrl(`/api/pages/${encodeURIComponent(activePageId)}`))
       .then((res) => res.json())
       .then((page: Page) => {
+        if (cancelled) return;
         setActivePage(page);
         const allLines = page.regions.flatMap((r) => r.lines);
         setSelectedLineId((prev) =>
           allLines.some((l) => l.id === prev) ? prev : (allLines[0]?.id ?? null)
         );
       })
-      .catch(() => setActivePage(null));
+      .catch(() => {
+        if (!cancelled) setActivePage(null);
+      });
+    return () => {
+      cancelled = true;
+    };
   }, [activePageId]);
 
   useEffect(() => {
@@ -315,14 +322,15 @@ export default function App() {
       styles?: ColorSpan[],
       preserveSelection = false
     ) => {
-      if (!activePageId) return;
+      const targetPageId = activePage?.id;
+      if (!targetPageId) return;
       const existing = pageLines.find((l) => l.id === lineId);
-      await applyLineUpdate(activePageId, lineId, text, status, styles, preserveSelection);
+      await applyLineUpdate(targetPageId, lineId, text, status, styles, preserveSelection);
       if (existing) {
         setHistoryStack((prev) =>
           pushCommand(prev, {
             kind: "line",
-            pageId: activePageId,
+            pageId: targetPageId,
             lineId,
             prevText: existing.text,
             prevStatus: existing.status,
@@ -334,7 +342,7 @@ export default function App() {
         );
       }
     },
-    [activePageId, pageLines, applyLineUpdate]
+    [activePage?.id, pageLines, applyLineUpdate]
   );
 
   const handleConfirmAndAdvance = useCallback(
@@ -1263,7 +1271,7 @@ export default function App() {
           <div className="resizer-h" onMouseDown={startVerticalResize} />
 
           <LineStripEditor
-            pageId={activePageId}
+            pageId={activePage?.id ?? null}
             line={selectedLine}
             lineIndex={selectedLineIndex}
             totalLines={pageLines.length}

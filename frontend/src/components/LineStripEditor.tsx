@@ -195,6 +195,11 @@ export function LineStripEditor({
     return null;
   }, [optical?.text, vlm?.text]);
 
+  const cropVersion = useMemo(
+    () => (line ? line.polygon.map((p) => `${p[0]},${p[1]}`).join(";") : ""),
+    [line?.polygon]
+  );
+
   if (!pageId || !line) {
     return (
       <div className="strip-pane empty" style={{ height: `${heightPx}px` }}>
@@ -206,11 +211,6 @@ export function LineStripEditor({
       </div>
     );
   }
-
-  const cropVersion = useMemo(
-    () => line.polygon.map((p) => `${p[0]},${p[1]}`).join(";"),
-    [line.polygon]
-  );
 
   const filterCss = [
     cropContrast ? "contrast(1.45) brightness(1.05)" : "",
