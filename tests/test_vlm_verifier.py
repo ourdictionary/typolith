@@ -92,6 +92,7 @@ def test_selective_routing_and_disagree_preservation(tmp_path: Path) -> None:
 
     assert "polytonic" in prompt_for_profile("polytonic").lower()
     assert "pre-1918" in prompt_for_profile("pre-1918").lower()
+    assert "belarusian" in prompt_for_profile("belarusian-hist").lower()
     assert "church slavonic" in prompt_for_profile("cu-synodal").lower()
 
     calls: list[dict] = []

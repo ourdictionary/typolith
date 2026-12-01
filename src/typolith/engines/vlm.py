@@ -37,6 +37,19 @@ _PROMPT_PRE_1918 = (
     "- Output ONLY the transcribed line, nothing else."
 )
 
+_PROMPT_BELARUSIAN_HIST = (
+    "Transcribe this single printed line from a historical Belarusian dictionary or edition "
+    "(modern Belarusian commentary mixed with Old Belarusian / Ruthenian / Church Slavonic "
+    "and Polish/Latin citations) verbatim as printed.\n"
+    "Rules:\n"
+    "- Keep Belarusian letters (ў, Ў, і, І, '), historical Cyrillic letters "
+    "(ѣ, ꙋ, ѿ, ѡ, ѧ, ꙗ, ъ, ѳ, ѵ, ѕ), Polish/Latin letters (ł, ą, ę, ś, ź, ż, ć, ń, ó), "
+    "titlo marks (U+0483, U+0487, U+2DE0..U+2DFF), superscripts, stress marks (U+0301, U+0300), "
+    "and editorial symbols (◊, —, *, brackets) ONLY where visibly printed.\n"
+    "- Never modernize historical citations or normalize Belarusian spelling into Russian.\n"
+    "- Output ONLY the transcribed line, nothing else."
+)
+
 _PROMPT_POLYTONIC = (
     "Transcribe this single printed historical line (pre-1918 Cyrillic, Church Slavonic, "
     "polytonic Ancient Greek, and/or Latin) verbatim as printed.\n"
@@ -52,6 +65,8 @@ def prompt_for_profile(script_profile: str) -> str:
     prof = (script_profile or "").strip().lower()
     if prof in {"pre-1918", "russian-pre1918", "dor"}:
         return _PROMPT_PRE_1918
+    if prof in {"belarusian-hist", "belarusian", "hsbm", "old-belarusian"}:
+        return _PROMPT_BELARUSIAN_HIST
     if prof in {"polytonic", "polytonic-greek", "dict", "dictionary", "mixed"}:
         return _PROMPT_POLYTONIC
     return _PROMPT_CU_SYNODAL
