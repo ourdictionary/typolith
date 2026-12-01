@@ -32,7 +32,8 @@ interface LineStripEditorProps {
     text: string,
     status: LineStatus,
     styles?: ColorSpan[],
-    preserveSelection?: boolean
+    preserveSelection?: boolean,
+    overridePageId?: string
   ) => Promise<void>;
   onConfirmAndAdvance: (
     lineId: string,
@@ -50,7 +51,7 @@ export function LineStripEditor({
   lineIndex,
   totalLines,
   scriptProfile,
-  lang = "ru",
+  lang = "en",
   heightPx,
   editorFontSize,
   t,
@@ -94,6 +95,7 @@ export function LineStripEditor({
 
   const editorRef = useRef<CodeMirrorLineEditorHandle | null>(null);
   const snapshotRef = useRef<{
+    pageId: string | null;
     lineId: string;
     originalText: string;
     draft: string;
@@ -105,7 +107,14 @@ export function LineStripEditor({
     const prev = snapshotRef.current;
     const nextId = line?.id ?? null;
     if (prev && prev.lineId && prev.lineId !== nextId && prev.draft !== prev.originalText) {
-      void onSave(prev.lineId, prev.draft, prev.draftStatus, prev.draftStyles, true);
+      void onSave(
+        prev.lineId,
+        prev.draft,
+        prev.draftStatus,
+        prev.draftStyles,
+        true,
+        prev.pageId ?? undefined
+      );
     }
 
     const nextText = line?.text ?? "";
@@ -116,6 +125,7 @@ export function LineStripEditor({
     setDraftStatus(nextStatus);
     snapshotRef.current = line
       ? {
+          pageId,
           lineId: line.id,
           originalText: nextText,
           draft: nextText,
@@ -123,7 +133,7 @@ export function LineStripEditor({
           draftStyles: nextStyles,
         }
       : null;
-  }, [line?.id, line?.text, line?.status]);
+  }, [pageId, line?.id, line?.text, line?.status]);
 
   useEffect(() => {
     if (snapshotRef.current && line && snapshotRef.current.lineId === line.id) {

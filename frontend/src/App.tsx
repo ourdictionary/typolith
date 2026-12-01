@@ -26,6 +26,7 @@ import type {
   EnginesInfo,
   ExportFormat,
   FlaggedSortMode,
+  FontPreset,
   LangCode,
   LayoutBackend,
   LineStatus,
@@ -65,7 +66,20 @@ export default function App() {
   });
   const [lang, setLang] = useState<LangCode>(() => {
     const saved = localStorage.getItem("typolith_lang");
-    return saved === "en" ? "en" : "ru";
+    return saved === "ru" ? "ru" : "en";
+  });
+  const [fontPreset, setFontPreset] = useState<FontPreset>(() => {
+    const saved = localStorage.getItem("typolith_font_preset");
+    if (
+      saved === "auto" ||
+      saved === "academic" ||
+      saved === "slavonic" ||
+      saved === "sans" ||
+      saved === "mono"
+    ) {
+      return saved;
+    }
+    return "auto";
   });
   const [editorFontSize, setEditorFontSize] = useState<number>(() => {
     const saved = Number.parseInt(localStorage.getItem("typolith_editor_font_size") ?? "", 10);
@@ -80,8 +94,14 @@ export default function App() {
   }, [theme]);
 
   useEffect(() => {
+    document.documentElement.lang = lang;
     localStorage.setItem("typolith_lang", lang);
   }, [lang]);
+
+  useEffect(() => {
+    document.documentElement.setAttribute("data-font", fontPreset);
+    localStorage.setItem("typolith_font_preset", fontPreset);
+  }, [fontPreset]);
 
   useEffect(() => {
     localStorage.setItem("typolith_editor_font_size", String(editorFontSize));
@@ -93,6 +113,12 @@ export default function App() {
 
   const [project, setProject] = useState<ProjectInfo | null>(null);
   const [engines, setEngines] = useState<EnginesInfo | null>(null);
+
+  useEffect(() => {
+    if (project?.manifest.script_profile) {
+      document.documentElement.setAttribute("data-script", project.manifest.script_profile);
+    }
+  }, [project?.manifest.script_profile]);
   const [pages, setPages] = useState<PageSummary[]>([]);
   const [activePageId, setActivePageId] = useState<string | null>(null);
   const [activePage, setActivePage] = useState<Page | null>(null);
@@ -320,11 +346,13 @@ export default function App() {
       text: string,
       status: LineStatus,
       styles?: ColorSpan[],
-      preserveSelection = false
+      preserveSelection = false,
+      overridePageId?: string
     ) => {
-      const targetPageId = activePage?.id;
+      const targetPageId = overridePageId ?? activePage?.id;
       if (!targetPageId) return;
-      const existing = pageLines.find((l) => l.id === lineId);
+      const isSameActivePage = targetPageId === activePage?.id;
+      const existing = isSameActivePage ? pageLines.find((l) => l.id === lineId) : undefined;
       await applyLineUpdate(targetPageId, lineId, text, status, styles, preserveSelection);
       if (existing) {
         setHistoryStack((prev) =>
@@ -1402,7 +1430,9 @@ export default function App() {
           t={t}
           project={project}
           engines={engines}
+          fontPreset={fontPreset}
           busy={busyAction !== null}
+          onChangeFontPreset={setFontPreset}
           onSaveProject={handleSaveProject}
           onReindex={handleReindex}
           onClose={() => setActiveModal(null)}

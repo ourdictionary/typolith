@@ -4,7 +4,7 @@
 :root[data-theme="light"] {
   color-scheme: light;
   --font-ui: "Inter", -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Roboto, sans-serif;
-  --font-archival: "Ponomar Unicode", "Monomakh Unicode", "Gentium Plus", "Palatino Linotype", Georgia, serif;
+  --font-archival: "Gentium Plus", "Charis SIL", "Noto Serif", "PT Serif", "DejaVu Serif", "Times New Roman", "Palatino Linotype", Georgia, serif;
   --font-mono: ui-monospace, "SFMono-Regular", Menlo, Monaco, Consolas, monospace;
 
   --surface-bg: #F3F2EE;
@@ -74,6 +74,33 @@
   --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.3);
   --shadow-md: 0 6px 20px rgba(0, 0, 0, 0.4);
   --shadow-lg: 0 16px 40px rgba(0, 0, 0, 0.55);
+}
+
+:root:not([data-font])[data-script="cu-synodal"],
+:root[data-font="auto"][data-script="cu-synodal"],
+:root[data-font="slavonic"] {
+  --font-archival: "Ponomar Unicode", "Monomakh Unicode", "Triodion Unicode", "Gentium Plus", Georgia, serif;
+}
+
+:root:not([data-font])[data-script="belarusian-hist"],
+:root:not([data-font])[data-script="pre-1918"],
+:root[data-font="auto"][data-script="belarusian-hist"],
+:root[data-font="auto"][data-script="pre-1918"],
+:root[data-font="academic"] {
+  --font-archival: "Gentium Plus", "Charis SIL", "Noto Serif", "PT Serif", "DejaVu Serif", "Times New Roman", "Palatino Linotype", Georgia, serif;
+}
+
+:root:not([data-font])[data-script="polytonic"],
+:root[data-font="auto"][data-script="polytonic"] {
+  --font-archival: "Gentium Plus", "Cardo", "Noto Serif", "Palatino Linotype", "Times New Roman", Georgia, serif;
+}
+
+:root[data-font="sans"] {
+  --font-archival: var(--font-ui);
+}
+
+:root[data-font="mono"] {
+  --font-archival: var(--font-mono);
 }
 
 * {

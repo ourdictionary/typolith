@@ -8,6 +8,7 @@ export type WorkspaceMode = "studio" | "focus" | "reading";
 export type CanvasTool = "select" | "edit" | "draw";
 export type ThemeMode = "light" | "dark";
 export type LangCode = "ru" | "en";
+export type FontPreset = "auto" | "academic" | "slavonic" | "sans" | "mono";
 
 export interface ColorSpan {
   offset: number;

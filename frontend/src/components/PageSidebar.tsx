@@ -9,7 +9,7 @@ import {
   Search,
   ShieldCheck,
 } from "lucide-react";
-import { useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import type { Messages } from "../i18n";
 import { pageThumbUrl } from "../platform";
 import type { PageSummary, SearchHit } from "../types";
@@ -68,6 +68,10 @@ export function PageSidebar({
     estimateSize: () => (viewMode === "thumbs" ? 116 : 64),
     overscan: 6,
   });
+
+  useEffect(() => {
+    rowVirtualizer.measure();
+  }, [viewMode, rowVirtualizer]);
 
   if (collapsed) {
     return (
@@ -201,6 +205,7 @@ export function PageSidebar({
           >
             {rowVirtualizer.getVirtualItems().map((vRow) => {
               const p = filteredPages[vRow.index];
+              if (!p) return null;
               const isActive = p.id === activePageId;
               const pct = p.line_count > 0 ? Math.round((p.verified_count / p.line_count) * 100) : 0;
               return (

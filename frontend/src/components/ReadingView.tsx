@@ -51,7 +51,18 @@ export function ReadingView({
 
   async function handleCopy() {
     if (!allText) return;
-    await navigator.clipboard.writeText(allText);
+    try {
+      await navigator.clipboard.writeText(allText);
+    } catch {
+      const ta = document.createElement("textarea");
+      ta.value = allText;
+      ta.style.position = "fixed";
+      ta.style.opacity = "0";
+      document.body.appendChild(ta);
+      ta.select();
+      document.execCommand("copy");
+      document.body.removeChild(ta);
+    }
     setCopied(true);
     onCopySuccess(t.copiedNotice);
     window.setTimeout(() => setCopied(false), 1800);

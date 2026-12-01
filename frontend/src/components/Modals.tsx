@@ -22,6 +22,7 @@ import { apiUrl } from "../platform";
 import type {
   EnginesInfo,
   ExportFormat,
+  FontPreset,
   ProjectInfo,
   QaIssueKind,
   QaReport,
@@ -225,8 +226,8 @@ const EXPORT_CARDS: Array<{
     id: "docx",
     title: "Word (DOCX)",
     ext: ".docx",
-    descRu: "Редактируемый документ с киноварью #A92626 и шрифтом Ponomar.",
-    descEn: "Word document preserving rubrication spans and Ponomar typography.",
+    descRu: "Редактируемый документ с киноварью #A92626 и историческим шрифтом.",
+    descEn: "Word document preserving rubrication spans and historical typography.",
     Icon: BookOpen,
   },
   {
@@ -560,7 +561,9 @@ interface SettingsDrawerProps {
   t: Messages;
   project: ProjectInfo | null;
   engines: EnginesInfo | null;
+  fontPreset: FontPreset;
   busy: boolean;
+  onChangeFontPreset: (preset: FontPreset) => void;
   onSaveProject: (payload: {
     name: string;
     script_profile: ScriptProfile;
@@ -575,7 +578,9 @@ export function SettingsDrawer({
   t,
   project,
   engines,
+  fontPreset,
   busy,
+  onChangeFontPreset,
   onSaveProject,
   onReindex,
   onClose,
@@ -630,6 +635,20 @@ export function SettingsDrawer({
               <option value="pre-1918">pre-1918 (Pre-reform Cyrillic)</option>
               <option value="belarusian-hist">belarusian-hist (Historical Belarusian / HSBM)</option>
               <option value="polytonic">polytonic (Ancient / Polytonic Greek)</option>
+            </select>
+          </label>
+
+          <label className="field">
+            <span>{t.transcriptionFont}</span>
+            <select
+              value={fontPreset}
+              onChange={(e) => onChangeFontPreset(e.target.value as FontPreset)}
+            >
+              <option value="auto">{t.fontPresetAuto}</option>
+              <option value="academic">{t.fontPresetAcademic}</option>
+              <option value="slavonic">{t.fontPresetSlavonic}</option>
+              <option value="sans">{t.fontPresetSans}</option>
+              <option value="mono">{t.fontPresetMono}</option>
             </select>
           </label>
 

@@ -194,6 +194,7 @@ export function VirtualizedLineList({
           >
             {rowVirtualizer.getVirtualItems().map((vRow) => {
               const item = visibleLines[vRow.index];
+              if (!item) return null;
               const isSelected = item.id === selectedLineId;
               const shortId = item.id.includes("_") ? item.id.split("_").pop() : item.id;
               return (

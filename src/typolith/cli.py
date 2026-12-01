@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import errno
 import json
 import os
 import socket
@@ -300,7 +301,39 @@ def _cmd_serve(args: argparse.Namespace) -> int:
 
     sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    sock.bind((args.host, args.port))
+    requested_port = int(args.port)
+    try:
+        sock.bind((args.host, requested_port))
+    except OSError as exc:
+        if exc.errno == errno.EADDRINUSE and requested_port == 8765:
+            bound = False
+            for candidate in (*range(8766, 8786), 0):
+                try:
+                    sock.bind((args.host, candidate))
+                    bound = True
+                    break
+                except OSError as retry_exc:
+                    if retry_exc.errno != errno.EADDRINUSE:
+                        sock.close()
+                        raise
+            if not bound:
+                sock.close()
+                raise
+            print(
+                f"Port 8765 is in use; using free port {sock.getsockname()[1]} instead.",
+                flush=True,
+            )
+        elif exc.errno == errno.EADDRINUSE:
+            sock.close()
+            print(
+                f"Error: port {requested_port} on {args.host} is already in use. "
+                "Choose another port with --port 0.",
+                file=sys.stderr,
+            )
+            return 1
+        else:
+            sock.close()
+            raise
     bound_port = int(sock.getsockname()[1])
     url = f"http://{args.host}:{bound_port}/"
     print(f"TYPOLITH_PORT={bound_port}", flush=True)
