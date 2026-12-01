@@ -9,13 +9,15 @@ Compact open-source (`Apache-2.0`) local OCR/HTR studio and batch pipeline for h
 - **Training readiness at a glance:** Built-in `page-disjoint` train/validation bundle export (`typolith-train-bundle.zip`) with per-character alphabet coverage diagnostics flagging rare (`< 10`) and missing profile glyphs before fine-tuning.
 - **Archival & reading exports:** Two-layer `Searchable PDF` (`/ActualText` + subsetted Unicode fonts), `ALTO 4.4`, `TEI P5 XML`, `DOCX`, `Markdown`, `PAGE XML 2019`, plus full Transkribus `PAGE XML 2013/2019` ZIP import.
 
-## 30-Second Quick Start (`v0.4.2`)
+## 30-Second Quick Start (`v0.4.3`)
 
-No Node.js required — the web studio is bundled directly inside the Python package, and `typolith serve` automatically initializes a new project folder if it does not exist yet.
+Requires Python `3.11–3.13` (for prebuilt `onnxruntime` and `pymupdf` wheels). No Node.js required — the web studio is bundled directly inside the Python package, and `typolith serve` automatically initializes a new project folder if it does not exist yet.
 
 ### macOS / Linux
 ```bash
-python3 -m venv .venv
+git clone https://github.com/ourdictionary/typolith.git
+cd typolith
+python3 -m venv .venv        # on Debian/Ubuntu, install python3-venv if missing
 source .venv/bin/activate
 pip install -e ".[all]"
 
@@ -26,11 +28,13 @@ typolith serve ./my-book --open
 
 ### Windows (PowerShell)
 ```powershell
-python -m venv .venv
-.venv\Scripts\Activate.ps1
-pip install -e ".[all]"
+git clone https://github.com/ourdictionary/typolith.git
+cd typolith
+py -3 -m venv .venv
+.venv\Scripts\python -m pip install -e ".[all]"
 
-typolith serve .\my-book --open
+# Uses the venv directly so PowerShell ExecutionPolicy never blocks script activation
+.venv\Scripts\typolith serve .\my-book --open
 ```
 
 ### Batch CLI Workflow (Optional)
