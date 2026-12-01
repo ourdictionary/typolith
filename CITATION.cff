@@ -4,7 +4,7 @@ message: "If you use Typolith in archival or scholarly work, please cite this so
 type: software
 authors:
   - family-names: Masenkov
-    given-names: Alexander
+    given-names: Aleksandr
 repository-code: "https://github.com/ourdictionary/typolith"
 license: Apache-2.0
 version: "0.4.2"

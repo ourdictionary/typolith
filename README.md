@@ -75,4 +75,4 @@ npm run build   # or npm run dev
 ```
 
 ## Author & License
-Copyright 2026 Alexander Masenkov. Licensed under the [Apache License 2.0](LICENSE).
+Copyright 2026 Aleksandr Masenkov. Licensed under the [Apache License 2.0](LICENSE).
