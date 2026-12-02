@@ -1,0 +1,345 @@
+"""Tests for the Typolith built-in model showcase registry & installer."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import time
+from pathlib import Path
+
+import httpx
+import pytest
+from fastapi.testclient import TestClient
+
+from typolith.api.app import create_app
+from typolith.engines.registry import ModelInstaller
+from typolith.storage.project import TypolithProject
+
+
+def _valid_meta_bytes(model_id: str = "demo_showcase") -> bytes:
+    payload = {
+        "model_id": model_id,
+        "alphabet": ["", " ", "а", "б", "в"],
+        "blank_index": 0,
+        "input_height": 48,
+        "channels": 1,
+    }
+    return json.dumps(payload).encode("utf-8")
+
+
+def _sha256_hex(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+@pytest.fixture()
+def artifact_transport() -> tuple[str, dict[str, bytes], httpx.MockTransport]:
+    base_url = "https://models.example.org"
+    payloads: dict[str, bytes] = {
+        "demo_showcase.onnx": b"SYNTHETIC-ONNX-MODEL-BYTES" * 1024,
+        "demo_showcase.typolith-model.json": _valid_meta_bytes("demo_showcase"),
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path.startswith("/mirror-down/"):
+            return httpx.Response(503, content=b"Service Unavailable")
+        if path.startswith("/ok/"):
+            name = path.removeprefix("/ok/")
+            data = payloads.get(name)
+            if data is None:
+                return httpx.Response(404)
+            return httpx.Response(
+                200,
+                content=data,
+                headers={"Content-Length": str(len(data))},
+            )
+        return httpx.Response(404)
+
+    return base_url, payloads, httpx.MockTransport(handler)
+
+
+def _make_client_with_registry(
+    tmp_path: Path,
+    models: list[dict],
+    transport: httpx.BaseTransport | None = None,
+) -> tuple[TestClient, Path, Path]:
+    proj_dir = tmp_path / "proj"
+    shared_dir = tmp_path / "shared_models"
+    shared_dir.mkdir(parents=True, exist_ok=True)
+    TypolithProject.create_project(proj_dir, name="Showcase Test")
+    (shared_dir / "registry.json").write_text(
+        json.dumps({"version": "2", "models": models}, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    app = create_app(
+        project_dir=proj_dir,
+        shared_models_dir=shared_dir,
+        model_installer=ModelInstaller(transport=transport),
+    )
+    return TestClient(app), proj_dir, shared_dir
+
+
+def _poll_until_done(client: TestClient, job_id: str, timeout_s: float = 10.0) -> dict:
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        res = client.get(f"/api/models/install/{job_id}")
+        assert res.status_code == 200
+        body = res.json()
+        if body["job"]["status"] in {"installed", "error"}:
+            return body
+        time.sleep(0.02)
+    raise AssertionError(f"Install job {job_id} did not finish within {timeout_s}s")
+
+
+def test_engines_registry_enriches_installed_state(
+    tmp_path: Path, artifact_transport: tuple[str, dict[str, bytes], httpx.MockTransport]
+) -> None:
+    base_url, payloads, transport = artifact_transport
+    onnx_bytes = payloads["demo_showcase.onnx"]
+    meta_bytes = payloads["demo_showcase.typolith-model.json"]
+    models = [
+        {
+            "id": "demo-available",
+            "title": "Demo Available",
+            "script_profile": "cu-synodal",
+            "format": "onnx",
+            "status": "available",
+            "raise_top_px": 52,
+            "local_filename": "demo_showcase.onnx",
+            "files": [
+                {
+                    "filename": "demo_showcase.onnx",
+                    "mirrors": [f"{base_url}/ok/demo_showcase.onnx"],
+                    "sha256": _sha256_hex(onnx_bytes),
+                    "size_bytes": len(onnx_bytes),
+                },
+                {
+                    "filename": "demo_showcase.typolith-model.json",
+                    "mirrors": [f"{base_url}/ok/demo_showcase.typolith-model.json"],
+                    "sha256": _sha256_hex(meta_bytes),
+                    "size_bytes": len(meta_bytes),
+                },
+            ],
+        },
+        {
+            "id": "demo-soon",
+            "title": "Demo Coming Soon",
+            "script_profile": "cu-synodal",
+            "format": "onnx",
+            "status": "coming_soon",
+            "raise_top_px": 52,
+            "local_filename": "upcoming_model.onnx",
+        },
+    ]
+    client, _, shared_dir = _make_client_with_registry(tmp_path, models, transport=transport)
+
+    before = client.get("/api/engines").json()
+    by_id = {m["id"]: m for m in before["registry"]["models"]}
+    assert by_id["demo-available"]["installed"] is False
+    assert by_id["demo-available"]["installed_path"] is None
+    assert by_id["demo-available"]["downloadable"] is True
+    assert by_id["demo-soon"]["installed"] is False
+    assert by_id["demo-soon"]["downloadable"] is False
+
+    (shared_dir / "demo_showcase.onnx").write_bytes(onnx_bytes)
+    (shared_dir / "demo_showcase.typolith-model.json").write_bytes(meta_bytes)
+
+    after = client.get("/api/engines").json()
+    by_id_after = {m["id"]: m for m in after["registry"]["models"]}
+    assert by_id_after["demo-available"]["installed"] is True
+    assert by_id_after["demo-available"]["installed_path"] == str(
+        (shared_dir / "demo_showcase.onnx").resolve()
+    )
+    assert by_id_after["demo-soon"]["installed"] is False
+
+
+def test_install_model_mirror_fallback_and_sha256(
+    tmp_path: Path, artifact_transport: tuple[str, dict[str, bytes], httpx.MockTransport]
+) -> None:
+    base_url, payloads, transport = artifact_transport
+    onnx_bytes = payloads["demo_showcase.onnx"]
+    meta_bytes = payloads["demo_showcase.typolith-model.json"]
+    models = [
+        {
+            "id": "demo-showcase",
+            "title": "Demo Showcase ONNX",
+            "script_profile": "cu-synodal",
+            "format": "onnx",
+            "status": "available",
+            "raise_top_px": 52,
+            "local_filename": "demo_showcase.onnx",
+            "files": [
+                {
+                    "filename": "demo_showcase.onnx",
+                    "mirrors": [
+                        f"{base_url}/mirror-down/demo_showcase.onnx",
+                        f"{base_url}/ok/demo_showcase.onnx",
+                    ],
+                    "sha256": _sha256_hex(onnx_bytes),
+                    "size_bytes": len(onnx_bytes),
+                },
+                {
+                    "filename": "demo_showcase.typolith-model.json",
+                    "mirrors": [f"{base_url}/ok/demo_showcase.typolith-model.json"],
+                    "sha256": _sha256_hex(meta_bytes),
+                    "size_bytes": len(meta_bytes),
+                },
+            ],
+        }
+    ]
+    client, _, shared_dir = _make_client_with_registry(tmp_path, models, transport=transport)
+
+    start_resp = client.post(
+        "/api/models/install",
+        json={"model_id": "demo-showcase", "scope": "shared"},
+    )
+    assert start_resp.status_code == 200
+    job_id = start_resp.json()["job"]["job_id"]
+
+    done = _poll_until_done(client, job_id)
+    job = done["job"]
+    assert job["status"] == "installed"
+    assert job["progress"] == 1.0
+    assert job["installed_path"] == str((shared_dir / "demo_showcase.onnx").resolve())
+    assert sorted(job["saved_files"]) == [
+        "demo_showcase.onnx",
+        "demo_showcase.typolith-model.json",
+    ]
+    assert (shared_dir / "demo_showcase.onnx").read_bytes() == onnx_bytes
+    assert (shared_dir / "demo_showcase.typolith-model.json").read_bytes() == meta_bytes
+    assert not list(shared_dir.glob(".install_*"))
+
+    assert job["installed_path"] in done["local_models"]
+    assert done["registry"]["models"][0]["installed"] is True
+
+    engines = client.get("/api/engines").json()
+    assert engines["registry"]["models"][0]["installed"] is True
+    assert engines["registry"]["models"][0]["installed_path"] == job["installed_path"]
+
+
+def test_install_model_sha256_mismatch_rolls_back(
+    tmp_path: Path, artifact_transport: tuple[str, dict[str, bytes], httpx.MockTransport]
+) -> None:
+    base_url, payloads, transport = artifact_transport
+    onnx_bytes = payloads["demo_showcase.onnx"]
+    meta_bytes = payloads["demo_showcase.typolith-model.json"]
+    models = [
+        {
+            "id": "demo-bad-hash",
+            "title": "Corrupted ONNX",
+            "script_profile": "cu-synodal",
+            "format": "onnx",
+            "status": "available",
+            "raise_top_px": 52,
+            "files": [
+                {
+                    "filename": "demo_showcase.onnx",
+                    "mirrors": [f"{base_url}/ok/demo_showcase.onnx"],
+                    "sha256": "0" * 64,
+                    "size_bytes": len(onnx_bytes),
+                },
+                {
+                    "filename": "demo_showcase.typolith-model.json",
+                    "mirrors": [f"{base_url}/ok/demo_showcase.typolith-model.json"],
+                    "sha256": _sha256_hex(meta_bytes),
+                    "size_bytes": len(meta_bytes),
+                },
+            ],
+        }
+    ]
+    client, _, shared_dir = _make_client_with_registry(tmp_path, models, transport=transport)
+
+    start_resp = client.post(
+        "/api/models/install",
+        json={"model_id": "demo-bad-hash", "scope": "shared"},
+    )
+    assert start_resp.status_code == 200
+    job_id = start_resp.json()["job"]["job_id"]
+
+    done = _poll_until_done(client, job_id)
+    assert done["job"]["status"] == "error"
+    assert "sha-256" in (done["job"]["error"] or "").lower()
+    assert not (shared_dir / "demo_showcase.onnx").exists()
+    assert not (shared_dir / "demo_showcase.typolith-model.json").exists()
+    assert not list(shared_dir.glob(".install_*"))
+
+
+def test_install_coming_soon_and_unknown_model(tmp_path: Path) -> None:
+    models = [
+        {
+            "id": "soon-model",
+            "title": "Soon Model",
+            "script_profile": "cu-synodal",
+            "format": "onnx",
+            "status": "coming_soon",
+            "raise_top_px": 52,
+        }
+    ]
+    client, _, _ = _make_client_with_registry(tmp_path, models)
+
+    resp_soon = client.post(
+        "/api/models/install",
+        json={"model_id": "soon-model", "scope": "shared"},
+    )
+    assert resp_soon.status_code == 400
+
+    resp_missing = client.post(
+        "/api/models/install",
+        json={"model_id": "does-not-exist", "scope": "shared"},
+    )
+    assert resp_missing.status_code == 404
+
+
+def test_install_rejects_path_traversal_and_unsafe_urls(
+    tmp_path: Path, artifact_transport: tuple[str, dict[str, bytes], httpx.MockTransport]
+) -> None:
+    base_url, _, transport = artifact_transport
+    models = [
+        {
+            "id": "traversal-model",
+            "title": "Traversal",
+            "script_profile": "cu-synodal",
+            "format": "safetensors",
+            "status": "available",
+            "files": [
+                {
+                    "filename": "../evil.safetensors",
+                    "mirrors": [f"{base_url}/ok/demo_showcase.onnx"],
+                }
+            ],
+        },
+        {
+            "id": "file-scheme-model",
+            "title": "File Scheme",
+            "script_profile": "cu-synodal",
+            "format": "safetensors",
+            "status": "available",
+            "files": [
+                {
+                    "filename": "good.safetensors",
+                    "mirrors": ["file:///etc/passwd"],
+                }
+            ],
+        },
+        {
+            "id": "plain-http-model",
+            "title": "Plain HTTP External",
+            "script_profile": "cu-synodal",
+            "format": "safetensors",
+            "status": "available",
+            "files": [
+                {
+                    "filename": "good.safetensors",
+                    "mirrors": ["http://example.com/a.safetensors"],
+                }
+            ],
+        },
+    ]
+    client, _, _ = _make_client_with_registry(tmp_path, models, transport=transport)
+
+    for bad_id in ("traversal-model", "file-scheme-model", "plain-http-model"):
+        resp = client.post(
+            "/api/models/install",
+            json={"model_id": bad_id, "scope": "shared"},
+        )
+        assert resp.status_code == 400

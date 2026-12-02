@@ -75,6 +75,7 @@ interface TopBarProps {
   onOpenExport: () => void;
   onOpenTrain: () => void;
   onOpenSettings: () => void;
+  onOpenModelCatalog: () => void;
   onOpenShortcuts: () => void;
   onJumpFlagged: () => void;
   onChangeWorkspaceMode: (m: WorkspaceMode) => void;
@@ -116,6 +117,7 @@ export function TopBar({
   onOpenExport,
   onOpenTrain,
   onOpenSettings,
+  onOpenModelCatalog,
   onOpenShortcuts,
   onJumpFlagged,
   onChangeWorkspaceMode,
@@ -153,14 +155,18 @@ export function TopBar({
     [t, engines?.layout.blla]
   );
 
-  const modelOptions = useMemo<Array<SelectOption<string>>>(
-    () =>
-      (engines?.local_models ?? []).map((m) => ({
-        value: m,
-        label: m.split("/").pop() ?? m,
-      })),
-    [engines?.local_models]
-  );
+  const modelOptions = useMemo<Array<SelectOption<string>>>(() => {
+    const entries = engines?.registry.models ?? [];
+    return (engines?.local_models ?? []).map((m) => {
+      const fname = m.split("/").pop() ?? m;
+      const match = entries.find((e) => e.installed_path === m);
+      if (match) {
+        const title = lang === "ru" ? match.title_ru || match.title : match.title;
+        return { value: m, label: title, description: fname };
+      }
+      return { value: m, label: fname };
+    });
+  }, [engines?.local_models, engines?.registry.models, lang]);
 
   const stats = project?.stats;
   const totalLines = stats?.lines ?? 0;
@@ -475,11 +481,11 @@ export function TopBar({
                     className="popover-item popover-item-icon"
                     onClick={() => {
                       setOpenMenu(null);
-                      onOpenSettings();
+                      onOpenModelCatalog();
                     }}
                   >
                     <FolderPlus size={15} />
-                    <span>{t.addModelBtn}</span>
+                    <span>{t.openModelCatalogBtn}</span>
                   </button>
                 </>
               ) : (
@@ -490,11 +496,11 @@ export function TopBar({
                     className="popover-item popover-item-icon"
                     onClick={() => {
                       setOpenMenu(null);
-                      onOpenSettings();
+                      onOpenModelCatalog();
                     }}
                   >
                     <FolderPlus size={15} />
-                    <span>{t.addModelBtn}</span>
+                    <span>{t.openModelCatalogBtn}</span>
                   </button>
                 </div>
               )}

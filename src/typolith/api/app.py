@@ -20,6 +20,7 @@ from typolith import __version__
 from typolith.engines.base import OpenAIVLMConfig
 from typolith.engines.layout import available_layout_backends
 from typolith.engines.optical import OnnxModelMeta, available_optical_backends
+from typolith.engines.registry import ModelInstaller, load_model_registry
 from typolith.exporters import export_project
 from typolith.ir.models import ColorSpan, LineStatus, PageStatus, Point, TextRegion
 from typolith.storage.project import TypolithProject
@@ -129,10 +130,16 @@ class ImportHypothesesRequest(BaseModel):
     flag_disagree: bool = True
 
 
+class InstallModelRequest(BaseModel):
+    model_id: str
+    scope: Literal["shared", "project"] = "shared"
+
+
 def create_app(
     project_dir: Path | None = None,
     frontend_dist: Path | None = None,
     shared_models_dir: Path | None = None,
+    model_installer: ModelInstaller | None = None,
 ) -> FastAPI:
     """Create FastAPI instance bound to a local Typolith project directory."""
     resolved_dir = (
@@ -159,6 +166,8 @@ def create_app(
                         seen_paths.add(s)
                         local_models.append(s)
         return local_models
+
+    installer = model_installer or ModelInstaller()
 
     app = FastAPI(title="Typolith API", version=__version__)
 
@@ -195,20 +204,14 @@ def create_app(
 
     @app.get("/api/engines")
     def get_engines() -> dict:
-        registry: dict = {"models": []}
-        for candidate in (proj_models_dir / "registry.json", repo_models_dir / "registry.json"):
-            if candidate.is_file():
-                try:
-                    registry = json.loads(candidate.read_text(encoding="utf-8"))
-                except json.JSONDecodeError:
-                    pass
-                break
+        local_models = _discover_local_models()
+        registry = load_model_registry(proj_models_dir, repo_models_dir, local_models)
 
         return {
             "layout": available_layout_backends(),
             "optical": available_optical_backends(),
-            "registry": registry,
-            "local_models": _discover_local_models(),
+            "registry": registry.model_dump(),
+            "local_models": local_models,
         }
 
     @app.post("/api/pages/{page_id}/segment")
@@ -844,6 +847,33 @@ def create_app(
             "scope": scope,
             "local_models": _discover_local_models(),
         }
+
+    @app.post("/api/models/install")
+    def install_model_endpoint(body: InstallModelRequest) -> dict:
+        local_models = _discover_local_models()
+        registry = load_model_registry(proj_models_dir, repo_models_dir, local_models)
+        entry = next((m for m in registry.models if m.id == body.model_id), None)
+        if entry is None:
+            raise HTTPException(status_code=404, detail=f"Model '{body.model_id}' not found in registry")
+        target_dir = repo_models_dir if body.scope == "shared" else proj_models_dir
+        try:
+            job = installer.start_install(entry, target_dir=target_dir, scope=body.scope)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {"job": job.model_dump()}
+
+    @app.get("/api/models/install/{job_id}")
+    def get_install_job_endpoint(job_id: str) -> dict:
+        job = installer.get_job(job_id)
+        if job is None:
+            raise HTTPException(status_code=404, detail=f"Install job '{job_id}' not found")
+        payload: dict = {"job": job.model_dump()}
+        if job.status == "installed":
+            local_models = _discover_local_models()
+            registry = load_model_registry(proj_models_dir, repo_models_dir, local_models)
+            payload["local_models"] = local_models
+            payload["registry"] = registry.model_dump()
+        return payload
 
     candidates: list[Path] = []
     if frontend_dist is not None:

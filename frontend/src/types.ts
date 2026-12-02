@@ -102,13 +102,62 @@ export interface SearchHit {
   status: LineStatus;
 }
 
+export interface RegistryFileSpec {
+  filename: string;
+  mirrors: string[];
+  sha256?: string;
+  size_bytes?: number | null;
+}
+
+export interface RegistryMetrics {
+  cer_label?: string | null;
+  cer_label_ru?: string | null;
+  speed_label?: string | null;
+  speed_label_ru?: string | null;
+}
+
 export interface RegistryModelEntry {
   id: string;
   title: string;
+  title_ru?: string | null;
+  tagline?: string | null;
+  tagline_ru?: string | null;
+  description?: string | null;
+  description_ru?: string | null;
   script_profile: string;
   format: string;
+  status?: "available" | "coming_soon";
+  recommended?: boolean;
   raise_top_px: number;
-  notes?: string;
+  size_mb?: number | null;
+  license?: string | null;
+  source_url?: string | null;
+  source_repo?: string | null;
+  local_filename?: string | null;
+  files?: RegistryFileSpec[];
+  metrics?: RegistryMetrics | null;
+  notes?: string | null;
+  notes_ru?: string | null;
+  installed?: boolean;
+  installed_path?: string | null;
+  downloadable?: boolean;
+}
+
+export interface ModelInstallJob {
+  job_id: string;
+  model_id: string;
+  scope: "shared" | "project";
+  status: "queued" | "downloading" | "verifying" | "installed" | "error";
+  progress: number;
+  bytes_downloaded: number;
+  bytes_total: number;
+  current_file: string | null;
+  files_completed: number;
+  files_total: number;
+  active_mirror: string | null;
+  installed_path: string | null;
+  saved_files: string[];
+  error: string | null;
 }
 
 export interface EnginesInfo {

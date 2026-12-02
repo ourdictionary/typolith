@@ -5,6 +5,7 @@ import { LineStripEditor } from "./components/LineStripEditor";
 import {
   ExportModal,
   ImportModal,
+  ModelCatalogModal,
   QaModal,
   ReplaceModal,
   SettingsDrawer,
@@ -60,7 +61,7 @@ function isEditableFocus(target: EventTarget | null): boolean {
   return target.isContentEditable;
 }
 
-type ModalKind = "import" | "export" | "vlm" | "train" | "replace" | "qa" | "settings" | "shortcuts" | null;
+type ModalKind = "import" | "export" | "vlm" | "train" | "replace" | "qa" | "settings" | "shortcuts" | "models" | null;
 
 export default function App() {
   const [theme, setTheme] = useState<ThemeMode>(() => {
@@ -1532,6 +1533,7 @@ export default function App() {
         onOpenExport={() => setActiveModal("export")}
         onOpenTrain={() => setActiveModal("train")}
         onOpenSettings={() => setActiveModal("settings")}
+        onOpenModelCatalog={() => setActiveModal("models")}
         onOpenShortcuts={() => setActiveModal("shortcuts")}
         onJumpFlagged={() => void handleNextFlagged()}
         onChangeWorkspaceMode={setWorkspaceMode}
@@ -1794,6 +1796,31 @@ export default function App() {
           onChangePowerMode={setPowerMode}
           onSaveProject={handleSaveProject}
           onReindex={handleReindex}
+          onUploadModel={handleUploadModel}
+          onOpenModelCatalog={() => setActiveModal("models")}
+          onClose={() => setActiveModal(null)}
+        />
+      )}
+
+      {activeModal === "models" && (
+        <ModelCatalogModal
+          t={t}
+          lang={lang}
+          engines={engines}
+          selectedModel={selectedModel}
+          busy={busyAction !== null}
+          onSelectModel={(path, title) => {
+            setSelectedModel(path);
+            showNotice(`${t.catalogSelectedNotice} ${title ?? path.split("/").pop() ?? path}`);
+            setActiveModal(null);
+          }}
+          onModelInstalled={(installedPath, title, localModels, registry) => {
+            setEngines((prev) =>
+              prev ? { ...prev, local_models: localModels, registry } : prev
+            );
+            setSelectedModel(installedPath);
+            showNotice(`${t.catalogInstalledNotice} ${title}`);
+          }}
           onUploadModel={handleUploadModel}
           onClose={() => setActiveModal(null)}
         />

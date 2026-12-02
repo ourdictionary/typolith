@@ -1,36 +1,43 @@
 import {
   BookOpen,
   BookType,
+  Check,
   CheckCircle2,
   Code2,
   Cpu,
   Download,
+  ExternalLink,
   FileCode2,
   FileSpreadsheet,
   FileText,
   FolderUp,
   GraduationCap,
   Layers,
+  Loader2,
   RefreshCw,
   ReplaceAll,
   ShieldCheck,
   SlidersHorizontal,
   Sparkles,
+  Store,
   UploadCloud,
   Wrench,
   X,
 } from "lucide-react";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import type { Messages } from "../i18n";
 import { apiUrl } from "../platform";
 import type {
   EnginesInfo,
   ExportFormat,
   FontPreset,
+  LangCode,
+  ModelInstallJob,
   PowerMode,
   ProjectInfo,
   QaIssueKind,
   QaReport,
+  RegistryModelEntry,
   ReplaceResponse,
   ScriptProfile,
   TrainPreview,
@@ -631,6 +638,7 @@ interface SettingsDrawerProps {
   }) => Promise<void>;
   onReindex: () => Promise<void>;
   onUploadModel: (files: FileList, scope: "shared" | "project") => Promise<boolean>;
+  onOpenModelCatalog: () => void;
   onClose: () => void;
 }
 
@@ -652,6 +660,7 @@ export function SettingsDrawer({
   onSaveProject,
   onReindex,
   onUploadModel,
+  onOpenModelCatalog,
   onClose,
 }: SettingsDrawerProps) {
   const [name, setName] = useState(project?.manifest.name ?? "");
@@ -820,6 +829,15 @@ export function SettingsDrawer({
               <Layers size={16} />
               <h3>{t.settingsSectionModels}</h3>
             </div>
+
+            <button
+              type="button"
+              className="btn-primary catalog-open-btn"
+              onClick={onOpenModelCatalog}
+            >
+              <Store size={15} />
+              <span>{t.openModelCatalogBtn}</span>
+            </button>
 
             {engines && engines.local_models.length > 0 ? (
               <div className="models-list">
@@ -1366,6 +1384,478 @@ export function QaModal({ t, onJumpIssue, onClose }: QaModalProps) {
           <span>{t.modalClose}</span>
         </button>
       </div>
+    </ModalFrame>
+  );
+}
+
+/* ---------------- Model Showcase Catalog Modal ---------------- */
+
+interface ModelCatalogModalProps {
+  t: Messages;
+  lang: LangCode;
+  engines: EnginesInfo | null;
+  selectedModel: string;
+  busy: boolean;
+  onSelectModel: (modelPath: string, title?: string) => void;
+  onModelInstalled: (
+    installedPath: string,
+    title: string,
+    localModels: string[],
+    registry: EnginesInfo["registry"]
+  ) => void;
+  onUploadModel: (files: FileList, scope: "shared" | "project") => Promise<boolean>;
+  onClose: () => void;
+}
+
+function formatProfileLabel(profile: string, t: Messages): string {
+  switch (profile) {
+    case "cu-synodal":
+      return t.catalogProfileCu;
+    case "belarusian-hist":
+      return t.catalogProfileBel;
+    case "pre-1918":
+      return t.catalogProfilePre1918;
+    case "polytonic":
+      return t.catalogProfilePoly;
+    default:
+      return profile;
+  }
+}
+
+function formatBytesMb(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return "0.0";
+  return (bytes / (1024 * 1024)).toFixed(1);
+}
+
+export function ModelCatalogModal({
+  t,
+  lang,
+  engines,
+  selectedModel,
+  busy,
+  onSelectModel,
+  onModelInstalled,
+  onUploadModel,
+  onClose,
+}: ModelCatalogModalProps) {
+  const [profileFilter, setProfileFilter] = useState<string>("all");
+  const [installScope, setInstallScope] = useState<"shared" | "project">("shared");
+  const [jobsByModel, setJobsByModel] = useState<Record<string, ModelInstallJob>>({});
+  const [customFiles, setCustomFiles] = useState<FileList | null>(null);
+  const [customInputKey, setCustomInputKey] = useState(0);
+  const pollTimersRef = useRef<Record<string, number>>({});
+
+  useEffect(() => {
+    const timers = pollTimersRef.current;
+    return () => {
+      for (const timerId of Object.values(timers)) {
+        window.clearInterval(timerId);
+      }
+    };
+  }, []);
+
+  const scopeOptions = useMemo<Array<SelectOption<"shared" | "project">>>(
+    () => [
+      { value: "shared", label: t.modelScopeShared },
+      { value: "project", label: t.modelScopeProject },
+    ],
+    [t.modelScopeShared, t.modelScopeProject]
+  );
+
+  const rawEntries = useMemo(() => engines?.registry.models ?? [], [engines?.registry.models]);
+
+  const availableProfiles = useMemo(() => {
+    const seen = new Set<string>();
+    const list: string[] = [];
+    for (const entry of rawEntries) {
+      if (!seen.has(entry.script_profile)) {
+        seen.add(entry.script_profile);
+        list.push(entry.script_profile);
+      }
+    }
+    return list;
+  }, [rawEntries]);
+
+  const visibleEntries = useMemo(() => {
+    const filtered =
+      profileFilter === "all"
+        ? rawEntries
+        : rawEntries.filter((e) => e.script_profile === profileFilter);
+    return [...filtered].sort((a, b) => {
+      const aInst = a.installed ? 1 : 0;
+      const bInst = b.installed ? 1 : 0;
+      if (aInst !== bInst) return bInst - aInst;
+      const aRec = a.recommended ? 1 : 0;
+      const bRec = b.recommended ? 1 : 0;
+      if (aRec !== bRec) return bRec - aRec;
+      return 0;
+    });
+  }, [rawEntries, profileFilter]);
+
+  function stopPolling(modelId: string) {
+    const existing = pollTimersRef.current[modelId];
+    if (existing !== undefined) {
+      window.clearInterval(existing);
+      delete pollTimersRef.current[modelId];
+    }
+  }
+
+  async function startDownload(entry: RegistryModelEntry) {
+    stopPolling(entry.id);
+    const title = lang === "ru" ? entry.title_ru || entry.title : entry.title;
+    try {
+      const res = await fetch(apiUrl("/api/models/install"), {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ model_id: entry.id, scope: installScope }),
+      });
+      const body = (await res.json()) as { job?: ModelInstallJob; detail?: string };
+      if (!res.ok || !body.job) {
+        throw new Error(body.detail || `Install failed (${res.status})`);
+      }
+      const initialJob = body.job;
+      setJobsByModel((prev) => ({ ...prev, [entry.id]: initialJob }));
+
+      const timer = window.setInterval(() => {
+        void (async () => {
+          try {
+            const pollRes = await fetch(
+              apiUrl(`/api/models/install/${encodeURIComponent(initialJob.job_id)}`)
+            );
+            if (!pollRes.ok) {
+              throw new Error(`Status check failed (${pollRes.status})`);
+            }
+            const pollData = (await pollRes.json()) as {
+              job: ModelInstallJob;
+              local_models?: string[];
+              registry?: EnginesInfo["registry"];
+            };
+            setJobsByModel((prev) => ({ ...prev, [entry.id]: pollData.job }));
+
+            if (pollData.job.status === "installed") {
+              stopPolling(entry.id);
+              if (pollData.job.installed_path && pollData.local_models && pollData.registry) {
+                onModelInstalled(
+                  pollData.job.installed_path,
+                  title,
+                  pollData.local_models,
+                  pollData.registry
+                );
+              }
+            } else if (pollData.job.status === "error") {
+              stopPolling(entry.id);
+            }
+          } catch (err) {
+            stopPolling(entry.id);
+            setJobsByModel((prev) => ({
+              ...prev,
+              [entry.id]: {
+                ...(prev[entry.id] ?? initialJob),
+                status: "error",
+                error: err instanceof Error ? err.message : String(err),
+              },
+            }));
+          }
+        })();
+      }, 350);
+
+      pollTimersRef.current[entry.id] = timer;
+    } catch (err) {
+      setJobsByModel((prev) => ({
+        ...prev,
+        [entry.id]: {
+          job_id: "",
+          model_id: entry.id,
+          scope: installScope,
+          status: "error",
+          progress: 0,
+          bytes_downloaded: 0,
+          bytes_total: 0,
+          current_file: null,
+          files_completed: 0,
+          files_total: 0,
+          active_mirror: null,
+          installed_path: null,
+          saved_files: [],
+          error: err instanceof Error ? err.message : String(err),
+        },
+      }));
+    }
+  }
+
+  return (
+    <ModalFrame
+      title={t.modelCatalogTitle}
+      subtitle={t.modelCatalogSubtitle}
+      onClose={onClose}
+      wide
+    >
+      <div className="catalog-toolbar">
+        <div className="catalog-filters" role="group" aria-label={t.scriptProfile}>
+          <button
+            type="button"
+            className={profileFilter === "all" ? "catalog-filter-btn active" : "catalog-filter-btn"}
+            onClick={() => setProfileFilter("all")}
+          >
+            {t.catalogFilterAll}
+          </button>
+          {availableProfiles.map((prof) => (
+            <button
+              key={prof}
+              type="button"
+              className={profileFilter === prof ? "catalog-filter-btn active" : "catalog-filter-btn"}
+              onClick={() => setProfileFilter(prof)}
+            >
+              {formatProfileLabel(prof, t)}
+            </button>
+          ))}
+        </div>
+
+        <div className="catalog-scope">
+          <CustomSelect
+            size="sm"
+            value={installScope}
+            options={scopeOptions}
+            onChange={setInstallScope}
+            ariaLabel={t.modelScopeLabel}
+          />
+        </div>
+      </div>
+
+      {visibleEntries.length === 0 ? (
+        <p className="field-help">{t.catalogEmpty}</p>
+      ) : (
+        <div className="catalog-list">
+          {visibleEntries.map((entry) => {
+            const title = lang === "ru" ? entry.title_ru || entry.title : entry.title;
+            const tagline = lang === "ru" ? entry.tagline_ru || entry.tagline : entry.tagline;
+            const desc =
+              lang === "ru" ? entry.description_ru || entry.description : entry.description;
+            const notes = lang === "ru" ? entry.notes_ru || entry.notes : entry.notes;
+            const cerLabel =
+              lang === "ru"
+                ? entry.metrics?.cer_label_ru || entry.metrics?.cer_label
+                : entry.metrics?.cer_label;
+            const speedLabel =
+              lang === "ru"
+                ? entry.metrics?.speed_label_ru || entry.metrics?.speed_label
+                : entry.metrics?.speed_label;
+
+            const isInstalled = Boolean(entry.installed && entry.installed_path);
+            const isSelected = Boolean(isInstalled && entry.installed_path === selectedModel);
+            const isComingSoon = !isInstalled && entry.status === "coming_soon";
+            const job = jobsByModel[entry.id];
+            const isDownloading =
+              job && (job.status === "queued" || job.status === "downloading" || job.status === "verifying");
+            const pct = job ? Math.round(job.progress * 100) : 0;
+
+            return (
+              <article
+                key={entry.id}
+                className={[
+                  "catalog-card",
+                  isInstalled ? "is-installed" : "",
+                  isSelected ? "is-selected" : "",
+                ]
+                  .filter(Boolean)
+                  .join(" ")}
+              >
+                <div className="catalog-card-head">
+                  <div className="catalog-card-title-row">
+                    <h4>{title}</h4>
+                    <div className="catalog-badges">
+                      {entry.recommended && (
+                        <span className="catalog-badge catalog-badge-rec">
+                          <Sparkles size={11} />
+                          <span>{t.catalogBadgeRecommended}</span>
+                        </span>
+                      )}
+                      {isSelected && (
+                        <span className="catalog-badge catalog-badge-active">
+                          <Check size={11} />
+                          <span>{t.catalogBadgeActive}</span>
+                        </span>
+                      )}
+                      {isInstalled && !isSelected && (
+                        <span className="catalog-badge catalog-badge-ok">
+                          <CheckCircle2 size={11} />
+                          <span>{t.catalogBadgeInstalled}</span>
+                        </span>
+                      )}
+                      {isComingSoon && (
+                        <span className="catalog-badge catalog-badge-soon">
+                          {t.catalogBadgeComingSoon}
+                        </span>
+                      )}
+                    </div>
+                  </div>
+
+                  <div className="catalog-meta-row">
+                    <span className="catalog-meta-pill">
+                      {formatProfileLabel(entry.script_profile, t)}
+                    </span>
+                    <span className="catalog-meta-pill mono-num">
+                      {entry.format.toUpperCase()}
+                    </span>
+                    {entry.size_mb != null && (
+                      <span className="catalog-meta-pill mono-num">
+                        {entry.size_mb.toFixed(1)} {t.catalogSizeMb}
+                      </span>
+                    )}
+                    <span className="catalog-meta-pill mono-num">
+                      ≥{entry.raise_top_px}px
+                    </span>
+                    {entry.license && (
+                      <span className="catalog-meta-pill mono-num">{entry.license}</span>
+                    )}
+                    {cerLabel && <span className="catalog-meta-pill">{cerLabel}</span>}
+                    {speedLabel && <span className="catalog-meta-pill">{speedLabel}</span>}
+                  </div>
+                </div>
+
+                {tagline && <p className="catalog-tagline">{tagline}</p>}
+                {desc && <p className="catalog-desc">{desc}</p>}
+                {notes && <small className="field-help">{notes}</small>}
+
+                {isDownloading && job && (
+                  <div className="catalog-progress-box">
+                    <div className="catalog-progress-track">
+                      <div
+                        className="catalog-progress-fill"
+                        style={{ width: `${Math.max(4, pct)}%` }}
+                      />
+                    </div>
+                    <div className="catalog-progress-meta mono-num">
+                      <span>
+                        {job.status === "verifying"
+                          ? t.catalogVerifying
+                          : `${t.catalogDownloading}${job.current_file ? `: ${job.current_file}` : "..."}`}
+                      </span>
+                      <span>
+                        {pct}%
+                        {job.bytes_total > 0
+                          ? ` · ${formatBytesMb(job.bytes_downloaded)} / ${formatBytesMb(job.bytes_total)} ${t.catalogSizeMb}`
+                          : ""}
+                      </span>
+                    </div>
+                    {job.active_mirror && (
+                      <small className="field-help mono-num">
+                        {t.catalogMirrorLabel} {job.active_mirror}
+                      </small>
+                    )}
+                  </div>
+                )}
+
+                {job?.status === "error" && job.error && (
+                  <div className="catalog-error-box warn-box">{job.error}</div>
+                )}
+
+                <div className="catalog-card-footer">
+                  <div className="catalog-footer-left">
+                    {entry.source_url && (
+                      <a
+                        className="tb-btn"
+                        href={entry.source_url}
+                        target="_blank"
+                        rel="noreferrer"
+                      >
+                        <ExternalLink size={14} />
+                      </a>
+                    )}
+                  </div>
+
+                  <div className="catalog-footer-right">
+                    {isInstalled && entry.installed_path ? (
+                      <button
+                        type="button"
+                        className={isSelected ? "tb-btn" : "btn-primary"}
+                        disabled={isSelected}
+                        onClick={() => onSelectModel(entry.installed_path!, title)}
+                      >
+                        <Check size={14} />
+                        <span>{isSelected ? t.catalogActiveBtn : t.catalogUseBtn}</span>
+                      </button>
+                    ) : isComingSoon ? (
+                      <button
+                        type="button"
+                        className="tb-btn"
+                        disabled
+                        title={t.catalogComingSoonHint}
+                      >
+                        <Download size={14} />
+                        <span>{t.catalogComingSoonBtn}</span>
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        className="btn-primary"
+                        disabled={Boolean(isDownloading) || !entry.downloadable}
+                        onClick={() => void startDownload(entry)}
+                      >
+                        {isDownloading ? (
+                          <Loader2 size={14} className="spin" />
+                        ) : (
+                          <Download size={14} />
+                        )}
+                        <span>
+                          {job?.status === "error" ? t.catalogRetryBtn : t.catalogDownloadBtn}
+                        </span>
+                      </button>
+                    )}
+                  </div>
+                </div>
+              </article>
+            );
+          })}
+        </div>
+      )}
+
+      <details className="catalog-custom-details" open={rawEntries.length === 0}>
+        <summary className="catalog-custom-summary">
+          <UploadCloud size={15} />
+          <span>{t.catalogCustomHeading}</span>
+        </summary>
+        <div className="model-upload-box">
+          <p className="model-upload-hint">{t.catalogCustomSub}</p>
+          <label className="tb-btn file-picker-label">
+            <FolderUp size={15} />
+            <span>{t.modelChooseFiles}</span>
+            <input
+              key={customInputKey}
+              type="file"
+              multiple
+              accept=".onnx,.json,.safetensors,.mlmodel,.zip"
+              onChange={(e) => setCustomFiles(e.target.files)}
+              hidden
+            />
+          </label>
+          {customFiles && customFiles.length > 0 && (
+            <div className="model-upload-files">
+              {Array.from(customFiles).map((f) => (
+                <span key={f.name} className="file-chip mono-num">
+                  {f.name}
+                </span>
+              ))}
+            </div>
+          )}
+          <button
+            type="button"
+            className="btn-primary"
+            disabled={busy || !customFiles || customFiles.length === 0}
+            onClick={async () => {
+              if (!customFiles) return;
+              const ok = await onUploadModel(customFiles, installScope);
+              if (ok) {
+                setCustomFiles(null);
+                setCustomInputKey((k) => k + 1);
+              }
+            }}
+          >
+            <UploadCloud size={15} />
+            <span>{t.modelUploadRun}</span>
+          </button>
+        </div>
+      </details>
     </ModalFrame>
   );
 }
