@@ -9,6 +9,7 @@ export type CanvasTool = "select" | "edit" | "draw";
 export type ThemeMode = "light" | "dark" | "slovesitsa";
 export type LangCode = "ru" | "en";
 export type FontPreset = "auto" | "academic" | "slavonic" | "sans" | "mono";
+export type PowerMode = "quiet" | "normal" | "max";
 
 export interface ColorSpan {
   offset: number;

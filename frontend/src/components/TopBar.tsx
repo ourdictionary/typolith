@@ -35,6 +35,7 @@ import type {
   LangCode,
   LayoutBackend,
   PageSummary,
+  PowerMode,
   ProjectInfo,
   ThemeMode,
   WorkspaceMode,
@@ -52,6 +53,7 @@ interface TopBarProps {
   pageHasLines: boolean;
   layoutBackend: LayoutBackend;
   selectedModel: string;
+  powerMode: PowerMode;
   busyAction: string | null;
   workspaceMode: WorkspaceMode;
   canUndo: boolean;
@@ -61,6 +63,7 @@ interface TopBarProps {
   t: Messages;
   onChangeLayoutBackend: (b: LayoutBackend) => void;
   onChangeSelectedModel: (m: string) => void;
+  onChangePowerMode: (mode: PowerMode) => void;
   onSegmentCurrent: () => void;
   onSegmentSelected: () => void;
   onSegmentAll: () => void;
@@ -91,6 +94,7 @@ export function TopBar({
   pageHasLines,
   layoutBackend,
   selectedModel,
+  powerMode,
   busyAction,
   workspaceMode,
   canUndo,
@@ -100,6 +104,7 @@ export function TopBar({
   t,
   onChangeLayoutBackend,
   onChangeSelectedModel,
+  onChangePowerMode,
   onSegmentCurrent,
   onSegmentSelected,
   onSegmentAll,
@@ -176,9 +181,9 @@ export function TopBar({
   const segEstSelected = estimateSegmentSeconds(selectedPageSummaries.length, layoutBackend, engines);
   const segEstAll = estimateSegmentSeconds(pages.length, layoutBackend, engines);
 
-  const ocrEstPage = estimateOcrSeconds(activePageSummary, selectedModel, engines);
-  const ocrEstSelected = estimateOcrSeconds(selectedPageSummaries, selectedModel, engines);
-  const ocrEstAll = estimateOcrSeconds(pages, selectedModel, engines);
+  const ocrEstPage = estimateOcrSeconds(activePageSummary, selectedModel, engines, powerMode);
+  const ocrEstSelected = estimateOcrSeconds(selectedPageSummaries, selectedModel, engines, powerMode);
+  const ocrEstAll = estimateOcrSeconds(pages, selectedModel, engines, powerMode);
 
   return (
     <header className="studio-topbar" ref={menuHostRef}>
@@ -361,6 +366,34 @@ export function TopBar({
                     onChange={onChangeSelectedModel}
                     ariaLabel={t.recognizeOpticalSection}
                   />
+                  <div className="popover-power-row">
+                    <span className="popover-power-label">{t.powerModeShortLabel}</span>
+                    <div
+                      className="segmented-control power-mode-seg power-mode-seg-sm"
+                      role="radiogroup"
+                      aria-label={t.powerModeLabel}
+                    >
+                      {(
+                        [
+                          { value: "quiet", label: t.powerModeQuiet, tip: t.powerModeQuietTip },
+                          { value: "normal", label: t.powerModeNormal, tip: t.powerModeNormalTip },
+                          { value: "max", label: t.powerModeMaxShort, tip: t.powerModeMaxTip },
+                        ] as const
+                      ).map((opt) => (
+                        <button
+                          key={opt.value}
+                          type="button"
+                          role="radio"
+                          aria-checked={powerMode === opt.value}
+                          className={`seg-btn ${powerMode === opt.value ? "active" : ""}`}
+                          title={opt.tip}
+                          onClick={() => onChangePowerMode(opt.value)}
+                        >
+                          {opt.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
                   <button
                     type="button"
                     className="popover-item popover-item-with-eta"

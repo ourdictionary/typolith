@@ -3615,3 +3615,38 @@ kbd {
   overflow: hidden;
   text-overflow: ellipsis;
 }
+
+/* Power mode selector */
+
+.power-mode-seg {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  width: 100%;
+}
+
+.power-mode-seg .seg-btn {
+  justify-content: center;
+  width: 100%;
+  padding: 0 8px;
+}
+
+.popover-power-row {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  margin: 8px 0 4px;
+}
+
+.popover-power-label {
+  font-size: 11px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--ink-muted);
+}
+
+.power-mode-seg-sm .seg-btn {
+  height: 26px;
+  font-size: 12px;
+  padding: 0 6px;
+}

@@ -106,6 +106,7 @@ def _cmd_ocr(args: argparse.Namespace) -> int:
             detect_rubric=not args.no_rubric,
             rubric_preprocess=args.rubric_preprocess,
             normalize_dark=args.normalize_dark,
+            power_mode=args.power_mode,
         )
         used_engine = engine_name
         total_lines += sum(len(r.lines) for r in page.regions)
@@ -423,6 +424,12 @@ def build_parser() -> argparse.ArgumentParser:
         "--normalize-dark",
         action="store_true",
         help="Lift underexposed shadow-dark line crops before optical OCR",
+    )
+    p_ocr.add_argument(
+        "--power-mode",
+        choices=["quiet", "normal", "max"],
+        default="normal",
+        help="CPU thread budget for ONNX optical OCR (default: normal)",
     )
     p_ocr.add_argument("--pages", default=None, help="Comma-separated page IDs (default: all)")
     p_ocr.set_defaults(func=_cmd_ocr)

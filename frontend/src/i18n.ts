@@ -188,6 +188,18 @@ const RU = {
   settingsSectionLayout: "Разметка строк",
   settingsSectionModels: "Модели распознавания",
   settingsSectionEngines: "Движки и обслуживание",
+  powerModeLabel: "Мощность распознавания",
+  powerModeShortLabel: "Мощность",
+  powerModeQuiet: "Тихий",
+  powerModeNormal: "Обычный",
+  powerModeMax: "Максимальный",
+  powerModeMaxShort: "Макс.",
+  powerModeQuietTip:
+    "Тихий (1–2 потока): почти не греет ноутбук и не мешает другим программам. Подходит для фонового распознавания.",
+  powerModeNormalTip:
+    "Обычный (половина ядер): баланс скорости и комфорта. Рекомендуется по умолчанию для повседневной работы.",
+  powerModeMaxTip:
+    "Максимальный (все ядра): наибольшая скорость на больших книгах, но компьютер может шуметь и сильнее нагружаться.",
   profileCuDesc: "Церковнославянский синодальный (титла, ударения)",
   profilePre1918Desc: "Дореформенная русская орфография (ять, фита, ижица)",
   profileBelDesc: "Старобелорусские и исторические словари (HSBM)",
@@ -468,6 +480,18 @@ const EN: typeof RU = {
   settingsSectionLayout: "Line Layout",
   settingsSectionModels: "Recognition Models",
   settingsSectionEngines: "Engines & Maintenance",
+  powerModeLabel: "Recognition power",
+  powerModeShortLabel: "Power",
+  powerModeQuiet: "Quiet",
+  powerModeNormal: "Normal",
+  powerModeMax: "Maximum",
+  powerModeMaxShort: "Max",
+  powerModeQuietTip:
+    "Quiet (1–2 threads): keeps laptops cool and other apps responsive. Best for background OCR.",
+  powerModeNormalTip:
+    "Normal (half of CPU cores): balanced speed and responsiveness. Recommended default for daily work.",
+  powerModeMaxTip:
+    "Maximum (all CPU cores): fastest throughput for large books, with higher CPU load and fan noise.",
   profileCuDesc: "Synodal Church Slavonic (titlos, accents, breathings)",
   profilePre1918Desc: "Pre-1918 Russian orthography (yat, fita, izhitsa)",
   profileBelDesc: "Historical Belarusian & archival dictionaries (HSBM)",

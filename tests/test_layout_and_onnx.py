@@ -7,6 +7,7 @@ from pathlib import Path
 
 import numpy as np
 import onnx
+import pytest
 from fastapi.testclient import TestClient
 from onnx import TensorProto, helper
 from PIL import Image, ImageDraw
@@ -15,7 +16,11 @@ from typolith.api.app import create_app
 from typolith.cli import main as cli_main
 from typolith.engines.export_onnx import _build_alphabet_from_codec
 from typolith.engines.layout import ProjectionLayoutEngine
-from typolith.engines.optical import OnnxCtcOpticalEngine, select_onnx_providers
+from typolith.engines.optical import (
+    OnnxCtcOpticalEngine,
+    resolve_onnx_threads,
+    select_onnx_providers,
+)
 from typolith.ir.models import Hypothesis
 from typolith.storage.project import TypolithProject
 
@@ -290,3 +295,59 @@ def test_kraken_codec_alphabet_and_onnx_preprocessing_options(tmp_path: Path, mo
     assert ten.shape[3] >= int(round(100 * 96 / 50)) + 32
     assert ten.shape[3] % 32 == 0
     assert float(ten.max()) == 0.0 and float(ten.min()) == 0.0
+
+
+def test_onnx_power_mode_threads_and_api(tmp_path: Path) -> None:
+    assert resolve_onnx_threads("quiet", cpu_count=2) == (1, 1)
+    assert resolve_onnx_threads("quiet", cpu_count=4) == (1, 1)
+    assert resolve_onnx_threads("quiet", cpu_count=8) == (2, 1)
+    assert resolve_onnx_threads("quiet", cpu_count=16) == (2, 1)
+
+    assert resolve_onnx_threads("normal", cpu_count=4) == (2, 1)
+    assert resolve_onnx_threads("normal", cpu_count=8) == (4, 1)
+    assert resolve_onnx_threads("normal", cpu_count=16) == (8, 1)
+
+    assert resolve_onnx_threads("max", cpu_count=4) == (4, 1)
+    assert resolve_onnx_threads("max", cpu_count=8) == (8, 2)
+    assert resolve_onnx_threads("max", cpu_count=16) == (16, 2)
+
+    with pytest.raises(ValueError, match="Unknown power_mode"):
+        resolve_onnx_threads("turbo", cpu_count=8)  # type: ignore[arg-type]
+
+    scan_path = tmp_path / "page_power.png"
+    _make_one_col_page(scan_path)
+    proj_dir = tmp_path / "book_power"
+    assert cli_main(["init", str(proj_dir), "--name", "Power Mode Book"]) == 0
+    assert cli_main(["import", str(proj_dir), str(scan_path)]) == 0
+    assert cli_main(["segment", str(proj_dir), "--backend", "projection"]) == 0
+
+    onnx_path = _build_synthetic_ctc_onnx(
+        tmp_path / "power.onnx",
+        alphabet=["", "С", "л", "о", "в", "о"],
+        sequence_indices=[1, 2, 3, 4, 5],
+        high_logit=8.0,
+    )
+    quiet_engine = OnnxCtcOpticalEngine(onnx_path, power_mode="quiet")
+    assert quiet_engine.power_mode == "quiet"
+    assert quiet_engine.intra_op_num_threads == resolve_onnx_threads("quiet")[0]
+
+    client = TestClient(create_app(project_dir=proj_dir))
+    res_quiet = client.post(
+        "/api/pages/p0001/recognize",
+        json={"model_path": str(onnx_path), "backend": "onnx", "power_mode": "quiet"},
+    )
+    assert res_quiet.status_code == 200
+    assert res_quiet.json()["engine"] == "onnx-ctc"
+
+    res_max = client.post(
+        "/api/pages/p0001/recognize",
+        json={"model_path": str(onnx_path), "backend": "onnx", "power_mode": "max"},
+    )
+    assert res_max.status_code == 200
+    assert res_max.json()["engine"] == "onnx-ctc"
+
+    res_invalid = client.post(
+        "/api/pages/p0001/recognize",
+        json={"model_path": str(onnx_path), "backend": "onnx", "power_mode": "turbo"},
+    )
+    assert res_invalid.status_code == 422

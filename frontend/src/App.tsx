@@ -39,6 +39,7 @@ import type {
   Page,
   PageSummary,
   Point,
+  PowerMode,
   ProjectInfo,
   RecognizeResponse,
   ReplaceResponse,
@@ -96,6 +97,11 @@ export default function App() {
     const saved = Number.parseInt(localStorage.getItem("typolith_editor_font_size") ?? "", 10);
     return Number.isFinite(saved) && saved >= 17 && saved <= 30 ? saved : 22;
   });
+  const [powerMode, setPowerMode] = useState<PowerMode>(() => {
+    const saved = localStorage.getItem("typolith_power_mode");
+    if (saved === "quiet" || saved === "normal" || saved === "max") return saved;
+    return "normal";
+  });
 
   const t = useMemo(() => getMessages(lang), [lang]);
 
@@ -117,6 +123,10 @@ export default function App() {
   useEffect(() => {
     localStorage.setItem("typolith_editor_font_size", String(editorFontSize));
   }, [editorFontSize]);
+
+  useEffect(() => {
+    localStorage.setItem("typolith_power_mode", powerMode);
+  }, [powerMode]);
 
   const handleChangeFontSize = useCallback((delta: number) => {
     setEditorFontSize((prev) => Math.max(17, Math.min(30, prev + delta)));
@@ -669,7 +679,7 @@ export default function App() {
         return;
       }
 
-      const est = estimateOcrSeconds(eligibleSummaries, selectedModel, engines);
+      const est = estimateOcrSeconds(eligibleSummaries, selectedModel, engines, powerMode);
       const totalUnits = Math.max(1, est.totalLines || eligibleSummaries.length);
       const startedAt = Date.now();
       cancelRunRef.current = false;
@@ -713,7 +723,7 @@ export default function App() {
             {
               method: "POST",
               headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({ model_path: selectedModel, backend: "auto" }),
+              body: JSON.stringify({ model_path: selectedModel, backend: "auto", power_mode: powerMode }),
             }
           );
           if (!res.ok) {
@@ -724,7 +734,7 @@ export default function App() {
           const data = (await res.json()) as RecognizeResponse;
           usedEngine = data.engine;
           const actualLines = data.page.regions.flatMap((r) => r.lines).length;
-          recordOcrSample(selectedModel, actualLines || expectedLines, elapsedMs);
+          recordOcrSample(selectedModel, actualLines || expectedLines, elapsedMs, powerMode);
 
           processed += 1;
           doneLines += actualLines;
@@ -754,7 +764,7 @@ export default function App() {
         cancelRunRef.current = false;
       }
     },
-    [selectedModel, pages, engines, activePageId, loadOverview, showNotice, t]
+    [selectedModel, powerMode, pages, engines, activePageId, loadOverview, showNotice, t]
   );
 
   const handleRecognizeCurrent = useCallback(async () => {
@@ -1500,6 +1510,7 @@ export default function App() {
         pageHasLines={pageLines.length > 0}
         layoutBackend={layoutBackend}
         selectedModel={selectedModel}
+        powerMode={powerMode}
         busyAction={busyAction}
         workspaceMode={workspaceMode}
         canUndo={historyStack.past.length > 0}
@@ -1509,6 +1520,7 @@ export default function App() {
         t={t}
         onChangeLayoutBackend={setLayoutBackend}
         onChangeSelectedModel={setSelectedModel}
+        onChangePowerMode={setPowerMode}
         onSegmentCurrent={() => void handleSegmentCurrent()}
         onSegmentSelected={() => void handleSegmentSelected()}
         onSegmentAll={() => void handleSegmentAll()}
@@ -1776,8 +1788,10 @@ export default function App() {
           project={project}
           engines={engines}
           fontPreset={fontPreset}
+          powerMode={powerMode}
           busy={busyAction !== null}
           onChangeFontPreset={setFontPreset}
+          onChangePowerMode={setPowerMode}
           onSaveProject={handleSaveProject}
           onReindex={handleReindex}
           onUploadModel={handleUploadModel}

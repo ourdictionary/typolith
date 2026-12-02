@@ -425,6 +425,7 @@ class TypolithProject:
         detect_rubric: bool = True,
         rubric_preprocess: Literal["auto", "off", "cinnabar"] = "auto",
         normalize_dark: bool = False,
+        power_mode: Literal["quiet", "normal", "max"] = "normal",
     ) -> tuple[Page, str]:
         """Run optical CTC recognition over segmented lines on a page."""
         from typolith.engines.optical import load_optical_engine
@@ -434,7 +435,7 @@ class TypolithProject:
         if not lines:
             raise ValueError(f"Page {page_id} has no segmented lines; run segment first")
 
-        engine = load_optical_engine(model_path=Path(model_path), backend=backend)
+        engine = load_optical_engine(model_path=Path(model_path), backend=backend, power_mode=power_mode)
         recognized = engine.recognize_lines(
             image_path=self.pages_dir / page.image_filename,
             lines=lines,

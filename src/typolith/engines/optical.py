@@ -22,6 +22,8 @@ from typolith.engines.preprocess import enhance_cinnabar_crop, normalize_dark_cr
 from typolith.ir.models import Hypothesis, Page, TextLine, TextRegion
 from typolith.storage.pagexml import read_page_xml, write_page_xml
 
+PowerMode = Literal["quiet", "normal", "max"]
+
 
 class OnnxModelMeta(BaseModel):
     """Sidecar schema stored alongside an exported ONNX optical recognition model."""
@@ -118,6 +120,23 @@ def select_onnx_providers(available: list[str] | None = None) -> list[str]:
     return chosen or [p for p in available if p != "CoreMLExecutionProvider"] or list(available)
 
 
+def resolve_onnx_threads(
+    power_mode: PowerMode = "normal",
+    cpu_count: int | None = None,
+) -> tuple[int, int]:
+    """Resolve (intra_op_num_threads, inter_op_num_threads) for an ONNX Runtime power mode."""
+    cores = max(1, int(cpu_count if cpu_count is not None else (os.cpu_count() or 4)))
+    if power_mode == "quiet":
+        intra = 1 if cores <= 3 else min(2, max(1, cores // 4))
+        return (intra, 1)
+    if power_mode == "normal":
+        return (max(1, cores // 2), 1)
+    if power_mode == "max":
+        inter = 1 if cores <= 4 else min(2, max(1, cores // 4))
+        return (cores, inter)
+    raise ValueError(f"Unknown power_mode: {power_mode!r}")
+
+
 def resolve_model_meta_path(model_path: Path, meta_path: Path | None = None) -> Path:
     """Resolve sidecar `.typolith-model.json` metadata path for an `.onnx` file."""
     if meta_path is not None:
@@ -165,7 +184,12 @@ class OnnxCtcOpticalEngine:
 
     name = "onnx-ctc"
 
-    def __init__(self, model_path: Path, meta_path: Path | None = None) -> None:
+    def __init__(
+        self,
+        model_path: Path,
+        meta_path: Path | None = None,
+        power_mode: PowerMode = "normal",
+    ) -> None:
         try:
             import onnxruntime as ort
         except ImportError as exc:
@@ -182,8 +206,21 @@ class OnnxCtcOpticalEngine:
             raise FileNotFoundError(f"ONNX model metadata not found: {resolved_meta}")
         self.meta = OnnxModelMeta.model_validate_json(resolved_meta.read_text(encoding="utf-8"))
 
+        intra_threads, inter_threads = resolve_onnx_threads(power_mode)
+        self.power_mode: PowerMode = power_mode
+        self.intra_op_num_threads = intra_threads
+        self.inter_op_num_threads = inter_threads
+
+        sess_options = ort.SessionOptions()
+        sess_options.intra_op_num_threads = intra_threads
+        sess_options.inter_op_num_threads = inter_threads
+
         self.providers = select_onnx_providers(ort.get_available_providers())
-        self.session = ort.InferenceSession(str(self.model_path), providers=self.providers)
+        self.session = ort.InferenceSession(
+            str(self.model_path),
+            sess_options=sess_options,
+            providers=self.providers,
+        )
         self.input_name = self.session.get_inputs()[0].name
         self.output_name = self.session.get_outputs()[0].name
 
@@ -401,12 +438,13 @@ def load_optical_engine(
     backend: str = "auto",
     meta_path: Path | None = None,
     kraken_bin: str | None = None,
+    power_mode: PowerMode = "normal",
 ) -> OpticalEngine:
     """Instantiate an OpticalEngine from an ONNX or Kraken checkpoint path."""
     path = Path(model_path)
     suffix = path.suffix.lower()
     if backend == "onnx" or (backend == "auto" and suffix == ".onnx"):
-        return OnnxCtcOpticalEngine(model_path=path, meta_path=meta_path)
+        return OnnxCtcOpticalEngine(model_path=path, meta_path=meta_path, power_mode=power_mode)
     if backend == "kraken" or (backend == "auto" and suffix in {".safetensors", ".mlmodel"}):
         return KrakenOpticalEngine(weights_path=path, kraken_bin=kraken_bin)
     if backend == "auto":

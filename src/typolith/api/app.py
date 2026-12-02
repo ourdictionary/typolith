@@ -98,6 +98,7 @@ class RecognizeRequest(BaseModel):
     detect_rubric: bool = True
     rubric_preprocess: Literal["auto", "off", "cinnabar"] = "auto"
     normalize_dark: bool = False
+    power_mode: Literal["quiet", "normal", "max"] = "normal"
 
 
 class VerifyRequest(BaseModel):
@@ -244,6 +245,7 @@ def create_app(
                 detect_rubric=body.detect_rubric,
                 rubric_preprocess=body.rubric_preprocess,
                 normalize_dark=body.normalize_dark,
+                power_mode=body.power_mode,
             )
         except (KeyError, FileNotFoundError) as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
@@ -412,6 +414,7 @@ def create_app(
                     detect_rubric=body.detect_rubric,
                     rubric_preprocess=body.rubric_preprocess,
                     normalize_dark=body.normalize_dark,
+                    power_mode=body.power_mode,
                 )
                 used_engine = engine_name
                 processed += 1

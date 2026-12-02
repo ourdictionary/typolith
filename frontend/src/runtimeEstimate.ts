@@ -1,4 +1,4 @@
-import type { EnginesInfo, LangCode, LayoutBackend, PageSummary } from "./types";
+import type { EnginesInfo, LangCode, LayoutBackend, PageSummary, PowerMode } from "./types";
 
 const STORAGE_KEY = "typolith_perf_stats_v1";
 
@@ -48,6 +48,18 @@ function saveStats(stats: PerfStats): void {
 export function modelKey(modelPath: string): string {
   const clean = modelPath.replace(/\\/g, "/");
   return clean.split("/").pop() || clean || "default";
+}
+
+function powerSpeedFactor(powerMode: PowerMode, hasGpu: boolean): number {
+  if (hasGpu) return 1.0;
+  if (powerMode === "quiet") return 1.55;
+  if (powerMode === "max") return 0.78;
+  return 1.0;
+}
+
+function hasAcceleratedOcr(engines: EnginesInfo | null): boolean {
+  const providers = engines?.optical.onnx_providers ?? [];
+  return providers.some((p) => p === "CUDAExecutionProvider" || p === "DmlExecutionProvider");
 }
 
 function getDevicePriors(engines: EnginesInfo | null) {
@@ -124,7 +136,8 @@ export function estimateSegmentSeconds(
 export function estimateOcrSeconds(
   targetPages: PageSummary[],
   modelPath: string,
-  engines: EnginesInfo | null
+  engines: EnginesInfo | null,
+  powerMode: PowerMode = "normal"
 ): { seconds: number; eligiblePages: number; totalLines: number; calibrated: boolean } {
   const eligible = targetPages.filter((p) => p.line_count > 0);
   if (eligible.length === 0) {
@@ -133,21 +146,36 @@ export function estimateOcrSeconds(
   const totalLines = eligible.reduce((acc, p) => acc + p.line_count, 0);
   const stats = loadStats();
   const mKey = modelKey(modelPath);
-  const measuredPerLine = stats.ocrMsPerLine[mKey];
-  const sampleCount = stats.samples[`ocr:${mKey}`] ?? 0;
+  const modeKey = `${mKey}:${powerMode}`;
+  const measuredModePerLine = stats.ocrMsPerLine[modeKey];
+  const modeSampleCount = stats.samples[`ocr:${modeKey}`] ?? 0;
   const priors = getDevicePriors(engines);
-  const perLineMs =
-    typeof measuredPerLine === "number" && measuredPerLine > 0
-      ? measuredPerLine
-      : priors.ocrMsPerLine;
+  const hasGpu = hasAcceleratedOcr(engines);
+
+  let perLineMs: number;
+  let calibrated = false;
+  if (typeof measuredModePerLine === "number" && measuredModePerLine > 0 && modeSampleCount > 0) {
+    perLineMs = measuredModePerLine;
+    calibrated = true;
+  } else {
+    const baseMeasured = stats.ocrMsPerLine[`${mKey}:normal`] ?? stats.ocrMsPerLine[mKey];
+    const baseSamples = stats.samples[`ocr:${mKey}:normal`] ?? stats.samples[`ocr:${mKey}`] ?? 0;
+    if (typeof baseMeasured === "number" && baseMeasured > 0 && baseSamples > 0) {
+      perLineMs =
+        baseMeasured * (powerSpeedFactor(powerMode, hasGpu) / powerSpeedFactor("normal", hasGpu));
+    } else {
+      perLineMs = priors.ocrMsPerLine * powerSpeedFactor(powerMode, hasGpu);
+    }
+  }
+
   const overheadMs =
-    sampleCount > 0 ? stats.ocrOverheadMsPerPage : priors.ocrOverheadMsPerPage;
+    modeSampleCount > 0 ? stats.ocrOverheadMsPerPage : priors.ocrOverheadMsPerPage;
   const totalMs = totalLines * perLineMs + eligible.length * overheadMs;
   return {
     seconds: Math.max(0.5, totalMs / 1000),
     eligiblePages: eligible.length,
     totalLines,
-    calibrated: sampleCount > 0,
+    calibrated,
   };
 }
 
@@ -163,18 +191,24 @@ export function recordSegmentSample(backend: LayoutBackend, elapsedMs: number): 
   saveStats(stats);
 }
 
-export function recordOcrSample(modelPath: string, lineCount: number, elapsedMs: number): void {
+export function recordOcrSample(
+  modelPath: string,
+  lineCount: number,
+  elapsedMs: number,
+  powerMode: PowerMode = "normal"
+): void {
   if (lineCount <= 0) return;
   const stats = loadStats();
   const mKey = modelKey(modelPath);
-  const count = stats.samples[`ocr:${mKey}`] ?? 0;
+  const modeKey = `${mKey}:${powerMode}`;
+  const count = stats.samples[`ocr:${modeKey}`] ?? 0;
   const alpha = count < 3 ? 0.6 : 0.35;
   const overhead = Math.min(stats.ocrOverheadMsPerPage, elapsedMs * 0.25);
   const perLine = Math.max(10, Math.min(1500, (elapsedMs - overhead) / lineCount));
-  const prev = stats.ocrMsPerLine[mKey];
-  stats.ocrMsPerLine[mKey] =
+  const prev = stats.ocrMsPerLine[modeKey];
+  stats.ocrMsPerLine[modeKey] =
     typeof prev === "number" && prev > 0 ? prev * (1 - alpha) + perLine * alpha : perLine;
-  stats.samples[`ocr:${mKey}`] = count + 1;
+  stats.samples[`ocr:${modeKey}`] = count + 1;
   saveStats(stats);
 }
 

@@ -27,6 +27,7 @@ import type {
   EnginesInfo,
   ExportFormat,
   FontPreset,
+  PowerMode,
   ProjectInfo,
   QaIssueKind,
   QaReport,
@@ -618,8 +619,10 @@ interface SettingsDrawerProps {
   project: ProjectInfo | null;
   engines: EnginesInfo | null;
   fontPreset: FontPreset;
+  powerMode: PowerMode;
   busy: boolean;
   onChangeFontPreset: (preset: FontPreset) => void;
+  onChangePowerMode: (mode: PowerMode) => void;
   onSaveProject: (payload: {
     name: string;
     script_profile: ScriptProfile;
@@ -642,8 +645,10 @@ export function SettingsDrawer({
   project,
   engines,
   fontPreset,
+  powerMode,
   busy,
   onChangeFontPreset,
+  onChangePowerMode,
   onSaveProject,
   onReindex,
   onUploadModel,
@@ -908,6 +913,40 @@ export function SettingsDrawer({
               <Wrench size={16} />
               <h3>{t.settingsSectionEngines}</h3>
             </div>
+
+            <div className="field power-mode-field">
+              <span>{t.powerModeLabel}</span>
+              <div className="segmented-control power-mode-seg" role="radiogroup" aria-label={t.powerModeLabel}>
+                {(
+                  [
+                    { value: "quiet", label: t.powerModeQuiet, tip: t.powerModeQuietTip },
+                    { value: "normal", label: t.powerModeNormal, tip: t.powerModeNormalTip },
+                    { value: "max", label: t.powerModeMax, tip: t.powerModeMaxTip },
+                  ] as const
+                ).map((opt) => (
+                  <button
+                    key={opt.value}
+                    type="button"
+                    role="radio"
+                    aria-checked={powerMode === opt.value}
+                    className={`seg-btn ${powerMode === opt.value ? "active" : ""}`}
+                    title={opt.tip}
+                    onClick={() => onChangePowerMode(opt.value)}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+              </div>
+              <small className="field-help">
+                {powerMode === "quiet"
+                  ? t.powerModeQuietTip
+                  : powerMode === "max"
+                    ? t.powerModeMaxTip
+                    : t.powerModeNormalTip}
+              </small>
+            </div>
+
+            <div className="modal-divider" />
 
             {engines && (
               <div className="engines-list">
