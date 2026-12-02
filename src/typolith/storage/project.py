@@ -423,6 +423,8 @@ class TypolithProject:
         backend: str = "auto",
         low_conf_threshold: float = 0.85,
         detect_rubric: bool = True,
+        rubric_preprocess: Literal["auto", "off", "cinnabar"] = "auto",
+        normalize_dark: bool = False,
     ) -> tuple[Page, str]:
         """Run optical CTC recognition over segmented lines on a page."""
         from typolith.engines.optical import load_optical_engine
@@ -438,6 +440,8 @@ class TypolithProject:
             lines=lines,
             low_conf_threshold=low_conf_threshold,
             detect_rubric=detect_rubric,
+            rubric_preprocess=rubric_preprocess,
+            normalize_dark=normalize_dark,
         )
         by_id = {line.id: line for line in recognized}
         for region in page.regions:

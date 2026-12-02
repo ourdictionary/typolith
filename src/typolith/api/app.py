@@ -94,6 +94,8 @@ class RecognizeRequest(BaseModel):
     backend: str = "auto"
     low_conf_threshold: float = 0.85
     detect_rubric: bool = True
+    rubric_preprocess: Literal["auto", "off", "cinnabar"] = "auto"
+    normalize_dark: bool = False
 
 
 class VerifyRequest(BaseModel):
@@ -227,6 +229,8 @@ def create_app(project_dir: Path | None = None, frontend_dist: Path | None = Non
                 backend=body.backend,
                 low_conf_threshold=body.low_conf_threshold,
                 detect_rubric=body.detect_rubric,
+                rubric_preprocess=body.rubric_preprocess,
+                normalize_dark=body.normalize_dark,
             )
         except (KeyError, FileNotFoundError) as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
@@ -393,6 +397,8 @@ def create_app(project_dir: Path | None = None, frontend_dist: Path | None = Non
                     backend=body.backend,
                     low_conf_threshold=body.low_conf_threshold,
                     detect_rubric=body.detect_rubric,
+                    rubric_preprocess=body.rubric_preprocess,
+                    normalize_dark=body.normalize_dark,
                 )
                 used_engine = engine_name
                 processed += 1

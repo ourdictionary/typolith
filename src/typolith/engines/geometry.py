@@ -161,7 +161,9 @@ def is_rubric_mask(rgb: np.ndarray) -> np.ndarray:
     r = rgb[:, :, 0].astype(np.int16)
     g = rgb[:, :, 1].astype(np.int16)
     b = rgb[:, :, 2].astype(np.int16)
-    return (r > 130) & (g < 145) & (b < 145) & ((r - g) > 45) & ((r - b) > 40)
+    bright_red = (r > 130) & (g < 145) & (b < 145) & ((r - g) > 45) & ((r - b) > 40)
+    shaded_red = (r > 95) & (g < 115) & (b < 115) & ((r - g) > 35) & ((r - b) > 30)
+    return bright_red | shaded_red
 
 
 def _merge_x_runs(runs: list[tuple[int, int]], max_gap: int = 6, min_width: int = 4) -> list[tuple[int, int]]:

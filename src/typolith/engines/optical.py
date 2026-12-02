@@ -18,6 +18,7 @@ from pydantic import BaseModel, Field
 
 from typolith.engines.base import OpticalEngine
 from typolith.engines.geometry import detect_rubric_spans
+from typolith.engines.preprocess import enhance_cinnabar_crop, normalize_dark_crop
 from typolith.ir.models import Hypothesis, Page, TextLine, TextRegion
 from typolith.storage.pagexml import read_page_xml, write_page_xml
 
@@ -186,9 +187,18 @@ class OnnxCtcOpticalEngine:
         self.input_name = self.session.get_inputs()[0].name
         self.output_name = self.session.get_outputs()[0].name
 
-    def _prepare_tensor(self, crop: Image.Image) -> np.ndarray:
+    def _prepare_tensor(
+        self,
+        crop: Image.Image,
+        *,
+        rubric_preprocess: Literal["auto", "off", "cinnabar"] = "auto",
+        normalize_dark: bool = False,
+    ) -> np.ndarray:
+        work_crop, _ = enhance_cinnabar_crop(crop, mode=rubric_preprocess)
+        if normalize_dark:
+            work_crop, _ = normalize_dark_crop(work_crop)
         mode = "L" if self.meta.channels == 1 else "RGB"
-        converted = crop.convert(mode)
+        converted = work_crop.convert(mode)
         cw, ch = converted.size
         target_h = self.meta.input_height
         scale = float(target_h) / float(max(1, ch))
@@ -231,6 +241,8 @@ class OnnxCtcOpticalEngine:
         lines: list[TextLine],
         low_conf_threshold: float = 0.85,
         detect_rubric: bool = True,
+        rubric_preprocess: Literal["auto", "off", "cinnabar"] = "auto",
+        normalize_dark: bool = False,
     ) -> list[TextLine]:
         with Image.open(image_path) as im:
             rgb_img = im.convert("RGB")
@@ -243,7 +255,11 @@ class OnnxCtcOpticalEngine:
                 continue
 
             crop = _crop_masked_line(rgb_img, line)
-            tensor = self._prepare_tensor(crop)
+            tensor = self._prepare_tensor(
+                crop,
+                rubric_preprocess=rubric_preprocess,
+                normalize_dark=normalize_dark,
+            )
             outputs = self.session.run([self.output_name], {self.input_name: tensor})
             logits = np.asarray(outputs[0], dtype=np.float32)
 
@@ -291,6 +307,8 @@ class KrakenOpticalEngine:
         lines: list[TextLine],
         low_conf_threshold: float = 0.85,
         detect_rubric: bool = True,
+        rubric_preprocess: Literal["auto", "off", "cinnabar"] = "auto",
+        normalize_dark: bool = False,
     ) -> list[TextLine]:
         exe = self.kraken_bin or shutil.which("kraken")
         if not exe:

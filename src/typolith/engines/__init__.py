@@ -18,6 +18,7 @@ from .optical import (
     load_optical_engine,
     select_onnx_providers,
 )
+from .preprocess import detect_cinnabar_strength, enhance_cinnabar_crop, normalize_dark_crop
 from .vlm import OpenAIVLMVerifier, needs_vlm_verification, prompt_for_profile
 
 __all__ = [
@@ -34,13 +35,16 @@ __all__ = [
     "available_layout_backends",
     "available_optical_backends",
     "ctc_greedy_decode",
+    "detect_cinnabar_strength",
     "detect_rubric_spans",
+    "enhance_cinnabar_crop",
     "export_kraken_to_onnx",
     "get_layout_engine",
     "interpolate_baseline",
     "is_rubric_mask",
     "load_optical_engine",
     "needs_vlm_verification",
+    "normalize_dark_crop",
     "prompt_for_profile",
     "raise_polygon_top",
     "select_onnx_providers",

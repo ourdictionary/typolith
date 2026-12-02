@@ -104,6 +104,8 @@ def _cmd_ocr(args: argparse.Namespace) -> int:
             backend=args.backend,
             low_conf_threshold=args.low_conf,
             detect_rubric=not args.no_rubric,
+            rubric_preprocess=args.rubric_preprocess,
+            normalize_dark=args.normalize_dark,
         )
         used_engine = engine_name
         total_lines += sum(len(r.lines) for r in page.regions)
@@ -411,6 +413,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_ocr.add_argument("--backend", default="auto", choices=["auto", "onnx", "kraken"], help="Optical backend")
     p_ocr.add_argument("--low-conf", type=float, default=0.85, help="Flag lines below this confidence threshold")
     p_ocr.add_argument("--no-rubric", action="store_true", help="Disable automatic cinnabar rubrication detection")
+    p_ocr.add_argument(
+        "--rubric-preprocess",
+        choices=["auto", "off", "cinnabar"],
+        default="auto",
+        help="Cinnabar ink normalization before optical OCR (default: auto)",
+    )
+    p_ocr.add_argument(
+        "--normalize-dark",
+        action="store_true",
+        help="Lift underexposed shadow-dark line crops before optical OCR",
+    )
     p_ocr.add_argument("--pages", default=None, help="Comma-separated page IDs (default: all)")
     p_ocr.set_defaults(func=_cmd_ocr)
 
