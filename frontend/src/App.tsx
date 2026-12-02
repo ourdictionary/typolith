@@ -58,7 +58,7 @@ type ModalKind = "import" | "export" | "vlm" | "train" | "replace" | "qa" | "set
 export default function App() {
   const [theme, setTheme] = useState<ThemeMode>(() => {
     const saved = localStorage.getItem("typolith_theme");
-    if (saved === "dark" || saved === "light") return saved;
+    if (saved === "dark" || saved === "light" || saved === "slovesitsa") return saved;
     if (typeof window !== "undefined" && window.matchMedia?.("(prefers-color-scheme: dark)").matches) {
       return "dark";
     }
@@ -1238,7 +1238,7 @@ export default function App() {
         onChangeWorkspaceMode={setWorkspaceMode}
         onUndo={() => void handleUndo()}
         onRedo={() => void handleRedo()}
-        onToggleTheme={() => setTheme((prev) => (prev === "light" ? "dark" : "light"))}
+        onSelectTheme={setTheme}
         onToggleLang={() => setLang((prev) => (prev === "ru" ? "en" : "ru"))}
       />
 

@@ -1,10 +1,12 @@
 import {
   AlignLeft,
+  Check,
   ChevronDown,
   Columns2,
   Cpu,
   Download,
   FilePlus2,
+  Flame,
   GraduationCap,
   HelpCircle,
   Maximize2,
@@ -57,7 +59,7 @@ interface TopBarProps {
   onChangeWorkspaceMode: (m: WorkspaceMode) => void;
   onUndo: () => void;
   onRedo: () => void;
-  onToggleTheme: () => void;
+  onSelectTheme: (mode: ThemeMode) => void;
   onToggleLang: () => void;
 }
 
@@ -91,10 +93,10 @@ export function TopBar({
   onChangeWorkspaceMode,
   onUndo,
   onRedo,
-  onToggleTheme,
+  onSelectTheme,
   onToggleLang,
 }: TopBarProps) {
-  const [openMenu, setOpenMenu] = useState<"segment" | "recognize" | null>(null);
+  const [openMenu, setOpenMenu] = useState<"segment" | "recognize" | "theme" | null>(null);
   const menuHostRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
@@ -116,10 +118,41 @@ export function TopBar({
     <header className="studio-topbar" ref={menuHostRef}>
       <div className="topbar-brand">
         <div className="brand-mark" aria-hidden="true">
-          <svg width="30" height="30" viewBox="0 0 32 32">
-            <rect width="32" height="32" rx="7" fill="var(--accent)" />
-            <path d="M8 9h16v3h-6.5v12h-3V12H8V9z" fill="#F6F5F1" />
-            <circle cx="22.5" cy="22.5" r="2.6" fill="var(--rubric)" />
+          <svg width="34" height="34" viewBox="0 0 36 36">
+            <rect
+              x="0.5"
+              y="0.5"
+              width="35"
+              height="35"
+              rx="8"
+              fill="var(--logo-bg)"
+              stroke="var(--logo-border)"
+              strokeWidth="1"
+            />
+            <path
+              d="M9.5 29.5L13 24.5M9.5 29.5L11.2 23.2C14.2 17.5 19.6 11.4 27 6.5C24.5 14 20.6 20 14.5 24.8L9.5 29.5Z"
+              fill="none"
+              stroke="var(--logo-silver)"
+              strokeWidth="1.25"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+            />
+            <path
+              d="M10.5 28L26.8 6.8"
+              stroke="var(--logo-silver)"
+              strokeWidth="1.45"
+              strokeLinecap="round"
+            />
+            <g stroke="var(--logo-gold)" strokeWidth="0.9" strokeOpacity="0.88" fill="none">
+              <path d="M27 6.5L17.5 10.5L13 18L11.2 23.2" />
+              <path d="M27 6.5L25.5 14.8L20.5 20.5L14.5 24.8" />
+              <path d="M17.5 10.5L19.2 14.5L13 18L20.5 20.5L25.5 14.8L19.2 14.5Z" />
+            </g>
+            <circle cx="17.5" cy="10.5" r="1.5" fill="var(--logo-gold)" />
+            <circle cx="25.5" cy="14.8" r="1.5" fill="var(--logo-gold)" />
+            <circle cx="13" cy="18" r="1.3" fill="var(--logo-silver)" />
+            <circle cx="20.5" cy="20.5" r="1.3" fill="var(--logo-gold)" />
+            <circle cx="19.2" cy="14.5" r="1.05" fill="var(--logo-gold)" />
           </svg>
         </div>
         <div className="brand-titles">
@@ -405,14 +438,52 @@ export function TopBar({
           >
             {lang.toUpperCase()}
           </button>
-          <button
-            type="button"
-            className="tb-icon-btn"
-            onClick={onToggleTheme}
-            title={theme === "light" ? t.themeDark : t.themeLight}
-          >
-            {theme === "light" ? <Moon size={18} /> : <Sun size={18} />}
-          </button>
+          <div className="dropdown-anchor">
+            <button
+              type="button"
+              className={theme === "slovesitsa" ? "tb-icon-btn tb-theme-slovesitsa" : "tb-icon-btn"}
+              onClick={() => setOpenMenu((m) => (m === "theme" ? null : "theme"))}
+              title={t.themeMenuTitle}
+              aria-label={t.themeMenuTitle}
+            >
+              {theme === "light" ? (
+                <Sun size={17} />
+              ) : theme === "dark" ? (
+                <Moon size={17} />
+              ) : (
+                <Flame size={17} />
+              )}
+            </button>
+            {openMenu === "theme" && (
+              <div className="popover-menu popover-menu-right theme-popover">
+                <div className="popover-label">{t.themeMenuTitle}</div>
+                {(
+                  [
+                    { id: "light", label: t.themeLight },
+                    { id: "dark", label: t.themeDark },
+                    { id: "slovesitsa", label: t.themeSlovesitsa },
+                  ] as const
+                ).map((item) => {
+                  const active = theme === item.id;
+                  return (
+                    <button
+                      key={item.id}
+                      type="button"
+                      className={active ? "popover-item theme-option active" : "popover-item theme-option"}
+                      onClick={() => {
+                        onSelectTheme(item.id);
+                        setOpenMenu(null);
+                      }}
+                    >
+                      <span className={`theme-swatch swatch-${item.id}`} aria-hidden="true" />
+                      <span className="theme-option-label">{item.label}</span>
+                      {active && <Check size={14} className="theme-option-check" />}
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+          </div>
           <button
             type="button"
             className="tb-icon-btn"

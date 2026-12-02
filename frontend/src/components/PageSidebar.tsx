@@ -92,8 +92,40 @@ export function PageSidebar({
   return (
     <aside className="sidebar">
       <div className="sidebar-head">
+        <div className="sidebar-title-row">
+          <span className="sidebar-section-title">{t.pagesHeader}</span>
+          <div className="sidebar-head-actions">
+            <button
+              type="button"
+              className="mini-icon"
+              onClick={onOpenReplace}
+              title={t.replaceTitle}
+              aria-label={t.replaceTitle}
+            >
+              <ReplaceAll size={15} />
+            </button>
+            <button
+              type="button"
+              className="mini-icon"
+              onClick={onOpenQa}
+              title={t.qaBtnTitle}
+              aria-label={t.qaBtnTitle}
+            >
+              <ShieldCheck size={15} />
+            </button>
+            <button
+              type="button"
+              className="mini-icon"
+              onClick={onToggleCollapse}
+              title={t.collapseSidebar}
+              aria-label={t.collapseSidebar}
+            >
+              <PanelLeftClose size={15} />
+            </button>
+          </div>
+        </div>
         <div className="search-input-wrap">
-          <Search size={16} className="search-icon" />
+          <Search size={15} className="search-icon" />
           <input
             ref={searchInputRef}
             type="search"
@@ -102,32 +134,6 @@ export function PageSidebar({
             placeholder={t.searchPlaceholder}
           />
         </div>
-        <button
-          type="button"
-          className="tb-icon-btn"
-          onClick={onOpenReplace}
-          title={t.replaceTitle}
-          aria-label={t.replaceTitle}
-        >
-          <ReplaceAll size={16} />
-        </button>
-        <button
-          type="button"
-          className="tb-icon-btn"
-          onClick={onOpenQa}
-          title={t.qaBtnTitle}
-          aria-label={t.qaBtnTitle}
-        >
-          <ShieldCheck size={16} />
-        </button>
-        <button
-          type="button"
-          className="tb-icon-btn"
-          onClick={onToggleCollapse}
-          title={t.collapseSidebar}
-        >
-          <PanelLeftClose size={17} />
-        </button>
       </div>
 
       {!query.trim() && (

@@ -6,7 +6,7 @@ export type ScriptProfile = "cu-synodal" | "pre-1918" | "belarusian-hist" | "pol
 export type FlaggedSortMode = "order" | "worst";
 export type WorkspaceMode = "studio" | "focus" | "reading";
 export type CanvasTool = "select" | "edit" | "draw";
-export type ThemeMode = "light" | "dark";
+export type ThemeMode = "light" | "dark" | "slovesitsa";
 export type LangCode = "ru" | "en";
 export type FontPreset = "auto" | "academic" | "slavonic" | "sans" | "mono";
 
