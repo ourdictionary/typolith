@@ -18,6 +18,10 @@ RegionType = Literal[
     "page-number",
     "marginalia",
     "footnote",
+    "drop-capital",
+    "ornament",
+    "table",
+    "separator",
     "other",
 ]
 SpanKind = Literal["rubric", "bold", "italic", "cs"]

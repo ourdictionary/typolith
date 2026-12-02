@@ -79,3 +79,42 @@ def test_pagexml_roundtrip_preserves_diacritics_styles_and_hypotheses(tmp_path: 
     assert p_l1.hypotheses[1].model_id == "cu_synodal_v1"
     assert p_l1.hypotheses[2].source == "vlm"
     assert parsed.regions[0].lines[1].status == "verified"
+
+
+def test_pagexml_roundtrip_all_region_types(tmp_path: Path) -> None:
+    all_types = [
+        "paragraph",
+        "heading",
+        "header",
+        "page-number",
+        "marginalia",
+        "footnote",
+        "drop-capital",
+        "ornament",
+        "table",
+        "separator",
+        "other",
+    ]
+    regions = [
+        TextRegion(
+            id=f"r_{idx}",
+            reading_order=idx,
+            region_type=rtype,  # type: ignore[arg-type]
+            polygon=[(10, 10 + idx * 30), (200, 10 + idx * 30), (200, 35 + idx * 30), (10, 35 + idx * 30)],
+            lines=[],
+        )
+        for idx, rtype in enumerate(all_types)
+    ]
+    page = Page(
+        id="p_regions",
+        index=0,
+        image_filename="p_regions.png",
+        width=600,
+        height=800,
+        status="segmented",
+        regions=regions,
+    )
+    xml_path = tmp_path / "p_regions.xml"
+    write_page_xml(page, xml_path)
+    parsed = read_page_xml(xml_path, page_id="p_regions", index=0)
+    assert [r.region_type for r in parsed.regions] == all_types

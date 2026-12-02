@@ -36,6 +36,10 @@ _VALID_REGION_TYPES: set[str] = {
     "page-number",
     "marginalia",
     "footnote",
+    "drop-capital",
+    "ornament",
+    "table",
+    "separator",
     "other",
 }
 _VALID_SPAN_KINDS: set[str] = {"rubric", "bold", "italic", "cs"}
