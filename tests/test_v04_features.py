@@ -292,6 +292,32 @@ def test_serve_auto_creates_missing_project(tmp_path: Path, monkeypatch) -> None
     assert (missing_dir / "project.typolith.db").is_file()
 
 
+def test_serve_quiet_default_and_verbose_flag(tmp_path: Path, monkeypatch, capsys) -> None:
+    import uvicorn
+
+    configs = []
+
+    def _capture_run(self, sockets=None) -> None:
+        configs.append(self.config)
+
+    monkeypatch.setattr(uvicorn.Server, "run", _capture_run)
+    proj_dir = tmp_path / "quiet_book"
+
+    capsys.readouterr()
+    assert cli_main(["serve", str(proj_dir), "--port", "0"]) == 0
+    out_quiet = capsys.readouterr().out
+    assert "Typolith: http://" in out_quiet
+    assert "Project:" in out_quiet
+    assert configs[-1].log_level == "warning"
+    assert configs[-1].access_log is False
+
+    capsys.readouterr()
+    assert cli_main(["serve", str(proj_dir), "--port", "0", "--verbose"]) == 0
+    capsys.readouterr()
+    assert configs[-1].log_level == "info"
+    assert configs[-1].access_log is True
+
+
 def test_cli_import_pagexml_folder_zip_and_plain_zip(tmp_path: Path) -> None:
     bundle_dir = tmp_path / "xml_bundle"
     bundle_dir.mkdir(parents=True)

@@ -17,6 +17,11 @@ import uvicorn
 from typolith.api.app import create_app
 from typolith.engines.base import OpenAIVLMConfig
 from typolith.engines.export_onnx import export_kraken_to_onnx
+from typolith.eval import (
+    compare_models_ab,
+    evaluate_against_reference,
+    evaluate_verified_lines,
+)
 from typolith.exporters import export_project
 from typolith.storage.project import TypolithProject
 from typolith.train.metrics import compute_cer
@@ -293,13 +298,171 @@ def _cmd_import_hypotheses(args: argparse.Namespace) -> int:
     return 0
 
 
+def _format_confusions(items: list[dict[str, object]], limit: int = 8) -> list[str]:
+    if not items:
+        return []
+    lines = ["Top confusions:"]
+    for item in items[:limit]:
+        ref_ch = str(item.get("ref") or "") or "∅"
+        hyp_ch = str(item.get("hyp") or "") or "∅"
+        count = int(item.get("count") or 0)
+        tag = " [diacritic]" if item.get("diacritic_only") else ""
+        lines.append(f"  {ref_ch} -> {hyp_ch} ×{count}{tag}")
+    if len(items) > limit:
+        lines.append(f"  ... and {len(items) - limit} more")
+    return lines
+
+
+def _cmd_accuracy_verified(args: argparse.Namespace) -> int:
+    proj = TypolithProject.open_project(Path(args.project))
+    scope = args.scope if args.scope is not None else ("page" if args.page else "project")
+    result = evaluate_verified_lines(
+        proj,
+        scope=scope,
+        page_id=args.page,
+        compare_model_path=Path(args.compare_model) if args.compare_model else None,
+        power_mode=args.power_mode,
+        rubric_preprocess=args.rubric_preprocess,
+        normalize_dark=args.normalize_dark,
+        max_lines=args.max_lines,
+    )
+    if args.json:
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return 0
+
+    scope_label = f"page {result['page_id']}" if result["scope"] == "page" else "project"
+    print(
+        f"Accuracy (verified, {scope_label}, profile={result['script_profile']}): "
+        f"{result['verified_total']} verified line(s)"
+    )
+    base = result["baseline"]
+    base_line = (
+        f"Baseline:  CER full {base['cer_full_pct']:.2f}% | "
+        f"letters {base['cer_letters_pct']:.2f}% | "
+        f"exact {base['exact_pct']:.1f}% ({base['exact_count']}/{base['lines_evaluated']}) | "
+        f"edits {base['edits_full']}/{base['ref_chars_full']}"
+    )
+    if base.get("skipped_no_optical", 0) > 0:
+        base_line += f" (skipped {base['skipped_no_optical']} without optical hypothesis)"
+    print(base_line)
+
+    cand = result.get("candidate")
+    if cand is not None:
+        print(
+            f"Candidate ({cand['model_id']}, {cand['elapsed_ms']:.0f} ms): "
+            f"CER full {cand['cer_full_pct']:.2f}% | "
+            f"letters {cand['cer_letters_pct']:.2f}% | "
+            f"exact {cand['exact_pct']:.1f}% ({cand['exact_count']}/{cand['lines_evaluated']}) | "
+            f"edits {cand['edits_full']}/{cand['ref_chars_full']}"
+        )
+
+    delta = result.get("delta")
+    if delta is not None:
+        print(
+            f"Delta ({delta['common_lines']} lines): "
+            f"full {delta['cer_full_delta_pp']:+.2f} pp | "
+            f"letters {delta['cer_letters_delta_pp']:+.2f} pp | "
+            f"improved {delta['improved_lines']} / "
+            f"worsened {delta['worsened_lines']} / "
+            f"unchanged {delta['unchanged_lines']}"
+        )
+
+    conf_items = cand["top_confusions"] if cand is not None else base["top_confusions"]
+    for line in _format_confusions(conf_items):
+        print(line)
+    return 0
+
+
+def _cmd_accuracy_reference(args: argparse.Namespace) -> int:
+    proj = TypolithProject.open_project(Path(args.project))
+    ref_text = Path(args.reference).read_text(encoding="utf-8")
+    result = evaluate_against_reference(
+        proj,
+        page_id=args.page,
+        reference_text=ref_text,
+        reference_format=args.format,
+        model_path=Path(args.model) if args.model else None,
+        dehyphenate=not args.no_dehyphenate,
+        power_mode=args.power_mode,
+        rubric_preprocess=args.rubric_preprocess,
+        normalize_dark=args.normalize_dark,
+        max_lines=args.max_lines,
+    )
+    if args.json:
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return 0
+
+    src_info = result["source_label"]
+    if result.get("elapsed_ms") is not None:
+        src_info += f", {result['elapsed_ms']:.0f} ms"
+    print(
+        f"Accuracy (reference, page {result['page_id']}, {src_info}): "
+        f"format={result['detected_format']} matched_by={result['matched_by']}"
+    )
+    if result.get("warning"):
+        print(f"Warning: {result['warning']}")
+    print(
+        f"Result:    CER full {result['cer_full_pct']:.2f}% | "
+        f"letters {result['cer_letters_pct']:.2f}% | "
+        f"exact {result['exact_pct']:.1f}% ({result['exact_count']}/{result['lines_evaluated']}) | "
+        f"edits {result['edits_full']}/{result['ref_chars_full']}"
+    )
+    for line in _format_confusions(result["top_confusions"]):
+        print(line)
+    return 0
+
+
+def _cmd_accuracy_compare(args: argparse.Namespace) -> int:
+    proj = TypolithProject.open_project(Path(args.project))
+    result = compare_models_ab(
+        proj,
+        page_id=args.page,
+        model_a_path=Path(args.model_a),
+        model_b_path=Path(args.model_b),
+        only_disagreements=not args.all_lines,
+        power_mode=args.power_mode,
+        rubric_preprocess=args.rubric_preprocess,
+        normalize_dark=args.normalize_dark,
+    )
+    if args.json:
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return 0
+
+    print(f"Accuracy (A/B compare, page {result['page_id']}, profile={result['script_profile']}):")
+    print(
+        f"  Model A: {result['model_a_id']} "
+        f"(mean conf {result['mean_conf_a']:.3f}, {result['elapsed_ms_a']:.0f} ms)"
+    )
+    print(
+        f"  Model B: {result['model_b_id']} "
+        f"(mean conf {result['mean_conf_b']:.3f}, {result['elapsed_ms_b']:.0f} ms)"
+    )
+    print(
+        f"Agreement: {result['agreement_pct']:.1f}% "
+        f"({result['identical_lines']}/{result['total_lines']}) | "
+        f"Disagree: {result['disagree_lines']} "
+        f"(diacritic-only: {result['diacritic_only_disagreements']})"
+    )
+
+    lines = result["lines"]
+    shown = lines[: args.max_show]
+    for item in shown:
+        tag = " [diacritic]" if item.get("diacritic_only") else ""
+        print(f"{item['line_id']}{tag}")
+        print(f"  A: {item['text_a']}")
+        print(f"  B: {item['text_b']}")
+    remaining = len(lines) - len(shown)
+    if remaining > 0:
+        print(f"... and {remaining} more line(s) omitted (use --max-show or --json)")
+    return 0
+
+
 def _cmd_serve(args: argparse.Namespace) -> int:
     project_path = Path(args.project).resolve()
     if not (project_path / "project.typolith.json").is_file():
         proj = TypolithProject.create_project(project_path, name=project_path.name)
-        print(f"Initialized Typolith project '{proj.manifest.name}' at {proj.root}", flush=True)
     else:
-        TypolithProject.open_project(project_path)
+        proj = TypolithProject.open_project(project_path)
     app = create_app(project_dir=project_path)
 
     sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -339,11 +502,20 @@ def _cmd_serve(args: argparse.Namespace) -> int:
             raise
     bound_port = int(sock.getsockname()[1])
     url = f"http://{args.host}:{bound_port}/"
-    print(f"TYPOLITH_PORT={bound_port}", flush=True)
-    print(f"Typolith studio: {url}", flush=True)
+    if not sys.stdout.isatty():
+        print(f"TYPOLITH_PORT={bound_port}", flush=True)
+    print(f"Typolith: {url}  (Ctrl+C to stop)", flush=True)
+    print(f"Project:  {proj.manifest.name} ({project_path})", flush=True)
     if getattr(args, "open", False):
         threading.Timer(0.9, lambda: webbrowser.open(url)).start()
-    config = uvicorn.Config(app, host=args.host, port=bound_port, log_level="info")
+    verbose = bool(getattr(args, "verbose", False))
+    config = uvicorn.Config(
+        app,
+        host=args.host,
+        port=bound_port,
+        log_level="info" if verbose else "warning",
+        access_log=verbose,
+    )
     server = uvicorn.Server(config)
     server.run(sockets=[sock])
     return 0
@@ -504,7 +676,96 @@ def build_parser() -> argparse.ArgumentParser:
     p_sv.add_argument("--host", default="127.0.0.1", help="Bind host")
     p_sv.add_argument("--port", type=int, default=8765, help="Bind port (0 chooses an ephemeral free port)")
     p_sv.add_argument("--open", action="store_true", help="Open Typolith studio in the default web browser")
+    p_sv.add_argument(
+        "-v",
+        "--verbose",
+        action="store_true",
+        help="Show full HTTP request and server startup logs",
+    )
     p_sv.set_defaults(func=_cmd_serve)
+
+    def _add_accuracy_common_flags(p: argparse.ArgumentParser) -> None:
+        p.add_argument(
+            "--power-mode",
+            choices=["quiet", "normal", "max"],
+            default="normal",
+            help="CPU thread budget for ONNX optical dry-runs (default: normal)",
+        )
+        p.add_argument(
+            "--rubric-preprocess",
+            choices=["auto", "off", "cinnabar"],
+            default="auto",
+            help="Cinnabar ink normalization before dry-run OCR (default: auto)",
+        )
+        p.add_argument(
+            "--normalize-dark",
+            action="store_true",
+            help="Lift underexposed shadow-dark line crops before dry-run OCR",
+        )
+        p.add_argument("--json", action="store_true", help="Print full machine-readable JSON output")
+
+    p_acc = sub.add_parser(
+        "accuracy",
+        help="Evaluate CER against verified lines, reference texts, or compare two models (A/B)",
+    )
+    acc_sub = p_acc.add_subparsers(dest="accuracy_command", required=True)
+
+    p_acc_ver = acc_sub.add_parser(
+        "verified",
+        help="Auto-CER on verified lines vs stored optical hypotheses and optional candidate model",
+    )
+    p_acc_ver.add_argument("project", help="Existing Typolith project directory")
+    p_acc_ver.add_argument(
+        "--scope",
+        choices=["project", "page"],
+        default=None,
+        help="Evaluation scope (defaults to page when --page is given, otherwise project)",
+    )
+    p_acc_ver.add_argument("--page", default=None, help="Target page ID when evaluating a single page")
+    p_acc_ver.add_argument("--compare-model", default=None, help="Optional candidate model path for dry-run delta")
+    p_acc_ver.add_argument("--max-lines", type=int, default=200, help="Maximum per-line entries in JSON output")
+    _add_accuracy_common_flags(p_acc_ver)
+    p_acc_ver.set_defaults(func=_cmd_accuracy_verified)
+
+    p_acc_ref = acc_sub.add_parser(
+        "reference",
+        help="Evaluate a page or candidate model against an external reference file",
+    )
+    p_acc_ref.add_argument("project", help="Existing Typolith project directory")
+    p_acc_ref.add_argument("--page", required=True, help="Target page ID")
+    p_acc_ref.add_argument("--reference", required=True, help="Path to reference .txt, .tsv, or PAGE .xml file")
+    p_acc_ref.add_argument(
+        "--format",
+        choices=["auto", "continuous", "lines", "tsv", "pagexml"],
+        default="auto",
+        help="Reference format (default: auto)",
+    )
+    p_acc_ref.add_argument("--model", default=None, help="Optional model path to dry-run instead of saved page text")
+    p_acc_ref.add_argument(
+        "--no-dehyphenate",
+        action="store_true",
+        help="Disable end-of-line hyphen joining in continuous mode",
+    )
+    p_acc_ref.add_argument("--max-lines", type=int, default=200, help="Maximum per-line entries in JSON output")
+    _add_accuracy_common_flags(p_acc_ref)
+    p_acc_ref.set_defaults(func=_cmd_accuracy_reference)
+
+    p_acc_cmp = acc_sub.add_parser(
+        "compare",
+        help="Reference-free A/B dry-run comparison of two optical models on a page",
+    )
+    p_acc_cmp.add_argument("project", help="Existing Typolith project directory")
+    p_acc_cmp.add_argument("--page", required=True, help="Target page ID")
+    p_acc_cmp.add_argument("--model-a", required=True, help="Path to Model A (.onnx or Kraken checkpoint)")
+    p_acc_cmp.add_argument("--model-b", required=True, help="Path to Model B (.onnx or Kraken checkpoint)")
+    p_acc_cmp.add_argument(
+        "--all-lines",
+        action="store_true",
+        help="Include matching lines as well as disagreements",
+    )
+    p_acc_cmp.add_argument("--max-show", type=int, default=20, help="Maximum lines to print in console output")
+    _add_accuracy_common_flags(p_acc_cmp)
+    p_acc_cmp.set_defaults(func=_cmd_accuracy_compare)
 
     return ap
 

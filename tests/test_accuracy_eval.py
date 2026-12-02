@@ -12,6 +12,7 @@ from onnx import TensorProto, helper
 from PIL import Image, ImageDraw
 
 from typolith.api.app import create_app
+from typolith.cli import main as cli_main
 from typolith.eval import join_lines_continuous, norm_eval_full, norm_eval_letters
 from typolith.ir.models import Page, TextLine, TextRegion
 from typolith.storage.pagexml import write_page_xml
@@ -273,3 +274,144 @@ def test_eval_verified_reference_ab_and_security(tmp_path: Path) -> None:
         },
     )
     assert bad.status_code == 400
+
+
+def test_cli_accuracy_verified_reference_and_compare(tmp_path: Path, capsys) -> None:
+    scan_path = tmp_path / "p1.png"
+    _make_two_line_page(scan_path)
+
+    proj_dir = tmp_path / "cli_book"
+    proj = TypolithProject.create_project(proj_dir, name="CLI Eval", script_profile="cu-synodal")
+    proj.import_source(scan_path)
+    proj.segment_page("p0001", backend="projection")
+
+    alphabet = ["", "с", "л", "о", "\u0301", "в", "е"]
+    model_a = _build_synthetic_ctc_onnx(
+        proj_dir / "models" / "model_a.onnx",
+        alphabet=alphabet,
+        sequence_indices=[1, 2, 3, 5, 3],
+    )
+    model_b = _build_synthetic_ctc_onnx(
+        proj_dir / "models" / "model_b.onnx",
+        alphabet=alphabet,
+        sequence_indices=[1, 2, 3, 4, 5, 3],
+    )
+
+    proj.recognize_page("p0001", model_path=model_a, backend="onnx")
+    page = proj.get_page("p0001")
+    l1, l2 = page.regions[0].lines
+    proj.update_line("p0001", l1.id, text="сло\u0301во", status="verified")
+    proj.update_line("p0001", l2.id, text="слово", status="verified")
+
+    xml_path = proj_dir / "page" / "p0001.xml"
+    xml_before = xml_path.read_bytes()
+
+    capsys.readouterr()
+    assert cli_main(["accuracy", "verified", str(proj_dir), "--json"]) == 0
+    v_json = json.loads(capsys.readouterr().out)
+    assert v_json["verified_total"] == 2
+    assert v_json["baseline"]["cer_letters_pct"] == 0.0
+
+    assert (
+        cli_main(
+            [
+                "accuracy",
+                "verified",
+                str(proj_dir),
+                "--page",
+                "p0001",
+                "--compare-model",
+                str(model_b),
+            ]
+        )
+        == 0
+    )
+    v_text = capsys.readouterr().out
+    assert "CER full" in v_text
+    assert "Delta" in v_text
+
+    ref_file = tmp_path / "ref.txt"
+    ref_file.write_text("сло\u0301-\nво слово\n", encoding="utf-8")
+    assert (
+        cli_main(
+            [
+                "accuracy",
+                "reference",
+                str(proj_dir),
+                "--page",
+                "p0001",
+                "--reference",
+                str(ref_file),
+                "--format",
+                "continuous",
+                "--json",
+            ]
+        )
+        == 0
+    )
+    r_json = json.loads(capsys.readouterr().out)
+    assert r_json["cer_full_pct"] == 0.0
+
+    assert (
+        cli_main(
+            [
+                "accuracy",
+                "reference",
+                str(proj_dir),
+                "--page",
+                "p0001",
+                "--reference",
+                str(ref_file),
+                "--format",
+                "continuous",
+                "--model",
+                str(model_a),
+            ]
+        )
+        == 0
+    )
+    r_text = capsys.readouterr().out
+    assert "CER full" in r_text
+
+    assert (
+        cli_main(
+            [
+                "accuracy",
+                "compare",
+                str(proj_dir),
+                "--page",
+                "p0001",
+                "--model-a",
+                str(model_a),
+                "--model-b",
+                str(model_b),
+                "--json",
+            ]
+        )
+        == 0
+    )
+    c_json = json.loads(capsys.readouterr().out)
+    assert c_json["disagree_lines"] == 2
+    assert c_json["diacritic_only_disagreements"] == 2
+
+    assert (
+        cli_main(
+            [
+                "accuracy",
+                "compare",
+                str(proj_dir),
+                "--page",
+                "p0001",
+                "--model-a",
+                str(model_a),
+                "--model-b",
+                str(model_b),
+                "--max-show",
+                "1",
+            ]
+        )
+        == 0
+    )
+    c_text = capsys.readouterr().out
+    assert "1 more line(s) omitted" in c_text
+    assert xml_path.read_bytes() == xml_before
