@@ -1,6 +1,6 @@
 # Typolith
 
-Compact open-source (`Apache-2.0`) local OCR/HTR studio and batch pipeline for historical, Church Slavonic, Old Belarusian, pre-1918 Cyrillic, and polytonic Greek books and dictionaries.
+Compact open-source (`AGPL-3.0`) local OCR/HTR studio and batch pipeline for historical, Church Slavonic, Old Belarusian, pre-1918 Cyrillic, and polytonic Greek books and dictionaries.
 
 ## Core Principles
 - **100% local & portable:** Projects live in plain folders (`project.typolith.json` + `pages/*.png` + canonical `page/*.xml` in `PAGE XML 2019-07-15`) indexed by a rebuildable `SQLite WAL + FTS5` cache (`project.typolith.db`). No Docker, PostgreSQL, or cloud lock-in.
@@ -79,4 +79,8 @@ npm run build   # or npm run dev
 ```
 
 ## Author & License
-Copyright 2026 Aleksandr Masenkov. Licensed under the [Apache License 2.0](LICENSE).
+Copyright 2026 Aleksandr Masenkov.
+
+Typolith is dual-licensed:
+- **Open-source license:** [GNU Affero General Public License v3.0 (AGPL-3.0)](LICENSE) — free for scholarly, archival, personal, and open-source use (all exported texts, XML, and PDFs belong unconditionally to the user).
+- **Commercial license:** available for proprietary integration or closed commercial services. Please open a GitHub issue or contact the author via the repository for commercial licensing inquiries.

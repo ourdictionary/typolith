@@ -6,9 +6,9 @@ authors:
   - family-names: Masenkov
     given-names: Aleksandr
 repository-code: "https://github.com/ourdictionary/typolith"
-license: Apache-2.0
+license: AGPL-3.0-only
 version: "0.4.3"
-date-released: "2026-12-01"
+date-released: "2026-12-02"
 keywords:
   - ocr
   - htr
