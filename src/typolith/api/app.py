@@ -21,6 +21,7 @@ from typolith.engines.base import OpenAIVLMConfig
 from typolith.engines.layout import available_layout_backends
 from typolith.engines.optical import OnnxModelMeta, available_optical_backends
 from typolith.engines.registry import ModelInstaller, load_model_registry
+from typolith.eval import compare_models_ab, evaluate_against_reference, evaluate_verified_lines
 from typolith.exporters import export_project
 from typolith.ir.models import ColorSpan, LineStatus, PageStatus, Point, TextRegion
 from typolith.storage.project import TypolithProject
@@ -135,6 +136,36 @@ class InstallModelRequest(BaseModel):
     scope: Literal["shared", "project"] = "shared"
 
 
+class EvalVerifiedRequest(BaseModel):
+    scope: Literal["page", "project"] = "project"
+    page_id: str | None = None
+    compare_model_path: str | None = None
+    power_mode: Literal["quiet", "normal", "max"] = "normal"
+    rubric_preprocess: Literal["auto", "off", "cinnabar"] = "auto"
+    normalize_dark: bool = False
+
+
+class EvalReferenceRequest(BaseModel):
+    page_id: str
+    reference_text: str
+    reference_format: Literal["auto", "continuous", "lines", "tsv", "pagexml"] = "auto"
+    model_path: str | None = None
+    dehyphenate: bool = True
+    power_mode: Literal["quiet", "normal", "max"] = "normal"
+    rubric_preprocess: Literal["auto", "off", "cinnabar"] = "auto"
+    normalize_dark: bool = False
+
+
+class EvalCompareModelsRequest(BaseModel):
+    page_id: str
+    model_a_path: str
+    model_b_path: str
+    only_disagreements: bool = True
+    power_mode: Literal["quiet", "normal", "max"] = "normal"
+    rubric_preprocess: Literal["auto", "off", "cinnabar"] = "auto"
+    normalize_dark: bool = False
+
+
 def create_app(
     project_dir: Path | None = None,
     frontend_dist: Path | None = None,
@@ -166,6 +197,16 @@ def create_app(
                         seen_paths.add(s)
                         local_models.append(s)
         return local_models
+
+    def _resolve_installed_model(raw_path: str) -> Path:
+        allowed = {Path(p).resolve() for p in _discover_local_models()}
+        cand = Path(raw_path).resolve()
+        if cand not in allowed:
+            raise HTTPException(
+                status_code=400,
+                detail="Model path is not among installed local models",
+            )
+        return cand
 
     installer = model_installer or ModelInstaller()
 
@@ -440,6 +481,72 @@ def create_app(
     def project_qa_endpoint(max_issues: int = Query(default=300, ge=1, le=2000)) -> dict:
         proj = _project()
         return proj.run_qa(max_issues=max_issues)
+
+    @app.post("/api/eval/verified")
+    def eval_verified_endpoint(body: EvalVerifiedRequest | None = None) -> dict:
+        proj = _project()
+        req = body or EvalVerifiedRequest()
+        compare_path = (
+            _resolve_installed_model(req.compare_model_path)
+            if req.compare_model_path
+            else None
+        )
+        try:
+            return evaluate_verified_lines(
+                proj,
+                scope=req.scope,
+                page_id=req.page_id,
+                compare_model_path=compare_path,
+                power_mode=req.power_mode,
+                rubric_preprocess=req.rubric_preprocess,
+                normalize_dark=req.normalize_dark,
+            )
+        except (KeyError, FileNotFoundError) as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except (ValueError, RuntimeError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/eval/reference")
+    def eval_reference_endpoint(body: EvalReferenceRequest) -> dict:
+        proj = _project()
+        mpath = _resolve_installed_model(body.model_path) if body.model_path else None
+        try:
+            return evaluate_against_reference(
+                proj,
+                page_id=body.page_id,
+                reference_text=body.reference_text,
+                reference_format=body.reference_format,
+                model_path=mpath,
+                dehyphenate=body.dehyphenate,
+                power_mode=body.power_mode,
+                rubric_preprocess=body.rubric_preprocess,
+                normalize_dark=body.normalize_dark,
+            )
+        except (KeyError, FileNotFoundError) as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except (ValueError, RuntimeError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/eval/compare-models")
+    def eval_compare_models_endpoint(body: EvalCompareModelsRequest) -> dict:
+        proj = _project()
+        path_a = _resolve_installed_model(body.model_a_path)
+        path_b = _resolve_installed_model(body.model_b_path)
+        try:
+            return compare_models_ab(
+                proj,
+                page_id=body.page_id,
+                model_a_path=path_a,
+                model_b_path=path_b,
+                only_disagreements=body.only_disagreements,
+                power_mode=body.power_mode,
+                rubric_preprocess=body.rubric_preprocess,
+                normalize_dark=body.normalize_dark,
+            )
+        except (KeyError, FileNotFoundError) as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except (ValueError, RuntimeError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.post("/api/import-hypotheses")
     def import_hypotheses_endpoint(body: ImportHypothesesRequest) -> dict:

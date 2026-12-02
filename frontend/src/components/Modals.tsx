@@ -52,7 +52,7 @@ interface ModalFrameProps {
   wide?: boolean;
 }
 
-function ModalFrame({ title, subtitle, onClose, children, wide }: ModalFrameProps) {
+export function ModalFrame({ title, subtitle, onClose, children, wide }: ModalFrameProps) {
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") onClose();

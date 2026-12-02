@@ -300,3 +300,146 @@ export interface ReplaceResponse {
   truncated_previews: number;
   stats: ProjectStats;
 }
+
+export interface CerDiffSegment {
+  text: string;
+  changed: boolean;
+}
+
+export interface CerConfusionItem {
+  ref: string;
+  hyp: string;
+  count: number;
+  diacritic_only: boolean;
+}
+
+export interface CerPageBreakdown {
+  page_id: string;
+  lines: number;
+  cer_full_pct: number;
+  cer_letters_pct: number;
+  exact_count: number;
+  exact_pct: number;
+}
+
+export interface CerLineResult {
+  page_id: string;
+  line_id: string;
+  reading_order: number;
+  ref: string;
+  hyp: string;
+  cer_full_pct: number;
+  cer_letters_pct: number;
+  edits_full: number;
+  exact: boolean;
+  ref_diff: CerDiffSegment[];
+  hyp_diff: CerDiffSegment[];
+  crop_url: string;
+}
+
+export interface CerMetricsSummary {
+  lines_evaluated: number;
+  ref_chars_full: number;
+  ref_chars_letters: number;
+  edits_full: number;
+  edits_letters: number;
+  cer_full_pct: number;
+  cer_letters_pct: number;
+  exact_count: number;
+  exact_pct: number;
+  pages: CerPageBreakdown[];
+  top_confusions: CerConfusionItem[];
+  line_results: CerLineResult[];
+  truncated_lines: number;
+  verified_total?: number;
+  skipped_no_optical?: number;
+  model_ids?: string[];
+  model_id?: string;
+  model_path?: string;
+  elapsed_ms?: number;
+}
+
+export interface EvalVerifiedDelta {
+  common_lines: number;
+  cer_full_delta_pp: number;
+  cer_letters_delta_pp: number;
+  exact_delta_pp: number;
+  improved_lines: number;
+  worsened_lines: number;
+  unchanged_lines: number;
+}
+
+export interface EvalVerifiedResponse {
+  scope: "page" | "project";
+  page_id: string | null;
+  script_profile: string;
+  verified_total: number;
+  baseline: CerMetricsSummary;
+  candidate: CerMetricsSummary | null;
+  delta: EvalVerifiedDelta | null;
+}
+
+export type EvalReferenceFormat = "auto" | "continuous" | "lines" | "tsv" | "pagexml";
+
+export interface EvalReferenceResponse {
+  mode: "line_aligned" | "continuous";
+  detected_format: "continuous" | "lines" | "tsv" | "pagexml";
+  matched_by: string;
+  warning: string | null;
+  page_id: string;
+  script_profile: string;
+  source_label: string;
+  elapsed_ms: number | null;
+  lines_evaluated: number;
+  ref_chars_full: number;
+  ref_chars_letters: number;
+  edits_full: number;
+  edits_letters: number;
+  cer_full_pct: number;
+  cer_letters_pct: number;
+  exact_count: number;
+  exact_pct: number;
+  top_confusions: CerConfusionItem[];
+  line_results: CerLineResult[];
+  truncated_lines: number;
+  continuous_diff: {
+    ref_text: string;
+    hyp_text: string;
+    ref_diff: CerDiffSegment[];
+    hyp_diff: CerDiffSegment[];
+  } | null;
+}
+
+export interface AbLineDiff {
+  page_id: string;
+  line_id: string;
+  reading_order: number;
+  text_a: string;
+  text_b: string;
+  conf_a: number;
+  conf_b: number;
+  identical: boolean;
+  diacritic_only: boolean;
+  diff_a: CerDiffSegment[];
+  diff_b: CerDiffSegment[];
+  crop_url: string;
+}
+
+export interface EvalCompareModelsResponse {
+  page_id: string;
+  script_profile: string;
+  model_a_id: string;
+  model_b_id: string;
+  model_a_path: string;
+  model_b_path: string;
+  total_lines: number;
+  identical_lines: number;
+  disagree_lines: number;
+  diacritic_only_disagreements: number;
+  agreement_pct: number;
+  mean_conf_a: number;
+  mean_conf_b: number;
+  elapsed_ms_a: number;
+  elapsed_ms_b: number;
+  lines: AbLineDiff[];
+}

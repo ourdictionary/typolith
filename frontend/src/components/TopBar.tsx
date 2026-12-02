@@ -21,6 +21,7 @@ import {
   Settings2,
   Sparkles,
   Sun,
+  Target,
   Undo2,
 } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
@@ -76,6 +77,7 @@ interface TopBarProps {
   onOpenTrain: () => void;
   onOpenSettings: () => void;
   onOpenModelCatalog: () => void;
+  onOpenAccuracy: () => void;
   onOpenShortcuts: () => void;
   onJumpFlagged: () => void;
   onChangeWorkspaceMode: (m: WorkspaceMode) => void;
@@ -118,6 +120,7 @@ export function TopBar({
   onOpenTrain,
   onOpenSettings,
   onOpenModelCatalog,
+  onOpenAccuracy,
   onOpenShortcuts,
   onJumpFlagged,
   onChangeWorkspaceMode,
@@ -504,6 +507,19 @@ export function TopBar({
                   </button>
                 </div>
               )}
+              <div className="popover-sep" />
+              <button
+                type="button"
+                className="popover-item popover-item-icon"
+                disabled={(project?.stats.pages ?? 0) === 0 || busyAction !== null}
+                onClick={() => {
+                  setOpenMenu(null);
+                  onOpenAccuracy();
+                }}
+              >
+                <Target size={15} />
+                <span>{t.accuracyBtn}</span>
+              </button>
               <div className="popover-sep" />
               <div className="popover-label">{t.recognizeVlmSection}</div>
               <button

@@ -1,6 +1,7 @@
 import { AlertCircle, CheckCircle2, UploadCloud, X } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ActivityBar, type ActivityState } from "./components/ActivityBar";
+import { AccuracyModal } from "./components/AccuracyModal";
 import { LineStripEditor } from "./components/LineStripEditor";
 import {
   ExportModal,
@@ -61,7 +62,7 @@ function isEditableFocus(target: EventTarget | null): boolean {
   return target.isContentEditable;
 }
 
-type ModalKind = "import" | "export" | "vlm" | "train" | "replace" | "qa" | "settings" | "shortcuts" | "models" | null;
+type ModalKind = "import" | "export" | "vlm" | "train" | "replace" | "qa" | "settings" | "shortcuts" | "models" | "accuracy" | null;
 
 export default function App() {
   const [theme, setTheme] = useState<ThemeMode>(() => {
@@ -1534,6 +1535,7 @@ export default function App() {
         onOpenTrain={() => setActiveModal("train")}
         onOpenSettings={() => setActiveModal("settings")}
         onOpenModelCatalog={() => setActiveModal("models")}
+        onOpenAccuracy={() => setActiveModal("accuracy")}
         onOpenShortcuts={() => setActiveModal("shortcuts")}
         onJumpFlagged={() => void handleNextFlagged()}
         onChangeWorkspaceMode={setWorkspaceMode}
@@ -1822,6 +1824,24 @@ export default function App() {
             showNotice(`${t.catalogInstalledNotice} ${title}`);
           }}
           onUploadModel={handleUploadModel}
+          onClose={() => setActiveModal(null)}
+        />
+      )}
+
+      {activeModal === "accuracy" && (
+        <AccuracyModal
+          t={t}
+          lang={lang}
+          engines={engines}
+          activePageId={activePageId}
+          selectedModel={selectedModel}
+          powerMode={powerMode}
+          onJumpLine={(pid, lid) => {
+            setActivePageId(pid);
+            setSelectedLineId(lid);
+            setActiveModal(null);
+          }}
+          onOpenModelCatalog={() => setActiveModal("models")}
           onClose={() => setActiveModal(null)}
         />
       )}
