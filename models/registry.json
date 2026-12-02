@@ -14,14 +14,14 @@
       "status": "coming_soon",
       "recommended": true,
       "raise_top_px": 52,
-      "size_mb": 62.0,
+      "size_mb": 61.2,
       "license": "Apache-2.0",
       "local_filename": "cu_synodal_v2.onnx",
       "metrics": {
-        "cer_label": "Target ≤0.5% CER",
-        "cer_label_ru": "Цель ≤0,5% ошибок",
-        "speed_label": "CPU ~50 ms/line",
-        "speed_label_ru": "CPU ~50 мс/стр."
+        "cer_label": "0.24%–0.31% CER (clean prints)",
+        "cer_label_ru": "0,24–0,31% ошибок (чистая печать)",
+        "speed_label": "CPU ~353 ms/line",
+        "speed_label_ru": "CPU ~353 мс/стр."
       },
       "notes": "Requires raise_top_px >= 52 for upper diacritics and superscripts.",
       "notes_ru": "Рекомендуемый верхний запас полигона raise_top_px ≥ 52 px."
@@ -39,12 +39,12 @@
       "status": "coming_soon",
       "recommended": false,
       "raise_top_px": 52,
-      "size_mb": 61.0,
+      "size_mb": 61.2,
       "license": "Apache-2.0",
       "local_filename": "cu_prenikon_v1.onnx",
       "metrics": {
-        "speed_label": "CPU ~50 ms/line",
-        "speed_label_ru": "CPU ~50 мс/стр."
+        "speed_label": "CPU ~343 ms/line",
+        "speed_label_ru": "CPU ~343 мс/стр."
       },
       "notes": "Best suited for 16th–17th century pre-Nikonian prints.",
       "notes_ru": "Оптимальна для старопечатных изданий XVI–XVII веков."
