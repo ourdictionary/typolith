@@ -128,6 +128,29 @@ export const CodeMirrorLineEditor = forwardRef<
           return true;
         },
       },
+      {
+        key: "Alt-ArrowLeft",
+        preventDefault: true,
+        run: () => {
+          callbacksRef.current.onPrevLine?.();
+          return true;
+        },
+      },
+      {
+        key: "Alt-ArrowRight",
+        preventDefault: true,
+        run: () => {
+          callbacksRef.current.onNextLine?.();
+          return true;
+        },
+      },
+      {
+        key: "Escape",
+        run: (view) => {
+          view.contentDOM.blur();
+          return true;
+        },
+      },
     ]);
 
     const theme = EditorView.theme({

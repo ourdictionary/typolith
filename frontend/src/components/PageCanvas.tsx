@@ -33,6 +33,7 @@ interface PageCanvasProps {
   flaggedCount: number;
   selectedLineId: string | null;
   tool: CanvasTool;
+  modalOpen?: boolean;
   t: Messages;
   onChangeTool: (tool: CanvasTool) => void;
   onSelectLine: (lineId: string) => void;
@@ -81,6 +82,7 @@ export function PageCanvas({
   flaggedCount,
   selectedLineId,
   tool,
+  modalOpen = false,
   t,
   onChangeTool,
   onSelectLine,
@@ -181,6 +183,40 @@ export function PageCanvas({
     const availH = Math.max(240, scrollRef.current.clientHeight - 40);
     setZoom(clamp(+Math.min(availW / page.width, availH / page.height).toFixed(3), 0.15, 3.0));
   }, [page]);
+
+  // Canvas view shortcuts (+/-/0/9 zoom, O polygons overlay)
+  useEffect(() => {
+    const onCanvasKey = (e: KeyboardEvent) => {
+      if (modalOpen || e.ctrlKey || e.metaKey || e.altKey) return;
+      const el = document.activeElement;
+      const isEditable =
+        el instanceof HTMLElement &&
+        (el.tagName === "INPUT" ||
+          el.tagName === "TEXTAREA" ||
+          el.tagName === "SELECT" ||
+          el.isContentEditable ||
+          Boolean(el.closest(".cm-editor")));
+      if (isEditable) return;
+      if (e.key === "+" || e.key === "=") {
+        e.preventDefault();
+        setZoom((z) => clamp(+(z + 0.15).toFixed(2), 0.15, 3.0));
+      } else if (e.key === "-" || e.key === "_") {
+        e.preventDefault();
+        setZoom((z) => clamp(+(z - 0.15).toFixed(2), 0.15, 3.0));
+      } else if (e.key === "0") {
+        e.preventDefault();
+        fitWidth();
+      } else if (e.key === "9") {
+        e.preventDefault();
+        fitPage();
+      } else if (e.key.toLowerCase() === "o" || e.code === "KeyO") {
+        e.preventDefault();
+        setShowPolygons((v) => !v);
+      }
+    };
+    window.addEventListener("keydown", onCanvasKey);
+    return () => window.removeEventListener("keydown", onCanvasKey);
+  }, [modalOpen, fitWidth, fitPage]);
 
   // Load bitmap for active page
   useEffect(() => {

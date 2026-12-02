@@ -1,31 +1,148 @@
 import { useEffect, useState } from "react";
 import type { LangCode } from "../types";
 
+type GlyphIconKind =
+  | "titlo"
+  | "pokrytie"
+  | "psili_cu"
+  | "pokrytie_psili"
+  | "acute"
+  | "grave"
+  | "kamora"
+  | "erok"
+  | "thousands"
+  | "asterisk_cu"
+  | "dasia_gr"
+  | "psili_gr"
+  | "perispomeni_gr"
+  | "iota_sub_gr";
+
 interface GraphemeItem {
-  label: string;
+  label?: string;
+  icon?: GlyphIconKind;
+  isSuperscript?: boolean;
   insert: string;
   title: string;
   titleEn: string;
 }
 
+function GlyphMarkSvg({ kind }: { kind: GlyphIconKind }) {
+  switch (kind) {
+    case "titlo":
+      return (
+        <svg viewBox="0 0 28 28" width="22" height="22" className="glyph-svg" aria-hidden="true" fill="none">
+          <path d="M5 17 L5 13 L23 13 L23 9" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round" />
+        </svg>
+      );
+    case "pokrytie":
+      return (
+        <svg viewBox="0 0 28 28" width="22" height="22" className="glyph-svg" aria-hidden="true" fill="none">
+          <path d="M5 18 C8 10, 20 10, 23 18" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round" />
+        </svg>
+      );
+    case "psili_cu":
+      return (
+        <svg viewBox="0 0 28 28" width="22" height="22" className="glyph-svg" aria-hidden="true" fill="none">
+          <circle cx="12.5" cy="9.5" r="2.2" fill="currentColor" />
+          <path d="M12 8 C17 8, 19 13, 15 18 C13 20, 11 21, 9 20.5" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round" />
+        </svg>
+      );
+    case "pokrytie_psili":
+      return (
+        <svg viewBox="0 0 28 28" width="22" height="22" className="glyph-svg" aria-hidden="true" fill="none">
+          <path d="M5 14 C8 7, 20 7, 23 14" stroke="currentColor" strokeWidth="2.3" strokeLinecap="round" strokeLinejoin="round" />
+          <circle cx="13" cy="16" r="1.5" fill="currentColor" />
+          <path d="M13 15 C16.5 15, 17.5 18.5, 14.5 21.5" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" />
+        </svg>
+      );
+    case "acute":
+      return (
+        <svg viewBox="0 0 28 28" width="22" height="22" className="glyph-svg" aria-hidden="true" fill="none">
+          <path d="M11 21 L18 7" stroke="currentColor" strokeWidth="2.8" strokeLinecap="round" />
+        </svg>
+      );
+    case "grave":
+      return (
+        <svg viewBox="0 0 28 28" width="22" height="22" className="glyph-svg" aria-hidden="true" fill="none">
+          <path d="M10 7 L17 21" stroke="currentColor" strokeWidth="2.8" strokeLinecap="round" />
+        </svg>
+      );
+    case "kamora":
+      return (
+        <svg viewBox="0 0 28 28" width="22" height="22" className="glyph-svg" aria-hidden="true" fill="none">
+          <path d="M6 18 C9 9, 19 9, 22 18" stroke="currentColor" strokeWidth="2.6" strokeLinecap="round" strokeLinejoin="round" />
+        </svg>
+      );
+    case "erok":
+      return (
+        <svg viewBox="0 0 28 28" width="22" height="22" className="glyph-svg" aria-hidden="true" fill="none">
+          <path d="M16 6 C11 8, 11 13, 15 15 C19 17, 17 21, 12 22" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round" />
+        </svg>
+      );
+    case "thousands":
+      return (
+        <svg viewBox="0 0 28 28" width="22" height="22" className="glyph-svg" aria-hidden="true" fill="none">
+          <path d="M19 6 L9 22 M10 11.5 L16.5 13.5 M12 16 L18.5 18" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" />
+        </svg>
+      );
+    case "asterisk_cu":
+      return (
+        <svg viewBox="0 0 28 28" width="22" height="22" className="glyph-svg" aria-hidden="true" fill="none">
+          <path
+            d="M14 6 L14 22 M7.07 10 L20.93 18 M20.93 10 L7.07 18"
+            stroke="currentColor"
+            strokeWidth="2.1"
+            strokeLinecap="round"
+          />
+        </svg>
+      );
+    case "dasia_gr":
+      return (
+        <svg viewBox="0 0 28 28" width="22" height="22" className="glyph-svg" aria-hidden="true" fill="none">
+          <circle cx="16" cy="9" r="2.2" fill="currentColor" />
+          <path d="M16 7.5 C10.5 8.5, 9.5 14.5, 13 18.5 C15 20.5, 17.5 21, 19 20" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round" />
+        </svg>
+      );
+    case "psili_gr":
+      return (
+        <svg viewBox="0 0 28 28" width="22" height="22" className="glyph-svg" aria-hidden="true" fill="none">
+          <circle cx="12" cy="9" r="2.2" fill="currentColor" />
+          <path d="M12 7.5 C17.5 8.5, 18.5 14.5, 15 18.5 C13 20.5, 10.5 21, 9 20" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round" />
+        </svg>
+      );
+    case "perispomeni_gr":
+      return (
+        <svg viewBox="0 0 28 28" width="22" height="22" className="glyph-svg" aria-hidden="true" fill="none">
+          <path d="M5 16.5 C8 10, 12 10, 14 14 C16 18, 20 18, 23 11.5" stroke="currentColor" strokeWidth="2.6" strokeLinecap="round" strokeLinejoin="round" />
+        </svg>
+      );
+    case "iota_sub_gr":
+      return (
+        <svg viewBox="0 0 28 28" width="22" height="22" className="glyph-svg" aria-hidden="true" fill="none">
+          <path d="M14.5 6.5 L14.5 19 C14.5 21, 12.8 22, 11 21.5" stroke="currentColor" strokeWidth="2.6" strokeLinecap="round" strokeLinejoin="round" />
+        </svg>
+      );
+  }
+}
+
 const PALETTE_GROUPS: Record<string, GraphemeItem[]> = {
   Титла: [
-    { label: "◌҃", insert: "\u0483", title: "Титло (U+0483)", titleEn: "Titlo (U+0483)" },
-    { label: "◌҄", insert: "\u0484", title: "Покрытие / мягкость (U+0484)", titleEn: "Palatalization / Pokrytie (U+0484)" },
-    { label: "◌҆", insert: "\u0486", title: "Псилия / звательце (U+0486)", titleEn: "Psili / Zvatel'tse (U+0486)" },
-    { label: "◌҇", insert: "\u0487", title: "Покрытие титла с придыханием (U+0487)", titleEn: "Pokrytie + Psili (U+0487)" },
-    { label: "◌ⷭ", insert: "\u2ded", title: "Выносная С / Слово-титло (U+2DED)", titleEn: "Superscript S / Slovo-titlo (U+2DED)" },
-    { label: "◌ⷢ", insert: "\u2de2", title: "Выносная Г (U+2DE2)", titleEn: "Superscript G (U+2DE2)" },
-    { label: "◌ⷣ", insert: "\u2de3", title: "Выносная Д / Добро-титло (U+2DE3)", titleEn: "Superscript D / Dobro-titlo (U+2DE3)" },
-    { label: "◌ⷪ", insert: "\u2dea", title: "Выносная О / Он-титло (U+2DEA)", titleEn: "Superscript O / On-titlo (U+2DEA)" },
-    { label: "◌ⷬ", insert: "\u2dec", title: "Выносная Р / Рцы-титло (U+2DEC)", titleEn: "Superscript R / Rtsy-titlo (U+2DEC)" },
-    { label: "◌ⷯ", insert: "\u2def", title: "Выносная Х (U+2DEF)", titleEn: "Superscript Kh (U+2DEF)" },
-    { label: "◌́", insert: "\u0301", title: "Оксия / острое ударение (U+0301)", titleEn: "Acute accent / Oksiya (U+0301)" },
-    { label: "◌̀", insert: "\u0300", title: "Вария / тяжкое ударение (U+0300)", titleEn: "Grave accent / Variya (U+0300)" },
-    { label: "◌̑", insert: "\u0311", title: "Камора / облечённое (U+0311)", titleEn: "Kamora / Inverted breve (U+0311)" },
-    { label: "◌̾", insert: "\u033e", title: "Ерок / паерок (U+033E)", titleEn: "Erok / Paerok (U+033E)" },
-    { label: "҂", insert: "\u0482", title: "Знак тысячи (U+0482)", titleEn: "Cyrillic thousands sign (U+0482)" },
-    { label: "꙳", insert: "\ua673", title: "Звёздочка славянская (U+A673)", titleEn: "Slavonic asterisk (U+A673)" },
+    { icon: "titlo", insert: "\u0483", title: "Титло (U+0483)", titleEn: "Titlo (U+0483)" },
+    { icon: "pokrytie", insert: "\u0484", title: "Покрытие / мягкость (U+0484)", titleEn: "Palatalization / Pokrytie (U+0484)" },
+    { icon: "psili_cu", insert: "\u0486", title: "Псилия / звательце (U+0486)", titleEn: "Psili / Zvatel'tse (U+0486)" },
+    { icon: "pokrytie_psili", insert: "\u0487", title: "Покрытие титла с придыханием (U+0487)", titleEn: "Pokrytie + Psili (U+0487)" },
+    { label: "с", isSuperscript: true, insert: "\u2ded", title: "Выносная С / Слово-титло (U+2DED)", titleEn: "Superscript S / Slovo-titlo (U+2DED)" },
+    { label: "г", isSuperscript: true, insert: "\u2de2", title: "Выносная Г (U+2DE2)", titleEn: "Superscript G (U+2DE2)" },
+    { label: "д", isSuperscript: true, insert: "\u2de3", title: "Выносная Д / Добро-титло (U+2DE3)", titleEn: "Superscript D / Dobro-titlo (U+2DE3)" },
+    { label: "о", isSuperscript: true, insert: "\u2dea", title: "Выносная О / Он-титло (U+2DEA)", titleEn: "Superscript O / On-titlo (U+2DEA)" },
+    { label: "р", isSuperscript: true, insert: "\u2dec", title: "Выносная Р / Рцы-титло (U+2DEC)", titleEn: "Superscript R / Rtsy-titlo (U+2DEC)" },
+    { label: "х", isSuperscript: true, insert: "\u2def", title: "Выносная Х (U+2DEF)", titleEn: "Superscript Kh (U+2DEF)" },
+    { icon: "acute", insert: "\u0301", title: "Оксия / острое ударение (U+0301)", titleEn: "Acute accent / Oksiya (U+0301)" },
+    { icon: "grave", insert: "\u0300", title: "Вария / тяжкое ударение (U+0300)", titleEn: "Grave accent / Variya (U+0300)" },
+    { icon: "kamora", insert: "\u0311", title: "Камора / облечённое (U+0311)", titleEn: "Kamora / Inverted breve (U+0311)" },
+    { icon: "erok", insert: "\u033e", title: "Ерок / паерок (U+033E)", titleEn: "Erok / Paerok (U+033E)" },
+    { icon: "thousands", insert: "\u0482", title: "Знак тысячи (U+0482)", titleEn: "Cyrillic thousands sign (U+0482)" },
+    { icon: "asterisk_cu", insert: "\ua673", title: "Звёздочка славянская (U+A673)", titleEn: "Slavonic asterisk (U+A673)" },
   ],
   "ЦС буквы": [
     { label: "ѿ", insert: "ѿ", title: "От малая (U+047F)", titleEn: "Ot small (U+047F)" },
@@ -77,10 +194,10 @@ const PALETTE_GROUPS: Record<string, GraphemeItem[]> = {
     { label: "ѯ", insert: "ѯ", title: "Кси (U+046F)", titleEn: "Ksi small (U+046F)" },
     { label: "ѳ", insert: "ѳ", title: "Фита (U+0473)", titleEn: "Fita small (U+0473)" },
     { label: "ѵ", insert: "ѵ", title: "Ижица (U+0475)", titleEn: "Izhitsa small (U+0475)" },
-    { label: "ˢ", insert: "\u02e2", title: "Выносное ˢ (U+02E2)", titleEn: "Modifier letter small s (U+02E2)" },
-    { label: "◌҃", insert: "\u0483", title: "Титло (U+0483)", titleEn: "Titlo (U+0483)" },
-    { label: "◌ⷭ", insert: "\u2ded", title: "Выносная С (U+2DED)", titleEn: "Superscript S (U+2DED)" },
-    { label: "◌́", insert: "\u0301", title: "Ударение (U+0301)", titleEn: "Acute stress (U+0301)" },
+    { label: "s", isSuperscript: true, insert: "\u02e2", title: "Выносное ˢ (U+02E2)", titleEn: "Modifier letter small s (U+02E2)" },
+    { icon: "titlo", insert: "\u0483", title: "Титло (U+0483)", titleEn: "Titlo (U+0483)" },
+    { label: "с", isSuperscript: true, insert: "\u2ded", title: "Выносная С (U+2DED)", titleEn: "Superscript S (U+2DED)" },
+    { icon: "acute", insert: "\u0301", title: "Ударение (U+0301)", titleEn: "Acute stress (U+0301)" },
     { label: "ł", insert: "ł", title: "L со штрихом (U+0142)", titleEn: "L with stroke (U+0142)" },
     { label: "◊", insert: "◊", title: "Ромб / разделитель (U+25CA)", titleEn: "Lozenge / entry separator (U+25CA)" },
   ],
@@ -95,10 +212,10 @@ const PALETTE_GROUPS: Record<string, GraphemeItem[]> = {
     { label: "ῥ", insert: "ῥ", title: "Ро с густым придыханием (U+1FE5)", titleEn: "Rho with dasia (U+1FE5)" },
     { label: "ϑ", insert: "ϑ", title: "Тета курсивная (U+03D1)", titleEn: "Theta symbol (U+03D1)" },
     { label: "ς", insert: "ς", title: "Сигма конечная (U+03C2)", titleEn: "Final sigma (U+03C2)" },
-    { label: "◌̔", insert: "\u0314", title: "Дасия / густое придыхание (U+0314)", titleEn: "Dasia / rough breathing (U+0314)" },
-    { label: "◌̓", insert: "\u0313", title: "Псили / тонкое придыхание (U+0313)", titleEn: "Psili / smooth breathing (U+0313)" },
-    { label: "◌͂", insert: "\u0342", title: "Периспомена (U+0342)", titleEn: "Perispomeni (U+0342)" },
-    { label: "◌ͅ", insert: "\u0345", title: "Подписная йота (U+0345)", titleEn: "Iota subscript (U+0345)" },
+    { icon: "dasia_gr", insert: "\u0314", title: "Дасия / густое придыхание (U+0314)", titleEn: "Dasia / rough breathing (U+0314)" },
+    { icon: "psili_gr", insert: "\u0313", title: "Псили / тонкое придыхание (U+0313)", titleEn: "Psili / smooth breathing (U+0313)" },
+    { icon: "perispomeni_gr", insert: "\u0342", title: "Периспомена (U+0342)", titleEn: "Perispomeni (U+0342)" },
+    { icon: "iota_sub_gr", insert: "\u0345", title: "Подписная йота (U+0345)", titleEn: "Iota subscript (U+0345)" },
   ],
 };
 
@@ -149,17 +266,21 @@ export function GraphemePalette({ scriptProfile, lang = "en", onInsert }: Graphe
           </button>
         ))}
       </div>
-      <div className="palette-grid">
+      <div className={activeTab === "Греч." ? "palette-grid palette-grid-greek" : "palette-grid"}>
         {items.map((item) => (
           <button
             key={`${activeTab}-${item.title}`}
             type="button"
-            className="glyph-btn archival-text"
+            className={
+              item.isSuperscript
+                ? "glyph-btn glyph-btn-sup archival-text"
+                : "glyph-btn archival-text"
+            }
             title={lang === "en" ? item.titleEn : item.title}
             onMouseDown={(e) => e.preventDefault()}
             onClick={() => onInsert(item.insert)}
           >
-            {item.label}
+            {item.icon ? <GlyphMarkSvg kind={item.icon} /> : item.label}
           </button>
         ))}
       </div>

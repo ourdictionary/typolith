@@ -222,7 +222,7 @@
 :root:not([data-font])[data-script="cu-synodal"],
 :root[data-font="auto"][data-script="cu-synodal"],
 :root[data-font="slavonic"] {
-  --font-archival: "Ponomar Unicode", "Monomakh Unicode", "Triodion Unicode", "Gentium Plus", Georgia, serif;
+  --font-archival: "Ponomar Unicode", "Monomakh Unicode", "Triodion Unicode", "Gentium Plus", "Noto Serif", "DejaVu Serif", "Times New Roman", "Palatino", "Arial Unicode MS", Georgia, serif;
 }
 
 :root:not([data-font])[data-script="belarusian-hist"],
@@ -2272,12 +2272,32 @@ button:disabled {
 }
 
 .glyph-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   padding: 0 10px;
-  min-width: 42px;
-  height: 40px;
-  font-size: 20px;
+  min-width: 44px;
+  height: 42px;
+  font-size: 22px;
+  line-height: 1;
   font-family: var(--font-archival);
   border-radius: 7px;
+}
+
+.glyph-svg {
+  width: 22px;
+  height: 22px;
+  display: block;
+  flex-shrink: 0;
+}
+
+.glyph-btn-sup {
+  font-size: 21px;
+  font-weight: 500;
+}
+
+.palette-grid-greek .glyph-btn {
+  font-family: "Gentium Plus", "Palatino Linotype", "Palatino", "Times New Roman", "Noto Serif", "DejaVu Serif", "Lucida Grande", serif;
 }
 
 .glyph-btn:hover:not(:disabled) {

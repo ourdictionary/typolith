@@ -26,6 +26,7 @@ interface LineStripEditorProps {
   lang?: LangCode;
   heightPx: number;
   editorFontSize: number;
+  modalOpen?: boolean;
   t: Messages;
   onChangeFontSize: (delta: number) => void;
   onSave: (
@@ -55,6 +56,7 @@ export function LineStripEditor({
   lang = "en",
   heightPx,
   editorFontSize,
+  modalOpen = false,
   t,
   onChangeFontSize,
   onSave,
@@ -144,18 +146,6 @@ export function LineStripEditor({
     }
   }, [line, draft, draftStatus, draftStyles]);
 
-  // Alt+G toggles Grapheme Palette
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if (e.altKey && e.key.toLowerCase() === "g") {
-        e.preventDefault();
-        setPaletteOpen((v) => !v);
-      }
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, []);
-
   const commit = useCallback(
     async (nextStatus: LineStatus, advance = false, overrideStyles?: ColorSpan[]) => {
       if (!line) return;
@@ -195,6 +185,66 @@ export function LineStripEditor({
     setDraftStyles(nextStyles);
     void commit(draftStatus, false, nextStyles);
   }, [line, draft, draftStyles, draftStatus, commit]);
+
+  // Editor & strip shortcuts: Alt+G palette, Alt+R rubric, Enter focus, Ctrl/Cmd+S save, Ctrl/Cmd+Enter verify
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (modalOpen) return;
+      if (e.altKey && !e.ctrlKey && !e.metaKey) {
+        const lk = e.key.toLowerCase();
+        if (lk === "g" || e.code === "KeyG") {
+          e.preventDefault();
+          setPaletteOpen((v) => !v);
+          return;
+        }
+        if (lk === "r" || e.code === "KeyR") {
+          e.preventDefault();
+          handleToggleRubric();
+          return;
+        }
+      }
+      const el = document.activeElement;
+      const isEditable =
+        el instanceof HTMLElement &&
+        (el.tagName === "INPUT" ||
+          el.tagName === "TEXTAREA" ||
+          el.tagName === "SELECT" ||
+          el.isContentEditable ||
+          Boolean(el.closest(".cm-editor")));
+      if (!isEditable && line) {
+        if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
+          e.preventDefault();
+          void commit("verified", true);
+          return;
+        }
+        if ((e.metaKey || e.ctrlKey) && (e.key.toLowerCase() === "s" || e.code === "KeyS")) {
+          e.preventDefault();
+          void commit(draftStatus, false);
+          return;
+        }
+        const isInteractiveControl =
+          el instanceof HTMLElement &&
+          (el.tagName === "BUTTON" ||
+            el.tagName === "A" ||
+            el.tagName === "SELECT" ||
+            el.getAttribute("role") === "button" ||
+            el.getAttribute("role") === "option");
+        if (
+          e.key === "Enter" &&
+          !e.metaKey &&
+          !e.ctrlKey &&
+          !e.altKey &&
+          !e.shiftKey &&
+          !isInteractiveControl
+        ) {
+          e.preventDefault();
+          editorRef.current?.focus();
+        }
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [modalOpen, line, draftStatus, commit, handleToggleRubric]);
 
   const optical = line?.hypotheses.find((h) => h.source === "optical");
   const vlm = line?.hypotheses.find((h) => h.source === "vlm");
@@ -357,14 +407,14 @@ export function LineStripEditor({
             type="button"
             className={paletteOpen ? "mini-action-btn active" : "mini-action-btn"}
             onClick={() => setPaletteOpen((v) => !v)}
-            title={t.paletteToggle}
+            title={t.paletteToggleTitle}
           >
             <Keyboard size={16} />
             <span>{t.paletteToggle}</span>
           </button>
           <button type="button" onClick={onNextFlagged} className="mini-action-btn" title={t.jumpFlaggedTitle}>
             <ChevronRight size={16} />
-            <span>F8</span>
+            <span>{t.jumpFlaggedShort}</span>
           </button>
         </div>
       </div>

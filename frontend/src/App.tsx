@@ -1298,18 +1298,18 @@ export default function App() {
   // Global keyboard shortcuts
   useEffect(() => {
     const onKeyDown = (evt: KeyboardEvent) => {
-      if ((evt.metaKey || evt.ctrlKey) && evt.key.toLowerCase() === "k") {
+      if ((evt.metaKey || evt.ctrlKey) && (evt.key.toLowerCase() === "k" || evt.code === "KeyK")) {
         evt.preventDefault();
         setSidebarCollapsed(false);
         window.setTimeout(() => searchInputRef.current?.focus(), 20);
         return;
       }
-      if ((evt.metaKey || evt.ctrlKey) && evt.key.toLowerCase() === "h") {
+      if ((evt.metaKey || evt.ctrlKey) && (evt.key.toLowerCase() === "h" || evt.code === "KeyH")) {
         evt.preventDefault();
         setActiveModal("replace");
         return;
       }
-      if ((evt.metaKey || evt.ctrlKey) && evt.shiftKey && evt.key.toLowerCase() === "q") {
+      if ((evt.metaKey || evt.ctrlKey) && evt.shiftKey && (evt.key.toLowerCase() === "q" || evt.code === "KeyQ")) {
         evt.preventDefault();
         setActiveModal("qa");
         return;
@@ -1319,31 +1319,47 @@ export default function App() {
         void handleNextFlagged();
         return;
       }
-      if ((evt.metaKey || evt.ctrlKey) && evt.altKey && evt.key.toLowerCase() === "z") {
+      if ((evt.metaKey || evt.ctrlKey) && evt.altKey && (evt.key.toLowerCase() === "z" || evt.code === "KeyZ")) {
         evt.preventDefault();
         if (evt.shiftKey) void handleRedo();
         else void handleUndo();
         return;
       }
+      if (!activeModal && evt.altKey && !evt.ctrlKey && !evt.metaKey) {
+        if (evt.key === "ArrowLeft" || evt.key === "ArrowUp") {
+          evt.preventDefault();
+          handlePrevLine();
+          return;
+        }
+        if (evt.key === "ArrowRight" || evt.key === "ArrowDown") {
+          evt.preventDefault();
+          handleNextLine();
+          return;
+        }
+      }
       if (!isEditableFocus(document.activeElement) && !activeModal) {
-        if ((evt.metaKey || evt.ctrlKey) && !evt.altKey && evt.key.toLowerCase() === "z") {
+        if ((evt.metaKey || evt.ctrlKey) && !evt.altKey && (evt.key.toLowerCase() === "z" || evt.code === "KeyZ")) {
           evt.preventDefault();
           if (evt.shiftKey) void handleRedo();
           else void handleUndo();
           return;
         }
-        if (evt.ctrlKey && !evt.metaKey && !evt.altKey && evt.key.toLowerCase() === "y") {
+        if (evt.ctrlKey && !evt.metaKey && !evt.altKey && (evt.key.toLowerCase() === "y" || evt.code === "KeyY")) {
           evt.preventDefault();
           void handleRedo();
           return;
         }
         const k = evt.key.toLowerCase();
-        if (k === "v") setCanvasTool("select");
-        else if (k === "e") setCanvasTool("edit");
-        else if (k === "n") setCanvasTool("draw");
-        else if (evt.key === "1") setWorkspaceMode("studio");
-        else if (evt.key === "2") setWorkspaceMode("focus");
-        else if (evt.key === "3") setWorkspaceMode("reading");
+        const noMod = !evt.ctrlKey && !evt.metaKey && !evt.altKey && !evt.shiftKey;
+        if (noMod && (k === "v" || evt.code === "KeyV")) setCanvasTool("select");
+        else if (noMod && (k === "e" || evt.code === "KeyE")) setCanvasTool("edit");
+        else if (noMod && (k === "n" || evt.code === "KeyN")) setCanvasTool("draw");
+        else if (noMod && (k === "f" || evt.code === "KeyF")) {
+          evt.preventDefault();
+          void handleNextFlagged();
+        } else if (evt.key === "1" && noMod) setWorkspaceMode("studio");
+        else if (evt.key === "2" && noMod) setWorkspaceMode("focus");
+        else if (evt.key === "3" && noMod) setWorkspaceMode("reading");
         else if (evt.key === "Delete" && selectedLineId) {
           evt.preventDefault();
           void handleDeleteLine(selectedLineId);
@@ -1354,13 +1370,25 @@ export default function App() {
         } else if (evt.key === "]") {
           evt.preventDefault();
           handleNextPage();
-        } else if (evt.key === "ArrowUp") {
+        } else if (evt.key === "PageUp" || (evt.shiftKey && !evt.ctrlKey && !evt.metaKey && !evt.altKey && evt.key === "ArrowLeft")) {
+          evt.preventDefault();
+          handlePrevPage();
+        } else if (evt.key === "PageDown" || (evt.shiftKey && !evt.ctrlKey && !evt.metaKey && !evt.altKey && evt.key === "ArrowRight")) {
+          evt.preventDefault();
+          handleNextPage();
+        } else if (evt.key === "Home" && noMod && pageLines.length > 0) {
+          evt.preventDefault();
+          setSelectedLineId(pageLines[0].id);
+        } else if (evt.key === "End" && noMod && pageLines.length > 0) {
+          evt.preventDefault();
+          setSelectedLineId(pageLines[pageLines.length - 1].id);
+        } else if (evt.key === "ArrowUp" || (evt.key === "ArrowLeft" && noMod && selectedLineId)) {
           evt.preventDefault();
           handlePrevLine();
-        } else if (evt.key === "ArrowDown") {
+        } else if (evt.key === "ArrowDown" || (evt.key === "ArrowRight" && noMod && selectedLineId)) {
           evt.preventDefault();
           handleNextLine();
-        } else if (evt.key === "Tab" && !evt.shiftKey && !evt.altKey && !evt.ctrlKey && !evt.metaKey) {
+        } else if (evt.key === "Tab" && noMod) {
           evt.preventDefault();
           void handleNextFlagged();
         }
@@ -1378,6 +1406,7 @@ export default function App() {
     handleNextLine,
     handleDeleteLine,
     selectedLineId,
+    pageLines,
     activeModal,
   ]);
 
@@ -1564,6 +1593,7 @@ export default function App() {
                 flaggedCount={pageFlaggedCount}
                 selectedLineId={selectedLineId}
                 tool={canvasTool}
+                modalOpen={activeModal !== null}
                 t={t}
                 onChangeTool={setCanvasTool}
                 onSelectLine={setSelectedLineId}
@@ -1616,6 +1646,7 @@ export default function App() {
             lang={lang}
             heightPx={stripHeight}
             editorFontSize={editorFontSize}
+            modalOpen={activeModal !== null}
             t={t}
             onChangeFontSize={handleChangeFontSize}
             onSave={handleSaveLine}
