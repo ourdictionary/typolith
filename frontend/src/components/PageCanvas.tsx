@@ -589,7 +589,7 @@ export function PageCanvas({
               title={t.prevPage}
               aria-label={t.prevPage}
             >
-              <ChevronLeft size={16} />
+              <ChevronLeft size={17} />
             </button>
             <span className="pager-counter mono-num">
               {pageIndex >= 0 ? pageIndex + 1 : 1}/{Math.max(1, totalPages)}
@@ -602,7 +602,7 @@ export function PageCanvas({
               title={t.nextPage}
               aria-label={t.nextPage}
             >
-              <ChevronRight size={16} />
+              <ChevronRight size={17} />
             </button>
           </div>
           <strong className="mono-num">{page.id}</strong>
@@ -631,7 +631,7 @@ export function PageCanvas({
               onClick={() => void onUpdateGeometry(selectedLine.id, { raise_top_delta: 8 })}
               title={t.raiseTopBtn}
             >
-              <ArrowUpFromLine size={15} />
+              <ArrowUpFromLine size={16} />
               <span>{t.raiseTopBtn}</span>
             </button>
             <button
@@ -640,7 +640,7 @@ export function PageCanvas({
               onClick={() => void onUpdateGeometry(selectedLine.id, { raise_top_delta: -8 })}
               title={t.lowerTopBtn}
             >
-              <ArrowDownFromLine size={15} />
+              <ArrowDownFromLine size={16} />
               <span>{t.lowerTopBtn}</span>
             </button>
             <button
@@ -650,7 +650,7 @@ export function PageCanvas({
               title={t.splitHorizBtn}
               aria-label={t.splitHorizBtn}
             >
-              <Rows2 size={15} />
+              <Rows2 size={16} />
             </button>
             <button
               type="button"
@@ -659,7 +659,7 @@ export function PageCanvas({
               title={t.splitVertBtn}
               aria-label={t.splitVertBtn}
             >
-              <Columns2 size={15} />
+              <Columns2 size={16} />
             </button>
             <button
               type="button"
@@ -669,7 +669,7 @@ export function PageCanvas({
               title={t.mergeNextBtn}
               aria-label={t.mergeNextBtn}
             >
-              <Combine size={15} />
+              <Combine size={16} />
             </button>
             <button
               type="button"
@@ -677,7 +677,7 @@ export function PageCanvas({
               onClick={() => void onDeleteLine(selectedLine.id)}
               title={t.deleteLineBtn}
             >
-              <Trash2 size={15} />
+              <Trash2 size={16} />
             </button>
           </div>
         )}
@@ -713,8 +713,8 @@ export function PageCanvas({
         </div>
       )}
 
-      {/* Floating glass bottom HUD */}
-      <div className="canvas-floating-hud">
+      {/* Docked tactile bottom toolbar (always below page scan) */}
+      <div className="canvas-bottom-dock" role="toolbar" aria-label="Canvas controls">
         <div className="hud-group">
           <button
             type="button"
@@ -722,7 +722,7 @@ export function PageCanvas({
             onClick={() => onChangeTool("select")}
             title={t.toolSelect}
           >
-            <MousePointer2 size={16} />
+            <MousePointer2 size={17} />
             <span className="hud-tool-label">{t.toolSelectShort}</span>
           </button>
           <button
@@ -731,7 +731,7 @@ export function PageCanvas({
             onClick={() => onChangeTool("edit")}
             title={t.toolEdit}
           >
-            <PenTool size={16} />
+            <PenTool size={17} />
             <span className="hud-tool-label">{t.toolEditShort}</span>
           </button>
           <button
@@ -740,7 +740,7 @@ export function PageCanvas({
             onClick={() => onChangeTool("draw")}
             title={t.toolDraw}
           >
-            <PlusSquare size={16} />
+            <PlusSquare size={17} />
             <span className="hud-tool-label">{t.toolDrawShort}</span>
           </button>
         </div>
@@ -753,7 +753,7 @@ export function PageCanvas({
             className="hud-btn"
             onClick={() => setZoom((z) => clamp(+(z - 0.15).toFixed(2), 0.15, 3.0))}
           >
-            <ZoomOut size={16} />
+            <ZoomOut size={17} />
           </button>
           <button
             type="button"
@@ -768,13 +768,13 @@ export function PageCanvas({
             className="hud-btn"
             onClick={() => setZoom((z) => clamp(+(z + 0.15).toFixed(2), 0.15, 3.0))}
           >
-            <ZoomIn size={16} />
+            <ZoomIn size={17} />
           </button>
           <button type="button" className="hud-btn" onClick={fitWidth} title={t.zoomFitWidth}>
-            <MoveHorizontal size={15} />
+            <MoveHorizontal size={16} />
           </button>
           <button type="button" className="hud-btn" onClick={fitPage} title={t.zoomFitPage}>
-            <Maximize size={15} />
+            <Maximize size={16} />
           </button>
         </div>
 
@@ -787,7 +787,7 @@ export function PageCanvas({
             onClick={() => setShowPolygons((v) => !v)}
             title={t.layerPolygons}
           >
-            <Eye size={16} />
+            <Eye size={17} />
           </button>
           <button
             type="button"
@@ -795,7 +795,7 @@ export function PageCanvas({
             onClick={() => setShowBaselines((v) => !v)}
             title={t.layerBaselines}
           >
-            <Spline size={16} />
+            <Spline size={17} />
           </button>
           <button
             type="button"
@@ -803,7 +803,7 @@ export function PageCanvas({
             onClick={() => setShowOrder((v) => !v)}
             title={t.layerOrder}
           >
-            <Hash size={16} />
+            <Hash size={17} />
           </button>
           <button
             type="button"
@@ -811,7 +811,7 @@ export function PageCanvas({
             onClick={() => setDimScan((v) => !v)}
             title={t.layerDim}
           >
-            <Contrast size={16} />
+            <Contrast size={17} />
           </button>
         </div>
       </div>

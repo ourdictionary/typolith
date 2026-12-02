@@ -168,7 +168,7 @@ export function TopBar({
           onClick={onOpenImport}
           title={t.importBtn}
         >
-          <FilePlus2 size={16} />
+          <FilePlus2 size={17} />
           <span>{t.importBtn}</span>
         </button>
 
@@ -180,7 +180,7 @@ export function TopBar({
             onClick={() => setOpenMenu((m) => (m === "segment" ? null : "segment"))}
             title={t.segmentBtn}
           >
-            <ScanText size={16} />
+            <ScanText size={17} />
             <span>{busyAction === "segment" ? "..." : t.segmentBtn}</span>
             <ChevronDown size={14} />
           </button>
@@ -234,7 +234,7 @@ export function TopBar({
             onClick={() => setOpenMenu((m) => (m === "recognize" ? null : "recognize"))}
             title={t.recognizeBtn}
           >
-            <Cpu size={16} />
+            <Cpu size={17} />
             <span>{busyAction === "ocr" || busyAction === "verify" ? "..." : t.recognizeBtn}</span>
             <ChevronDown size={14} />
           </button>
@@ -328,7 +328,7 @@ export function TopBar({
           onClick={onOpenExport}
           title={t.exportBtn}
         >
-          <Download size={16} />
+          <Download size={17} />
           <span>{t.exportBtn}</span>
         </button>
 
@@ -339,7 +339,7 @@ export function TopBar({
           onClick={onOpenTrain}
           title={t.trainBtn}
         >
-          <GraduationCap size={16} />
+          <GraduationCap size={17} />
           <span>{t.trainBtn}</span>
         </button>
       </div>
@@ -352,7 +352,7 @@ export function TopBar({
             onClick={() => onChangeWorkspaceMode("studio")}
             title={t.modeStudio}
           >
-            <Columns2 size={15} />
+            <Columns2 size={16} />
             <span>{t.modeStudio}</span>
           </button>
           <button
@@ -361,7 +361,7 @@ export function TopBar({
             onClick={() => onChangeWorkspaceMode("focus")}
             title={t.modeFocus}
           >
-            <Maximize2 size={15} />
+            <Maximize2 size={16} />
             <span>{t.modeFocus}</span>
           </button>
           <button
@@ -370,7 +370,7 @@ export function TopBar({
             onClick={() => onChangeWorkspaceMode("reading")}
             title={t.modeReading}
           >
-            <AlignLeft size={15} />
+            <AlignLeft size={16} />
             <span>{t.modeReading}</span>
           </button>
         </div>
@@ -383,7 +383,7 @@ export function TopBar({
             onClick={onUndo}
             title={t.undoTitle}
           >
-            <Undo2 size={17} />
+            <Undo2 size={18} />
           </button>
           <button
             type="button"
@@ -392,7 +392,7 @@ export function TopBar({
             onClick={onRedo}
             title={t.redoTitle}
           >
-            <Redo2 size={17} />
+            <Redo2 size={18} />
           </button>
         </div>
 
@@ -411,7 +411,7 @@ export function TopBar({
             onClick={onToggleTheme}
             title={theme === "light" ? t.themeDark : t.themeLight}
           >
-            {theme === "light" ? <Moon size={17} /> : <Sun size={17} />}
+            {theme === "light" ? <Moon size={18} /> : <Sun size={18} />}
           </button>
           <button
             type="button"
@@ -419,7 +419,7 @@ export function TopBar({
             onClick={onOpenShortcuts}
             title={t.shortcutsTitle}
           >
-            <HelpCircle size={17} />
+            <HelpCircle size={18} />
           </button>
           <button
             type="button"
@@ -427,7 +427,7 @@ export function TopBar({
             onClick={onOpenSettings}
             title={t.settingsTitle}
           >
-            <Settings2 size={17} />
+            <Settings2 size={18} />
           </button>
         </div>
       </div>

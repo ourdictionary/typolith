@@ -317,7 +317,7 @@ export function LineStripEditor({
             }
             title={t.cropZoom}
           >
-            <ZoomIn size={15} />
+            <ZoomIn size={16} />
             <span className="mono-num">{cropScale}×</span>
           </button>
           <button
@@ -326,7 +326,7 @@ export function LineStripEditor({
             onClick={() => setCropContrast((v) => !v)}
             title={t.cropContrast}
           >
-            <Contrast size={15} />
+            <Contrast size={16} />
           </button>
           <button
             type="button"
@@ -334,7 +334,7 @@ export function LineStripEditor({
             onClick={() => setCropInvert((v) => !v)}
             title={t.cropInvert}
           >
-            <MoonStar size={15} />
+            <MoonStar size={16} />
           </button>
           <button
             type="button"
@@ -343,7 +343,7 @@ export function LineStripEditor({
             onClick={handleToggleRubric}
             title={t.rubricToggle}
           >
-            <Highlighter size={15} />
+            <Highlighter size={16} />
             <span>{t.rubricToggle}</span>
           </button>
           <button
@@ -352,11 +352,11 @@ export function LineStripEditor({
             onClick={() => setPaletteOpen((v) => !v)}
             title={t.paletteToggle}
           >
-            <Keyboard size={15} />
+            <Keyboard size={16} />
             <span>{t.paletteToggle}</span>
           </button>
           <button type="button" onClick={onNextFlagged} className="mini-action-btn" title={t.jumpFlaggedTitle}>
-            <ChevronRight size={15} />
+            <ChevronRight size={16} />
             <span>F8</span>
           </button>
         </div>
