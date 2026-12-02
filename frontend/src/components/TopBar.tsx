@@ -276,6 +276,17 @@ export function TopBar({
                   >
                     {t.recognizeAll}
                   </button>
+                  <div className="popover-sep" />
+                  <button
+                    type="button"
+                    className="popover-item"
+                    onClick={() => {
+                      setOpenMenu(null);
+                      onOpenSettings();
+                    }}
+                  >
+                    + {t.addModelBtn}
+                  </button>
                 </>
               ) : (
                 <div className="popover-empty">
@@ -288,7 +299,7 @@ export function TopBar({
                       onOpenSettings();
                     }}
                   >
-                    {t.settingsTitle}
+                    + {t.addModelBtn}
                   </button>
                 </div>
               )}

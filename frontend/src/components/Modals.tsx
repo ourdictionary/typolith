@@ -571,6 +571,7 @@ interface SettingsDrawerProps {
     auto_raise_top: boolean;
   }) => Promise<void>;
   onReindex: () => Promise<void>;
+  onUploadModel: (files: FileList, scope: "shared" | "project") => Promise<boolean>;
   onClose: () => void;
 }
 
@@ -583,6 +584,7 @@ export function SettingsDrawer({
   onChangeFontPreset,
   onSaveProject,
   onReindex,
+  onUploadModel,
   onClose,
 }: SettingsDrawerProps) {
   const [name, setName] = useState(project?.manifest.name ?? "");
@@ -591,6 +593,9 @@ export function SettingsDrawer({
   );
   const [raiseTop, setRaiseTop] = useState(project?.manifest.raise_top_px ?? 52);
   const [autoRaiseTop, setAutoRaiseTop] = useState(project?.manifest.auto_raise_top ?? true);
+  const [modelFiles, setModelFiles] = useState<FileList | null>(null);
+  const [modelScope, setModelScope] = useState<"shared" | "project">("shared");
+  const [modelInputKey, setModelInputKey] = useState(0);
 
   useEffect(() => {
     if (project) {
@@ -741,6 +746,52 @@ export function SettingsDrawer({
             ) : (
               <p className="muted">{t.noLocalModels}</p>
             )}
+
+            <div className="model-upload-box">
+              <p className="muted model-upload-hint">{t.modelUploadHint}</p>
+              <label className="tb-btn file-picker-label">
+                <FolderUp size={14} />
+                <span>{t.modelChooseFiles}</span>
+                <input
+                  key={modelInputKey}
+                  type="file"
+                  multiple
+                  accept=".onnx,.json,.safetensors,.mlmodel,.zip"
+                  onChange={(e) => setModelFiles(e.target.files)}
+                  hidden
+                />
+              </label>
+              {modelFiles && modelFiles.length > 0 && (
+                <div className="model-upload-files mono-num">
+                  {Array.from(modelFiles)
+                    .map((f) => f.name)
+                    .join(", ")}
+                </div>
+              )}
+              <select
+                value={modelScope}
+                onChange={(e) => setModelScope(e.target.value as "shared" | "project")}
+              >
+                <option value="shared">{t.modelScopeShared}</option>
+                <option value="project">{t.modelScopeProject}</option>
+              </select>
+              <button
+                type="button"
+                className="btn-primary"
+                disabled={busy || !modelFiles || modelFiles.length === 0}
+                onClick={async () => {
+                  if (!modelFiles) return;
+                  const ok = await onUploadModel(modelFiles, modelScope);
+                  if (ok) {
+                    setModelFiles(null);
+                    setModelInputKey((k) => k + 1);
+                  }
+                }}
+              >
+                <UploadCloud size={14} />
+                <span>{t.modelUploadRun}</span>
+              </button>
+            </div>
 
             {engines?.registry.models.map((entry) => (
               <div key={entry.id} className="registry-entry">

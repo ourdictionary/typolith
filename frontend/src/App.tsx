@@ -705,6 +705,45 @@ export default function App() {
     [loadOverview, showNotice]
   );
 
+  const handleUploadModel = useCallback(
+    async (files: FileList, scope: "shared" | "project"): Promise<boolean> => {
+      setBusyAction("model-upload");
+      setError(null);
+      try {
+        const fd = new FormData();
+        for (let i = 0; i < files.length; i += 1) {
+          fd.append("files", files[i]);
+        }
+        fd.append("scope", scope);
+        const res = await fetch(apiUrl("/api/models/upload"), { method: "POST", body: fd });
+        if (!res.ok) {
+          const body = (await res.json().catch(() => ({}))) as { detail?: string };
+          throw new Error(body.detail || `Model upload failed (${res.status})`);
+        }
+        const data = (await res.json()) as {
+          uploaded: string[];
+          saved_files: string[];
+          local_models: string[];
+        };
+        await loadOverview();
+        if (data.uploaded.length > 0) {
+          setSelectedModel(data.uploaded[0]);
+          const label = data.uploaded[0].split("/").pop() ?? data.uploaded[0];
+          showNotice(`${t.modelUploadedNotice} ${label}`);
+        } else {
+          showNotice(`${t.modelUploadedNotice} ${data.saved_files.join(", ")}`);
+        }
+        return true;
+      } catch (err) {
+        setError(err instanceof Error ? err.message : String(err));
+        return false;
+      } finally {
+        setBusyAction(null);
+      }
+    },
+    [loadOverview, showNotice, t.modelUploadedNotice]
+  );
+
   const handleImportPath = useCallback(
     async (sourcePath: string, dpi = 300) => {
       setBusyAction("import");
@@ -1435,6 +1474,7 @@ export default function App() {
           onChangeFontPreset={setFontPreset}
           onSaveProject={handleSaveProject}
           onReindex={handleReindex}
+          onUploadModel={handleUploadModel}
           onClose={() => setActiveModal(null)}
         />
       )}

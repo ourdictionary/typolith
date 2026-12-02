@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import io
 import json
 import os
 import tempfile
+import zipfile
 from pathlib import Path
 from typing import Literal
 
@@ -17,7 +19,7 @@ from pydantic import BaseModel
 from typolith import __version__
 from typolith.engines.base import OpenAIVLMConfig
 from typolith.engines.layout import available_layout_backends
-from typolith.engines.optical import available_optical_backends
+from typolith.engines.optical import OnnxModelMeta, available_optical_backends
 from typolith.exporters import export_project
 from typolith.ir.models import ColorSpan, LineStatus, PageStatus, Point, TextRegion
 from typolith.storage.project import TypolithProject
@@ -126,12 +128,37 @@ class ImportHypothesesRequest(BaseModel):
     flag_disagree: bool = True
 
 
-def create_app(project_dir: Path | None = None, frontend_dist: Path | None = None) -> FastAPI:
+def create_app(
+    project_dir: Path | None = None,
+    frontend_dist: Path | None = None,
+    shared_models_dir: Path | None = None,
+) -> FastAPI:
     """Create FastAPI instance bound to a local Typolith project directory."""
     resolved_dir = (
         project_dir
         or Path(os.environ.get("TYPOLITH_PROJECT", ".")).resolve()
     )
+    repo_models_dir = (
+        shared_models_dir
+        if shared_models_dir is not None
+        else Path(__file__).resolve().parents[3] / "models"
+    )
+    proj_models_dir = resolved_dir / "models"
+
+    def _discover_local_models() -> list[str]:
+        local_models: list[str] = []
+        seen_paths: set[str] = set()
+        for mdir in (proj_models_dir, repo_models_dir):
+            if not mdir.is_dir():
+                continue
+            for item in sorted(mdir.iterdir()):
+                if item.is_file() and item.suffix.lower() in {".onnx", ".safetensors", ".mlmodel"}:
+                    s = str(item.resolve())
+                    if s not in seen_paths:
+                        seen_paths.add(s)
+                        local_models.append(s)
+        return local_models
+
     app = FastAPI(title="Typolith API", version=__version__)
 
     app.add_middleware(
@@ -167,8 +194,6 @@ def create_app(project_dir: Path | None = None, frontend_dist: Path | None = Non
 
     @app.get("/api/engines")
     def get_engines() -> dict:
-        repo_models_dir = Path(__file__).resolve().parents[3] / "models"
-        proj_models_dir = resolved_dir / "models"
         registry: dict = {"models": []}
         for candidate in (proj_models_dir / "registry.json", repo_models_dir / "registry.json"):
             if candidate.is_file():
@@ -178,23 +203,11 @@ def create_app(project_dir: Path | None = None, frontend_dist: Path | None = Non
                     pass
                 break
 
-        local_models: list[str] = []
-        seen_paths: set[str] = set()
-        for mdir in (proj_models_dir, repo_models_dir):
-            if not mdir.is_dir():
-                continue
-            for item in sorted(mdir.iterdir()):
-                if item.is_file() and item.suffix.lower() in {".onnx", ".safetensors", ".mlmodel"}:
-                    s = str(item.resolve())
-                    if s not in seen_paths:
-                        seen_paths.add(s)
-                        local_models.append(s)
-
         return {
             "layout": available_layout_backends(),
             "optical": available_optical_backends(),
             "registry": registry,
-            "local_models": local_models,
+            "local_models": _discover_local_models(),
         }
 
     @app.post("/api/pages/{page_id}/segment")
@@ -728,6 +741,106 @@ def create_app(project_dir: Path | None = None, frontend_dist: Path | None = Non
         proj = _project()
         res = proj.reindex()
         return {"reindexed": res, "stats": proj.index.get_stats()}
+
+    @app.post("/api/models/upload")
+    async def upload_model_files(
+        files: list[UploadFile] = File(...),
+        scope: Literal["shared", "project"] = Form(default="shared"),
+    ) -> dict:
+        allowed_model_suffixes = (".onnx", ".safetensors", ".mlmodel")
+        sidecar_suffix = ".typolith-model.json"
+        staged: dict[str, bytes] = {}
+
+        for f in files:
+            raw = await f.read()
+            fname = Path((f.filename or "").replace("\\", "/")).name
+            if not fname or fname.startswith("."):
+                continue
+            low = fname.lower()
+            if low.endswith(".zip"):
+                try:
+                    with zipfile.ZipFile(io.BytesIO(raw)) as zf:
+                        for info in zf.infolist():
+                            if info.is_dir():
+                                continue
+                            norm_name = info.filename.replace("\\", "/")
+                            parts = [p for p in norm_name.split("/") if p]
+                            if not parts or "__MACOSX" in parts:
+                                continue
+                            base = parts[-1]
+                            if not base or base.startswith(".") or base in {".", ".."}:
+                                continue
+                            base_low = base.lower()
+                            if base_low.endswith(allowed_model_suffixes) or base_low.endswith(sidecar_suffix):
+                                staged[base] = zf.read(info)
+                except zipfile.BadZipFile as exc:
+                    raise HTTPException(status_code=400, detail="Invalid ZIP archive") from exc
+            elif low.endswith(allowed_model_suffixes) or low.endswith(sidecar_suffix):
+                staged[fname] = raw
+            else:
+                raise HTTPException(
+                    status_code=400,
+                    detail=(
+                        f"Unsupported model file '{fname}'. "
+                        "Select .onnx + .typolith-model.json, a .zip archive, .safetensors, or .mlmodel."
+                    ),
+                )
+
+        if not staged:
+            raise HTTPException(
+                status_code=400,
+                detail="No supported model files found (.onnx + .typolith-model.json, .zip, .safetensors, .mlmodel)",
+            )
+
+        target_dir = repo_models_dir if scope == "shared" else proj_models_dir
+
+        for name, data in staged.items():
+            if name.lower().endswith(sidecar_suffix):
+                try:
+                    OnnxModelMeta.model_validate_json(data.decode("utf-8"))
+                except (UnicodeDecodeError, ValueError) as exc:
+                    raise HTTPException(
+                        status_code=400,
+                        detail=f"Invalid model metadata '{name}': {exc}",
+                    ) from exc
+
+        for name in staged:
+            if name.lower().endswith(".onnx"):
+                stem = Path(name).stem
+                cand1 = f"{stem}{sidecar_suffix}"
+                cand2 = f"{name}{sidecar_suffix}"
+                has_sidecar = (
+                    cand1 in staged
+                    or cand2 in staged
+                    or (target_dir / cand1).is_file()
+                    or (target_dir / cand2).is_file()
+                )
+                if not has_sidecar:
+                    raise HTTPException(
+                        status_code=400,
+                        detail=f"ONNX model '{name}' requires sidecar '{cand1}'. Select both files together.",
+                    )
+
+        target_dir.mkdir(parents=True, exist_ok=True)
+        for name, data in staged.items():
+            if name.lower().endswith(sidecar_suffix):
+                (target_dir / name).write_bytes(data)
+        for name, data in staged.items():
+            if not name.lower().endswith(sidecar_suffix):
+                (target_dir / name).write_bytes(data)
+
+        saved_files = sorted(staged.keys())
+        uploaded = [
+            str((target_dir / name).resolve())
+            for name in saved_files
+            if name.lower().endswith(allowed_model_suffixes)
+        ]
+        return {
+            "uploaded": uploaded,
+            "saved_files": saved_files,
+            "scope": scope,
+            "local_models": _discover_local_models(),
+        }
 
     candidates: list[Path] = []
     if frontend_dist is not None:

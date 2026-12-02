@@ -1862,6 +1862,28 @@ button:disabled {
   font-size: 12px;
 }
 
+.model-upload-box {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px;
+  border: 1px dashed var(--border-strong);
+  border-radius: var(--radius-sm);
+  background: var(--surface-subtle);
+  font-size: 12px;
+}
+
+.model-upload-hint {
+  margin: 0;
+  line-height: 1.4;
+}
+
+.model-upload-files {
+  font-size: 11px;
+  color: var(--ink-main);
+  word-break: break-all;
+}
+
 .registry-entry {
   display: flex;
   flex-direction: column;
