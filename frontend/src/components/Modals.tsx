@@ -39,6 +39,7 @@ import type {
   QaReport,
   RegistryModelEntry,
   ReplaceResponse,
+  ReprintPaper,
   ScriptProfile,
   TrainPreview,
 } from "../types";
@@ -207,7 +208,8 @@ interface ExportModalProps {
     fmt: ExportFormat,
     dpi: number,
     onlyVerified: boolean,
-    pageIds?: string[] | null
+    pageIds?: string[] | null,
+    reprintOptions?: { paper: ReprintPaper; includeOrnaments: boolean }
   ) => Promise<void>;
 }
 
@@ -226,6 +228,14 @@ const EXPORT_CARDS: Array<{
     descRu: "Скан + невидимый векторный слой ActualText с поиском титл и греческого.",
     descEn: "Scan with hidden ActualText layer for Unicode & diacritics search.",
     Icon: FileText,
+  },
+  {
+    id: "reprint-pdf",
+    title: "Reprint PDF 1:1",
+    ext: ".pdf",
+    descRu: "Чистый перенабор 1 в 1 в точных координатах книги — живой текст, киноварь и орнаменты без фона скана.",
+    descEn: "Clean 1:1 typeset PDF at exact page coordinates with live text, rubrication, and ornaments.",
+    Icon: BookType,
   },
   {
     id: "alto",
@@ -293,7 +303,17 @@ export function ExportModal({
   );
   const [dpi, setDpi] = useState(300);
   const [onlyVerified, setOnlyVerified] = useState(true);
+  const [paper, setPaper] = useState<ReprintPaper>("white");
+  const [includeOrnaments, setIncludeOrnaments] = useState(true);
   const isRu = t.exportBtn === "Экспорт";
+
+  const paperOptions = useMemo<Array<SelectOption<ReprintPaper>>>(
+    () => [
+      { value: "white", label: t.reprintPaperWhite },
+      { value: "warm", label: t.reprintPaperWarm },
+    ],
+    [t.reprintPaperWhite, t.reprintPaperWarm]
+  );
 
   const scopeOptions = useMemo<Array<SelectOption<"all" | "selected" | "current">>>(() => {
     const opts: Array<SelectOption<"all" | "selected" | "current">> = [
@@ -373,6 +393,29 @@ export function ExportModal({
         </label>
       </div>
 
+      {selected === "reprint-pdf" && (
+        <div className="form-grid-2">
+          <label className="field">
+            <span>{t.exportPaperLabel}</span>
+            <CustomSelect
+              size="md"
+              value={paper}
+              options={paperOptions}
+              onChange={setPaper}
+              ariaLabel={t.exportPaperLabel}
+            />
+          </label>
+          <label className="checkbox-field">
+            <input
+              type="checkbox"
+              checked={includeOrnaments}
+              onChange={(e) => setIncludeOrnaments(e.target.checked)}
+            />
+            <span>{t.exportIncludeOrnaments}</span>
+          </label>
+        </div>
+      )}
+
       <div className="modal-actions-row">
         <button type="button" className="tb-btn" onClick={onClose}>
           {t.modalClose}
@@ -382,7 +425,13 @@ export function ExportModal({
           className="btn-primary"
           disabled={busy}
           onClick={async () => {
-            await onExport(selected, dpi, onlyVerified, resolvedPageIds);
+            await onExport(
+              selected,
+              dpi,
+              onlyVerified,
+              resolvedPageIds,
+              selected === "reprint-pdf" ? { paper, includeOrnaments } : undefined
+            );
             onClose();
           }}
         >

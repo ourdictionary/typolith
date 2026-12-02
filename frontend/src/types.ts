@@ -275,12 +275,15 @@ export interface QaReport {
 
 export type ExportFormat =
   | "pdf"
+  | "reprint-pdf"
   | "alto"
   | "tei"
   | "docx"
   | "markdown"
   | "pagexml"
   | "train-bundle";
+
+export type ReprintPaper = "white" | "warm";
 
 export interface ReplacePreviewItem {
   page_id: string;

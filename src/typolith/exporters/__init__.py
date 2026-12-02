@@ -9,7 +9,7 @@ from .alto import build_alto_tree, export_alto
 from .docx_export import export_docx
 from .markdown import export_markdown, format_line_markdown
 from .pagexml_bundle import export_pagexml_bundle
-from .pdf import export_searchable_pdf, find_unicode_font, subset_font_for_text
+from .pdf import export_reprint_pdf, export_searchable_pdf, find_unicode_font, subset_font_for_text
 from .tei import export_tei_xml
 
 if TYPE_CHECKING:
@@ -24,6 +24,8 @@ def export_project(
     dpi: int = 300,
     font_path: Path | None = None,
     only_verified: bool = True,
+    paper: str = "white",
+    include_ornaments: bool = True,
 ) -> dict[str, Any]:
     """Dispatch export across supported archival, publishing, and training formats."""
     key = fmt.strip().lower()
@@ -34,6 +36,16 @@ def export_project(
             page_ids=page_ids,
             dpi=dpi,
             font_path=font_path,
+        )
+    if key in {"reprint-pdf", "reprint", "facsimile-pdf"}:
+        return export_reprint_pdf(
+            project,
+            out_pdf=out_path,
+            page_ids=page_ids,
+            dpi=dpi,
+            font_path=font_path,
+            paper=paper,
+            include_ornaments=include_ornaments,
         )
     if key == "alto":
         return export_alto(project, out_path=out_path, page_ids=page_ids)
@@ -63,6 +75,7 @@ __all__ = [
     "export_markdown",
     "export_pagexml_bundle",
     "export_project",
+    "export_reprint_pdf",
     "export_searchable_pdf",
     "export_tei_xml",
     "find_unicode_font",

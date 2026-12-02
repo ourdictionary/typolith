@@ -45,6 +45,7 @@ import type {
   ProjectInfo,
   RecognizeResponse,
   ReplaceResponse,
+  ReprintPaper,
   ScriptProfile,
   SearchHit,
   SegmentResponse,
@@ -843,7 +844,8 @@ export default function App() {
       fmt: ExportFormat,
       dpi = 300,
       onlyVerified = true,
-      pageIds: string[] | null = null
+      pageIds: string[] | null = null,
+      reprintOptions?: { paper?: ReprintPaper; includeOrnaments?: boolean }
     ) => {
       setBusyAction("export");
       setActivity({
@@ -866,6 +868,8 @@ export default function App() {
             dpi,
             only_verified: onlyVerified,
             page_ids: pageIds && pageIds.length > 0 ? pageIds : undefined,
+            paper: reprintOptions?.paper ?? "white",
+            include_ornaments: reprintOptions?.includeOrnaments ?? true,
           }),
         });
         if (!res.ok) {
@@ -1589,6 +1593,7 @@ export default function App() {
                 totalPages={pages.length}
                 editorFontSize={editorFontSize}
                 selectedLineId={selectedLineId}
+                busy={busyAction !== null}
                 t={t}
                 onChangeFontSize={handleChangeFontSize}
                 onPrevPage={handlePrevPage}
@@ -1597,6 +1602,14 @@ export default function App() {
                 onOpenLineInStudio={(lid) => {
                   setSelectedLineId(lid);
                   setWorkspaceMode("studio");
+                }}
+                onExportReprintPage={(paper) => {
+                  if (activePageId) {
+                    void handleExportDownload("reprint-pdf", 300, true, [activePageId], {
+                      paper,
+                      includeOrnaments: true,
+                    });
+                  }
                 }}
                 onCopySuccess={showNotice}
               />

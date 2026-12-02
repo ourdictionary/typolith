@@ -79,6 +79,15 @@ def test_api_routes_and_line_crop(tmp_path: Path) -> None:
     assert file_pdf.status_code == 200
     assert pdf_out.is_file()
 
+    dl_reprint = client.post(
+        "/api/export",
+        json={"format": "reprint-pdf", "paper": "warm", "include_ornaments": True},
+    )
+    assert dl_reprint.status_code == 200
+    assert dl_reprint.headers["content-type"] == "application/pdf"
+    assert "document_reprint.pdf" in dl_reprint.headers["content-disposition"]
+    assert dl_reprint.content.startswith(b"%PDF-")
+
     # Verify endpoint returns 404 for unknown page and 400 when unreachable / missing lines handled cleanly
     assert client.post("/api/pages/p9999/verify", json={"model": "demo"}).status_code == 404
 
@@ -134,6 +143,24 @@ def test_cli_export_eval_and_batch(tmp_path: Path, capsys) -> None:
     alto_out = tmp_path / "batch_alto.zip"
     assert cli_main(["export", str(proj_dir), "--format", "alto", "--out", str(alto_out)]) == 0
     assert alto_out.is_file()
+
+    reprint_out = tmp_path / "batch_reprint.pdf"
+    assert (
+        cli_main(
+            [
+                "export",
+                str(proj_dir),
+                "--format",
+                "reprint-pdf",
+                "--paper",
+                "warm",
+                "--out",
+                str(reprint_out),
+            ]
+        )
+        == 0
+    )
+    assert reprint_out.is_file() and reprint_out.read_bytes().startswith(b"%PDF-")
 
     # Eval command (TSV mode)
     refs_tsv = tmp_path / "refs.tsv"

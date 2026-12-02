@@ -167,6 +167,8 @@ def _cmd_export(args: argparse.Namespace) -> int:
         dpi=args.dpi,
         font_path=font_p,
         only_verified=not args.include_unverified,
+        paper=args.paper,
+        include_ornaments=not args.no_ornaments,
     )
     print(json.dumps({"format": args.format, **summary}, ensure_ascii=False, indent=2))
     return 0
@@ -261,6 +263,8 @@ def _cmd_batch(args: argparse.Namespace) -> int:
     exports: dict[str, object] = {}
     if args.export_pdf:
         exports["pdf"] = export_project(proj, "pdf", Path(args.export_pdf), dpi=args.dpi)
+    if args.export_reprint_pdf:
+        exports["reprint_pdf"] = export_project(proj, "reprint-pdf", Path(args.export_reprint_pdf), dpi=args.dpi)
     if args.export_alto:
         exports["alto"] = export_project(proj, "alto", Path(args.export_alto))
     if args.export_docx:
@@ -622,18 +626,29 @@ def build_parser() -> argparse.ArgumentParser:
     p_ver.add_argument("--force-all", action="store_true", help="Verify all non-verified lines")
     p_ver.set_defaults(func=_cmd_verify)
 
-    p_ex = sub.add_parser("export", help="Export project to Searchable PDF, ALTO, TEI, DOCX, Markdown, PAGE XML, or train bundle")
+    p_ex = sub.add_parser("export", help="Export project to Searchable PDF, Reprint PDF 1:1, ALTO, TEI, DOCX, Markdown, PAGE XML, or train bundle")
     p_ex.add_argument("project", help="Existing Typolith project directory")
     p_ex.add_argument(
         "--format",
         required=True,
-        choices=["pdf", "alto", "tei", "docx", "markdown", "pagexml", "train-bundle"],
+        choices=["pdf", "reprint-pdf", "alto", "tei", "docx", "markdown", "pagexml", "train-bundle"],
         help="Target export format",
     )
     p_ex.add_argument("--out", required=True, help="Output file or directory path")
     p_ex.add_argument("--dpi", type=int, default=300, help="Target DPI for PDF coordinates")
-    p_ex.add_argument("--font", default=None, help="Optional TTF/OTF font path for Searchable PDF")
+    p_ex.add_argument("--font", default=None, help="Optional TTF/OTF font path for Searchable / Reprint PDF")
     p_ex.add_argument("--pages", default=None, help="Comma-separated page IDs (default: all)")
+    p_ex.add_argument(
+        "--paper",
+        choices=["white", "warm"],
+        default="white",
+        help="Paper background tone for reprint-pdf (default: white)",
+    )
+    p_ex.add_argument(
+        "--no-ornaments",
+        action="store_true",
+        help="Do not embed cleaned ornament/separator graphics in reprint-pdf",
+    )
     p_ex.add_argument(
         "--include-unverified",
         action="store_true",
@@ -653,6 +668,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_bat.add_argument("--backend", default="auto", choices=["auto", "projection", "blla"], help="Layout backend")
     p_bat.add_argument("--model", default=None, help="Optional optical model path (.onnx / .safetensors)")
     p_bat.add_argument("--export-pdf", default=None, help="Optional Searchable PDF output path")
+    p_bat.add_argument("--export-reprint-pdf", default=None, help="Optional 1:1 Digital Reprint PDF output path")
     p_bat.add_argument("--export-alto", default=None, help="Optional ALTO 4.4 folder or .zip output path")
     p_bat.add_argument("--export-docx", default=None, help="Optional DOCX output path")
     p_bat.add_argument("--export-md", default=None, help="Optional Markdown output path")

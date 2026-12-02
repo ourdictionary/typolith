@@ -112,11 +112,13 @@ class VerifyRequest(BaseModel):
 
 
 class ExportRequest(BaseModel):
-    format: Literal["pdf", "alto", "tei", "docx", "markdown", "pagexml", "train-bundle"]
+    format: Literal["pdf", "reprint-pdf", "alto", "tei", "docx", "markdown", "pagexml", "train-bundle"]
     out_path: str | None = None
     page_ids: list[str] | None = None
     dpi: int = 300
     only_verified: bool = True
+    paper: Literal["white", "warm"] = "white"
+    include_ornaments: bool = True
 
 
 class PageSnapshotRequest(BaseModel):
@@ -324,6 +326,7 @@ def create_app(
         fmt = body.format
         ext_map = {
             "pdf": ("document.pdf", "application/pdf"),
+            "reprint-pdf": ("document_reprint.pdf", "application/pdf"),
             "alto": ("alto_export.zip", "application/zip"),
             "tei": ("document.tei.xml", "application/xml; charset=utf-8"),
             "docx": (
@@ -346,6 +349,8 @@ def create_app(
                     page_ids=body.page_ids,
                     dpi=body.dpi,
                     only_verified=body.only_verified,
+                    paper=body.paper,
+                    include_ornaments=body.include_ornaments,
                 )
             except (KeyError, FileNotFoundError) as exc:
                 raise HTTPException(status_code=404, detail=str(exc)) from exc
@@ -369,6 +374,8 @@ def create_app(
                     page_ids=body.page_ids,
                     dpi=body.dpi,
                     only_verified=body.only_verified,
+                    paper=body.paper,
+                    include_ornaments=body.include_ornaments,
                 )
             except (KeyError, FileNotFoundError) as exc:
                 raise HTTPException(status_code=404, detail=str(exc)) from exc

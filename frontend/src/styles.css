@@ -4169,3 +4169,135 @@ kbd {
 .accuracy-diff-mark.tone-b {
   background: var(--warning-soft);
 }
+
+/* ---------------- 1:1 Digital Reprint View ---------------- */
+
+.reprint-seg-toggle {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px;
+  gap: 2px;
+  border-radius: var(--radius-sm);
+  background: var(--surface-subtle);
+  border: 1px solid var(--border-subtle);
+}
+
+.reprint-seg-btn {
+  border: none;
+  background: transparent;
+  color: var(--ink-secondary);
+  font-size: 12px;
+  font-weight: 500;
+  padding: 4px 10px;
+  border-radius: calc(var(--radius-sm) - 2px);
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color 0.14s ease, color 0.14s ease;
+}
+
+.reprint-seg-btn:hover {
+  color: var(--ink-primary);
+}
+
+.reprint-seg-btn.active {
+  background: var(--surface-panel);
+  color: var(--ink-primary);
+  box-shadow: var(--shadow-sm);
+}
+
+.reprint-stage {
+  flex: 1;
+  overflow: auto;
+  padding: 20px;
+  display: flex;
+  justify-content: center;
+  align-items: flex-start;
+}
+
+.reprint-single-wrap {
+  width: 100%;
+  max-width: 820px;
+  display: flex;
+  justify-content: center;
+}
+
+.reprint-side-by-side {
+  width: 100%;
+  max-width: 1480px;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 18px;
+  align-items: start;
+}
+
+.reprint-pane {
+  min-width: 0;
+  display: flex;
+  justify-content: center;
+}
+
+.reprint-sheet-svg {
+  width: 100%;
+  height: auto;
+  display: block;
+  border-radius: 6px;
+  border: 1px solid var(--border-subtle);
+  box-shadow: var(--shadow-sm);
+}
+
+.reprint-paper-white {
+  background: #ffffff;
+}
+
+.reprint-paper-warm {
+  background: #fbf7ee;
+}
+
+.reprint-svg-line {
+  cursor: pointer;
+}
+
+.reprint-line-hit {
+  fill: transparent;
+  stroke: transparent;
+  stroke-width: 2;
+  transition: fill 0.12s ease, stroke 0.12s ease;
+}
+
+.reprint-svg-line:hover .reprint-line-hit {
+  fill: rgba(59, 130, 246, 0.08);
+  stroke: rgba(59, 130, 246, 0.28);
+}
+
+.reprint-svg-line.selected .reprint-line-hit {
+  fill: rgba(185, 28, 28, 0.08);
+  stroke: rgba(185, 28, 28, 0.45);
+}
+
+.reprint-svg-text {
+  font-family: var(--font-archival);
+  user-select: text;
+}
+
+.reprint-scan-poly {
+  fill: transparent;
+  stroke: transparent;
+  stroke-width: 2.5;
+  cursor: pointer;
+}
+
+.reprint-scan-poly:hover {
+  fill: rgba(59, 130, 246, 0.10);
+  stroke: rgba(59, 130, 246, 0.55);
+}
+
+.reprint-scan-poly.selected {
+  fill: rgba(185, 28, 28, 0.14);
+  stroke: rgba(185, 28, 28, 0.85);
+}
+
+@media (max-width: 960px) {
+  .reprint-side-by-side {
+    grid-template-columns: 1fr;
+  }
+}
