@@ -191,8 +191,16 @@ interface ExportModalProps {
   t: Messages;
   busy: boolean;
   initialFormat: ExportFormat;
+  activePageId: string | null;
+  selectedPageIds: string[];
+  totalPages: number;
   onClose: () => void;
-  onExport: (fmt: ExportFormat, dpi: number, onlyVerified: boolean) => Promise<void>;
+  onExport: (
+    fmt: ExportFormat,
+    dpi: number,
+    onlyVerified: boolean,
+    pageIds?: string[] | null
+  ) => Promise<void>;
 }
 
 const EXPORT_CARDS: Array<{
@@ -265,13 +273,45 @@ export function ExportModal({
   t,
   busy,
   initialFormat,
+  activePageId,
+  selectedPageIds,
+  totalPages,
   onClose,
   onExport,
 }: ExportModalProps) {
   const [selected, setSelected] = useState<ExportFormat>(initialFormat);
+  const [scope, setScope] = useState<"all" | "selected" | "current">(
+    selectedPageIds.length > 0 ? "selected" : "all"
+  );
   const [dpi, setDpi] = useState(300);
   const [onlyVerified, setOnlyVerified] = useState(true);
   const isRu = t.exportBtn === "Экспорт";
+
+  const scopeOptions = useMemo<Array<SelectOption<"all" | "selected" | "current">>>(() => {
+    const opts: Array<SelectOption<"all" | "selected" | "current">> = [
+      { value: "all", label: `${t.exportScopeAll} (${totalPages})` },
+    ];
+    if (selectedPageIds.length > 0) {
+      opts.push({
+        value: "selected",
+        label: `${t.exportScopeSelected} (${selectedPageIds.length})`,
+      });
+    }
+    if (activePageId) {
+      opts.push({
+        value: "current",
+        label: `${t.exportScopeCurrent} (${activePageId})`,
+      });
+    }
+    return opts;
+  }, [t, totalPages, selectedPageIds.length, activePageId]);
+
+  const resolvedPageIds: string[] | null =
+    scope === "selected" && selectedPageIds.length > 0
+      ? selectedPageIds
+      : scope === "current" && activePageId
+        ? [activePageId]
+        : null;
 
   return (
     <ModalFrame title={t.exportTitle} subtitle={t.exportSub} onClose={onClose} wide>
@@ -292,6 +332,17 @@ export function ExportModal({
           </button>
         ))}
       </div>
+
+      <label className="field">
+        <span>{t.exportScopeLabel}</span>
+        <CustomSelect
+          size="md"
+          value={scope}
+          options={scopeOptions}
+          onChange={setScope}
+          ariaLabel={t.exportScopeLabel}
+        />
+      </label>
 
       <div className="form-grid-2">
         <label className="field">
@@ -323,7 +374,7 @@ export function ExportModal({
           className="btn-primary"
           disabled={busy}
           onClick={async () => {
-            await onExport(selected, dpi, onlyVerified);
+            await onExport(selected, dpi, onlyVerified, resolvedPageIds);
             onClose();
           }}
         >

@@ -20,12 +20,16 @@ type SidebarView = "thumbs" | "list";
 interface PageSidebarProps {
   pages: PageSummary[];
   activePageId: string | null;
+  selectedPageIds: string[];
   query: string;
   searchHits: SearchHit[];
   collapsed: boolean;
   t: Messages;
   onChangeQuery: (q: string) => void;
   onSelectPage: (pageId: string) => void;
+  onToggleSelectPage: (pageId: string, shiftKey: boolean, visibleOrder: string[]) => void;
+  onSelectAllPages: (pageIds: string[]) => void;
+  onClearSelectedPages: () => void;
   onSelectHit: (hit: SearchHit) => void;
   onToggleCollapse: () => void;
   onOpenImport: () => void;
@@ -37,12 +41,16 @@ interface PageSidebarProps {
 export function PageSidebar({
   pages,
   activePageId,
+  selectedPageIds,
   query,
   searchHits,
   collapsed,
   t,
   onChangeQuery,
   onSelectPage,
+  onToggleSelectPage,
+  onSelectAllPages,
+  onClearSelectedPages,
   onSelectHit,
   onToggleCollapse,
   onOpenImport,
@@ -61,6 +69,9 @@ export function PageSidebar({
     }
     return pages;
   }, [pages, filter]);
+
+  const filteredIds = useMemo(() => filteredPages.map((p) => p.id), [filteredPages]);
+  const selectedSet = useMemo(() => new Set(selectedPageIds), [selectedPageIds]);
 
   const rowVirtualizer = useVirtualizer({
     count: filteredPages.length,
@@ -183,6 +194,32 @@ export function PageSidebar({
         </div>
       )}
 
+      {!query.trim() && selectedPageIds.length > 0 && (
+        <div className="sidebar-selection-bar">
+          <span className="selection-count mono-num">
+            {t.selectedPagesCount} {selectedPageIds.length}
+          </span>
+          <div className="selection-actions">
+            {selectedPageIds.length < filteredIds.length && (
+              <button
+                type="button"
+                className="selection-link-btn"
+                onClick={() => onSelectAllPages(filteredIds)}
+              >
+                {t.selectAllPages} ({filteredIds.length})
+              </button>
+            )}
+            <button
+              type="button"
+              className="selection-link-btn"
+              onClick={onClearSelectedPages}
+            >
+              {t.clearPageSelection}
+            </button>
+          </div>
+        </div>
+      )}
+
       {query.trim() ? (
         <ul className="nav-list">
           {searchHits.map((hit) => (
@@ -213,13 +250,14 @@ export function PageSidebar({
               const p = filteredPages[vRow.index];
               if (!p) return null;
               const isActive = p.id === activePageId;
+              const isChecked = selectedSet.has(p.id);
               const pct = p.line_count > 0 ? Math.round((p.verified_count / p.line_count) * 100) : 0;
               return (
                 <div
                   key={`${viewMode}-${p.id}`}
                   className={`nav-item ${viewMode === "thumbs" ? "with-thumb" : ""} ${
                     isActive ? "active" : ""
-                  }`}
+                  } ${isChecked ? "is-checked" : ""}`}
                   onClick={() => onSelectPage(p.id)}
                   style={{
                     position: "absolute",
@@ -230,6 +268,23 @@ export function PageSidebar({
                     transform: `translateY(${vRow.start}px)`,
                   }}
                 >
+                  <label
+                    className="page-check-wrap"
+                    onClick={(e) => e.stopPropagation()}
+                    title={t.selectPageCheckbox}
+                  >
+                    <input
+                      type="checkbox"
+                      className="page-check-input"
+                      checked={isChecked}
+                      onChange={() => {}}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onToggleSelectPage(p.id, e.shiftKey, filteredIds);
+                      }}
+                      aria-label={`${t.selectPageCheckbox}: ${p.id}`}
+                    />
+                  </label>
                   {viewMode === "thumbs" && (
                     <div className="page-thumb-frame">
                       <img src={pageThumbUrl(p.id, 160)} alt={p.id} loading="lazy" />

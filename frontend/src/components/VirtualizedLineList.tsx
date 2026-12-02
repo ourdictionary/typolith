@@ -116,56 +116,57 @@ export function VirtualizedLineList({
 
   return (
     <section className="line-list-pane">
-      <div className="line-list-header">
+      <div className="line-list-title-row">
         <span className="line-list-title">
           {t.linesHeader}{" "}
           <span className="mono-num muted">
             {visibleLines.length}/{lines.length}
           </span>
         </span>
-        <div className="line-list-header-right">
-          {verifiableCount > 0 && (
-            <button
-              type="button"
-              className="mini-action-btn verify-batch-btn"
-              disabled={busy}
-              onClick={() => void onVerifyPage()}
-              title={t.verifyPageConfirmTitle}
-            >
-              <CheckCheck size={14} />
-              <span>{t.verifyPageBtn}</span>
-            </button>
-          )}
-          {onlyFlagged && (
-            <button
-              type="button"
-              className={
-                flaggedSort === "worst" ? "mini-action-btn sort-toggle-btn active" : "mini-action-btn sort-toggle-btn"
-              }
-              onClick={onToggleFlaggedSort}
-              title={flaggedSort === "worst" ? t.sortWorst : t.sortOrder}
-            >
-              <ArrowUpDown size={13} />
-              <span>{flaggedSort === "worst" ? t.sortWorst : t.sortOrder}</span>
-            </button>
-          )}
-          <div className="filter-pills">
-            <button
-              type="button"
-              className={!onlyFlagged ? "filter-pill active" : "filter-pill"}
-              onClick={() => onToggleOnlyFlagged(false)}
-            >
-              {t.linesAll}
-            </button>
-            <button
-              type="button"
-              className={onlyFlagged ? "filter-pill active" : "filter-pill"}
-              onClick={() => onToggleOnlyFlagged(true)}
-            >
-              {t.linesFlagged}
-            </button>
-          </div>
+        {verifiableCount > 0 && (
+          <button
+            type="button"
+            className="mini-action-btn verify-batch-btn"
+            disabled={busy}
+            onClick={() => void onVerifyPage()}
+            title={t.verifyPageConfirmTitle}
+          >
+            <CheckCheck size={14} />
+            <span>{t.verifyPageBtn}</span>
+          </button>
+        )}
+      </div>
+
+      <div className="line-list-controls">
+        <div className="filter-pills">
+          <button
+            type="button"
+            className={!onlyFlagged ? "filter-pill active" : "filter-pill"}
+            onClick={() => onToggleOnlyFlagged(false)}
+          >
+            {t.linesAll}
+          </button>
+          <button
+            type="button"
+            className={onlyFlagged ? "filter-pill active" : "filter-pill"}
+            onClick={() => onToggleOnlyFlagged(true)}
+          >
+            {t.linesFlagged}
+          </button>
         </div>
+        {onlyFlagged && (
+          <button
+            type="button"
+            className={
+              flaggedSort === "worst" ? "mini-action-btn sort-toggle-btn active" : "mini-action-btn sort-toggle-btn"
+            }
+            onClick={onToggleFlaggedSort}
+            title={flaggedSort === "worst" ? t.sortWorst : t.sortOrder}
+          >
+            <ArrowUpDown size={13} />
+            <span>{flaggedSort === "worst" ? t.sortWorst : t.sortOrder}</span>
+          </button>
+        )}
       </div>
 
       <div ref={scrollRef} className="line-list-scroll">

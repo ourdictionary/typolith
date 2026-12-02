@@ -1,6 +1,7 @@
 import {
   AlignLeft,
   Check,
+  CheckSquare,
   ChevronDown,
   Columns2,
   Cpu,
@@ -12,6 +13,7 @@ import {
   FolderPlus,
   GraduationCap,
   HelpCircle,
+  Loader2,
   Maximize2,
   Moon,
   Redo2,
@@ -23,10 +25,16 @@ import {
 } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { Messages } from "../i18n";
+import {
+  estimateOcrSeconds,
+  estimateSegmentSeconds,
+  formatDuration,
+} from "../runtimeEstimate";
 import type {
   EnginesInfo,
   LangCode,
   LayoutBackend,
+  PageSummary,
   ProjectInfo,
   ThemeMode,
   WorkspaceMode,
@@ -37,6 +45,8 @@ import { TypolithLogo } from "./TypolithLogo";
 interface TopBarProps {
   appVersion: string;
   project: ProjectInfo | null;
+  pages: PageSummary[];
+  selectedPageIds: string[];
   engines: EnginesInfo | null;
   activePageId: string | null;
   pageHasLines: boolean;
@@ -52,8 +62,10 @@ interface TopBarProps {
   onChangeLayoutBackend: (b: LayoutBackend) => void;
   onChangeSelectedModel: (m: string) => void;
   onSegmentCurrent: () => void;
+  onSegmentSelected: () => void;
   onSegmentAll: () => void;
   onRecognizeCurrent: () => void;
+  onRecognizeSelected: () => void;
   onRecognizeAll: () => void;
   onOpenImport: () => void;
   onOpenVlm: () => void;
@@ -72,6 +84,8 @@ interface TopBarProps {
 export function TopBar({
   appVersion,
   project,
+  pages,
+  selectedPageIds,
   engines,
   activePageId,
   pageHasLines,
@@ -87,8 +101,10 @@ export function TopBar({
   onChangeLayoutBackend,
   onChangeSelectedModel,
   onSegmentCurrent,
+  onSegmentSelected,
   onSegmentAll,
   onRecognizeCurrent,
+  onRecognizeSelected,
   onRecognizeAll,
   onOpenImport,
   onOpenVlm,
@@ -146,6 +162,24 @@ export function TopBar({
   const verifiedPct = totalLines > 0 ? ((stats?.verified ?? 0) / totalLines) * 100 : 0;
   const flaggedPct = totalLines > 0 ? ((stats?.flagged ?? 0) / totalLines) * 100 : 0;
 
+  const selectedPageSet = useMemo(() => new Set(selectedPageIds), [selectedPageIds]);
+  const activePageSummary = useMemo(
+    () => (activePageId ? pages.filter((p) => p.id === activePageId) : []),
+    [pages, activePageId]
+  );
+  const selectedPageSummaries = useMemo(
+    () => pages.filter((p) => selectedPageSet.has(p.id)),
+    [pages, selectedPageSet]
+  );
+
+  const segEstPage = estimateSegmentSeconds(activePageId ? 1 : 0, layoutBackend, engines);
+  const segEstSelected = estimateSegmentSeconds(selectedPageSummaries.length, layoutBackend, engines);
+  const segEstAll = estimateSegmentSeconds(pages.length, layoutBackend, engines);
+
+  const ocrEstPage = estimateOcrSeconds(activePageSummary, selectedModel, engines);
+  const ocrEstSelected = estimateOcrSeconds(selectedPageSummaries, selectedModel, engines);
+  const ocrEstAll = estimateOcrSeconds(pages, selectedModel, engines);
+
   return (
     <header className="studio-topbar" ref={menuHostRef}>
       <div className="topbar-brand">
@@ -190,25 +224,25 @@ export function TopBar({
       <div className="topbar-pipeline">
         <button
           type="button"
-          className="tb-btn"
+          className={busyAction === "import" ? "tb-btn is-busy" : "tb-btn"}
           disabled={busyAction !== null}
           onClick={onOpenImport}
           title={t.importBtn}
         >
-          <FilePlus2 size={17} />
+          {busyAction === "import" ? <Loader2 size={17} className="spin" /> : <FilePlus2 size={17} />}
           <span>{t.importBtn}</span>
         </button>
 
         <div className="dropdown-anchor">
           <button
             type="button"
-            className="tb-btn tb-btn-accent"
+            className={`tb-btn tb-btn-accent ${busyAction === "segment" ? "is-busy" : ""}`}
             disabled={busyAction !== null}
             onClick={() => setOpenMenu((m) => (m === "segment" ? null : "segment"))}
             title={t.segmentBtn}
           >
-            <ScanText size={17} />
-            <span>{busyAction === "segment" ? "..." : t.segmentBtn}</span>
+            {busyAction === "segment" ? <Loader2 size={17} className="spin" /> : <ScanText size={17} />}
+            <span>{t.segmentBtn}</span>
             <ChevronDown size={14} />
           </button>
           {openMenu === "segment" && (
@@ -224,28 +258,77 @@ export function TopBar({
               <div className="popover-sep" />
               <button
                 type="button"
-                className="popover-item popover-item-icon"
+                className="popover-item popover-item-with-eta"
                 disabled={!activePageId || busyAction !== null}
                 onClick={() => {
                   setOpenMenu(null);
                   onSegmentCurrent();
                 }}
               >
-                <FileText size={15} />
-                <span>{t.segmentPage}</span>
+                <span className="popover-item-icon">
+                  <FileText size={15} />
+                  <span>{t.segmentPage}</span>
+                </span>
+                {activePageId && (
+                  <span
+                    className="popover-eta mono-num"
+                    title={segEstPage.calibrated ? t.estimateHintCalibrated : t.estimateHintApprox}
+                  >
+                    {formatDuration(segEstPage.seconds, lang, !segEstPage.calibrated)}
+                  </span>
+                )}
               </button>
+              {selectedPageSummaries.length > 0 && (
+                <button
+                  type="button"
+                  className="popover-item popover-item-with-eta popover-item-highlight"
+                  disabled={busyAction !== null}
+                  onClick={() => {
+                    setOpenMenu(null);
+                    onSegmentSelected();
+                  }}
+                >
+                  <span className="popover-item-icon">
+                    <CheckSquare size={15} />
+                    <span>
+                      {t.segmentSelected} ({selectedPageSummaries.length})
+                    </span>
+                  </span>
+                  <span
+                    className="popover-eta mono-num"
+                    title={segEstSelected.calibrated ? t.estimateHintCalibrated : t.estimateHintApprox}
+                  >
+                    {formatDuration(segEstSelected.seconds, lang, !segEstSelected.calibrated)}
+                  </span>
+                </button>
+              )}
               <button
                 type="button"
-                className="popover-item popover-item-icon"
+                className="popover-item popover-item-with-eta"
                 disabled={(project?.stats.pages ?? 0) === 0 || busyAction !== null}
                 onClick={() => {
                   setOpenMenu(null);
                   onSegmentAll();
                 }}
               >
-                <Files size={15} />
-                <span>{t.segmentAll}</span>
+                <span className="popover-item-icon">
+                  <Files size={15} />
+                  <span>
+                    {t.segmentAll} ({pages.length})
+                  </span>
+                </span>
+                {pages.length > 0 && (
+                  <span
+                    className="popover-eta mono-num"
+                    title={segEstAll.calibrated ? t.estimateHintCalibrated : t.estimateHintApprox}
+                  >
+                    {formatDuration(segEstAll.seconds, lang, !segEstAll.calibrated)}
+                  </span>
+                )}
               </button>
+              <div className="popover-footnote">
+                {segEstAll.calibrated ? t.estimateHintCalibrated : t.estimateHintApprox}
+              </div>
             </div>
           )}
         </div>
@@ -253,13 +336,17 @@ export function TopBar({
         <div className="dropdown-anchor">
           <button
             type="button"
-            className="tb-btn"
+            className={busyAction === "ocr" || busyAction === "verify" ? "tb-btn is-busy" : "tb-btn"}
             disabled={busyAction !== null}
             onClick={() => setOpenMenu((m) => (m === "recognize" ? null : "recognize"))}
             title={t.recognizeBtn}
           >
-            <Cpu size={17} />
-            <span>{busyAction === "ocr" || busyAction === "verify" ? "..." : t.recognizeBtn}</span>
+            {busyAction === "ocr" || busyAction === "verify" ? (
+              <Loader2 size={17} className="spin" />
+            ) : (
+              <Cpu size={17} />
+            )}
+            <span>{t.recognizeBtn}</span>
             <ChevronDown size={14} />
           </button>
           {openMenu === "recognize" && (
@@ -276,28 +363,79 @@ export function TopBar({
                   />
                   <button
                     type="button"
-                    className="popover-item popover-item-icon"
+                    className="popover-item popover-item-with-eta"
                     disabled={!activePageId || !pageHasLines || busyAction !== null}
                     onClick={() => {
                       setOpenMenu(null);
                       onRecognizeCurrent();
                     }}
                   >
-                    <FileText size={15} />
-                    <span>{t.recognizePage}</span>
+                    <span className="popover-item-icon">
+                      <FileText size={15} />
+                      <span>{t.recognizePage}</span>
+                    </span>
+                    {ocrEstPage.eligiblePages > 0 && (
+                      <span
+                        className="popover-eta mono-num"
+                        title={ocrEstPage.calibrated ? t.estimateHintCalibrated : t.estimateHintApprox}
+                      >
+                        {formatDuration(ocrEstPage.seconds, lang, !ocrEstPage.calibrated)}
+                      </span>
+                    )}
                   </button>
+                  {selectedPageSummaries.length > 0 && (
+                    <button
+                      type="button"
+                      className="popover-item popover-item-with-eta popover-item-highlight"
+                      disabled={ocrEstSelected.eligiblePages === 0 || busyAction !== null}
+                      onClick={() => {
+                        setOpenMenu(null);
+                        onRecognizeSelected();
+                      }}
+                    >
+                      <span className="popover-item-icon">
+                        <CheckSquare size={15} />
+                        <span>
+                          {t.recognizeSelected} ({selectedPageSummaries.length})
+                        </span>
+                      </span>
+                      {ocrEstSelected.eligiblePages > 0 && (
+                        <span
+                          className="popover-eta mono-num"
+                          title={ocrEstSelected.calibrated ? t.estimateHintCalibrated : t.estimateHintApprox}
+                        >
+                          {formatDuration(ocrEstSelected.seconds, lang, !ocrEstSelected.calibrated)}
+                        </span>
+                      )}
+                    </button>
+                  )}
                   <button
                     type="button"
-                    className="popover-item popover-item-icon"
-                    disabled={(project?.stats.pages ?? 0) === 0 || busyAction !== null}
+                    className="popover-item popover-item-with-eta"
+                    disabled={(project?.stats.pages ?? 0) === 0 || ocrEstAll.eligiblePages === 0 || busyAction !== null}
                     onClick={() => {
                       setOpenMenu(null);
                       onRecognizeAll();
                     }}
                   >
-                    <Files size={15} />
-                    <span>{t.recognizeAll}</span>
+                    <span className="popover-item-icon">
+                      <Files size={15} />
+                      <span>
+                        {t.recognizeAll} ({pages.length})
+                      </span>
+                    </span>
+                    {ocrEstAll.eligiblePages > 0 && (
+                      <span
+                        className="popover-eta mono-num"
+                        title={ocrEstAll.calibrated ? t.estimateHintCalibrated : t.estimateHintApprox}
+                      >
+                        {formatDuration(ocrEstAll.seconds, lang, !ocrEstAll.calibrated)}
+                      </span>
+                    )}
                   </button>
+                  <div className="popover-footnote">
+                    {ocrEstAll.calibrated ? t.estimateHintCalibrated : t.estimateHintApprox}
+                  </div>
                   <div className="popover-sep" />
                   <button
                     type="button"
@@ -347,12 +485,12 @@ export function TopBar({
 
         <button
           type="button"
-          className="tb-btn"
+          className={busyAction === "export" ? "tb-btn is-busy" : "tb-btn"}
           disabled={(project?.stats.pages ?? 0) === 0 || busyAction !== null}
           onClick={onOpenExport}
           title={t.exportBtn}
         >
-          <Download size={17} />
+          {busyAction === "export" ? <Loader2 size={17} className="spin" /> : <Download size={17} />}
           <span>{t.exportBtn}</span>
         </button>
 

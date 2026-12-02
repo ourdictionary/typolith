@@ -1,5 +1,6 @@
 import { AlertCircle, CheckCircle2, UploadCloud, X } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { ActivityBar, type ActivityState } from "./components/ActivityBar";
 import { LineStripEditor } from "./components/LineStripEditor";
 import {
   ExportModal,
@@ -19,8 +20,13 @@ import { VirtualizedLineList } from "./components/VirtualizedLineList";
 import { createUndoRedoStack, popRedo, popUndo, pushCommand } from "./history";
 import { getMessages } from "./i18n";
 import { apiUrl } from "./platform";
+import {
+  estimateOcrSeconds,
+  estimateSegmentSeconds,
+  recordOcrSample,
+  recordSegmentSample,
+} from "./runtimeEstimate";
 import type {
-  BatchResponse,
   CanvasTool,
   ColorSpan,
   EnginesInfo,
@@ -126,6 +132,7 @@ export default function App() {
   }, [project?.manifest.script_profile]);
   const [pages, setPages] = useState<PageSummary[]>([]);
   const [activePageId, setActivePageId] = useState<string | null>(null);
+  const [selectedPageIds, setSelectedPageIds] = useState<string[]>([]);
   const [activePage, setActivePage] = useState<Page | null>(null);
   const [selectedLineId, setSelectedLineId] = useState<string | null>(null);
 
@@ -134,6 +141,10 @@ export default function App() {
   const [onlyFlagged, setOnlyFlagged] = useState(false);
   const [flaggedSort, setFlaggedSort] = useState<FlaggedSortMode>("order");
   const [busyAction, setBusyAction] = useState<string | null>(null);
+  const [activity, setActivity] = useState<ActivityState | null>(null);
+  const [stopping, setStopping] = useState(false);
+  const cancelRunRef = useRef(false);
+  const lastCheckedPageRef = useRef<string | null>(null);
 
   const [workspaceMode, setWorkspaceMode] = useState<WorkspaceMode>("studio");
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
@@ -180,6 +191,8 @@ export default function App() {
       const pagesData = (await pagesRes.json()) as PageSummary[];
       setProject(projData);
       setPages(pagesData);
+      const validIds = new Set(pagesData.map((p) => p.id));
+      setSelectedPageIds((prev) => prev.filter((id) => validIds.has(id)));
       setActivePageId((prev) => prev ?? (pagesData[0]?.id ?? null));
       if (engRes.ok) {
         const engData = (await engRes.json()) as EnginesInfo;
@@ -491,130 +504,292 @@ export default function App() {
     }
   }, [historyStack, applyLineUpdate, loadOverview, showNotice]);
 
+  const handleToggleSelectPage = useCallback(
+    (pageId: string, shiftKey: boolean, visibleOrder: string[]) => {
+      setSelectedPageIds((prev) => {
+        const next = new Set(prev);
+        if (shiftKey && lastCheckedPageRef.current && lastCheckedPageRef.current !== pageId) {
+          const i1 = visibleOrder.indexOf(lastCheckedPageRef.current);
+          const i2 = visibleOrder.indexOf(pageId);
+          if (i1 >= 0 && i2 >= 0) {
+            const [lo, hi] = i1 <= i2 ? [i1, i2] : [i2, i1];
+            const shouldSelect = !prev.includes(pageId);
+            for (let i = lo; i <= hi; i += 1) {
+              if (shouldSelect) next.add(visibleOrder[i]);
+              else next.delete(visibleOrder[i]);
+            }
+            lastCheckedPageRef.current = pageId;
+            return Array.from(next);
+          }
+        }
+        if (next.has(pageId)) next.delete(pageId);
+        else next.add(pageId);
+        lastCheckedPageRef.current = pageId;
+        return Array.from(next);
+      });
+    },
+    []
+  );
+
+  const handleCancelActivity = useCallback(() => {
+    cancelRunRef.current = true;
+    setStopping(true);
+    setActivity((prev) =>
+      prev ? { ...prev, detail: t.activityStopping } : prev
+    );
+  }, [t.activityStopping]);
+
+  const runSegmentPages = useCallback(
+    async (targetPageIds: string[]) => {
+      if (targetPageIds.length === 0) return;
+      const isSingle = targetPageIds.length === 1;
+      const est = estimateSegmentSeconds(targetPageIds.length, layoutBackend, engines);
+      const startedAt = Date.now();
+      cancelRunRef.current = false;
+      setStopping(false);
+      setBusyAction("segment");
+      setError(null);
+
+      let processed = 0;
+      let skipped = 0;
+      let totalLines = 0;
+      let usedEngine = String(layoutBackend);
+      let stoppedEarly = false;
+
+      try {
+        for (let i = 0; i < targetPageIds.length; i += 1) {
+          if (cancelRunRef.current) {
+            stoppedEarly = true;
+            break;
+          }
+          const pid = targetPageIds[i];
+          setActivity({
+            kind: "segment",
+            label: isSingle
+              ? `${t.activitySegmenting}: ${pid}`
+              : `${t.activitySegmenting} (${t.activityPageOf} ${i + 1} ${t.activityOf} ${targetPageIds.length})`,
+            detail: isSingle ? undefined : pid,
+            current: i + 1,
+            total: targetPageIds.length,
+            startedAt,
+            estimatedTotalMs: est.seconds * 1000,
+            completedUnits: i,
+            totalUnits: targetPageIds.length,
+            cancellable: !isSingle,
+          });
+
+          const t0 = performance.now();
+          const res = await fetch(
+            apiUrl(`/api/pages/${encodeURIComponent(pid)}/segment`),
+            {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ backend: layoutBackend }),
+            }
+          );
+          if (!res.ok) {
+            if (!isSingle && res.status === 409) {
+              skipped += 1;
+              continue;
+            }
+            const body = (await res.json().catch(() => ({}))) as { detail?: string };
+            throw new Error(body.detail || `Ошибка сегментации (${res.status})`);
+          }
+          const elapsedMs = performance.now() - t0;
+          recordSegmentSample(layoutBackend, elapsedMs);
+
+          const data = (await res.json()) as SegmentResponse;
+          usedEngine = data.engine;
+          processed += 1;
+          const pageLinesList = data.page.regions.flatMap((r) => r.lines);
+          totalLines += pageLinesList.length;
+
+          if (pid === activePageId) {
+            setActivePage(data.page);
+            setSelectedLineId(pageLinesList[0]?.id ?? null);
+          }
+        }
+
+        await loadOverview();
+        if (stoppedEarly) {
+          showNotice(`${t.activityStoppedNotice} (${processed}/${targetPageIds.length})`);
+        } else if (isSingle) {
+          showNotice(`${usedEngine}: ${totalLines} ${t.linesCount}`);
+        } else {
+          const skipTxt = skipped > 0 ? ` · skipped: ${skipped}` : "";
+          showNotice(`${usedEngine}: ${processed} ${t.pagesCount}, ${totalLines} ${t.linesCount}${skipTxt}`);
+        }
+      } catch (err) {
+        await loadOverview();
+        setError(err instanceof Error ? err.message : String(err));
+      } finally {
+        setBusyAction(null);
+        setActivity(null);
+        setStopping(false);
+        cancelRunRef.current = false;
+      }
+    },
+    [layoutBackend, engines, activePageId, loadOverview, showNotice, t]
+  );
+
   const handleSegmentCurrent = useCallback(async () => {
     if (!activePageId) return;
-    setBusyAction("segment");
-    setError(null);
-    try {
-      const res = await fetch(
-        apiUrl(`/api/pages/${encodeURIComponent(activePageId)}/segment`),
-        {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ backend: layoutBackend }),
-        }
-      );
-      if (!res.ok) {
-        const body = (await res.json().catch(() => ({}))) as { detail?: string };
-        throw new Error(body.detail || `Ошибка сегментации (${res.status})`);
-      }
-      const data = (await res.json()) as SegmentResponse;
-      setActivePage(data.page);
-      const allLines = data.page.regions.flatMap((r) => r.lines);
-      setSelectedLineId(allLines[0]?.id ?? null);
-      await loadOverview();
-      showNotice(`${data.engine}: ${allLines.length} lines`);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setBusyAction(null);
-    }
-  }, [activePageId, layoutBackend, loadOverview, showNotice]);
+    await runSegmentPages([activePageId]);
+  }, [activePageId, runSegmentPages]);
+
+  const handleSegmentSelected = useCallback(async () => {
+    if (selectedPageIds.length === 0) return;
+    const orderSet = new Set(selectedPageIds);
+    const ordered = pages.map((p) => p.id).filter((id) => orderSet.has(id));
+    await runSegmentPages(ordered.length > 0 ? ordered : selectedPageIds);
+  }, [selectedPageIds, pages, runSegmentPages]);
 
   const handleSegmentAll = useCallback(async () => {
-    setBusyAction("segment");
-    setError(null);
-    try {
-      const res = await fetch(apiUrl("/api/project/segment-all"), {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ backend: layoutBackend }),
-      });
-      if (!res.ok) {
-        const body = (await res.json().catch(() => ({}))) as { detail?: string };
-        throw new Error(body.detail || `Batch segment failed (${res.status})`);
+    const allIds = pages.map((p) => p.id);
+    if (allIds.length === 0) return;
+    await runSegmentPages(allIds);
+  }, [pages, runSegmentPages]);
+
+  const runRecognizePages = useCallback(
+    async (targetPageIds: string[]) => {
+      if (!selectedModel || targetPageIds.length === 0) return;
+      const isSingle = targetPageIds.length === 1;
+      const pageMap = new Map(pages.map((p) => [p.id, p]));
+      const targetSummaries = targetPageIds
+        .map((id) => pageMap.get(id))
+        .filter((p): p is PageSummary => Boolean(p));
+
+      const eligibleSummaries = isSingle
+        ? targetSummaries
+        : targetSummaries.filter((p) => p.line_count > 0);
+      const skippedUnsegmented = isSingle ? 0 : targetSummaries.length - eligibleSummaries.length;
+
+      if (!isSingle && eligibleSummaries.length === 0) {
+        setError(t.noLinesSegmented);
+        return;
       }
-      const data = (await res.json()) as BatchResponse;
-      await loadOverview();
-      if (activePageId) {
-        const page = (await fetch(
-          apiUrl(`/api/pages/${encodeURIComponent(activePageId)}`)
-        ).then((r) => r.json())) as Page;
-        setActivePage(page);
+
+      const est = estimateOcrSeconds(eligibleSummaries, selectedModel, engines);
+      const totalUnits = Math.max(1, est.totalLines || eligibleSummaries.length);
+      const startedAt = Date.now();
+      cancelRunRef.current = false;
+      setStopping(false);
+      setBusyAction("ocr");
+      setError(null);
+
+      let processed = 0;
+      let doneLines = 0;
+      let usedEngine = "onnx";
+      let stoppedEarly = false;
+
+      try {
+        for (let i = 0; i < eligibleSummaries.length; i += 1) {
+          if (cancelRunRef.current) {
+            stoppedEarly = true;
+            break;
+          }
+          const summary = eligibleSummaries[i];
+          const pid = summary.id;
+          const expectedLines = summary.line_count;
+
+          setActivity({
+            kind: "ocr",
+            label: isSingle
+              ? `${t.activityRecognizing}: ${pid}`
+              : `${t.activityRecognizing} (${t.activityPageOf} ${i + 1} ${t.activityOf} ${eligibleSummaries.length})`,
+            detail: expectedLines > 0 ? `${pid} · ${expectedLines} ${t.linesCount}` : pid,
+            current: i + 1,
+            total: eligibleSummaries.length,
+            startedAt,
+            estimatedTotalMs: est.seconds * 1000,
+            completedUnits: doneLines,
+            totalUnits,
+            cancellable: !isSingle,
+          });
+
+          const t0 = performance.now();
+          const res = await fetch(
+            apiUrl(`/api/pages/${encodeURIComponent(pid)}/recognize`),
+            {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ model_path: selectedModel, backend: "auto" }),
+            }
+          );
+          if (!res.ok) {
+            const body = (await res.json().catch(() => ({}))) as { detail?: string };
+            throw new Error(body.detail || `OCR failed (${res.status})`);
+          }
+          const elapsedMs = performance.now() - t0;
+          const data = (await res.json()) as RecognizeResponse;
+          usedEngine = data.engine;
+          const actualLines = data.page.regions.flatMap((r) => r.lines).length;
+          recordOcrSample(selectedModel, actualLines || expectedLines, elapsedMs);
+
+          processed += 1;
+          doneLines += actualLines;
+
+          if (pid === activePageId) {
+            setActivePage(data.page);
+          }
+        }
+
+        await loadOverview();
+        if (stoppedEarly) {
+          showNotice(`${t.activityStoppedNotice} (${processed}/${eligibleSummaries.length})`);
+        } else if (isSingle) {
+          showNotice(`${usedEngine}: ${doneLines} ${t.linesCount}`);
+        } else {
+          const skipMsg =
+            skippedUnsegmented > 0 ? ` (${t.skippedUnsegmentedNote} ${skippedUnsegmented})` : "";
+          showNotice(`${usedEngine}: ${processed} ${t.pagesCount}, ${doneLines} ${t.linesCount}${skipMsg}`);
+        }
+      } catch (err) {
+        await loadOverview();
+        setError(err instanceof Error ? err.message : String(err));
+      } finally {
+        setBusyAction(null);
+        setActivity(null);
+        setStopping(false);
+        cancelRunRef.current = false;
       }
-      showNotice(
-        `${data.engine}: ${data.processed} pp., ${data.total_lines} lines (skipped: ${data.skipped})`
-      );
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setBusyAction(null);
-    }
-  }, [layoutBackend, activePageId, loadOverview, showNotice]);
+    },
+    [selectedModel, pages, engines, activePageId, loadOverview, showNotice, t]
+  );
 
   const handleRecognizeCurrent = useCallback(async () => {
     if (!activePageId || !selectedModel) return;
-    setBusyAction("ocr");
-    setError(null);
-    try {
-      const res = await fetch(
-        apiUrl(`/api/pages/${encodeURIComponent(activePageId)}/recognize`),
-        {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ model_path: selectedModel, backend: "auto" }),
-        }
-      );
-      if (!res.ok) {
-        const body = (await res.json().catch(() => ({}))) as { detail?: string };
-        throw new Error(body.detail || `OCR failed (${res.status})`);
-      }
-      const data = (await res.json()) as RecognizeResponse;
-      setActivePage(data.page);
-      const allLines = data.page.regions.flatMap((r) => r.lines);
-      await loadOverview();
-      showNotice(`${data.engine}: ${allLines.length} lines`);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setBusyAction(null);
-    }
-  }, [activePageId, selectedModel, loadOverview, showNotice]);
+    await runRecognizePages([activePageId]);
+  }, [activePageId, selectedModel, runRecognizePages]);
+
+  const handleRecognizeSelected = useCallback(async () => {
+    if (!selectedModel || selectedPageIds.length === 0) return;
+    const orderSet = new Set(selectedPageIds);
+    const ordered = pages.map((p) => p.id).filter((id) => orderSet.has(id));
+    await runRecognizePages(ordered.length > 0 ? ordered : selectedPageIds);
+  }, [selectedModel, selectedPageIds, pages, runRecognizePages]);
 
   const handleRecognizeAll = useCallback(async () => {
     if (!selectedModel) return;
-    setBusyAction("ocr");
-    setError(null);
-    try {
-      const res = await fetch(apiUrl("/api/project/recognize-all"), {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ model_path: selectedModel, backend: "auto" }),
-      });
-      if (!res.ok) {
-        const body = (await res.json().catch(() => ({}))) as { detail?: string };
-        throw new Error(body.detail || `Batch OCR failed (${res.status})`);
-      }
-      const data = (await res.json()) as BatchResponse;
-      await loadOverview();
-      if (activePageId) {
-        const page = (await fetch(
-          apiUrl(`/api/pages/${encodeURIComponent(activePageId)}`)
-        ).then((r) => r.json())) as Page;
-        setActivePage(page);
-      }
-      showNotice(`${data.engine}: ${data.processed} pp., ${data.total_lines} lines`);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setBusyAction(null);
-    }
-  }, [selectedModel, activePageId, loadOverview, showNotice]);
+    const allIds = pages.map((p) => p.id);
+    if (allIds.length === 0) return;
+    await runRecognizePages(allIds);
+  }, [selectedModel, pages, runRecognizePages]);
 
   const handleVerifyPage = useCallback(
     async (forceAll: boolean) => {
       if (!activePageId) return;
       setBusyAction("verify");
+      setActivity({
+        kind: "verify",
+        label: `${t.activityVerifying}: ${activePageId}`,
+        current: 1,
+        total: 1,
+        startedAt: Date.now(),
+        estimatedTotalMs: null,
+        completedUnits: 0,
+        totalUnits: 0,
+      });
       setError(null);
       try {
         const thresh = Number.parseFloat(vlmThreshold);
@@ -645,20 +820,41 @@ export default function App() {
         setError(err instanceof Error ? err.message : String(err));
       } finally {
         setBusyAction(null);
+        setActivity(null);
       }
     },
-    [activePageId, vlmBaseUrl, vlmModel, vlmThreshold, loadOverview, showNotice]
+    [activePageId, vlmBaseUrl, vlmModel, vlmThreshold, loadOverview, showNotice, t.activityVerifying]
   );
 
   const handleExportDownload = useCallback(
-    async (fmt: ExportFormat, dpi = 300, onlyVerified = true) => {
+    async (
+      fmt: ExportFormat,
+      dpi = 300,
+      onlyVerified = true,
+      pageIds: string[] | null = null
+    ) => {
       setBusyAction("export");
+      setActivity({
+        kind: "export",
+        label: t.activityExporting,
+        current: 1,
+        total: 1,
+        startedAt: Date.now(),
+        estimatedTotalMs: null,
+        completedUnits: 0,
+        totalUnits: 0,
+      });
       setError(null);
       try {
         const res = await fetch(apiUrl("/api/export"), {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ format: fmt, dpi, only_verified: onlyVerified }),
+          body: JSON.stringify({
+            format: fmt,
+            dpi,
+            only_verified: onlyVerified,
+            page_ids: pageIds && pageIds.length > 0 ? pageIds : undefined,
+          }),
         });
         if (!res.ok) {
           const body = (await res.json().catch(() => ({}))) as { detail?: string };
@@ -681,14 +877,25 @@ export default function App() {
         setError(err instanceof Error ? err.message : String(err));
       } finally {
         setBusyAction(null);
+        setActivity(null);
       }
     },
-    [showNotice]
+    [showNotice, t.activityExporting]
   );
 
   const handleUploadFiles = useCallback(
     async (files: FileList, dpi = 300, markVerified = false) => {
       setBusyAction("import");
+      setActivity({
+        kind: "import",
+        label: t.activityImporting,
+        current: 1,
+        total: 1,
+        startedAt: Date.now(),
+        estimatedTotalMs: null,
+        completedUnits: 0,
+        totalUnits: 0,
+      });
       setError(null);
       try {
         const fd = new FormData();
@@ -712,14 +919,25 @@ export default function App() {
         setError(err instanceof Error ? err.message : String(err));
       } finally {
         setBusyAction(null);
+        setActivity(null);
       }
     },
-    [loadOverview, showNotice]
+    [loadOverview, showNotice, t.activityImporting]
   );
 
   const handleUploadModel = useCallback(
     async (files: FileList, scope: "shared" | "project"): Promise<boolean> => {
       setBusyAction("model-upload");
+      setActivity({
+        kind: "model-upload",
+        label: t.activityUploadingModel,
+        current: 1,
+        total: 1,
+        startedAt: Date.now(),
+        estimatedTotalMs: null,
+        completedUnits: 0,
+        totalUnits: 0,
+      });
       setError(null);
       try {
         const fd = new FormData();
@@ -751,14 +969,25 @@ export default function App() {
         return false;
       } finally {
         setBusyAction(null);
+        setActivity(null);
       }
     },
-    [loadOverview, showNotice, t.modelUploadedNotice]
+    [loadOverview, showNotice, t.modelUploadedNotice, t.activityUploadingModel]
   );
 
   const handleImportPath = useCallback(
     async (sourcePath: string, dpi = 300) => {
       setBusyAction("import");
+      setActivity({
+        kind: "import",
+        label: t.activityImporting,
+        current: 1,
+        total: 1,
+        startedAt: Date.now(),
+        estimatedTotalMs: null,
+        completedUnits: 0,
+        totalUnits: 0,
+      });
       setError(null);
       try {
         const res = await fetch(apiUrl("/api/import"), {
@@ -780,9 +1009,10 @@ export default function App() {
         setError(err instanceof Error ? err.message : String(err));
       } finally {
         setBusyAction(null);
+        setActivity(null);
       }
     },
-    [loadOverview, showNotice]
+    [loadOverview, showNotice, t.activityImporting]
   );
 
   const pushPageUndo = useCallback(
@@ -1042,6 +1272,16 @@ export default function App() {
 
   const handleReindex = useCallback(async () => {
     setBusyAction("reindex");
+    setActivity({
+      kind: "reindex",
+      label: t.activityReindexing,
+      current: 1,
+      total: 1,
+      startedAt: Date.now(),
+      estimatedTotalMs: null,
+      completedUnits: 0,
+      totalUnits: 0,
+    });
     try {
       const res = await fetch(apiUrl("/api/reindex"), { method: "POST" });
       if (!res.ok) throw new Error("Reindex failed");
@@ -1051,8 +1291,9 @@ export default function App() {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
       setBusyAction(null);
+      setActivity(null);
     }
-  }, [loadOverview, showNotice]);
+  }, [loadOverview, showNotice, t.activityReindexing]);
 
   // Global keyboard shortcuts
   useEffect(() => {
@@ -1223,6 +1464,8 @@ export default function App() {
       <TopBar
         appVersion={appVersion}
         project={project}
+        pages={pages}
+        selectedPageIds={selectedPageIds}
         engines={engines}
         activePageId={activePageId}
         pageHasLines={pageLines.length > 0}
@@ -1238,8 +1481,10 @@ export default function App() {
         onChangeLayoutBackend={setLayoutBackend}
         onChangeSelectedModel={setSelectedModel}
         onSegmentCurrent={() => void handleSegmentCurrent()}
+        onSegmentSelected={() => void handleSegmentSelected()}
         onSegmentAll={() => void handleSegmentAll()}
         onRecognizeCurrent={() => void handleRecognizeCurrent()}
+        onRecognizeSelected={() => void handleRecognizeSelected()}
         onRecognizeAll={() => void handleRecognizeAll()}
         onOpenImport={() => setActiveModal("import")}
         onOpenVlm={() => setActiveModal("vlm")}
@@ -1255,17 +1500,29 @@ export default function App() {
         onToggleLang={() => setLang((prev) => (prev === "ru" ? "en" : "ru"))}
       />
 
+      <ActivityBar
+        activity={activity}
+        lang={lang}
+        t={t}
+        stopping={stopping}
+        onCancel={handleCancelActivity}
+      />
+
       <div className="studio-body">
         {showSidebar && (
           <PageSidebar
             pages={pages}
             activePageId={activePageId}
+            selectedPageIds={selectedPageIds}
             query={query}
             searchHits={searchHits}
             collapsed={sidebarCollapsed}
             t={t}
             onChangeQuery={setQuery}
             onSelectPage={(pid) => setActivePageId(pid)}
+            onToggleSelectPage={handleToggleSelectPage}
+            onSelectAllPages={(ids) => setSelectedPageIds(ids)}
+            onClearSelectedPages={() => setSelectedPageIds([])}
             onSelectHit={(hit) => {
               setActivePageId(hit.page_id);
               setSelectedLineId(hit.line_id);
@@ -1421,6 +1678,9 @@ export default function App() {
           t={t}
           busy={busyAction !== null}
           initialFormat="pdf"
+          activePageId={activePageId}
+          selectedPageIds={selectedPageIds}
+          totalPages={pages.length}
           onClose={() => setActiveModal(null)}
           onExport={handleExportDownload}
         />
