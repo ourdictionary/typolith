@@ -2,6 +2,31 @@
   "version": "2",
   "models": [
     {
+      "id": "cu-synodal-v3",
+      "title": "Church Slavonic Synodal Hybrid (v3, 64px RGB)",
+      "title_ru": "Церковнославянская синодальная (гибридная v3, 64px RGB)",
+      "tagline": "Fastest & most accurate 64px RGB ONNX model for Synodal editions and cinnabar headings.",
+      "tagline_ru": "Флагманская лёгкая 64px RGB ONNX-модель: цветная киноварь, сложная печать и скорость ~49 мс/стр.",
+      "description": "64px RGB hybrid ConvNeXt+SVTR+Conformer optical architecture (stride=2). Reads dense lines without truncation, preserves cinnabar rubrication cues in RGB, and cuts errors 3.3x overall (4x on Triodion 1915) vs v2.",
+      "description_ru": "Цветная архитектура 64 px RGB нового поколения: без обрезки длинных строк, уверенно видит киноварь и в 3,3 раза точнее прошлой версии (в 4 раза — на сложных изданиях вроде Триоди 1915).",
+      "script_profile": "cu-synodal",
+      "format": "onnx",
+      "status": "available",
+      "recommended": true,
+      "raise_top_px": 52,
+      "size_mb": 16.1,
+      "license": "CC BY-NC-SA 4.0",
+      "local_filename": "cu_synodal_v3.onnx",
+      "metrics": {
+        "cer_label": "0.13–0.18% CER (clean), 0.35% Std-4, 0.90% Macro-5",
+        "cer_label_ru": "0,13–0,18% (чистая печать), 0,35% Std-4, 0,90% Macro-5",
+        "speed_label": "CPU ~49 ms/line (20.6 lines/s)",
+        "speed_label_ru": "CPU ~49 мс/стр. (20,6 стр/с)"
+      },
+      "notes": "Requires raise_top_px >= 52 for upper diacritics and superscripts.",
+      "notes_ru": "Рекомендуемый верхний запас полигона raise_top_px ≥ 52 px."
+    },
+    {
       "id": "cu-synodal-v2",
       "title": "Church Slavonic Synodal Universal (v2)",
       "title_ru": "Церковнославянская синодальная (универсальная v2)",
@@ -12,7 +37,7 @@
       "script_profile": "cu-synodal",
       "format": "onnx",
       "status": "coming_soon",
-      "recommended": true,
+      "recommended": false,
       "raise_top_px": 52,
       "size_mb": 61.2,
       "license": "Apache-2.0",
