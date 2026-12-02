@@ -14,6 +14,7 @@ import type { Messages } from "../i18n";
 import { lineCropUrl } from "../platform";
 import type { ColorSpan, LangCode, LineStatus, TextLine } from "../types";
 import { CodeMirrorLineEditor, type CodeMirrorLineEditorHandle } from "./CodeMirrorLineEditor";
+import { CustomSelect, type SelectOption } from "./CustomSelect";
 import { GraphemePalette } from "./GraphemePalette";
 
 interface LineStripEditorProps {
@@ -205,6 +206,16 @@ export function LineStripEditor({
     return null;
   }, [optical?.text, vlm?.text]);
 
+  const statusOptions = useMemo<Array<SelectOption<LineStatus>>>(
+    () => [
+      { value: "ok", label: t.statusOk, dotColor: "var(--accent)" },
+      { value: "low_conf", label: t.statusLowConf, dotColor: "var(--warning)" },
+      { value: "disagree", label: t.statusDisagree, dotColor: "var(--rubric)" },
+      { value: "verified", label: t.statusVerified, dotColor: "var(--verified)" },
+    ],
+    [t]
+  );
+
   const cropVersion = useMemo(
     () => (line ? line.polygon.map((p) => `${p[0]},${p[1]}`).join(";") : ""),
     [line?.polygon]
@@ -262,21 +273,17 @@ export function LineStripEditor({
           </div>
           <span className="mono-num strip-line-id">{line.id}</span>
           {isDirty && <span className="unsaved-pill">{t.unsavedBadge}</span>}
-          <select
+          <CustomSelect
+            size="sm"
             className={`status-select status-${draftStatus}`}
             value={draftStatus}
-            onChange={(e) => {
-              const st = e.target.value as LineStatus;
+            options={statusOptions}
+            onChange={(st) => {
               setDraftStatus(st);
               void commit(st, false);
             }}
-            aria-label="Line status"
-          >
-            <option value="ok">{t.statusOk}</option>
-            <option value="low_conf">{t.statusLowConf}</option>
-            <option value="disagree">{t.statusDisagree}</option>
-            <option value="verified">{t.statusVerified}</option>
-          </select>
+            ariaLabel="Line status"
+          />
 
           {line.conf !== null && (
             <span className="conf-pill mono-num">

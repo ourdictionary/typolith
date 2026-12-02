@@ -1,5 +1,6 @@
 import {
   BookOpen,
+  BookType,
   CheckCircle2,
   Code2,
   Cpu,
@@ -9,14 +10,17 @@ import {
   FileText,
   FolderUp,
   GraduationCap,
+  Layers,
   RefreshCw,
   ReplaceAll,
   ShieldCheck,
+  SlidersHorizontal,
   Sparkles,
   UploadCloud,
+  Wrench,
   X,
 } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import type { Messages } from "../i18n";
 import { apiUrl } from "../platform";
 import type {
@@ -30,6 +34,7 @@ import type {
   ScriptProfile,
   TrainPreview,
 } from "../types";
+import { CustomSelect, type SelectOption } from "./CustomSelect";
 
 interface ModalFrameProps {
   title: string;
@@ -575,6 +580,12 @@ interface SettingsDrawerProps {
   onClose: () => void;
 }
 
+function formatOnnxProviders(providers: string[]): string[] {
+  return providers
+    .map((p) => p.replace(/ExecutionProvider$/, ""))
+    .filter((p) => p && p !== "Azure");
+}
+
 export function SettingsDrawer({
   t,
   project,
@@ -608,149 +619,174 @@ export function SettingsDrawer({
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (target?.closest('[data-typolith-portal="true"]')) return;
       if (e.key === "Escape") onClose();
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, [onClose]);
 
+  const profileOptions = useMemo<Array<SelectOption<ScriptProfile>>>(
+    () => [
+      { value: "cu-synodal", label: "cu-synodal", description: t.profileCuDesc },
+      { value: "pre-1918", label: "pre-1918", description: t.profilePre1918Desc },
+      { value: "belarusian-hist", label: "belarusian-hist", description: t.profileBelDesc },
+      { value: "polytonic", label: "polytonic", description: t.profilePolyDesc },
+    ],
+    [t]
+  );
+
+  const fontOptions = useMemo<Array<SelectOption<FontPreset>>>(
+    () => [
+      { value: "auto", label: t.fontPresetAuto },
+      { value: "academic", label: t.fontPresetAcademic },
+      { value: "slavonic", label: t.fontPresetSlavonic },
+      { value: "sans", label: t.fontPresetSans },
+      { value: "mono", label: t.fontPresetMono },
+    ],
+    [t]
+  );
+
+  const scopeOptions = useMemo<Array<SelectOption<"shared" | "project">>>(
+    () => [
+      { value: "shared", label: t.modelScopeShared },
+      { value: "project", label: t.modelScopeProject },
+    ],
+    [t]
+  );
+
+  const onnxProviders = engines?.optical.onnxruntime
+    ? formatOnnxProviders(engines.optical.onnx_providers)
+    : [];
+
   return (
     <div className="drawer-backdrop" onMouseDown={onClose}>
       <aside className="settings-drawer" onMouseDown={(e) => e.stopPropagation()}>
         <div className="modal-head">
-          <h2>{t.settingsTitleFull}</h2>
-          <button type="button" className="tb-icon-btn" onClick={onClose}>
-            <X size={16} />
+          <div>
+            <h2>{t.settingsTitleFull}</h2>
+            <p className="modal-sub">{t.settingsSubtitle}</p>
+          </div>
+          <button type="button" className="tb-icon-btn" onClick={onClose} aria-label={t.modalClose}>
+            <X size={17} />
           </button>
         </div>
 
         <div className="drawer-body">
-          <label className="field">
-            <span>{t.projectName}</span>
-            <input type="text" value={name} onChange={(e) => setName(e.target.value)} />
-          </label>
-
-          <label className="field">
-            <span>{t.scriptProfile}</span>
-            <select
-              value={profile}
-              onChange={(e) => setProfile(e.target.value as ScriptProfile)}
-            >
-              <option value="cu-synodal">cu-synodal (Church Slavonic)</option>
-              <option value="pre-1918">pre-1918 (Pre-reform Cyrillic)</option>
-              <option value="belarusian-hist">belarusian-hist (Historical Belarusian / HSBM)</option>
-              <option value="polytonic">polytonic (Ancient / Polytonic Greek)</option>
-            </select>
-          </label>
-
-          <label className="field">
-            <span>{t.transcriptionFont}</span>
-            <select
-              value={fontPreset}
-              onChange={(e) => onChangeFontPreset(e.target.value as FontPreset)}
-            >
-              <option value="auto">{t.fontPresetAuto}</option>
-              <option value="academic">{t.fontPresetAcademic}</option>
-              <option value="slavonic">{t.fontPresetSlavonic}</option>
-              <option value="sans">{t.fontPresetSans}</option>
-              <option value="mono">{t.fontPresetMono}</option>
-            </select>
-          </label>
-
-          <label className="field">
-            <span>
-              {t.raiseTopSetting}: <strong className="mono-num">{raiseTop} px</strong>
-            </span>
-            <input
-              type="range"
-              min={0}
-              max={120}
-              value={raiseTop}
-              onChange={(e) => setRaiseTop(Number(e.target.value))}
-            />
-            <small className="muted">{t.raiseTopHelp}</small>
-          </label>
-
-          <label className="checkbox-field" title={t.autoRaiseTopHelp}>
-            <input
-              type="checkbox"
-              checked={autoRaiseTop}
-              onChange={(e) => setAutoRaiseTop(e.target.checked)}
-            />
-            <span>{t.autoRaiseTopLabel}</span>
-          </label>
-
-          <div className="drawer-actions">
-            <button
-              type="button"
-              className="btn-primary"
-              disabled={busy || !name.trim()}
-              onClick={() =>
-                void onSaveProject({
-                  name: name.trim(),
-                  script_profile: profile,
-                  raise_top_px: raiseTop,
-                  auto_raise_top: autoRaiseTop,
-                })
-              }
-            >
-              {t.saveSettings}
-            </button>
-            <button type="button" className="tb-btn" disabled={busy} onClick={() => void onReindex()}>
-              <RefreshCw size={14} />
-              <span>{t.reindexBtn}</span>
-            </button>
-          </div>
-
-          <div className="modal-divider" />
-
-          <h3>{t.enginesStatus}</h3>
-          {engines && (
-            <div className="engines-list">
-              <div className="engine-row">
-                <span>Layout: Projection</span>
-                <span className="pill-ok">Ready</span>
-              </div>
-              <div className="engine-row">
-                <span>Layout: Kraken blla</span>
-                <span className={engines.layout.blla ? "pill-ok" : "pill-muted"}>
-                  {engines.layout.blla ? "Ready" : t.notInstalled}
-                </span>
-              </div>
-              <div className="engine-row">
-                <span>Optical: ONNX Runtime</span>
-                <span className={engines.optical.onnxruntime ? "pill-ok" : "pill-muted"}>
-                  {engines.optical.onnxruntime
-                    ? engines.optical.onnx_providers.join(", ")
-                    : t.notInstalled}
-                </span>
-              </div>
-              <div className="engine-row">
-                <span>Optical: Kraken</span>
-                <span className={engines.optical.kraken ? "pill-ok" : "pill-muted"}>
-                  {engines.optical.kraken ? "Ready" : t.notInstalled}
-                </span>
-              </div>
+          {/* Section 1: Project & Display */}
+          <section className="settings-card">
+            <div className="settings-card-head">
+              <BookType size={16} />
+              <h3>{t.settingsSectionProject}</h3>
             </div>
-          )}
 
-          <h3>{t.modelsSection}</h3>
-          <div className="models-box">
+            <label className="field">
+              <span>{t.projectName}</span>
+              <input type="text" value={name} onChange={(e) => setName(e.target.value)} />
+            </label>
+
+            <div className="field">
+              <span>{t.scriptProfile}</span>
+              <CustomSelect
+                value={profile}
+                options={profileOptions}
+                onChange={setProfile}
+                ariaLabel={t.scriptProfile}
+              />
+            </div>
+
+            <div className="field">
+              <span>{t.transcriptionFont}</span>
+              <CustomSelect
+                value={fontPreset}
+                options={fontOptions}
+                onChange={onChangeFontPreset}
+                ariaLabel={t.transcriptionFont}
+              />
+            </div>
+          </section>
+
+          {/* Section 2: Line Layout */}
+          <section className="settings-card">
+            <div className="settings-card-head">
+              <SlidersHorizontal size={16} />
+              <h3>{t.settingsSectionLayout}</h3>
+            </div>
+
+            <div className="field">
+              <div className="field-label-row">
+                <span>{t.raiseTopSetting}</span>
+                <span className="value-pill mono-num">{raiseTop} px</span>
+              </div>
+              <input
+                type="range"
+                className="styled-range"
+                min={0}
+                max={120}
+                value={raiseTop}
+                onChange={(e) => setRaiseTop(Number(e.target.value))}
+              />
+              <small className="field-help">{t.raiseTopHelp}</small>
+            </div>
+
+            <label className="checkbox-field" title={t.autoRaiseTopHelp}>
+              <input
+                type="checkbox"
+                checked={autoRaiseTop}
+                onChange={(e) => setAutoRaiseTop(e.target.checked)}
+              />
+              <span>{t.autoRaiseTopLabel}</span>
+            </label>
+
+            <div className="settings-card-footer">
+              <button
+                type="button"
+                className="btn-primary"
+                disabled={busy || !name.trim()}
+                onClick={() =>
+                  void onSaveProject({
+                    name: name.trim(),
+                    script_profile: profile,
+                    raise_top_px: raiseTop,
+                    auto_raise_top: autoRaiseTop,
+                  })
+                }
+              >
+                {t.saveSettings}
+              </button>
+            </div>
+          </section>
+
+          {/* Section 3: Recognition Models */}
+          <section className="settings-card">
+            <div className="settings-card-head">
+              <Layers size={16} />
+              <h3>{t.settingsSectionModels}</h3>
+            </div>
+
             {engines && engines.local_models.length > 0 ? (
-              engines.local_models.map((m) => (
-                <div key={m} className="model-item mono-num">
-                  <Cpu size={13} />
-                  <span>{m.split("/").pop()}</span>
-                </div>
-              ))
+              <div className="models-list">
+                {engines.local_models.map((m) => {
+                  const filename = m.split("/").pop() ?? m;
+                  const ext = filename.includes(".") ? filename.split(".").pop()?.toUpperCase() : "MODEL";
+                  return (
+                    <div key={m} className="model-item">
+                      <Cpu size={15} className="model-item-icon" />
+                      <span className="model-item-name mono-num">{filename}</span>
+                      <span className="model-format-pill mono-num">{ext}</span>
+                    </div>
+                  );
+                })}
+              </div>
             ) : (
-              <p className="muted">{t.noLocalModels}</p>
+              <p className="field-help">{t.noLocalModels}</p>
             )}
 
             <div className="model-upload-box">
-              <p className="muted model-upload-hint">{t.modelUploadHint}</p>
+              <p className="model-upload-hint">{t.modelUploadHint}</p>
               <label className="tb-btn file-picker-label">
-                <FolderUp size={14} />
+                <FolderUp size={15} />
                 <span>{t.modelChooseFiles}</span>
                 <input
                   key={modelInputKey}
@@ -762,19 +798,23 @@ export function SettingsDrawer({
                 />
               </label>
               {modelFiles && modelFiles.length > 0 && (
-                <div className="model-upload-files mono-num">
-                  {Array.from(modelFiles)
-                    .map((f) => f.name)
-                    .join(", ")}
+                <div className="model-upload-files">
+                  {Array.from(modelFiles).map((f) => (
+                    <span key={f.name} className="file-chip mono-num">
+                      {f.name}
+                    </span>
+                  ))}
                 </div>
               )}
-              <select
-                value={modelScope}
-                onChange={(e) => setModelScope(e.target.value as "shared" | "project")}
-              >
-                <option value="shared">{t.modelScopeShared}</option>
-                <option value="project">{t.modelScopeProject}</option>
-              </select>
+              <div className="field">
+                <span>{t.modelScopeLabel}</span>
+                <CustomSelect
+                  value={modelScope}
+                  options={scopeOptions}
+                  onChange={setModelScope}
+                  ariaLabel={t.modelScopeLabel}
+                />
+              </div>
               <button
                 type="button"
                 className="btn-primary"
@@ -788,23 +828,81 @@ export function SettingsDrawer({
                   }
                 }}
               >
-                <UploadCloud size={14} />
+                <UploadCloud size={15} />
                 <span>{t.modelUploadRun}</span>
               </button>
             </div>
 
             {engines?.registry.models.map((entry) => (
               <div key={entry.id} className="registry-entry">
-                <strong>{entry.title}</strong>
-                <span className="mono-num">
-                  {entry.script_profile} · raise_top={entry.raise_top_px}px
-                </span>
-                {entry.notes && <small>{entry.notes}</small>}
+                <div className="registry-entry-top">
+                  <strong>{entry.title}</strong>
+                  <span className="registry-badge mono-num">
+                    {entry.script_profile} · {entry.raise_top_px}px
+                  </span>
+                </div>
+                {entry.notes && <small className="field-help">{entry.notes}</small>}
               </div>
             ))}
 
-            <code className="code-hint">{t.onnxHint}</code>
-          </div>
+            <details className="code-hint-details">
+              <summary>{t.onnxHintSummary}</summary>
+              <code className="code-hint">{t.onnxHint}</code>
+            </details>
+          </section>
+
+          {/* Section 4: Engines & Maintenance */}
+          <section className="settings-card">
+            <div className="settings-card-head">
+              <Wrench size={16} />
+              <h3>{t.settingsSectionEngines}</h3>
+            </div>
+
+            {engines && (
+              <div className="engines-list">
+                <div className="engine-row">
+                  <span className="engine-name">Layout: Projection</span>
+                  <span className="pill-ok">Ready</span>
+                </div>
+                <div className="engine-row">
+                  <span className="engine-name">Layout: Kraken blla</span>
+                  <span className={engines.layout.blla ? "pill-ok" : "pill-muted"}>
+                    {engines.layout.blla ? "Ready" : t.notInstalled}
+                  </span>
+                </div>
+                <div className="engine-row">
+                  <span className="engine-name">Optical: ONNX Runtime</span>
+                  {onnxProviders.length > 0 ? (
+                    <div className="provider-chips">
+                      {onnxProviders.map((prov) => (
+                        <span key={prov} className="provider-chip mono-num">
+                          {prov}
+                        </span>
+                      ))}
+                    </div>
+                  ) : (
+                    <span className="pill-muted">{t.notInstalled}</span>
+                  )}
+                </div>
+                <div className="engine-row">
+                  <span className="engine-name">Optical: Kraken</span>
+                  <span className={engines.optical.kraken ? "pill-ok" : "pill-muted"}>
+                    {engines.optical.kraken ? "Ready" : t.notInstalled}
+                  </span>
+                </div>
+              </div>
+            )}
+
+            <div className="modal-divider" />
+
+            <div className="maintenance-block">
+              <button type="button" className="tb-btn" disabled={busy} onClick={() => void onReindex()}>
+                <RefreshCw size={15} />
+                <span>{t.reindexBtn}</span>
+              </button>
+              <small className="field-help">{t.reindexHelp}</small>
+            </div>
+          </section>
         </div>
       </aside>
     </div>

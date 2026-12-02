@@ -1,4 +1,4 @@
-import { UploadCloud, X } from "lucide-react";
+import { AlertCircle, CheckCircle2, UploadCloud, X } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { LineStripEditor } from "./components/LineStripEditor";
 import {
@@ -66,8 +66,13 @@ export default function App() {
   });
   const [lang, setLang] = useState<LangCode>(() => {
     const saved = localStorage.getItem("typolith_lang");
-    return saved === "ru" ? "ru" : "en";
+    if (saved === "ru" || saved === "en") return saved;
+    if (typeof navigator !== "undefined" && navigator.language?.toLowerCase().startsWith("ru")) {
+      return "ru";
+    }
+    return "en";
   });
+  const [appVersion, setAppVersion] = useState<string>("0.4.3");
   const [fontPreset, setFontPreset] = useState<FontPreset>(() => {
     const saved = localStorage.getItem("typolith_font_preset");
     if (
@@ -162,10 +167,11 @@ export default function App() {
 
   const loadOverview = useCallback(async () => {
     try {
-      const [projRes, pagesRes, engRes] = await Promise.all([
+      const [projRes, pagesRes, engRes, healthRes] = await Promise.all([
         fetch(apiUrl("/api/project")),
         fetch(apiUrl("/api/pages")),
         fetch(apiUrl("/api/engines")),
+        fetch(apiUrl("/api/health")),
       ]);
       if (!projRes.ok || !pagesRes.ok) {
         throw new Error("Failed to load Typolith project");
@@ -179,6 +185,12 @@ export default function App() {
         const engData = (await engRes.json()) as EnginesInfo;
         setEngines(engData);
         setSelectedModel((prev) => prev || engData.local_models[0] || "");
+      }
+      if (healthRes.ok) {
+        const healthData = (await healthRes.json()) as { version?: string };
+        if (healthData.version) {
+          setAppVersion(healthData.version);
+        }
       }
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -1209,6 +1221,7 @@ export default function App() {
       style={{ "--editor-font-size": `${editorFontSize}px` } as React.CSSProperties}
     >
       <TopBar
+        appVersion={appVersion}
         project={project}
         engines={engines}
         activePageId={activePageId}
@@ -1372,18 +1385,20 @@ export default function App() {
       {(error || notice) && (
         <div className="toast-stack">
           {error && (
-            <div className="toast toast-error">
+            <div className="toast toast-error" role="alert">
+              <AlertCircle size={16} className="toast-icon" />
               <span>{error}</span>
-              <button type="button" onClick={() => setError(null)}>
-                <X size={13} />
+              <button type="button" onClick={() => setError(null)} aria-label="Close">
+                <X size={14} />
               </button>
             </div>
           )}
           {notice && !error && (
-            <div className="toast toast-info">
+            <div className="toast toast-info" role="status">
+              <CheckCircle2 size={16} className="toast-icon toast-icon-ok" />
               <span>{notice}</span>
-              <button type="button" onClick={() => setNotice(null)}>
-                <X size={13} />
+              <button type="button" onClick={() => setNotice(null)} aria-label="Close">
+                <X size={14} />
               </button>
             </div>
           )}

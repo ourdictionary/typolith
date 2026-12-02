@@ -6,7 +6,10 @@ import {
   Cpu,
   Download,
   FilePlus2,
+  Files,
+  FileText,
   Flame,
+  FolderPlus,
   GraduationCap,
   HelpCircle,
   Maximize2,
@@ -18,7 +21,7 @@ import {
   Sun,
   Undo2,
 } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import type { Messages } from "../i18n";
 import type {
   EnginesInfo,
@@ -28,8 +31,11 @@ import type {
   ThemeMode,
   WorkspaceMode,
 } from "../types";
+import { CustomSelect, type SelectOption } from "./CustomSelect";
+import { TypolithLogo } from "./TypolithLogo";
 
 interface TopBarProps {
+  appVersion: string;
   project: ProjectInfo | null;
   engines: EnginesInfo | null;
   activePageId: string | null;
@@ -64,6 +70,7 @@ interface TopBarProps {
 }
 
 export function TopBar({
+  appVersion,
   project,
   engines,
   activePageId,
@@ -101,13 +108,38 @@ export function TopBar({
 
   useEffect(() => {
     const onDocClick = (evt: MouseEvent) => {
-      if (menuHostRef.current && !menuHostRef.current.contains(evt.target as Node)) {
+      const target = evt.target as HTMLElement | null;
+      if (target?.closest('[data-typolith-portal="true"]')) return;
+      if (menuHostRef.current && target && !menuHostRef.current.contains(target)) {
         setOpenMenu(null);
       }
     };
     window.addEventListener("mousedown", onDocClick);
     return () => window.removeEventListener("mousedown", onDocClick);
   }, []);
+
+  const layoutOptions = useMemo<Array<SelectOption<LayoutBackend>>>(
+    () => [
+      { value: "auto", label: t.engineAuto },
+      { value: "projection", label: t.engineProjection },
+      {
+        value: "blla",
+        label: t.engineBlla,
+        badge: engines?.layout.blla ? undefined : t.notInstalled,
+        disabled: !engines?.layout.blla,
+      },
+    ],
+    [t, engines?.layout.blla]
+  );
+
+  const modelOptions = useMemo<Array<SelectOption<string>>>(
+    () =>
+      (engines?.local_models ?? []).map((m) => ({
+        value: m,
+        label: m.split("/").pop() ?? m,
+      })),
+    [engines?.local_models]
+  );
 
   const stats = project?.stats;
   const totalLines = stats?.lines ?? 0;
@@ -117,58 +149,21 @@ export function TopBar({
   return (
     <header className="studio-topbar" ref={menuHostRef}>
       <div className="topbar-brand">
-        <div className="brand-mark" aria-hidden="true">
-          <svg width="34" height="34" viewBox="0 0 36 36">
-            <rect
-              x="0.5"
-              y="0.5"
-              width="35"
-              height="35"
-              rx="8"
-              fill="var(--logo-bg)"
-              stroke="var(--logo-border)"
-              strokeWidth="1"
-            />
-            <path
-              d="M9.5 29.5L13 24.5M9.5 29.5L11.2 23.2C14.2 17.5 19.6 11.4 27 6.5C24.5 14 20.6 20 14.5 24.8L9.5 29.5Z"
-              fill="none"
-              stroke="var(--logo-silver)"
-              strokeWidth="1.25"
-              strokeLinecap="round"
-              strokeLinejoin="round"
-            />
-            <path
-              d="M10.5 28L26.8 6.8"
-              stroke="var(--logo-silver)"
-              strokeWidth="1.45"
-              strokeLinecap="round"
-            />
-            <g stroke="var(--logo-gold)" strokeWidth="0.9" strokeOpacity="0.88" fill="none">
-              <path d="M27 6.5L17.5 10.5L13 18L11.2 23.2" />
-              <path d="M27 6.5L25.5 14.8L20.5 20.5L14.5 24.8" />
-              <path d="M17.5 10.5L19.2 14.5L13 18L20.5 20.5L25.5 14.8L19.2 14.5Z" />
-            </g>
-            <circle cx="17.5" cy="10.5" r="1.5" fill="var(--logo-gold)" />
-            <circle cx="25.5" cy="14.8" r="1.5" fill="var(--logo-gold)" />
-            <circle cx="13" cy="18" r="1.3" fill="var(--logo-silver)" />
-            <circle cx="20.5" cy="20.5" r="1.3" fill="var(--logo-gold)" />
-            <circle cx="19.2" cy="14.5" r="1.05" fill="var(--logo-gold)" />
-          </svg>
+        <div className="brand-mark">
+          <TypolithLogo width={27} height={40} />
         </div>
         <div className="brand-titles">
-          <div className="brand-row">
-            <span className="brand-name">Typolith</span>
-            {project && (
-              <span className="profile-badge">{project.manifest.script_profile}</span>
-            )}
-          </div>
-          <span className="project-name-sub">
-            {project ? project.manifest.name : t.appSubtitle}
-          </span>
+          <span className="brand-name">Typolith</span>
+          <span className="brand-version mono-num">v{appVersion}</span>
         </div>
+      </div>
 
+      <div className="topbar-main">
         {project && stats && (
-          <div className="project-progress-box" title={`${stats.verified}/${stats.lines} ${t.verifiedOf}`}>
+          <div
+            className="project-progress-box"
+            title={`${project.manifest.name} · ${stats.verified}/${stats.lines} ${t.verifiedOf}`}
+          >
             <div className="progress-labels">
               <span className="mono-num">
                 {stats.verified}/{stats.lines}
@@ -191,7 +186,6 @@ export function TopBar({
             </div>
           </div>
         )}
-      </div>
 
       <div className="topbar-pipeline">
         <button
@@ -220,40 +214,37 @@ export function TopBar({
           {openMenu === "segment" && (
             <div className="popover-menu">
               <div className="popover-label">{t.segmentEngineLabel}</div>
-              <select
-                className="popover-select"
+              <CustomSelect
+                size="md"
                 value={layoutBackend}
-                onChange={(e) => onChangeLayoutBackend(e.target.value as LayoutBackend)}
-              >
-                <option value="auto">{t.engineAuto}</option>
-                <option value="projection">{t.engineProjection}</option>
-                <option value="blla" disabled={!engines?.layout.blla}>
-                  {t.engineBlla}
-                  {engines?.layout.blla ? "" : ` (${t.notInstalled})`}
-                </option>
-              </select>
+                options={layoutOptions}
+                onChange={onChangeLayoutBackend}
+                ariaLabel={t.segmentEngineLabel}
+              />
               <div className="popover-sep" />
               <button
                 type="button"
-                className="popover-item"
+                className="popover-item popover-item-icon"
                 disabled={!activePageId || busyAction !== null}
                 onClick={() => {
                   setOpenMenu(null);
                   onSegmentCurrent();
                 }}
               >
-                {t.segmentPage}
+                <FileText size={15} />
+                <span>{t.segmentPage}</span>
               </button>
               <button
                 type="button"
-                className="popover-item"
+                className="popover-item popover-item-icon"
                 disabled={(project?.stats.pages ?? 0) === 0 || busyAction !== null}
                 onClick={() => {
                   setOpenMenu(null);
                   onSegmentAll();
                 }}
               >
-                {t.segmentAll}
+                <Files size={15} />
+                <span>{t.segmentAll}</span>
               </button>
             </div>
           )}
@@ -276,49 +267,48 @@ export function TopBar({
               <div className="popover-label">{t.recognizeOpticalSection}</div>
               {engines && engines.local_models.length > 0 ? (
                 <>
-                  <select
-                    className="popover-select"
+                  <CustomSelect
+                    size="md"
                     value={selectedModel}
-                    onChange={(e) => onChangeSelectedModel(e.target.value)}
-                  >
-                    {engines.local_models.map((m) => (
-                      <option key={m} value={m}>
-                        {m.split("/").pop() ?? m}
-                      </option>
-                    ))}
-                  </select>
+                    options={modelOptions}
+                    onChange={onChangeSelectedModel}
+                    ariaLabel={t.recognizeOpticalSection}
+                  />
                   <button
                     type="button"
-                    className="popover-item"
+                    className="popover-item popover-item-icon"
                     disabled={!activePageId || !pageHasLines || busyAction !== null}
                     onClick={() => {
                       setOpenMenu(null);
                       onRecognizeCurrent();
                     }}
                   >
-                    {t.recognizePage}
+                    <FileText size={15} />
+                    <span>{t.recognizePage}</span>
                   </button>
                   <button
                     type="button"
-                    className="popover-item"
+                    className="popover-item popover-item-icon"
                     disabled={(project?.stats.pages ?? 0) === 0 || busyAction !== null}
                     onClick={() => {
                       setOpenMenu(null);
                       onRecognizeAll();
                     }}
                   >
-                    {t.recognizeAll}
+                    <Files size={15} />
+                    <span>{t.recognizeAll}</span>
                   </button>
                   <div className="popover-sep" />
                   <button
                     type="button"
-                    className="popover-item"
+                    className="popover-item popover-item-icon"
                     onClick={() => {
                       setOpenMenu(null);
                       onOpenSettings();
                     }}
                   >
-                    + {t.addModelBtn}
+                    <FolderPlus size={15} />
+                    <span>{t.addModelBtn}</span>
                   </button>
                 </>
               ) : (
@@ -326,13 +316,14 @@ export function TopBar({
                   <p>{t.noLocalModels}</p>
                   <button
                     type="button"
-                    className="popover-item"
+                    className="popover-item popover-item-icon"
                     onClick={() => {
                       setOpenMenu(null);
                       onOpenSettings();
                     }}
                   >
-                    + {t.addModelBtn}
+                    <FolderPlus size={15} />
+                    <span>{t.addModelBtn}</span>
                   </button>
                 </div>
               )}
@@ -347,7 +338,7 @@ export function TopBar({
                   onOpenVlm();
                 }}
               >
-                <Sparkles size={14} />
+                <Sparkles size={15} />
                 <span>{t.recognizeVlmAction}</span>
               </button>
             </div>
@@ -501,6 +492,7 @@ export function TopBar({
             <Settings2 size={18} />
           </button>
         </div>
+      </div>
       </div>
     </header>
   );
