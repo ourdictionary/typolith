@@ -11,3 +11,7 @@ frontend/dist/
 *.typolith.db-*
 .DS_Store
 models/weights/
+models/*.onnx
+models/*.safetensors
+models/*.mlmodel
+models/*.typolith-model.json
