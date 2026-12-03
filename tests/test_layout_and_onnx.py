@@ -351,3 +351,51 @@ def test_onnx_power_mode_threads_and_api(tmp_path: Path) -> None:
         json={"model_path": str(onnx_path), "backend": "onnx", "power_mode": "turbo"},
     )
     assert res_invalid.status_code == 422
+
+
+def test_onnx_layout_engine_and_paper_tone_crop(tmp_path: Path) -> None:
+    from typolith.engines.layout import available_layout_backends, get_layout_engine
+    from typolith.engines.layout_onnx import OnnxLayoutEngine
+    from typolith.engines.optical import _crop_masked_line
+    from typolith.ir.models import TextLine
+
+    # Verify paper-tone polygon fill and horizontal padding on a warm-paper crop
+    warm_bg = (232, 220, 196)
+    warm_page = Image.new("RGB", (200, 100), warm_bg)
+    dr = ImageDraw.Draw(warm_page)
+    dr.rectangle((30, 35, 160, 55), fill=(25, 22, 20))
+    line = TextLine(
+        id="p0001_l001",
+        reading_order=0,
+        baseline=[(30, 52), (160, 52)],
+        polygon=[(30, 25), (160, 28), (160, 62), (30, 60)],
+    )
+    crop = _crop_masked_line(warm_page, line, pad_x=4)
+    assert crop.size[0] == (160 - 30 + 1) + 8
+    # Corner pixel outside polygon should match warm paper tone rather than pure white
+    corner = crop.getpixel((0, crop.size[1] - 1))
+    assert abs(corner[0] - warm_bg[0]) <= 3 and abs(corner[2] - warm_bg[2]) <= 3
+
+    # Verify ONNX layout backend discovery and execution if weights are installed locally
+    backends = available_layout_backends()
+    assert "onnx-layout" in backends
+    if backends["onnx-layout"]:
+        eng = get_layout_engine("auto")
+        assert isinstance(eng, OnnxLayoutEngine)
+        assert eng.name == "onnx-layout"
+
+        # API must not expose layout ONNX weights inside optical local_models
+        proj_dir = tmp_path / "layout_api_check"
+        assert cli_main(["init", str(proj_dir), "--name", "Layout API Check"]) == 0
+        client = TestClient(create_app(project_dir=proj_dir))
+        eng_resp = client.get("/api/engines")
+        assert eng_resp.status_code == 200
+        payload = eng_resp.json()
+        assert payload["layout"]["onnx-layout"] is True
+        assert all("typolith_layout" not in Path(p).name for p in payload["local_models"])
+
+        # Synthetic two-box page triggers graceful fallback in auto mode instead of returning empty
+        synth = tmp_path / "synth_auto.png"
+        _make_one_col_page(synth)
+        regs = eng.segment_page(synth, page_id="p0001")
+        assert sum(len(r.lines) for r in regs) >= 1

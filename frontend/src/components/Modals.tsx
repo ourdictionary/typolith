@@ -1018,6 +1018,12 @@ export function SettingsDrawer({
             {engines && (
               <div className="engines-list">
                 <div className="engine-row">
+                  <span className="engine-name">Layout: Typolith-Layout (ONNX)</span>
+                  <span className={engines.layout["onnx-layout"] ? "pill-ok" : "pill-muted"}>
+                    {engines.layout["onnx-layout"] ? "Ready" : t.notInstalled}
+                  </span>
+                </div>
+                <div className="engine-row">
                   <span className="engine-name">Layout: Projection</span>
                   <span className="pill-ok">Ready</span>
                 </div>

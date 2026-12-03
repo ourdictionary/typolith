@@ -76,6 +76,7 @@ function getDevicePriors(engines: EnginesInfo | null) {
     return {
       ocrMsPerLine: 22,
       ocrOverheadMsPerPage: 350,
+      segmentOnnxLayout: 90,
       segmentProjection: 400,
       segmentBlla: 700,
     };
@@ -84,6 +85,7 @@ function getDevicePriors(engines: EnginesInfo | null) {
     return {
       ocrMsPerLine: 55,
       ocrOverheadMsPerPage: 450,
+      segmentOnnxLayout: 150,
       segmentProjection: 450,
       segmentBlla: 2500,
     };
@@ -92,6 +94,7 @@ function getDevicePriors(engines: EnginesInfo | null) {
     return {
       ocrMsPerLine: 95,
       ocrOverheadMsPerPage: 600,
+      segmentOnnxLayout: 250,
       segmentProjection: 750,
       segmentBlla: 4000,
     };
@@ -99,14 +102,17 @@ function getDevicePriors(engines: EnginesInfo | null) {
   return {
     ocrMsPerLine: 160,
     ocrOverheadMsPerPage: 800,
+    segmentOnnxLayout: 450,
     segmentProjection: 1200,
     segmentBlla: 6000,
   };
 }
 
 function resolvedBackendKey(backend: LayoutBackend, engines: EnginesInfo | null): string {
+  if (backend === "onnx-layout") return "onnx-layout";
   if (backend === "blla") return "blla";
   if (backend === "projection") return "projection";
+  if (engines?.layout["onnx-layout"]) return "onnx-layout";
   return engines?.layout.blla ? "blla" : "projection";
 }
 
@@ -124,9 +130,11 @@ export function estimateSegmentSeconds(
   const perPageMs =
     typeof measured === "number" && measured > 0
       ? measured
-      : key === "blla"
-        ? priors.segmentBlla
-        : priors.segmentProjection;
+      : key === "onnx-layout"
+        ? priors.segmentOnnxLayout
+        : key === "blla"
+          ? priors.segmentBlla
+          : priors.segmentProjection;
   return {
     seconds: Math.max(0.4, (pageCount * perPageMs) / 1000),
     calibrated: sampleCount > 0,

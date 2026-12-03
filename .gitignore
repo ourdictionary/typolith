@@ -15,3 +15,4 @@ models/*.onnx
 models/*.safetensors
 models/*.mlmodel
 models/*.typolith-model.json
+models/*.meta.json

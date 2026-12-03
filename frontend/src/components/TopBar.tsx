@@ -147,6 +147,12 @@ export function TopBar({
   const layoutOptions = useMemo<Array<SelectOption<LayoutBackend>>>(
     () => [
       { value: "auto", label: t.engineAuto },
+      {
+        value: "onnx-layout",
+        label: t.engineOnnxLayout,
+        badge: engines?.layout["onnx-layout"] ? undefined : t.notInstalled,
+        disabled: !engines?.layout["onnx-layout"],
+      },
       { value: "projection", label: t.engineProjection },
       {
         value: "blla",
@@ -155,7 +161,7 @@ export function TopBar({
         disabled: !engines?.layout.blla,
       },
     ],
-    [t, engines?.layout.blla]
+    [t, engines?.layout]
   );
 
   const modelOptions = useMemo<Array<SelectOption<string>>>(() => {

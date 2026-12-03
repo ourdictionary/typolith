@@ -572,7 +572,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_seg = sub.add_parser("segment", help="Segment project pages into regions, baselines, and raised polygons")
     p_seg.add_argument("project", help="Existing Typolith project directory")
-    p_seg.add_argument("--backend", default="auto", choices=["auto", "projection", "blla"], help="Layout engine")
+    p_seg.add_argument("--backend", default="auto", choices=["auto", "onnx-layout", "projection", "blla"], help="Layout engine")
     p_seg.add_argument("--raise-top", type=int, default=None, help="Override raise_top px above baseline")
     p_seg.add_argument(
         "--auto-raise-top",
@@ -665,7 +665,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_bat.add_argument("project", help="Project directory (created if missing)")
     p_bat.add_argument("--source", default=None, help="Optional image folder, PDF, or DjVu to import")
     p_bat.add_argument("--dpi", type=int, default=300, help="DPI for PDF import and export")
-    p_bat.add_argument("--backend", default="auto", choices=["auto", "projection", "blla"], help="Layout backend")
+    p_bat.add_argument("--backend", default="auto", choices=["auto", "onnx-layout", "projection", "blla"], help="Layout backend")
     p_bat.add_argument("--model", default=None, help="Optional optical model path (.onnx / .safetensors)")
     p_bat.add_argument("--export-pdf", default=None, help="Optional Searchable PDF output path")
     p_bat.add_argument("--export-reprint-pdf", default=None, help="Optional 1:1 Digital Reprint PDF output path")

@@ -515,14 +515,25 @@ class KrakenBllaLayoutEngine:
 
 def available_layout_backends(kraken_bin: str | None = None) -> dict[str, bool]:
     """Report which layout backends are usable in the local environment."""
+    from typolith.engines.layout_onnx import OnnxLayoutEngine
+
     return {
+        "onnx-layout": OnnxLayoutEngine.is_available(),
         "projection": True,
         "blla": KrakenBllaLayoutEngine.is_available(kraken_bin=kraken_bin),
     }
 
 
 def get_layout_engine(backend: str = "auto", kraken_bin: str | None = None) -> LayoutEngine:
-    """Resolve requested layout engine backend ('auto', 'blla', or 'projection')."""
+    """Resolve requested layout engine backend ('auto', 'onnx-layout', 'blla', or 'projection')."""
+    from typolith.engines.layout_onnx import OnnxLayoutEngine
+
+    if backend == "onnx-layout":
+        if not OnnxLayoutEngine.is_available():
+            raise RuntimeError(
+                "Requested layout backend 'onnx-layout', but onnxruntime or models/typolith_layout_v1.onnx is missing."
+            )
+        return OnnxLayoutEngine()
     if backend == "blla":
         if not KrakenBllaLayoutEngine.is_available(kraken_bin=kraken_bin):
             raise RuntimeError("Requested layout backend 'blla', but kraken is not installed.")
@@ -530,6 +541,8 @@ def get_layout_engine(backend: str = "auto", kraken_bin: str | None = None) -> L
     if backend == "projection":
         return ProjectionLayoutEngine()
     if backend == "auto":
+        if OnnxLayoutEngine.is_available():
+            return OnnxLayoutEngine(fallback_to_projection=True)
         if kraken_bin or shutil.which("kraken"):
             return KrakenBllaLayoutEngine(kraken_bin=kraken_bin)
         return ProjectionLayoutEngine()

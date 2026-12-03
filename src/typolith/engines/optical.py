@@ -150,24 +150,42 @@ def resolve_model_meta_path(model_path: Path, meta_path: Path | None = None) -> 
     return stem_candidate
 
 
-def _crop_masked_line(rgb_image: Image.Image, line: TextLine) -> Image.Image:
+def _crop_masked_line(rgb_image: Image.Image, line: TextLine, pad_x: int = 4) -> Image.Image:
     w, h = rgb_image.size
     pts = line.polygon or line.baseline
     if not pts:
         return rgb_image
+    pad = max(0, int(pad_x))
     xs = [p[0] for p in pts]
     ys = [p[1] for p in pts]
-    x0 = max(0, min(xs))
+    x0 = max(0, min(xs) - pad)
     y0 = max(0, min(ys))
-    x1 = min(w, max(xs) + 1)
+    x1 = min(w, max(xs) + 1 + pad)
     y1 = min(h, max(ys) + 1)
     cw, ch = max(1, x1 - x0), max(1, y1 - y0)
     region_crop = rgb_image.crop((x0, y0, x0 + cw, y0 + ch))
     if len(line.polygon) >= 3:
         mask = Image.new("L", (cw, ch), 0)
-        shifted = [(px - x0, py - y0) for px, py in line.polygon]
+        poly_xs = [p[0] for p in line.polygon]
+        px_min, px_max = min(poly_xs), max(poly_xs)
+        shifted: list[tuple[int, int]] = []
+        for px, py in line.polygon:
+            sx = px - x0
+            if pad > 0:
+                if px <= px_min + 2:
+                    sx = max(0, sx - pad)
+                elif px >= px_max - 2:
+                    sx = min(cw - 1, sx + pad)
+            shifted.append((sx, py - y0))
         ImageDraw.Draw(mask).polygon(shifted, fill=255)
-        canvas = Image.new("RGB", (cw, ch), (255, 255, 255))
+        crop_np = np.asarray(region_crop, dtype=np.uint8)
+        mask_np = np.asarray(mask, dtype=np.uint8) > 0
+        if np.any(mask_np):
+            bg_vals = np.percentile(crop_np[mask_np], 80, axis=0)
+            bg = (int(round(float(bg_vals[0]))), int(round(float(bg_vals[1]))), int(round(float(bg_vals[2]))))
+        else:
+            bg = (255, 255, 255)
+        canvas = Image.new("RGB", (cw, ch), bg)
         canvas.paste(region_crop, (0, 0), mask)
         return canvas
     return region_crop

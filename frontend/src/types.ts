@@ -1,7 +1,7 @@
 export type Point = [number, number];
 export type LineStatus = "ok" | "low_conf" | "disagree" | "verified";
 export type PageStatus = "new" | "segmented" | "ocr" | "verified";
-export type LayoutBackend = "auto" | "projection" | "blla";
+export type LayoutBackend = "auto" | "onnx-layout" | "projection" | "blla";
 export type ScriptProfile = "cu-synodal" | "pre-1918" | "belarusian-hist" | "polytonic";
 export type FlaggedSortMode = "order" | "worst";
 export type WorkspaceMode = "studio" | "focus" | "reading";
@@ -162,6 +162,7 @@ export interface ModelInstallJob {
 
 export interface EnginesInfo {
   layout: {
+    "onnx-layout"?: boolean;
     projection: boolean;
     blla: boolean;
   };

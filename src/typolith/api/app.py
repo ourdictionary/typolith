@@ -186,6 +186,19 @@ def create_app(
     )
     proj_models_dir = resolved_dir / "models"
 
+    def _is_layout_onnx(path: Path) -> bool:
+        if path.suffix.lower() != ".onnx":
+            return False
+        meta_json = path.with_suffix(".meta.json")
+        if meta_json.is_file():
+            try:
+                data = json.loads(meta_json.read_text(encoding="utf-8"))
+                if isinstance(data, dict) and ("line_channels" in data or "region_classes" in data):
+                    return True
+            except Exception:
+                pass
+        return False
+
     def _discover_local_models() -> list[str]:
         local_models: list[str] = []
         seen_paths: set[str] = set()
@@ -194,6 +207,8 @@ def create_app(
                 continue
             for item in sorted(mdir.iterdir()):
                 if item.is_file() and item.suffix.lower() in {".onnx", ".safetensors", ".mlmodel"}:
+                    if _is_layout_onnx(item):
+                        continue
                     s = str(item.resolve())
                     if s not in seen_paths:
                         seen_paths.add(s)

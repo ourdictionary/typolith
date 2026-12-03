@@ -1,0 +1,978 @@
+"""Local neural page layout segmentation via ONNX Runtime (Typolith-Layout)."""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import math
+import os
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+from PIL import Image
+
+from typolith.engines.geometry import raise_polygon_top
+from typolith.engines.optical import PowerMode, resolve_onnx_threads, select_onnx_providers
+from typolith.ir.models import TextLine, TextRegion
+
+OUT_STRIDE = 4
+INPUT_MULTIPLE = 32
+DEFAULT_MAX_SIDE = 1024
+GEOM_SCALE_PX = 64.0
+
+REGION_CLASSES: tuple[str, ...] = (
+    "paragraph",
+    "heading",
+    "header",
+    "page-number",
+    "marginalia",
+    "footnote",
+    "drop-capital",
+    "ornament",
+    "table",
+    "separator",
+)
+RUBRIC_CHANNEL_IDX = len(REGION_CLASSES)
+
+_SESSION_CACHE: dict[tuple[str, PowerMode], tuple[Any, dict[str, Any]]] = {}
+
+
+def _sigmoid(arr: np.ndarray) -> np.ndarray:
+    clipped = np.clip(arr.astype(np.float32, copy=False), -40.0, 40.0)
+    return 1.0 / (1.0 + np.exp(-clipped))
+
+
+def resolve_default_layout_model_path(model_path: Path | None = None) -> Path | None:
+    """Resolve the local Typolith-Layout ONNX model path from argument, env, or models/."""
+    if model_path is not None:
+        cand = Path(model_path)
+        return cand if cand.is_file() else None
+
+    env_val = os.environ.get("TYPOLITH_LAYOUT_MODEL", "").strip()
+    if env_val:
+        env_p = Path(env_val)
+        if env_p.is_file():
+            return env_p
+
+    candidates = [
+        Path(__file__).resolve().parents[3] / "models" / "typolith_layout_v1.onnx",
+        Path.cwd() / "models" / "typolith_layout_v1.onnx",
+    ]
+    for cand in candidates:
+        if cand.is_file():
+            return cand
+    return None
+
+
+def _load_layout_meta(model_path: Path) -> dict[str, Any]:
+    for cand in (
+        model_path.with_suffix(".meta.json"),
+        model_path.with_name(f"{model_path.stem}.meta.json"),
+    ):
+        if cand.is_file():
+            try:
+                data = json.loads(cand.read_text(encoding="utf-8"))
+                if isinstance(data, dict):
+                    return data
+            except Exception:
+                pass
+    return {}
+
+
+def preprocess_page_for_layout(
+    image: Image.Image,
+    max_side: int = DEFAULT_MAX_SIDE,
+    multiple: int = INPUT_MULTIPLE,
+) -> tuple[np.ndarray, float, float, int, int, int, int]:
+    """Resize preserving aspect ratio and pad bottom-right to a multiple of 32."""
+    rgb_img = image.convert("RGB")
+    orig_w, orig_h = rgb_img.size
+    if orig_w <= 0 or orig_h <= 0:
+        raise ValueError(f"Invalid image dimensions: {orig_w}x{orig_h}")
+
+    scale = float(max_side) / float(max(orig_w, orig_h))
+    resized_w = max(multiple, int(round(orig_w * scale)))
+    resized_h = max(multiple, int(round(orig_h * scale)))
+    resized = rgb_img.resize((resized_w, resized_h), Image.Resampling.BILINEAR)
+
+    scale_x = float(resized_w) / float(orig_w)
+    scale_y = float(resized_h) / float(orig_h)
+
+    inp_w = ((resized_w + multiple - 1) // multiple) * multiple
+    inp_h = ((resized_h + multiple - 1) // multiple) * multiple
+
+    arr = np.asarray(resized, dtype=np.uint8)
+    border = np.concatenate([arr[0, :, :], arr[-1, :, :], arr[:, 0, :], arr[:, -1, :]], axis=0)
+    pad_rgb = np.median(border, axis=0).astype(np.uint8)
+
+    canvas = np.empty((inp_h, inp_w, 3), dtype=np.uint8)
+    canvas[:, :, :] = pad_rgb[None, None, :]
+    canvas[:resized_h, :resized_w, :] = arr
+
+    norm = (canvas.astype(np.float32) / 255.0 - 0.5) / 0.5
+    tensor = np.transpose(norm, (2, 0, 1))[None, :, :, :].copy()
+    return tensor, scale_x, scale_y, resized_w, resized_h, orig_w, orig_h
+
+
+def connected_components_2d(mask: np.ndarray) -> tuple[np.ndarray, int]:
+    """Fast pure-NumPy 8-connected components via scanline run-length union-find."""
+    h, w = mask.shape
+    if not np.any(mask):
+        return np.zeros((h, w), dtype=np.int32), 0
+
+    runs_per_row: list[list[tuple[int, int, int]]] = []
+    parent: list[int] = [0]
+
+    for y in range(h):
+        row = mask[y]
+        if not np.any(row):
+            runs_per_row.append([])
+            continue
+        padded = np.empty(w + 2, dtype=np.uint8)
+        padded[0] = 0
+        padded[1 : w + 1] = row.astype(np.uint8)
+        padded[w + 1] = 0
+        diffs = np.diff(padded.astype(np.int8))
+        starts = np.flatnonzero(diffs == 1)
+        ends = np.flatnonzero(diffs == -1) - 1
+        row_runs: list[tuple[int, int, int]] = []
+        for s, e in zip(starts.tolist(), ends.tolist()):
+            rid = len(parent)
+            parent.append(rid)
+            row_runs.append((s, e, rid))
+        runs_per_row.append(row_runs)
+
+    def find(x: int) -> int:
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    def union(a: int, b: int) -> None:
+        ra, rb = find(a), find(b)
+        if ra != rb:
+            if ra < rb:
+                parent[rb] = ra
+            else:
+                parent[ra] = rb
+
+    for y in range(1, h):
+        cur = runs_per_row[y]
+        prev = runs_per_row[y - 1]
+        if not cur or not prev:
+            continue
+        pi = 0
+        for cs, ce, crid in cur:
+            while pi < len(prev) and prev[pi][1] < cs - 1:
+                pi += 1
+            pj = pi
+            while pj < len(prev) and prev[pj][0] <= ce + 1:
+                union(crid, prev[pj][2])
+                pj += 1
+
+    root_to_label: dict[int, int] = {}
+    labels = np.zeros((h, w), dtype=np.int32)
+    next_lbl = 1
+    for y in range(h):
+        for s, e, rid in runs_per_row[y]:
+            r = find(rid)
+            lbl = root_to_label.get(r)
+            if lbl is None:
+                lbl = next_lbl
+                root_to_label[r] = lbl
+                next_lbl += 1
+            labels[y, s : e + 1] = lbl
+    return labels, next_lbl - 1
+
+
+def _point_line_dist(pt: tuple[float, float], a: tuple[float, float], b: tuple[float, float]) -> float:
+    dx = b[0] - a[0]
+    dy = b[1] - a[1]
+    denom = dx * dx + dy * dy
+    if denom <= 1e-9:
+        return math.hypot(pt[0] - a[0], pt[1] - a[1])
+    t = max(0.0, min(1.0, ((pt[0] - a[0]) * dx + (pt[1] - a[1]) * dy) / denom))
+    proj_x = a[0] + t * dx
+    proj_y = a[1] + t * dy
+    return math.hypot(pt[0] - proj_x, pt[1] - proj_y)
+
+
+def _simplify_polyline(pts: list[tuple[float, float]], eps: float = 1.5) -> list[tuple[float, float]]:
+    if len(pts) <= 2:
+        return list(pts)
+    a, b = pts[0], pts[-1]
+    max_d = -1.0
+    max_i = 0
+    for i in range(1, len(pts) - 1):
+        d = _point_line_dist(pts[i], a, b)
+        if d > max_d:
+            max_d = d
+            max_i = i
+    if max_d > eps:
+        left = _simplify_polyline(pts[: max_i + 1], eps=eps)
+        right = _simplify_polyline(pts[max_i:], eps=eps)
+        return left[:-1] + right
+    return [a, b]
+
+
+def _smooth_1d(vals: list[float], win: int = 3) -> list[float]:
+    n = len(vals)
+    if n <= 2 or win <= 1:
+        return list(vals)
+    half = win // 2
+    out: list[float] = []
+    for i in range(n):
+        lo = max(0, i - half)
+        hi = min(n, i + half + 1)
+        out.append(sum(vals[lo:hi]) / float(hi - lo))
+    return out
+
+
+def _bbox_from_mask(
+    ys: np.ndarray,
+    xs: np.ndarray,
+    sx: float,
+    sy: float,
+    stride: int,
+    ow: int,
+    oh: int,
+) -> list[tuple[int, int]]:
+    x0 = max(0, min(ow - 1, int(round(float(xs.min()) * stride / sx))))
+    x1 = max(x0 + 1, min(ow, int(round(float(xs.max() + 1) * stride / sx))))
+    y0 = max(0, min(oh - 1, int(round(float(ys.min()) * stride / sy))))
+    y1 = max(y0 + 1, min(oh, int(round(float(ys.max() + 1) * stride / sy))))
+    return [(x0, y0), (x1, y0), (x1, y1), (x0, y1)]
+
+
+def _extract_polyline_from_component(
+    ys: np.ndarray,
+    xs: np.ndarray,
+    p_base: np.ndarray,
+) -> list[tuple[float, float]]:
+    x_min = int(xs.min())
+    x_max = int(xs.max())
+    if x_max == x_min:
+        ym = float(np.median(ys))
+        return [(float(x_min), ym), (float(x_min) + 0.5, ym)]
+
+    col_pts: list[tuple[float, float]] = []
+    for x in range(x_min, x_max + 1):
+        col_y = ys[xs == x]
+        if len(col_y) == 0:
+            continue
+        w = np.clip(p_base[col_y, x], 0.05, 1.0)
+        y_center = float(np.sum(col_y.astype(np.float64) * w) / np.sum(w))
+        col_pts.append((float(x) + 0.5, y_center + 0.5))
+
+    if len(col_pts) < 2:
+        ym = float(np.median(ys)) + 0.5
+        return [(float(x_min), ym), (float(x_max) + 1.0, ym)]
+
+    col_pts[0] = (float(x_min), col_pts[0][1])
+    col_pts[-1] = (float(x_max) + 1.0, col_pts[-1][1])
+    simplified = _simplify_polyline(col_pts, eps=0.35)
+    if len(simplified) == 2 and (simplified[-1][0] - simplified[0][0]) >= 8.0:
+        n_samples = min(10, max(3, len(col_pts) // 6))
+        idxs = np.linspace(0, len(col_pts) - 1, n_samples, dtype=int)
+        simplified = [col_pts[int(i)] for i in idxs]
+    return simplified
+
+
+def _detect_vertical_separators(
+    sep_probs: np.ndarray,
+    grid_h: int,
+    grid_w: int,
+    min_height_frac: float = 0.18,
+) -> tuple[np.ndarray, list[tuple[int, int, int, int]]]:
+    sep_mask = sep_probs >= 0.40
+    labels, n_cc = connected_components_2d(sep_mask)
+    vert_boxes: list[tuple[int, int, int, int]] = []
+    barrier = np.zeros_like(sep_mask, dtype=bool)
+    min_h = max(6, int(round(grid_h * min_height_frac)))
+
+    for cid in range(1, n_cc + 1):
+        ys, xs = np.nonzero(labels == cid)
+        if len(ys) == 0:
+            continue
+        x0, x1 = int(xs.min()), int(xs.max())
+        y0, y1 = int(ys.min()), int(ys.max())
+        bw = x1 - x0 + 1
+        bh = y1 - y0 + 1
+        if bh >= min_h and bh > bw * 2.5:
+            vert_boxes.append((x0, y0, x1, y1))
+            barrier[y0 : y1 + 1, max(0, x0 - 1) : min(grid_w, x1 + 2)] = True
+        elif bw >= max(8, int(round(grid_w * 0.15))) and bw > bh * 2.5:
+            barrier[max(0, y0) : min(grid_h, y1 + 1), x0 : x1 + 1] = True
+    return barrier, vert_boxes
+
+
+def _split_wide_or_multi_row_component(
+    ys: np.ndarray,
+    xs: np.ndarray,
+) -> list[tuple[np.ndarray, np.ndarray]]:
+    x_min, x_max = int(xs.min()), int(xs.max())
+    y_min, y_max = int(ys.min()), int(ys.max())
+    if (y_max - y_min + 1) < 5:
+        return [(ys, xs)]
+
+    two_peak_cols = 0
+    split_ys: list[float] = []
+    for x in range(x_min, x_max + 1):
+        cy = np.sort(ys[xs == x])
+        if len(cy) >= 2:
+            diffs = np.diff(cy)
+            big = np.flatnonzero(diffs >= 3)
+            if len(big) > 0:
+                two_peak_cols += 1
+                gap_idx = int(big[0])
+                split_ys.append(0.5 * (float(cy[gap_idx]) + float(cy[gap_idx + 1])))
+
+    if two_peak_cols >= max(4, int(0.35 * (x_max - x_min + 1))) and split_ys:
+        ymid = float(np.median(split_ys))
+        top_m = ys <= ymid
+        bot_m = ys > ymid
+        res = []
+        if int(top_m.sum()) >= 2:
+            res.append((ys[top_m], xs[top_m]))
+        if int(bot_m.sum()) >= 2:
+            res.append((ys[bot_m], xs[bot_m]))
+        if res:
+            return res
+    return [(ys, xs)]
+
+
+def _stitch_collinear_baselines(
+    items: list[dict[str, Any]],
+    barrier_grid: np.ndarray,
+    p_start: np.ndarray,
+    p_end: np.ndarray,
+) -> list[dict[str, Any]]:
+    if len(items) < 2:
+        return items
+
+    gh, gw = barrier_grid.shape
+    items = sorted(items, key=lambda it: (it["y_med"], it["x0"]))
+    used = [False] * len(items)
+    merged: list[dict[str, Any]] = []
+
+    for i in range(len(items)):
+        if used[i]:
+            continue
+        cur = items[i]
+        changed = True
+        while changed:
+            changed = False
+            c_rx, c_ry = cur["grid_pts"][-1]
+            for j in range(len(items)):
+                if i == j or used[j]:
+                    continue
+                cand = items[j]
+                if cand["region_type"] != cur["region_type"]:
+                    continue
+                cand_lx, cand_ly = cand["grid_pts"][0]
+                dx = cand_lx - c_rx
+                if 0.0 < dx <= 3.5 and abs(cand_ly - c_ry) <= 1.8:
+                    gx0 = max(0, min(gw - 1, int(round(c_rx))))
+                    gx1 = max(0, min(gw - 1, int(round(cand_lx))))
+                    gy = max(0, min(gh - 1, int(round(0.5 * (c_ry + cand_ly)))))
+                    if gx1 >= gx0 and np.any(barrier_grid[max(0, gy - 1) : min(gh, gy + 2), gx0 : gx1 + 1]):
+                        continue
+                    end_peak = float(
+                        p_end[max(0, gy - 1) : min(gh, gy + 2), max(0, gx0 - 1) : min(gw, gx0 + 2)].max()
+                    )
+                    start_peak = float(
+                        p_start[max(0, gy - 1) : min(gh, gy + 2), max(0, gx1 - 1) : min(gw, gx1 + 2)].max()
+                    )
+                    if end_peak >= 0.65 and start_peak >= 0.65:
+                        continue
+                    cur = {
+                        **cur,
+                        "grid_pts": cur["grid_pts"] + cand["grid_pts"],
+                        "x0": min(cur["x0"], cand["x0"]),
+                        "x1": max(cur["x1"], cand["x1"]),
+                        "rubric_votes": cur["rubric_votes"] + cand["rubric_votes"],
+                        "rubric_count": cur["rubric_count"] + cand["rubric_count"],
+                    }
+                    used[j] = True
+                    changed = True
+                    break
+        merged.append(cur)
+    return merged
+
+
+def _assign_lines_reading_order(
+    lines: list[dict[str, Any]],
+    page_w: int,
+    page_h: int,
+    vert_seps_orig: list[tuple[int, int, int, int]],
+) -> tuple[bool, list[dict[str, Any]], list[dict[str, Any]]]:
+    if not lines:
+        return False, [], []
+
+    spread_split_x: float | None = None
+    body_lines = [ln for ln in lines if ln["region_type"] in ("paragraph", "heading", "table")]
+    if len(body_lines) >= 6:
+        mid_lo, mid_hi = 0.42 * page_w, 0.58 * page_w
+        mid_seps = [
+            0.5 * (sx0 + sx1)
+            for sx0, sy0, sx1, sy1 in vert_seps_orig
+            if mid_lo <= 0.5 * (sx0 + sx1) <= mid_hi and (sy1 - sy0) >= 0.45 * page_h
+        ]
+        if mid_seps:
+            sx = float(np.median(mid_seps))
+            left_n = sum(1 for ln in body_lines if ln["x1"] <= sx + 12)
+            right_n = sum(1 for ln in body_lines if ln["x0"] >= sx - 12)
+            cross_n = sum(1 for ln in body_lines if ln["x0"] < sx - 18 and ln["x1"] > sx + 18)
+            if left_n >= 3 and right_n >= 3 and cross_n <= 1:
+                spread_split_x = sx
+        else:
+            best_gx = None
+            best_score = 0
+            for gx in np.linspace(0.45 * page_w, 0.55 * page_w, 21):
+                cross = sum(1 for ln in body_lines if ln["x0"] < gx + 8 and ln["x1"] > gx - 8)
+                left_n = sum(1 for ln in body_lines if ln["x1"] < gx - 8)
+                right_n = sum(1 for ln in body_lines if ln["x0"] > gx + 8)
+                if cross == 0 and left_n >= 4 and right_n >= 4:
+                    score = min(left_n, right_n)
+                    if score > best_score:
+                        best_score = score
+                        best_gx = float(gx)
+            if best_gx is not None:
+                pn_or_hdr = [ln for ln in lines if ln["region_type"] in ("header", "page-number")]
+                left_hdr = any(ln["x_mid"] < best_gx for ln in pn_or_hdr)
+                right_hdr = any(ln["x_mid"] > best_gx for ln in pn_or_hdr)
+                if page_w > page_h * 1.05 or (left_hdr and right_hdr):
+                    spread_split_x = best_gx
+
+    is_spread = spread_split_x is not None
+    if is_spread and spread_split_x is not None:
+        sx_i = int(round(spread_split_x))
+        left_lines = [ln for ln in lines if ln["x_mid"] < spread_split_x]
+        right_lines = [ln for ln in lines if ln["x_mid"] >= spread_split_x]
+        halves = [(0, sx_i, left_lines), (sx_i, page_w, right_lines)]
+    else:
+        halves = [(0, page_w, list(lines))]
+
+    ordered_all: list[dict[str, Any]] = []
+    regions_out: list[dict[str, Any]] = []
+    reg_counter = 0
+
+    for hx0, hx1, half_lines in halves:
+        if not half_lines:
+            continue
+        hw = max(1, hx1 - hx0)
+
+        top_meta = sorted(
+            [
+                ln
+                for ln in half_lines
+                if ln["region_type"] in ("header", "page-number") and ln["y_med"] < 0.5 * page_h
+            ],
+            key=lambda ln: (ln["y_med"], ln["x0"]),
+        )
+        bot_meta = sorted(
+            [
+                ln
+                for ln in half_lines
+                if ln["region_type"] in ("header", "page-number") and ln["y_med"] >= 0.5 * page_h
+            ],
+            key=lambda ln: (ln["y_med"], ln["x0"]),
+        )
+        footnotes = sorted(
+            [ln for ln in half_lines if ln["region_type"] == "footnote"],
+            key=lambda ln: (ln["y_med"], ln["x0"]),
+        )
+        marginalia = sorted(
+            [ln for ln in half_lines if ln["region_type"] == "marginalia"],
+            key=lambda ln: (ln["y_med"], ln["x0"]),
+        )
+        main_pool = [
+            ln for ln in half_lines if ln["region_type"] in ("paragraph", "heading", "table")
+        ]
+
+        local_seps = sorted(
+            0.5 * (sx0 + sx1)
+            for sx0, sy0, sx1, sy1 in vert_seps_orig
+            if (hx0 + 0.18 * hw) <= 0.5 * (sx0 + sx1) <= (hx0 + 0.82 * hw)
+            and (sy1 - sy0) >= 0.22 * page_h
+        )
+        col_splits: list[float] = []
+        for sx in local_seps:
+            if not col_splits or (sx - col_splits[-1]) > 0.08 * hw:
+                col_splits.append(sx)
+
+        if not col_splits and len(main_pool) >= 4:
+            col_cands = [
+                ln
+                for ln in main_pool
+                if ln["region_type"] == "paragraph" and (ln["x1"] - ln["x0"]) < 0.62 * hw
+            ]
+            if len(col_cands) >= 4:
+                bins = np.zeros(hw, dtype=np.int32)
+                for ln in col_cands:
+                    bx0 = max(0, ln["x0"] - hx0)
+                    bx1 = min(hw, ln["x1"] - hx0)
+                    if bx1 > bx0:
+                        bins[bx0:bx1] += 1
+                gx_lo = int(0.22 * hw)
+                gx_hi = int(0.78 * hw)
+                min_gap = max(8, int(round(0.015 * hw)))
+                run_s: int | None = None
+                for gx in range(gx_lo, gx_hi):
+                    if bins[gx] == 0:
+                        if run_s is None:
+                            run_s = gx
+                    elif run_s is not None:
+                        if gx - run_s >= min_gap:
+                            split_x = float(hx0) + 0.5 * float(run_s + gx - 1)
+                            l_cnt = sum(1 for ln in col_cands if ln["x1"] <= split_x + 4)
+                            r_cnt = sum(1 for ln in col_cands if ln["x0"] >= split_x - 4)
+                            if l_cnt >= 2 and r_cnt >= 2:
+                                if not col_splits or (split_x - col_splits[-1]) > 0.14 * hw:
+                                    col_splits.append(split_x)
+                        run_s = None
+                if run_s is not None and (gx_hi - run_s) >= min_gap:
+                    split_x = float(hx0) + 0.5 * float(run_s + gx_hi - 1)
+                    l_cnt = sum(1 for ln in col_cands if ln["x1"] <= split_x + 4)
+                    r_cnt = sum(1 for ln in col_cands if ln["x0"] >= split_x - 4)
+                    if l_cnt >= 2 and r_cnt >= 2:
+                        if not col_splits or (split_x - col_splits[-1]) > 0.14 * hw:
+                            col_splits.append(split_x)
+
+        spanning_top: list[dict[str, Any]] = []
+        col_buckets: list[list[dict[str, Any]]] = [[] for _ in range(len(col_splits) + 1)]
+        spanning_bot: list[dict[str, Any]] = []
+
+        if col_splits:
+            non_span_ys = [
+                ln["y_med"]
+                for ln in main_pool
+                if not any(ln["x0"] < sx - 12 and ln["x1"] > sx + 12 for sx in col_splits)
+            ]
+            col_mid_y = float(np.median(non_span_ys)) if non_span_ys else 0.5 * page_h
+            for ln in main_pool:
+                crosses = any(ln["x0"] < sx - 12 and ln["x1"] > sx + 12 for sx in col_splits)
+                if crosses:
+                    if ln["y_med"] <= col_mid_y:
+                        spanning_top.append(ln)
+                    else:
+                        spanning_bot.append(ln)
+                else:
+                    b_idx = 0
+                    while b_idx < len(col_splits) and ln["x_mid"] >= col_splits[b_idx]:
+                        b_idx += 1
+                    col_buckets[b_idx].append(ln)
+        else:
+            col_buckets[0] = list(main_pool)
+
+        spanning_top.sort(key=lambda ln: (ln["y_med"], ln["x0"]))
+        spanning_bot.sort(key=lambda ln: (ln["y_med"], ln["x0"]))
+
+        def _sort_bucket(bucket: list[dict[str, Any]]) -> list[dict[str, Any]]:
+            if len(bucket) <= 1:
+                return bucket
+            tbl_lines = [ln for ln in bucket if ln["region_type"] == "table"]
+            if len(tbl_lines) >= 2:
+                heights = [max(8.0, ln["roof_avg"] + ln["desc_avg"]) for ln in bucket]
+                row_tol = 0.45 * float(np.median(heights))
+                by_y = sorted(bucket, key=lambda ln: (ln["y_med"], ln["x0"]))
+                rows: list[list[dict[str, Any]]] = [[by_y[0]]]
+                for ln in by_y[1:]:
+                    cur_row_y = sum(x["y_med"] for x in rows[-1]) / float(len(rows[-1]))
+                    if abs(ln["y_med"] - cur_row_y) <= row_tol and (
+                        ln["region_type"] == "table" or rows[-1][-1]["region_type"] == "table"
+                    ):
+                        rows[-1].append(ln)
+                    else:
+                        rows.append([ln])
+                out: list[dict[str, Any]] = []
+                for row in rows:
+                    row.sort(key=lambda x: x["x0"])
+                    out.extend(row)
+                return out
+            return sorted(bucket, key=lambda ln: (ln["y_med"], ln["x0"]))
+
+        def _push_group(group_lines: list[dict[str, Any]], default_type: str | None = None) -> None:
+            nonlocal reg_counter
+            if not group_lines:
+                return
+            for ln in group_lines:
+                ln["reading_order"] = len(ordered_all)
+                ordered_all.append(ln)
+            reg_counter += 1
+            pts_all = [pt for ln in group_lines for pt in ln["polygon"]]
+            xs_r = [p[0] for p in pts_all]
+            ys_r = [p[1] for p in pts_all]
+            rtype = default_type or group_lines[0]["region_type"]
+            regions_out.append(
+                {
+                    "id": f"r{reg_counter}",
+                    "reading_order": reg_counter - 1,
+                    "region_type": rtype,
+                    "polygon": [
+                        (min(xs_r), min(ys_r)),
+                        (max(xs_r), min(ys_r)),
+                        (max(xs_r), max(ys_r)),
+                        (min(xs_r), max(ys_r)),
+                    ],
+                    "lines": group_lines,
+                }
+            )
+
+        _push_group(top_meta)
+        _push_group(spanning_top)
+        for bucket in col_buckets:
+            _push_group(_sort_bucket(bucket))
+        _push_group(spanning_bot)
+        _push_group(footnotes, default_type="footnote")
+        _push_group(marginalia, default_type="marginalia")
+        _push_group(bot_meta)
+
+    return is_spread, ordered_all, regions_out
+
+
+def vectorize_layout(
+    line_probs: np.ndarray,
+    geom_pred: np.ndarray,
+    region_probs: np.ndarray,
+    orig_w: int,
+    orig_h: int,
+    scale_x: float,
+    scale_y: float,
+    out_stride: int = OUT_STRIDE,
+    geom_scale_px: float = GEOM_SCALE_PX,
+    baseline_thresh: float = 0.40,
+) -> dict[str, Any]:
+    """Convert raw multi-task layout probabilities into baselines, polygons, regions, and reading order."""
+    _, gh, gw = line_probs.shape
+    p_base = line_probs[0]
+    p_start = line_probs[1]
+    p_end = line_probs[2]
+
+    sep_probs = region_probs[REGION_CLASSES.index("separator")]
+    barrier, vert_seps_grid = _detect_vertical_separators(sep_probs, gh, gw)
+    vert_seps_orig = [
+        (
+            max(0, min(orig_w - 1, int(round(sx0 * out_stride / scale_x)))),
+            max(0, min(orig_h - 1, int(round(sy0 * out_stride / scale_y)))),
+            max(1, min(orig_w, int(round((sx1 + 1) * out_stride / scale_x)))),
+            max(1, min(orig_h, int(round((sy1 + 1) * out_stride / scale_y)))),
+        )
+        for sx0, sy0, sx1, sy1 in vert_seps_grid
+    ]
+
+    strong_ends = (p_start >= 0.55) | (p_end >= 0.55)
+    base_mask = (p_base >= baseline_thresh) & (~barrier) & ~((p_base < 0.62) & strong_ends)
+    labels, n_cc = connected_components_2d(base_mask)
+
+    rubric_probs = region_probs[RUBRIC_CHANNEL_IDX]
+    line_zone_channels = [0, 1, 2, 3, 4, 5, 8]
+
+    raw_items: list[dict[str, Any]] = []
+    for cid in range(1, n_cc + 1):
+        ys, xs = np.nonzero(labels == cid)
+        if len(ys) < 2:
+            continue
+        sub_ccs = _split_wide_or_multi_row_component(ys, xs)
+        for sys_, sxs_ in sub_ccs:
+            gw_cc = int(sxs_.max()) - int(sxs_.min()) + 1
+            if gw_cc < 2:
+                continue
+            grid_pts = _extract_polyline_from_component(sys_, sxs_, p_base)
+            zone_scores = [float(region_probs[ch, sys_, sxs_].mean()) for ch in line_zone_channels]
+            best_pos = int(np.argmax(zone_scores))
+            rtype = REGION_CLASSES[line_zone_channels[best_pos]]
+            if zone_scores[best_pos] < 0.15:
+                rtype = "paragraph"
+            if gw_cc < 3 and rtype not in ("page-number", "drop-capital", "table"):
+                continue
+
+            rub_vals = rubric_probs[sys_, sxs_]
+            raw_items.append(
+                {
+                    "grid_pts": grid_pts,
+                    "region_type": rtype,
+                    "x0": float(sxs_.min()),
+                    "x1": float(sxs_.max() + 1),
+                    "y_med": float(np.median(sys_)),
+                    "rubric_votes": float(rub_vals.sum()),
+                    "rubric_count": int(len(rub_vals)),
+                }
+            )
+
+    raw_items = _stitch_collinear_baselines(
+        raw_items,
+        barrier_grid=barrier,
+        p_start=p_start,
+        p_end=p_end,
+    )
+
+    built_lines: list[dict[str, Any]] = []
+    roof_grid = geom_pred[0]
+    desc_grid = geom_pred[1]
+
+    for idx, it in enumerate(raw_items):
+        gpts = it["grid_pts"]
+        cc_x0 = max(0, min(gw - 1, int(round(it["x0"]))))
+        cc_x1 = max(cc_x0, min(gw - 1, int(round(it["x1"])) - 1))
+        roofs_orig: list[float] = []
+        descs_orig: list[float] = []
+        bl_orig: list[tuple[int, int]] = []
+
+        for gx, gy in gpts:
+            ix = max(cc_x0, min(cc_x1, int(gx)))
+            iy = max(0, min(gh - 1, int(round(gy - 0.5))))
+            y_lo = max(0, iy - 1)
+            y_hi = min(gh, iy + 2)
+            x_lo = max(cc_x0, ix - 1)
+            x_hi = min(cc_x1 + 1, ix + 2)
+            r_px_in = float(np.max(roof_grid[y_lo:y_hi, x_lo:x_hi])) * geom_scale_px
+            d_px_in = float(np.max(desc_grid[y_lo:y_hi, x_lo:x_hi])) * geom_scale_px
+            r_px_in = max(4.0, min(128.0, r_px_in))
+            d_px_in = max(1.0, min(64.0, d_px_in))
+
+            ox = max(0, min(orig_w - 1, int(round(gx * out_stride / scale_x))))
+            oy = max(0, min(orig_h - 1, int(round(gy * out_stride / scale_y))))
+            bl_orig.append((ox, oy))
+            roofs_orig.append(r_px_in / scale_y)
+            descs_orig.append(d_px_in / scale_y)
+
+        for k in range(1, len(bl_orig)):
+            if bl_orig[k][0] < bl_orig[k - 1][0]:
+                bl_orig[k] = (bl_orig[k - 1][0], bl_orig[k][1])
+
+        roofs_sm = _smooth_1d(roofs_orig, win=3)
+        descs_sm = _smooth_1d(descs_orig, win=3)
+
+        top_pts = [
+            (ox, max(0, int(round(float(oy) - rk))))
+            for (ox, oy), rk in zip(bl_orig, roofs_sm)
+        ]
+        bot_pts = [
+            (ox, min(orig_h - 1, int(round(float(oy) + dk))))
+            for (ox, oy), dk in zip(bl_orig, descs_sm)
+        ]
+        poly = top_pts + list(reversed(bot_pts))
+        xs_l = [p[0] for p in bl_orig]
+        ys_l = [p[1] for p in bl_orig]
+        x0_o, x1_o = min(xs_l), max(xs_l)
+        if (x1_o - x0_o) < 4:
+            continue
+
+        built_lines.append(
+            {
+                "id": f"l_{idx + 1:04d}",
+                "region_type": it["region_type"],
+                "baseline": bl_orig,
+                "polygon": poly,
+                "roof_pts": roofs_sm,
+                "desc_pts": descs_sm,
+                "roof_avg": sum(roofs_sm) / float(len(roofs_sm)),
+                "desc_avg": sum(descs_sm) / float(len(descs_sm)),
+                "x0": x0_o,
+                "x1": x1_o,
+                "x_mid": 0.5 * float(x0_o + x1_o),
+                "y_med": float(np.median(ys_l)),
+                "rubric_ratio": float(it["rubric_votes"]) / float(max(1, it["rubric_count"])),
+            }
+        )
+
+    struct_regions: list[dict[str, Any]] = []
+    for cls_name in ("ornament", "separator"):
+        ch_idx = REGION_CLASSES.index(cls_name)
+        cmask = region_probs[ch_idx] >= 0.48
+        clabels, cn = connected_components_2d(cmask)
+        for cid in range(1, cn + 1):
+            cys, cxs = np.nonzero(clabels == cid)
+            if len(cys) < 6:
+                continue
+            poly = _bbox_from_mask(cys, cxs, scale_x, scale_y, out_stride, orig_w, orig_h)
+            bw = poly[1][0] - poly[0][0]
+            bh = poly[2][1] - poly[0][1]
+            if max(bw, bh) < 28 or min(bw, bh) < 4:
+                continue
+            struct_regions.append({"region_type": cls_name, "polygon": poly})
+
+    is_spread, ordered_lines, regions = _assign_lines_reading_order(
+        built_lines,
+        page_w=orig_w,
+        page_h=orig_h,
+        vert_seps_orig=vert_seps_orig,
+    )
+
+    return {
+        "width": orig_w,
+        "height": orig_h,
+        "is_spread": is_spread,
+        "lines": ordered_lines,
+        "regions": regions,
+        "structural_regions": struct_regions,
+    }
+
+
+class OnnxLayoutEngine:
+    """Fast local ONNX neural page layout segmenter (Typolith-Layout)."""
+
+    name = "onnx-layout"
+
+    def __init__(
+        self,
+        model_path: Path | None = None,
+        power_mode: PowerMode = "normal",
+        baseline_thresh: float = 0.40,
+        fallback_to_projection: bool = False,
+    ) -> None:
+        if importlib.util.find_spec("onnxruntime") is None:
+            raise RuntimeError(
+                "onnxruntime is not installed. Install with `pip install 'typolith[onnx]'`."
+            )
+        resolved = resolve_default_layout_model_path(model_path)
+        if resolved is None or not resolved.is_file():
+            raise FileNotFoundError(
+                "Typolith-Layout ONNX model not found (expected models/typolith_layout_v1.onnx "
+                "or TYPOLITH_LAYOUT_MODEL)."
+            )
+        self.model_path = resolved.resolve()
+        self.power_mode: PowerMode = power_mode
+        self.baseline_thresh = float(baseline_thresh)
+        self.fallback_to_projection = bool(fallback_to_projection)
+
+        cache_key = (str(self.model_path), power_mode)
+        cached = _SESSION_CACHE.get(cache_key)
+        if cached is not None:
+            self.session, self.meta = cached
+        else:
+            import onnxruntime as ort
+
+            intra_threads, inter_threads = resolve_onnx_threads(power_mode)
+            sess_options = ort.SessionOptions()
+            sess_options.intra_op_num_threads = intra_threads
+            sess_options.inter_op_num_threads = inter_threads
+            providers = select_onnx_providers(ort.get_available_providers())
+            session = ort.InferenceSession(
+                str(self.model_path),
+                sess_options=sess_options,
+                providers=providers,
+            )
+            meta = _load_layout_meta(self.model_path)
+            _SESSION_CACHE[cache_key] = (session, meta)
+            self.session, self.meta = session, meta
+
+        self.input_name = self.session.get_inputs()[0].name
+        self.output_names = [o.name for o in self.session.get_outputs()]
+        self.max_side = int(self.meta.get("max_side", DEFAULT_MAX_SIDE))
+        self.input_multiple = int(self.meta.get("input_multiple", INPUT_MULTIPLE))
+        self.out_stride = int(self.meta.get("out_stride", OUT_STRIDE))
+        self.geom_scale_px = float(self.meta.get("geom_scale_px", GEOM_SCALE_PX))
+
+    @classmethod
+    def is_available(cls, model_path: Path | None = None) -> bool:
+        if importlib.util.find_spec("onnxruntime") is None:
+            return False
+        resolved = resolve_default_layout_model_path(model_path)
+        return resolved is not None and resolved.is_file()
+
+    def segment_page(
+        self,
+        image_path: Path,
+        page_id: str,
+        raise_top_px: int = 52,
+        auto_raise_top: bool = True,
+    ) -> list[TextRegion]:
+        with Image.open(image_path) as im:
+            tensor, scale_x, scale_y, resized_w, resized_h, orig_w, orig_h = preprocess_page_for_layout(
+                im,
+                max_side=self.max_side,
+                multiple=self.input_multiple,
+            )
+
+        raw_outputs = self.session.run(self.output_names, {self.input_name: tensor})
+        line_logits = np.asarray(raw_outputs[0][0], dtype=np.float32)
+        geom_pred = np.asarray(raw_outputs[1][0], dtype=np.float32)
+        region_logits = np.asarray(raw_outputs[2][0], dtype=np.float32)
+
+        valid_gh = max(1, min(line_logits.shape[1], int(math.ceil(resized_h / float(self.out_stride)))))
+        valid_gw = max(1, min(line_logits.shape[2], int(math.ceil(resized_w / float(self.out_stride)))))
+
+        line_probs = _sigmoid(line_logits[:, :valid_gh, :valid_gw])
+        geom_crop = geom_pred[:, :valid_gh, :valid_gw]
+        region_probs = _sigmoid(region_logits[:, :valid_gh, :valid_gw])
+
+        vec = vectorize_layout(
+            line_probs=line_probs,
+            geom_pred=geom_crop,
+            region_probs=region_probs,
+            orig_w=orig_w,
+            orig_h=orig_h,
+            scale_x=scale_x,
+            scale_y=scale_y,
+            out_stride=self.out_stride,
+            geom_scale_px=self.geom_scale_px,
+            baseline_thresh=self.baseline_thresh,
+        )
+
+        regions: list[TextRegion] = []
+        line_idx = 0
+        for reg_idx, reg in enumerate(vec["regions"], start=1):
+            built_lines: list[TextLine] = []
+            for ln in reg["lines"]:
+                line_idx += 1
+                baseline = [(int(x), int(y)) for x, y in ln["baseline"]]
+                raw_poly = [(int(x), int(y)) for x, y in ln["polygon"]]
+                if not auto_raise_top and raise_top_px > 0:
+                    poly = raise_polygon_top(
+                        raw_poly,
+                        baseline,
+                        min_above_baseline_px=raise_top_px,
+                        image_height=orig_h,
+                    )
+                else:
+                    poly = list(raw_poly)
+                built_lines.append(
+                    TextLine(
+                        id=f"{page_id}_l{line_idx:03d}",
+                        reading_order=line_idx - 1,
+                        baseline=baseline,
+                        polygon=poly,
+                        raw_polygon=raw_poly,
+                        text="",
+                        conf=None,
+                        status="ok",
+                    )
+                )
+            if built_lines:
+                regions.append(
+                    TextRegion(
+                        id=f"r{reg_idx}",
+                        reading_order=len(regions),
+                        region_type=str(reg["region_type"]),
+                        polygon=[(int(x), int(y)) for x, y in reg["polygon"]],
+                        lines=built_lines,
+                    )
+                )
+
+        if not regions and self.fallback_to_projection:
+            from typolith.engines.layout import ProjectionLayoutEngine
+
+            return ProjectionLayoutEngine().segment_page(
+                image_path=image_path,
+                page_id=page_id,
+                raise_top_px=raise_top_px,
+                auto_raise_top=auto_raise_top,
+            )
+
+        next_reg = len(regions) + 1
+        for sr in vec.get("structural_regions", []):
+            regions.append(
+                TextRegion(
+                    id=f"r{next_reg}",
+                    reading_order=len(regions),
+                    region_type=str(sr["region_type"]),
+                    polygon=[(int(x), int(y)) for x, y in sr["polygon"]],
+                    lines=[],
+                )
+            )
+            next_reg += 1
+
+        return regions

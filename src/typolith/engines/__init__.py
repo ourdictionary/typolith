@@ -9,6 +9,7 @@ from .layout import (
     available_layout_backends,
     get_layout_engine,
 )
+from .layout_onnx import OnnxLayoutEngine, resolve_default_layout_model_path
 from .optical import (
     KrakenOpticalEngine,
     OnnxCtcOpticalEngine,
@@ -26,6 +27,7 @@ __all__ = [
     "KrakenOpticalEngine",
     "LayoutEngine",
     "OnnxCtcOpticalEngine",
+    "OnnxLayoutEngine",
     "OnnxModelMeta",
     "OpenAIVLMConfig",
     "OpenAIVLMVerifier",
@@ -47,5 +49,6 @@ __all__ = [
     "normalize_dark_crop",
     "prompt_for_profile",
     "raise_polygon_top",
+    "resolve_default_layout_model_path",
     "select_onnx_providers",
 ]
