@@ -1685,6 +1685,8 @@ export default function App() {
                 page={activePage}
                 pageIndex={activePageIndex}
                 totalPages={pages.length}
+                prevPageId={pages[activePageIndex - 1]?.id ?? null}
+                nextPageId={pages[activePageIndex + 1]?.id ?? null}
                 editorFontSize={editorFontSize}
                 selectedLineId={selectedLineId}
                 busy={busyAction !== null}

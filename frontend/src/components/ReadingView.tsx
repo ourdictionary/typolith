@@ -38,6 +38,8 @@ interface ReadingViewProps {
   page: Page | null;
   pageIndex: number;
   totalPages: number;
+  prevPageId?: string | null;
+  nextPageId?: string | null;
   editorFontSize: number;
   selectedLineId: string | null;
   busy?: boolean;
@@ -81,6 +83,36 @@ const DEHYPHEN_FORMATS = new Set<PagePreviewFormat>([
   "tei-lex0",
   "tei",
 ]);
+
+function escapeAttrVal(value: string): string {
+  if (typeof CSS !== "undefined" && typeof CSS.escape === "function") {
+    return CSS.escape(value);
+  }
+  return value.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+}
+
+function defaultPreviewFilename(pageId: string, fmt: PagePreviewFormat): string {
+  switch (fmt) {
+    case "reprint-pdf":
+      return `${pageId}_reprint.pdf`;
+    case "pdf":
+      return `${pageId}.pdf`;
+    case "html-reader":
+      return `${pageId}.html`;
+    case "docx":
+      return `${pageId}.docx`;
+    case "markdown":
+      return `${pageId}.md`;
+    case "tei-lex0":
+      return `${pageId}.lex0.tei.xml`;
+    case "tei":
+      return `${pageId}.tei.xml`;
+    case "alto":
+      return `${pageId}.alto.xml`;
+    case "pagexml":
+      return `${pageId}.xml`;
+  }
+}
 
 function getLineBbox(
   line: TextLine,
@@ -259,7 +291,6 @@ interface SourcePreviewSheetProps {
   pageId: string;
   knownLineIds: Set<string>;
   selectedLineId: string | null;
-  hoveredLineId: string | null;
   isXml: boolean;
   onSelectLine: (lineId: string) => void;
   onHoverLine: (lineId: string | null) => void;
@@ -271,7 +302,6 @@ function SourcePreviewSheet({
   pageId,
   knownLineIds,
   selectedLineId,
-  hoveredLineId,
   isXml,
   onSelectLine,
   onHoverLine,
@@ -292,7 +322,7 @@ function SourcePreviewSheet({
     if (!selectedLineId || !isXml) return;
     const el = rowRefs.current.get(selectedLineId);
     if (el) {
-      el.scrollIntoView({ block: "nearest", behavior: "smooth" });
+      el.scrollIntoView({ block: "nearest" });
     }
   }, [selectedLineId, isXml, rows]);
 
@@ -302,18 +332,17 @@ function SourcePreviewSheet({
     <div className="xml-preview-sheet" role="region" aria-label={pageId}>
       {rows.map((row) => {
         const isSel = row.lineId !== null && row.lineId === selectedLineId;
-        const isHov = row.lineId !== null && row.lineId === hoveredLineId;
         const cls = [
           "xml-code-line",
           row.lineId ? "interactive" : "",
           isSel ? "selected" : "",
-          isHov ? "hovered" : "",
         ]
           .filter(Boolean)
           .join(" ");
         return (
           <div
             key={row.num}
+            data-line-id={row.lineId ?? undefined}
             ref={(el) => {
               if (el && row.lineId && !rowRefs.current.has(row.lineId)) {
                 rowRefs.current.set(row.lineId, el);
@@ -342,6 +371,8 @@ export function ReadingView({
   page,
   pageIndex,
   totalPages,
+  prevPageId = null,
+  nextPageId = null,
   editorFontSize,
   selectedLineId,
   busy = false,
@@ -362,12 +393,9 @@ export function ReadingView({
   const [compareScan, setCompareScan] = useState(true);
   const [syncScroll, setSyncScroll] = useState(true);
   const [paper, setPaper] = useState<ReprintPaper>("warm");
-  const [pdfLayerStrength, setPdfLayerStrength] = useState<"strong" | "subtle">(
-    "strong"
-  );
+  const [pdfInspectLayer, setPdfInspectLayer] = useState(false);
   const [sourceMode, setSourceMode] = useState<"rendered" | "source">("rendered");
   const [dehyphenate, setDehyphenate] = useState(false);
-  const [hoveredLineId, setHoveredLineId] = useState<string | null>(null);
 
   const [dehyphData, setDehypData] = useState<DehyphenatedPageResponse | null>(
     null
@@ -381,9 +409,63 @@ export function ReadingView({
   const [previewLoading, setPreviewLoading] = useState(false);
   const [previewError, setPreviewError] = useState<string | null>(null);
 
+  const readingRootRef = useRef<HTMLDivElement | null>(null);
+  const hoveredLineRef = useRef<string | null>(null);
+  const hoveredElsRef = useRef<Element[]>([]);
+
   const scanPaneRef = useRef<HTMLDivElement | null>(null);
   const previewPaneRef = useRef<HTMLDivElement | null>(null);
-  const scrollLockRef = useRef<"scan" | "preview" | null>(null);
+  const syncRafRef = useRef<number | null>(null);
+  const pendingScrollSourceRef = useRef<"scan" | "preview" | null>(null);
+  const ignoreScrollRef = useRef<"scan" | "preview" | null>(null);
+
+  const handleHoverLine = useCallback((lineId: string | null) => {
+    if (lineId === hoveredLineRef.current) return;
+    for (const el of hoveredElsRef.current) {
+      el.classList.remove("hovered");
+    }
+    hoveredElsRef.current = [];
+    hoveredLineRef.current = lineId;
+    if (!lineId || !readingRootRef.current) return;
+    const matches = readingRootRef.current.querySelectorAll(
+      `[data-line-id="${escapeAttrVal(lineId)}"]`
+    );
+    const list: Element[] = [];
+    matches.forEach((el) => {
+      el.classList.add("hovered");
+      list.push(el);
+    });
+    hoveredElsRef.current = list;
+  }, []);
+
+  useEffect(() => {
+    handleHoverLine(null);
+  }, [page?.id, handleHoverLine]);
+
+  // Preload adjacent page images for instant 120Hz page flips
+  useEffect(() => {
+    const preloaded: HTMLImageElement[] = [];
+    for (const neighborId of [nextPageId, prevPageId]) {
+      if (!neighborId || neighborId === page?.id) continue;
+      const img = new Image();
+      img.decoding = "async";
+      img.src = apiUrl(`/api/pages/${encodeURIComponent(neighborId)}/image`);
+      preloaded.push(img);
+    }
+    return () => {
+      for (const img of preloaded) {
+        img.src = "";
+      }
+    };
+  }, [prevPageId, nextPageId, page?.id]);
+
+  useEffect(() => {
+    return () => {
+      if (syncRafRef.current !== null) {
+        window.cancelAnimationFrame(syncRafRef.current);
+      }
+    };
+  }, []);
 
   const formatOptions = useMemo<Array<SelectOption<PagePreviewFormat>>>(
     () => [
@@ -583,25 +665,47 @@ export function ReadingView({
 
   const isSvgFormat = previewFormat === "reprint-pdf" || previewFormat === "pdf";
 
+  // 3-pass batched SVG width adjustment: 1 layout flush instead of N
   useLayoutEffect(() => {
     if (!isSvgFormat || !page) return;
     let cancelled = false;
+    const isPdf = previewFormat === "pdf";
 
     const fitWidths = () => {
       if (cancelled) return;
+      const targets: Array<{ el: SVGTextElement; targetW: number }> = [];
       for (const el of textRefs.current.values()) {
         el.removeAttribute("textLength");
         el.removeAttribute("lengthAdjust");
         const targetW = Number(el.dataset.targetWidth || "0");
-        if (targetW <= 0) continue;
+        if (targetW > 0) targets.push({ el, targetW });
+      }
+
+      const measurements: Array<{
+        el: SVGTextElement;
+        targetW: number;
+        natural: number;
+      }> = [];
+      for (const item of targets) {
         try {
-          const natural = el.getComputedTextLength();
-          if (natural > targetW * 1.02) {
+          measurements.push({
+            ...item,
+            natural: item.el.getComputedTextLength(),
+          });
+        } catch {
+          // Ignore detached SVG measurements
+        }
+      }
+
+      for (const { el, targetW, natural } of measurements) {
+        if (isPdf) {
+          if (natural > 0 && Math.abs(natural - targetW) / targetW > 0.04) {
             el.setAttribute("textLength", String(targetW));
             el.setAttribute("lengthAdjust", "spacingAndGlyphs");
           }
-        } catch {
-          // Ignore detached SVG measurements
+        } else if (natural > targetW * 1.02) {
+          el.setAttribute("textLength", String(targetW));
+          el.setAttribute("lengthAdjust", "spacingAndGlyphs");
         }
       }
     };
@@ -616,25 +720,31 @@ export function ReadingView({
     return () => {
       cancelled = true;
     };
-  }, [isSvgFormat, previewFormat, page, paper, pdfLayerStrength, compareScan, svgLines]);
+  }, [isSvgFormat, previewFormat, page?.id, svgLines]);
 
   const handlePaneScroll = useCallback(
     (source: "scan" | "preview") => {
       if (!compareScan || !syncScroll) return;
-      if (scrollLockRef.current && scrollLockRef.current !== source) return;
-      const srcEl = source === "scan" ? scanPaneRef.current : previewPaneRef.current;
-      const dstEl = source === "scan" ? previewPaneRef.current : scanPaneRef.current;
-      if (!srcEl || !dstEl) return;
-      const srcMax = srcEl.scrollHeight - srcEl.clientHeight;
-      const dstMax = dstEl.scrollHeight - dstEl.clientHeight;
-      if (srcMax <= 0 || dstMax <= 0) return;
-      scrollLockRef.current = source;
-      const ratio = srcEl.scrollTop / srcMax;
-      dstEl.scrollTop = ratio * dstMax;
-      window.requestAnimationFrame(() => {
-        if (scrollLockRef.current === source) {
-          scrollLockRef.current = null;
-        }
+      if (ignoreScrollRef.current === source) {
+        ignoreScrollRef.current = null;
+        return;
+      }
+      pendingScrollSourceRef.current = source;
+      if (syncRafRef.current !== null) return;
+
+      syncRafRef.current = window.requestAnimationFrame(() => {
+        syncRafRef.current = null;
+        const src = pendingScrollSourceRef.current;
+        if (!src) return;
+        const dst = src === "scan" ? "preview" : "scan";
+        const srcEl = src === "scan" ? scanPaneRef.current : previewPaneRef.current;
+        const dstEl = src === "scan" ? previewPaneRef.current : scanPaneRef.current;
+        if (!srcEl || !dstEl) return;
+        const srcMax = srcEl.scrollHeight - srcEl.clientHeight;
+        const dstMax = dstEl.scrollHeight - dstEl.clientHeight;
+        if (srcMax <= 0 || dstMax <= 0) return;
+        ignoreScrollRef.current = dst;
+        dstEl.scrollTop = (srcEl.scrollTop / srcMax) * dstMax;
       });
     },
     [compareScan, syncScroll]
@@ -687,20 +797,26 @@ export function ReadingView({
   const pageImageUrl = apiUrl(`/api/pages/${encodeURIComponent(page.id)}/image`);
   const activeFmtOption = formatOptions.find((opt) => opt.value === previewFormat);
   const totalLinesOnPage = page.regions.reduce((acc, r) => acc + r.lines.length, 0);
+  const paneFilename =
+    previewData &&
+    previewData.format === previewFormat &&
+    previewData.page_id === page.id
+      ? previewData.filename
+      : defaultPreviewFilename(page.id, previewFormat);
 
   const renderSvgSheet = (mode: "reprint-pdf" | "pdf") => {
     const isPdfOverlay = mode === "pdf";
     const sheetClass = isPdfOverlay
-      ? "reprint-sheet-svg reprint-paper-white"
+      ? "preview-overlay-svg"
       : paper === "warm"
         ? "reprint-sheet-svg reprint-paper-warm"
         : "reprint-sheet-svg reprint-paper-white";
 
-    return (
+    const svgNode = (
       <svg
         className={sheetClass}
         viewBox={`0 0 ${page.width} ${page.height}`}
-        style={{ aspectRatio: `${page.width} / ${page.height}` }}
+        style={isPdfOverlay ? undefined : { aspectRatio: `${page.width} / ${page.height}` }}
         role="img"
         aria-label={`${page.id} ${activeFmtOption?.label ?? mode}`}
       >
@@ -728,41 +844,35 @@ export function ReadingView({
           </>
         )}
 
-        {isPdfOverlay && (
-          <image
-            href={pageImageUrl}
-            x={0}
-            y={0}
-            width={page.width}
-            height={page.height}
-            opacity={pdfLayerStrength === "strong" ? 0.3 : 0.86}
-            className="pdf-overlay-scan"
-          />
-        )}
-
         {svgLines.map(({ line, x0, y0, x1, y1, baseY, fontSize, segments }) => {
           const isSelected = line.id === selectedLineId;
-          const isHovered = line.id === hoveredLineId;
           const targetW = Math.max(8, x1 - x0);
-          const lineCls = [
-            "reprint-svg-line",
-            isSelected ? "selected" : "",
-            isHovered ? "hovered" : "",
-          ]
-            .filter(Boolean)
-            .join(" ");
+          const lineCls = isSelected
+            ? "reprint-svg-line selected"
+            : "reprint-svg-line";
+          const hitCls = isPdfOverlay
+            ? pdfInspectLayer
+              ? "reprint-line-hit pdf-line-hit"
+              : "reprint-line-hit pdf-line-hit-clean"
+            : "reprint-line-hit";
+          const textCls =
+            isPdfOverlay && !pdfInspectLayer
+              ? "reprint-svg-text pdf-invisible-text archival-text"
+              : "reprint-svg-text archival-text";
+
           return (
             <g
               key={line.id}
+              data-line-id={line.id}
               className={lineCls}
               onClick={() => onSelectLine(line.id)}
               onDoubleClick={() => onOpenLineInStudio?.(line.id)}
-              onMouseEnter={() => setHoveredLineId(line.id)}
-              onMouseLeave={() => setHoveredLineId(null)}
+              onMouseEnter={() => handleHoverLine(line.id)}
+              onMouseLeave={() => handleHoverLine(null)}
             >
               <title>{onOpenLineInStudio ? t.previewEditHint : line.text}</title>
               <rect
-                className={isPdfOverlay ? "reprint-line-hit pdf-line-hit" : "reprint-line-hit"}
+                className={hitCls}
                 x={x0}
                 y={y0}
                 width={targetW}
@@ -775,15 +885,18 @@ export function ReadingView({
                 x={x0}
                 y={Math.max(fontSize, baseY)}
                 fontSize={fontSize}
-                className="reprint-svg-text archival-text"
-                fillOpacity={isPdfOverlay && pdfLayerStrength === "subtle" ? 0.72 : 1}
+                className={textCls}
               >
                 {segments.map((seg, idx) => (
                   <tspan
                     key={`${line.id}-seg-${idx}`}
                     fill={
-                      isPdfOverlay && pdfLayerStrength === "subtle"
-                        ? "#1d4ed8"
+                      isPdfOverlay
+                        ? pdfInspectLayer
+                          ? seg.fill === "#A92626"
+                            ? "#A92626"
+                            : "#1d4ed8"
+                          : "transparent"
                         : seg.fill
                     }
                     fontWeight={seg.bold ? 700 : 400}
@@ -799,6 +912,29 @@ export function ReadingView({
         })}
       </svg>
     );
+
+    if (!isPdfOverlay) {
+      return svgNode;
+    }
+
+    return (
+      <div
+        className="preview-canvas-stack"
+        style={{ aspectRatio: `${page.width} / ${page.height}` }}
+      >
+        <img
+          className="preview-scan-img"
+          src={pageImageUrl}
+          alt={page.id}
+          width={page.width}
+          height={page.height}
+          decoding="async"
+          draggable={false}
+          style={pdfInspectLayer ? { opacity: 0.18 } : undefined}
+        />
+        {svgNode}
+      </div>
+    );
   };
 
   const renderLineRow = (
@@ -813,17 +949,15 @@ export function ReadingView({
     showGutter = true
   ) => {
     const isSel = line.id === selectedLineId;
-    const isHov = line.id === hoveredLineId;
-    const cls = [extraClass, isSel ? "selected" : "", isHov ? "hovered" : ""]
-      .filter(Boolean)
-      .join(" ");
+    const cls = isSel ? `${extraClass} selected` : extraClass;
     return (
       <div
         key={line.id}
+        data-line-id={line.id}
         onClick={() => onSelectLine(line.id)}
         onDoubleClick={() => onOpenLineInStudio?.(line.id)}
-        onMouseEnter={() => setHoveredLineId(line.id)}
-        onMouseLeave={() => setHoveredLineId(null)}
+        onMouseEnter={() => handleHoverLine(line.id)}
+        onMouseLeave={() => handleHoverLine(null)}
         title={t.previewEditHint}
         className={cls}
       >
@@ -879,10 +1013,9 @@ export function ReadingView({
           pageId={page.id}
           knownLineIds={knownLineIds}
           selectedLineId={selectedLineId}
-          hoveredLineId={hoveredLineId}
           isXml={true}
           onSelectLine={onSelectLine}
-          onHoverLine={setHoveredLineId}
+          onHoverLine={handleHoverLine}
           onOpenLineInStudio={onOpenLineInStudio}
         />
       );
@@ -896,10 +1029,9 @@ export function ReadingView({
             pageId={page.id}
             knownLineIds={knownLineIds}
             selectedLineId={selectedLineId}
-            hoveredLineId={hoveredLineId}
             isXml={false}
             onSelectLine={onSelectLine}
-            onHoverLine={setHoveredLineId}
+            onHoverLine={handleHoverLine}
             onOpenLineInStudio={onOpenLineInStudio}
           />
         );
@@ -954,10 +1086,9 @@ export function ReadingView({
             pageId={page.id}
             knownLineIds={knownLineIds}
             selectedLineId={selectedLineId}
-            hoveredLineId={hoveredLineId}
             isXml={true}
             onSelectLine={onSelectLine}
-            onHoverLine={setHoveredLineId}
+            onHoverLine={handleHoverLine}
             onOpenLineInStudio={onOpenLineInStudio}
           />
         );
@@ -975,16 +1106,15 @@ export function ReadingView({
                 <button
                   key={`hdr-${hdr.line_id}`}
                   type="button"
+                  data-line-id={hdr.line_id}
                   className={
                     hdr.line_id === selectedLineId
                       ? "lex-header-pill selected"
-                      : hdr.line_id === hoveredLineId
-                        ? "lex-header-pill hovered"
-                        : "lex-header-pill"
+                      : "lex-header-pill"
                   }
                   onClick={() => onSelectLine(hdr.line_id)}
-                  onMouseEnter={() => setHoveredLineId(hdr.line_id)}
-                  onMouseLeave={() => setHoveredLineId(null)}
+                  onMouseEnter={() => handleHoverLine(hdr.line_id)}
+                  onMouseLeave={() => handleHoverLine(null)}
                 >
                   {hdr.text}
                 </button>
@@ -1013,21 +1143,15 @@ export function ReadingView({
           <div className="lex-entries-list">
             {lexEntries.map((entry) => {
               const isHeadSel = entry.headword_line_id === selectedLineId;
-              const isHeadHov = entry.headword_line_id === hoveredLineId;
               return (
                 <section key={entry.id} className="lex-card">
                   <div
-                    className={[
-                      "lex-card-head",
-                      isHeadSel ? "selected" : "",
-                      isHeadHov ? "hovered" : "",
-                    ]
-                      .filter(Boolean)
-                      .join(" ")}
+                    data-line-id={entry.headword_line_id}
+                    className={isHeadSel ? "lex-card-head selected" : "lex-card-head"}
                     onClick={() => onSelectLine(entry.headword_line_id)}
                     onDoubleClick={() => onOpenLineInStudio?.(entry.headword_line_id)}
-                    onMouseEnter={() => setHoveredLineId(entry.headword_line_id)}
-                    onMouseLeave={() => setHoveredLineId(null)}
+                    onMouseEnter={() => handleHoverLine(entry.headword_line_id)}
+                    onMouseLeave={() => handleHoverLine(null)}
                     title={t.previewEditHint}
                   >
                     <span className="lex-headword archival-text">
@@ -1181,48 +1305,49 @@ export function ReadingView({
         onScroll={() => handlePaneScroll("scan")}
       >
         <div className="preview-svg-wrap">
-          <svg
-            className="reprint-sheet-svg"
-            viewBox={`0 0 ${page.width} ${page.height}`}
+          <div
+            className="preview-canvas-stack"
             style={{ aspectRatio: `${page.width} / ${page.height}` }}
-            role="img"
-            aria-label={page.id}
           >
-            <image
-              href={pageImageUrl}
-              x={0}
-              y={0}
+            <img
+              className="preview-scan-img"
+              src={pageImageUrl}
+              alt={page.id}
               width={page.width}
               height={page.height}
+              decoding="async"
+              draggable={false}
             />
-            {page.regions.flatMap((r) => r.lines).map((ln) => {
-              const pts = ln.polygon.length > 0 ? ln.polygon : ln.baseline;
-              if (pts.length === 0) return null;
-              const pointsAttr = pts.map(([px, py]) => `${px},${py}`).join(" ");
-              const isSel = ln.id === selectedLineId;
-              const isHov = ln.id === hoveredLineId;
-              const polyCls = [
-                "reprint-scan-poly",
-                isSel ? "selected" : "",
-                isHov ? "hovered" : "",
-              ]
-                .filter(Boolean)
-                .join(" ");
-              return (
-                <polygon
-                  key={`scan-hit-${ln.id}`}
-                  points={pointsAttr}
-                  className={polyCls}
-                  onClick={() => onSelectLine(ln.id)}
-                  onDoubleClick={() => onOpenLineInStudio?.(ln.id)}
-                  onMouseEnter={() => setHoveredLineId(ln.id)}
-                  onMouseLeave={() => setHoveredLineId(null)}
-                >
-                  <title>{ln.text || t.emptyLinePlaceholder}</title>
-                </polygon>
-              );
-            })}
-          </svg>
+            <svg
+              className="preview-overlay-svg"
+              viewBox={`0 0 ${page.width} ${page.height}`}
+              role="img"
+              aria-label={page.id}
+            >
+              {page.regions.flatMap((r) => r.lines).map((ln) => {
+                const pts = ln.polygon.length > 0 ? ln.polygon : ln.baseline;
+                if (pts.length === 0) return null;
+                const pointsAttr = pts.map(([px, py]) => `${px},${py}`).join(" ");
+                const isSel = ln.id === selectedLineId;
+                return (
+                  <polygon
+                    key={`scan-hit-${ln.id}`}
+                    data-line-id={ln.id}
+                    points={pointsAttr}
+                    className={
+                      isSel ? "reprint-scan-poly selected" : "reprint-scan-poly"
+                    }
+                    onClick={() => onSelectLine(ln.id)}
+                    onDoubleClick={() => onOpenLineInStudio?.(ln.id)}
+                    onMouseEnter={() => handleHoverLine(ln.id)}
+                    onMouseLeave={() => handleHoverLine(null)}
+                  >
+                    <title>{ln.text || t.emptyLinePlaceholder}</title>
+                  </polygon>
+                );
+              })}
+            </svg>
+          </div>
         </div>
       </div>
     </div>
@@ -1232,9 +1357,7 @@ export function ReadingView({
     <div className="preview-pane-shell">
       <div className="preview-pane-bar">
         <span>{activeFmtOption?.label ?? previewFormat}</span>
-        <span className="mono-num muted">
-          {previewData?.filename ?? page.id}
-        </span>
+        <span className="mono-num muted">{paneFilename}</span>
       </div>
       <div
         ref={previewPaneRef}
@@ -1254,7 +1377,7 @@ export function ReadingView({
   const showFontControls = !isSvgFormat && !isSourceActive;
 
   return (
-    <div className="reading-view">
+    <div ref={readingRootRef} className="reading-view">
       <div className="reading-header">
         <div className="reading-header-left">
           <div className="pager-group">
@@ -1333,15 +1456,11 @@ export function ReadingView({
           {previewFormat === "pdf" && (
             <button
               type="button"
-              className={
-                pdfLayerStrength === "subtle" ? "mini-action-btn active" : "mini-action-btn"
-              }
-              onClick={() =>
-                setPdfLayerStrength((prev) => (prev === "strong" ? "subtle" : "strong"))
-              }
+              className={pdfInspectLayer ? "mini-action-btn active" : "mini-action-btn"}
+              onClick={() => setPdfInspectLayer((prev) => !prev)}
             >
               <span>
-                {pdfLayerStrength === "strong"
+                {pdfInspectLayer
                   ? t.previewPdfOverlayStrong
                   : t.previewPdfOverlayDim}
               </span>
