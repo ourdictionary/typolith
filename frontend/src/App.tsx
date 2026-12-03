@@ -19,6 +19,7 @@ import { PageSidebar } from "./components/PageSidebar";
 import { ReadingView } from "./components/ReadingView";
 import { TopBar } from "./components/TopBar";
 import { VirtualizedLineList } from "./components/VirtualizedLineList";
+import { WordClustersModal } from "./components/WordClustersModal";
 import { createUndoRedoStack, popRedo, popUndo, pushCommand } from "./history";
 import { getMessages } from "./i18n";
 import { apiUrl } from "./platform";
@@ -63,7 +64,7 @@ function isEditableFocus(target: EventTarget | null): boolean {
   return target.isContentEditable;
 }
 
-type ModalKind = "import" | "export" | "vlm" | "train" | "replace" | "qa" | "settings" | "shortcuts" | "models" | "accuracy" | null;
+type ModalKind = "import" | "export" | "vlm" | "train" | "replace" | "qa" | "clusters" | "settings" | "shortcuts" | "models" | "accuracy" | null;
 
 export default function App() {
   const [theme, setTheme] = useState<ThemeMode>(() => {
@@ -1330,6 +1331,11 @@ export default function App() {
         setActiveModal("qa");
         return;
       }
+      if ((evt.metaKey || evt.ctrlKey) && evt.shiftKey && (evt.key.toLowerCase() === "w" || evt.code === "KeyW")) {
+        evt.preventDefault();
+        setActiveModal("clusters");
+        return;
+      }
       if (evt.key === "F8") {
         evt.preventDefault();
         void handleNextFlagged();
@@ -1580,6 +1586,7 @@ export default function App() {
             onOpenImport={() => setActiveModal("import")}
             onOpenReplace={() => setActiveModal("replace")}
             onOpenQa={() => setActiveModal("qa")}
+            onOpenClusters={() => setActiveModal("clusters")}
             searchInputRef={searchInputRef}
           />
         )}
@@ -1794,6 +1801,27 @@ export default function App() {
           onJumpIssue={(pid, lid) => {
             setActivePageId(pid);
             if (lid) setSelectedLineId(lid);
+          }}
+          onClose={() => setActiveModal(null)}
+        />
+      )}
+
+      {activeModal === "clusters" && (
+        <WordClustersModal
+          t={t}
+          onJumpLine={(pid, lid) => {
+            setActivePageId(pid);
+            setSelectedLineId(lid);
+          }}
+          onAfterApply={async (res) => {
+            await loadOverview();
+            if (res.pages_changed > 0 && activePageId) {
+              const refreshed = (await fetch(
+                apiUrl(`/api/pages/${encodeURIComponent(activePageId)}`)
+              ).then((r) => r.json())) as Page;
+              setActivePage(refreshed);
+            }
+            showNotice(`${t.clustersAppliedMsg}: ${res.occurrences_replaced} (${res.lines_changed})`);
           }}
           onClose={() => setActiveModal(null)}
         />

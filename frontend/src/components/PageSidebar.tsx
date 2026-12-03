@@ -8,6 +8,7 @@ import {
   ReplaceAll,
   Search,
   ShieldCheck,
+  SpellCheck2,
 } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { Messages } from "../i18n";
@@ -35,6 +36,7 @@ interface PageSidebarProps {
   onOpenImport: () => void;
   onOpenReplace: () => void;
   onOpenQa: () => void;
+  onOpenClusters: () => void;
   searchInputRef: React.RefObject<HTMLInputElement | null>;
 }
 
@@ -56,6 +58,7 @@ export function PageSidebar({
   onOpenImport,
   onOpenReplace,
   onOpenQa,
+  onOpenClusters,
   searchInputRef,
 }: PageSidebarProps) {
   const [filter, setFilter] = useState<PageFilter>("all");
@@ -123,6 +126,15 @@ export function PageSidebar({
               aria-label={t.qaBtnTitle}
             >
               <ShieldCheck size={15} />
+            </button>
+            <button
+              type="button"
+              className="mini-icon"
+              onClick={onOpenClusters}
+              title={t.clustersBtnTitle}
+              aria-label={t.clustersBtnTitle}
+            >
+              <SpellCheck2 size={15} />
             </button>
             <button
               type="button"

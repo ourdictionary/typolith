@@ -24,6 +24,7 @@ from typolith.engines.registry import ModelInstaller, load_model_registry
 from typolith.eval import compare_models_ab, evaluate_against_reference, evaluate_verified_lines
 from typolith.exporters import export_project
 from typolith.ir.models import ColorSpan, LineStatus, PageStatus, Point, TextRegion
+from typolith.proofread import analyze_word_clusters, apply_word_cluster_fix
 from typolith.storage.project import TypolithProject
 
 
@@ -166,6 +167,19 @@ class EvalCompareModelsRequest(BaseModel):
     power_mode: Literal["quiet", "normal", "max"] = "normal"
     rubric_preprocess: Literal["auto", "off", "cinnabar"] = "auto"
     normalize_dark: bool = False
+
+
+class WordClusterTarget(BaseModel):
+    page_id: str
+    line_id: str
+
+
+class WordClusterApplyRequest(BaseModel):
+    word: str
+    replacement: str
+    targets: list[WordClusterTarget] | None = None
+    include_verified: bool = False
+    mark_verified: bool = False
 
 
 def create_app(
@@ -503,6 +517,49 @@ def create_app(
     def project_qa_endpoint(max_issues: int = Query(default=300, ge=1, le=2000)) -> dict:
         proj = _project()
         return proj.run_qa(max_issues=max_issues)
+
+    @app.get("/api/project/word-clusters")
+    def project_word_clusters_endpoint(
+        filter: str = Query(default="suspect"),
+        q: str = Query(default=""),
+        limit: int = Query(default=100, ge=1, le=500),
+        offset: int = Query(default=0, ge=0),
+        max_occurrences: int = Query(default=40, ge=1, le=200),
+    ) -> dict:
+        proj = _project()
+        try:
+            return analyze_word_clusters(
+                proj,
+                filter_mode=filter,
+                query=q,
+                limit=limit,
+                offset=offset,
+                max_occurrences=max_occurrences,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/project/word-clusters/apply")
+    def apply_word_clusters_endpoint(body: WordClusterApplyRequest) -> dict:
+        proj = _project()
+        targets = (
+            [(t.page_id, t.line_id) for t in body.targets]
+            if body.targets is not None
+            else None
+        )
+        try:
+            return apply_word_cluster_fix(
+                proj,
+                word=body.word,
+                replacement=body.replacement,
+                targets=targets,
+                include_verified=body.include_verified,
+                mark_verified=body.mark_verified,
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.post("/api/eval/verified")
     def eval_verified_endpoint(body: EvalVerifiedRequest | None = None) -> dict:

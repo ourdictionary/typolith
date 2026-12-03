@@ -274,6 +274,65 @@ export interface QaReport {
   truncated: number;
 }
 
+export type WordClusterFilter = "suspect" | "variants" | "low_conf" | "rare" | "all";
+
+export type WordClusterReason =
+  | "mixed_script"
+  | "broken_diacritic"
+  | "variant_conflict"
+  | "low_conf"
+  | "rare";
+
+export interface WordClusterOccurrence {
+  page_id: string;
+  page_index: number;
+  line_id: string;
+  text: string;
+  conf: number | null;
+  status: LineStatus;
+  start: number;
+  end: number;
+}
+
+export interface WordClusterItem {
+  word: string;
+  skeleton: string;
+  count: number;
+  unverified_count: number;
+  verified_count: number;
+  min_conf: number | null;
+  avg_conf: number | null;
+  reasons: WordClusterReason[];
+  suspect_score: number;
+  suggested_fix: string | null;
+  total_occurrences: number;
+  occurrences: WordClusterOccurrence[];
+}
+
+export interface WordClustersResponse {
+  total_tokens: number;
+  unique_words: number;
+  suspect_words: number;
+  variant_words: number;
+  low_conf_words: number;
+  rare_words: number;
+  total_matched: number;
+  returned: number;
+  offset: number;
+  limit: number;
+  clusters: WordClusterItem[];
+}
+
+export interface WordClusterApplyResponse {
+  word: string;
+  replacement: string;
+  pages_changed: number;
+  lines_changed: number;
+  occurrences_replaced: number;
+  skipped_verified: number;
+  stats: ProjectStats;
+}
+
 export type ExportFormat =
   | "pdf"
   | "reprint-pdf"
