@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import json
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import threading
 import unicodedata
@@ -111,24 +113,240 @@ def ctc_greedy_decode(
     return (text, max(0.0, min(1.0, mean_conf)), max(0.0, min(1.0, min_conf)))
 
 
+COREML_WIDTH_BUCKETS: tuple[int, ...] = (256, 384, 512, 640, 768, 1024, 1280, 1536, 2048)
+_COREML_MIN_AUTO_MODEL_BYTES = 1_000_000
+
+
+def _resolve_coreml_mode() -> Literal["auto", "on", "off"]:
+    """Resolve CoreML bucket acceleration mode from ``TYPOLITH_ONNX_USE_COREML``."""
+    raw = os.environ.get("TYPOLITH_ONNX_USE_COREML", "").strip().lower()
+    if raw in {"0", "false", "off", "no"}:
+        return "off"
+    if raw in {"1", "true", "on", "yes"}:
+        return "on"
+    return "auto"
+
+
+def _pick_coreml_bucket(width: int, buckets: tuple[int, ...] = COREML_WIDTH_BUCKETS) -> int | None:
+    """Return the smallest width bucket >= width, or None if width exceeds all buckets."""
+    for bucket in buckets:
+        if width <= bucket:
+            return bucket
+    return None
+
+
+def _compute_line_pad_value(meta: OnnxModelMeta) -> float:
+    """Compute exact normalized fill value matching blank paper background."""
+    if meta.pad_value is not None:
+        return float(meta.pad_value)
+    return ((0.0 if meta.invert else 1.0) - float(meta.mean)) / float(meta.std)
+
+
+def prepare_onnx_line_tensor(
+    crop: Image.Image,
+    meta: OnnxModelMeta,
+    *,
+    rubric_preprocess: Literal["auto", "off", "cinnabar"] = "auto",
+    normalize_dark: bool = False,
+    restore_scan: RestoreMode = DEFAULT_RESTORE_MODE,
+) -> np.ndarray:
+    """Preprocess a cropped text line PIL image into a 4D float32 ONNX input tensor."""
+    work_crop, _ = restore_line_crop(crop, mode=restore_scan)
+    work_crop, _ = enhance_cinnabar_crop(work_crop, mode=rubric_preprocess)
+    if normalize_dark:
+        work_crop, _ = normalize_dark_crop(work_crop)
+    mode = "L" if meta.channels == 1 else "RGB"
+    converted = work_crop.convert(mode)
+    cw, ch = converted.size
+    target_h = meta.input_height
+    scale = float(target_h) / float(max(1, ch))
+    target_w = max(8, min(meta.max_width, int(round(cw * scale))))
+    resized = converted.resize((target_w, target_h), Image.Resampling.BILINEAR)
+    arr = np.asarray(resized, dtype=np.float32) / 255.0
+    if meta.invert:
+        arr = 1.0 - arr
+    arr = (arr - float(meta.mean)) / float(meta.std)
+    pad_x = int(meta.pad_x)
+    pad_y = int(meta.pad_y)
+    right_extra = 0
+    if meta.width_multiple > 1:
+        padded_w = target_w + 2 * pad_x
+        rem = padded_w % meta.width_multiple
+        if rem != 0:
+            right_extra = meta.width_multiple - rem
+    if pad_x > 0 or pad_y > 0 or right_extra > 0:
+        fill = _compute_line_pad_value(meta)
+        pad_spec = (
+            ((pad_y, pad_y), (pad_x, pad_x + right_extra))
+            if meta.channels == 1
+            else ((pad_y, pad_y), (pad_x, pad_x + right_extra), (0, 0))
+        )
+        arr = np.pad(arr, pad_spec, mode="constant", constant_values=fill)
+    if meta.channels == 1:
+        if meta.input_layout == "NCHW":
+            return arr[np.newaxis, np.newaxis, :, :]
+        return arr[np.newaxis, :, :, np.newaxis]
+    if meta.input_layout == "NCHW":
+        return np.transpose(arr, (2, 0, 1))[np.newaxis, :, :, :]
+    return arr[np.newaxis, :, :, :]
+
+
 def select_onnx_providers(available: list[str] | None = None) -> list[str]:
     """Order ONNX Runtime execution providers from compatible accelerators to CPU.
 
-    CoreMLExecutionProvider is excluded by default because variable-width CTC crops
-    trigger per-width CoreML subgraph recompilation stalls on macOS; set
-    ``TYPOLITH_ONNX_USE_COREML=1`` to opt in explicitly.
+    CoreMLExecutionProvider is excluded by default for dynamic-shape CPU sessions
+    because variable-width CTC crops trigger per-width CoreML subgraph recompilation
+    stalls on macOS; bucketed static CoreML sessions are managed separately, or set
+    ``TYPOLITH_ONNX_USE_COREML=1`` to include CoreML directly.
     """
     if available is None:
         import onnxruntime as ort
 
         available = list(ort.get_available_providers())
     preferred = ["CUDAExecutionProvider", "DmlExecutionProvider", "CPUExecutionProvider"]
-    if os.environ.get("TYPOLITH_ONNX_USE_COREML") == "1":
+    if _resolve_coreml_mode() == "on":
         preferred.insert(0, "CoreMLExecutionProvider")
     chosen = [p for p in preferred if p in available]
     if "CPUExecutionProvider" not in chosen and "CPUExecutionProvider" in available:
         chosen.append("CPUExecutionProvider")
     return chosen or [p for p in available if p != "CoreMLExecutionProvider"] or list(available)
+
+
+def _resolve_coreml_cache_root() -> Path:
+    """Resolve a writable directory for cached static ONNX graphs and CoreML bundles."""
+    env_dir = os.environ.get("TYPOLITH_COREML_CACHE_DIR", "").strip()
+    candidates = [
+        Path(env_dir) if env_dir else (Path.home() / ".cache" / "typolith" / "coreml"),
+        Path(tempfile.gettempdir()) / "typolith_coreml_cache",
+    ]
+    for cand in candidates:
+        try:
+            cand.mkdir(parents=True, exist_ok=True)
+            probe = cand / ".write_probe"
+            probe.write_text("ok", encoding="utf-8")
+            probe.unlink()
+            return cand
+        except OSError:
+            continue
+    return Path(tempfile.gettempdir()) / "typolith_coreml_cache"
+
+
+def _file_sha256_prefix(path: Path, length: int = 16) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        while chunk := fh.read(1024 * 1024):
+            h.update(chunk)
+    return h.hexdigest()[:length]
+
+
+def _build_coreml_static_model(
+    model_path: Path,
+    bucket_w: int,
+    input_height: int,
+    channels: int,
+    input_layout: str,
+    cpu_session: Any,
+    out_path: Path,
+) -> tuple[Path, int]:
+    """Specialize a dynamic-width CTC ONNX graph to a static bucket width for single-partition CoreML."""
+    import onnx
+    import onnxruntime as ort
+    from onnx import helper, numpy_helper, shape_inference
+
+    static_shape = (
+        (1, channels, input_height, bucket_w)
+        if input_layout == "NCHW"
+        else (1, input_height, bucket_w, channels)
+    )
+    input_name = cpu_session.get_inputs()[0].name
+    output_name = cpu_session.get_outputs()[0].name
+    dummy_x = np.zeros(static_shape, dtype=np.float32)
+    dummy_out = np.asarray(cpu_session.run([output_name], {input_name: dummy_x})[0])
+    out_shape = [int(d) for d in dummy_out.shape]
+    out_t = out_shape[1] if len(out_shape) >= 3 else out_shape[0]
+
+    model = onnx.load(str(model_path), load_external_data=True)
+    in_dims = model.graph.input[0].type.tensor_type.shape.dim
+    for i, dim_val in enumerate(static_shape):
+        if i < len(in_dims):
+            in_dims[i].ClearField("dim_param")
+            in_dims[i].dim_value = int(dim_val)
+    out_dims = model.graph.output[0].type.tensor_type.shape.dim
+    for i, dim_val in enumerate(out_shape):
+        if i < len(out_dims):
+            out_dims[i].ClearField("dim_param")
+            out_dims[i].dim_value = int(dim_val)
+
+    del model.graph.value_info[:]
+    model = shape_inference.infer_shapes(model)
+
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        tmp_root = Path(tmp_dir)
+        pre_fold = tmp_root / "pre_fold.onnx"
+        post_fold = tmp_root / "post_fold.onnx"
+        onnx.save_model(model, str(pre_fold), save_as_external_data=False)
+
+        so = ort.SessionOptions()
+        so.intra_op_num_threads = 1
+        so.inter_op_num_threads = 1
+        so.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_BASIC
+        so.optimized_model_filepath = str(post_fold)
+        ort.InferenceSession(str(pre_fold), sess_options=so, providers=["CPUExecutionProvider"])
+        folded = onnx.load(str(post_fold), load_external_data=True)
+
+    opset_ver = max(
+        (int(op.version) for op in folded.opset_import if op.domain in {"", "ai.onnx"}),
+        default=17,
+    )
+    if opset_ver >= 13:
+        inits = {init.name: numpy_helper.to_array(init) for init in folded.graph.initializer}
+        const_vals: dict[str, np.ndarray] = {}
+        for node in folded.graph.node:
+            if node.op_type == "Constant":
+                for attr in node.attribute:
+                    if attr.name == "value":
+                        const_vals[node.output[0]] = numpy_helper.to_array(attr.t)
+
+        new_nodes = []
+        extra_inits = []
+        for idx, node in enumerate(folded.graph.node):
+            if node.op_type == "Gather" and len(node.input) >= 2:
+                axis = 0
+                for attr in node.attribute:
+                    if attr.name == "axis":
+                        axis = int(attr.i)
+                idx_name = node.input[1]
+                idx_val = inits.get(idx_name, const_vals.get(idx_name))
+                if idx_val is not None and idx_val.ndim == 0:
+                    k = int(idx_val.item())
+                    s_name = f"_coreml_slice_start_{idx}"
+                    e_name = f"_coreml_slice_end_{idx}"
+                    a_name = f"_coreml_slice_axes_{idx}"
+                    sl_out = f"_coreml_slice_out_{idx}"
+                    extra_inits.append(numpy_helper.from_array(np.array([k], dtype=np.int64), name=s_name))
+                    extra_inits.append(numpy_helper.from_array(np.array([k + 1], dtype=np.int64), name=e_name))
+                    extra_inits.append(numpy_helper.from_array(np.array([axis], dtype=np.int64), name=a_name))
+                    new_nodes.append(
+                        helper.make_node("Slice", [node.input[0], s_name, e_name, a_name], [sl_out], name=f"_coreml_sl_{idx}")
+                    )
+                    new_nodes.append(
+                        helper.make_node("Squeeze", [sl_out, a_name], list(node.output), name=f"_coreml_sq_{idx}")
+                    )
+                    continue
+            new_nodes.append(node)
+
+        del folded.graph.node[:]
+        folded.graph.node.extend(new_nodes)
+        folded.graph.initializer.extend(extra_inits)
+
+    del folded.graph.value_info[:]
+    folded = shape_inference.infer_shapes(folded)
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_out = out_path.with_name(f".{out_path.name}.{os.getpid()}.tmp")
+    onnx.save_model(folded, str(tmp_out), save_as_external_data=False)
+    tmp_out.replace(out_path)
+    return out_path, int(out_t)
 
 
 def resolve_onnx_threads(
@@ -169,11 +387,17 @@ _OPTICAL_SESSION_CACHE: OrderedDict[tuple[Any, ...], Any] = OrderedDict()
 _OPTICAL_SESSION_CACHE_LOCK = threading.Lock()
 _OPTICAL_SESSION_CACHE_MAX = 4
 
+_COREML_BUCKET_CACHE: OrderedDict[tuple[Any, ...], tuple[Any, int, str, str]] = OrderedDict()
+_COREML_BUCKET_CACHE_LOCK = threading.Lock()
+_COREML_BUCKET_CACHE_MAX = 24
+
 
 def clear_optical_session_cache() -> None:
-    """Clear cached ONNX Runtime optical inference sessions."""
+    """Clear cached ONNX Runtime CPU and CoreML optical inference sessions."""
     with _OPTICAL_SESSION_CACHE_LOCK:
         _OPTICAL_SESSION_CACHE.clear()
+    with _COREML_BUCKET_CACHE_LOCK:
+        _COREML_BUCKET_CACHE.clear()
 
 
 def resolve_model_meta_path(model_path: Path, meta_path: Path | None = None) -> Path:
@@ -350,15 +574,19 @@ class OnnxCtcOpticalEngine:
         self.inter_op_num_threads = inter_threads
 
         self.providers = select_onnx_providers(ort.get_available_providers())
+        cpu_providers = [p for p in self.providers if p != "CoreMLExecutionProvider"] or [
+            "CPUExecutionProvider"
+        ]
         resolved_model = self.model_path.resolve()
         st = resolved_model.stat()
+        self._model_stat = (str(resolved_model), st.st_mtime_ns, st.st_size)
         cache_key = (
             str(resolved_model),
             st.st_mtime_ns,
             st.st_size,
             intra_threads,
             inter_threads,
-            tuple(self.providers),
+            tuple(cpu_providers),
         )
         with _OPTICAL_SESSION_CACHE_LOCK:
             session = _OPTICAL_SESSION_CACHE.get(cache_key)
@@ -372,7 +600,7 @@ class OnnxCtcOpticalEngine:
             created = ort.InferenceSession(
                 str(resolved_model),
                 sess_options=sess_options,
-                providers=self.providers,
+                providers=cpu_providers,
             )
             with _OPTICAL_SESSION_CACHE_LOCK:
                 existing = _OPTICAL_SESSION_CACHE.get(cache_key)
@@ -388,6 +616,102 @@ class OnnxCtcOpticalEngine:
         self.input_name = self.session.get_inputs()[0].name
         self.output_name = self.session.get_outputs()[0].name
 
+        coreml_mode = _resolve_coreml_mode()
+        avail_providers = list(ort.get_available_providers())
+        has_gpu_ep = any(p in cpu_providers for p in ("CUDAExecutionProvider", "DmlExecutionProvider"))
+        self._coreml_buckets = tuple(
+            b
+            for b in COREML_WIDTH_BUCKETS
+            if b <= self.meta.max_width and b % max(1, int(self.meta.width_multiple)) == 0
+        )
+        self._coreml_enabled = (
+            power_mode != "quiet"
+            and "CoreMLExecutionProvider" in avail_providers
+            and not has_gpu_ep
+            and bool(self._coreml_buckets)
+            and (
+                coreml_mode == "on"
+                or (
+                    coreml_mode == "auto"
+                    and sys.platform == "darwin"
+                    and st.st_size >= _COREML_MIN_AUTO_MODEL_BYTES
+                )
+            )
+        )
+        self._model_sha16: str | None = None
+        self._coreml_init_lock = threading.Lock()
+
+    def _get_coreml_bucket_session(self, bucket_w: int) -> tuple[Any, int, str, str]:
+        import onnxruntime as ort
+
+        model_str, mtime_ns, size_bytes = self._model_stat
+        cache_key = (model_str, mtime_ns, size_bytes, int(bucket_w))
+        with _COREML_BUCKET_CACHE_LOCK:
+            cached = _COREML_BUCKET_CACHE.get(cache_key)
+            if cached is not None:
+                _COREML_BUCKET_CACHE.move_to_end(cache_key)
+                return cached
+
+        with self._coreml_init_lock:
+            with _COREML_BUCKET_CACHE_LOCK:
+                cached = _COREML_BUCKET_CACHE.get(cache_key)
+                if cached is not None:
+                    _COREML_BUCKET_CACHE.move_to_end(cache_key)
+                    return cached
+
+            if self._model_sha16 is None:
+                self._model_sha16 = _file_sha256_prefix(Path(model_str))
+
+            bucket_dir = _resolve_coreml_cache_root() / f"{self._model_sha16}_w{int(bucket_w)}"
+            static_onnx = bucket_dir / "static.onnx"
+            meta_file = bucket_dir / "bucket.json"
+            ml_cache_dir = bucket_dir / "mlmodelc"
+            ml_cache_dir.mkdir(parents=True, exist_ok=True)
+
+            out_t = 0
+            if static_onnx.is_file() and meta_file.is_file():
+                try:
+                    info = json.loads(meta_file.read_text(encoding="utf-8"))
+                    out_t = int(info.get("out_t", 0))
+                except Exception:
+                    out_t = 0
+
+            if not static_onnx.is_file() or out_t <= 0:
+                _, out_t = _build_coreml_static_model(
+                    Path(model_str),
+                    bucket_w=int(bucket_w),
+                    input_height=self.meta.input_height,
+                    channels=self.meta.channels,
+                    input_layout=self.meta.input_layout,
+                    cpu_session=self.session,
+                    out_path=static_onnx,
+                )
+                meta_file.write_text(json.dumps({"out_t": out_t}) + "\n", encoding="utf-8")
+
+            so = ort.SessionOptions()
+            so.intra_op_num_threads = 1
+            so.inter_op_num_threads = 1
+            so.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+            coreml_opts = {
+                "ModelFormat": "MLProgram",
+                "MLComputeUnits": "ALL",
+                "RequireStaticInputShapes": "1",
+                "ModelCacheDirectory": str(ml_cache_dir),
+            }
+            cm_sess = ort.InferenceSession(
+                str(static_onnx),
+                sess_options=so,
+                providers=[("CoreMLExecutionProvider", coreml_opts), "CPUExecutionProvider"],
+            )
+            cm_in = cm_sess.get_inputs()[0].name
+            cm_out = cm_sess.get_outputs()[0].name
+            entry = (cm_sess, out_t, cm_in, cm_out)
+            with _COREML_BUCKET_CACHE_LOCK:
+                _COREML_BUCKET_CACHE[cache_key] = entry
+                while len(_COREML_BUCKET_CACHE) > _COREML_BUCKET_CACHE_MAX:
+                    _COREML_BUCKET_CACHE.popitem(last=False)
+            return entry
+
     def _prepare_tensor(
         self,
         crop: Image.Image,
@@ -396,47 +720,44 @@ class OnnxCtcOpticalEngine:
         normalize_dark: bool = False,
         restore_scan: RestoreMode = DEFAULT_RESTORE_MODE,
     ) -> np.ndarray:
-        work_crop, _ = restore_line_crop(crop, mode=restore_scan)
-        work_crop, _ = enhance_cinnabar_crop(work_crop, mode=rubric_preprocess)
-        if normalize_dark:
-            work_crop, _ = normalize_dark_crop(work_crop)
-        mode = "L" if self.meta.channels == 1 else "RGB"
-        converted = work_crop.convert(mode)
-        cw, ch = converted.size
-        target_h = self.meta.input_height
-        scale = float(target_h) / float(max(1, ch))
-        target_w = max(8, min(self.meta.max_width, int(round(cw * scale))))
-        resized = converted.resize((target_w, target_h), Image.Resampling.BILINEAR)
-        arr = np.asarray(resized, dtype=np.float32) / 255.0
-        if self.meta.invert:
-            arr = 1.0 - arr
-        arr = (arr - float(self.meta.mean)) / float(self.meta.std)
-        pad_x = int(self.meta.pad_x)
-        pad_y = int(self.meta.pad_y)
-        right_extra = 0
-        if self.meta.width_multiple > 1:
-            padded_w = target_w + 2 * pad_x
-            rem = padded_w % self.meta.width_multiple
-            if rem != 0:
-                right_extra = self.meta.width_multiple - rem
-        if pad_x > 0 or pad_y > 0 or right_extra > 0:
-            if self.meta.pad_value is not None:
-                fill = float(self.meta.pad_value)
-            else:
-                fill = ((0.0 if self.meta.invert else 1.0) - float(self.meta.mean)) / float(self.meta.std)
-            pad_spec = (
-                ((pad_y, pad_y), (pad_x, pad_x + right_extra))
-                if self.meta.channels == 1
-                else ((pad_y, pad_y), (pad_x, pad_x + right_extra), (0, 0))
-            )
-            arr = np.pad(arr, pad_spec, mode="constant", constant_values=fill)
-        if self.meta.channels == 1:
-            if self.meta.input_layout == "NCHW":
-                return arr[np.newaxis, np.newaxis, :, :]
-            return arr[np.newaxis, :, :, np.newaxis]
-        if self.meta.input_layout == "NCHW":
-            return np.transpose(arr, (2, 0, 1))[np.newaxis, :, :, :]
-        return arr[np.newaxis, :, :, :]
+        return prepare_onnx_line_tensor(
+            crop,
+            self.meta,
+            rubric_preprocess=rubric_preprocess,
+            normalize_dark=normalize_dark,
+            restore_scan=restore_scan,
+        )
+
+    def _run_logits(self, tensor: np.ndarray) -> np.ndarray:
+        """Run optical inference on CoreML bucket if enabled, falling back cleanly to CPU."""
+        if self._coreml_enabled:
+            w_axis = 3 if self.meta.input_layout == "NCHW" else 2
+            orig_w = int(tensor.shape[w_axis])
+            bucket_w = _pick_coreml_bucket(orig_w, self._coreml_buckets)
+            if bucket_w is not None:
+                try:
+                    cm_sess, out_t, cm_in, cm_out = self._get_coreml_bucket_session(bucket_w)
+                    if orig_w < bucket_w:
+                        pad_widths = [(0, 0)] * tensor.ndim
+                        pad_widths[w_axis] = (0, bucket_w - orig_w)
+                        padded = np.pad(
+                            tensor,
+                            pad_widths,
+                            mode="constant",
+                            constant_values=_compute_line_pad_value(self.meta),
+                        )
+                    else:
+                        padded = tensor
+                    raw = np.asarray(cm_sess.run([cm_out], {cm_in: padded})[0], dtype=np.float32)
+                    orig_t = max(1, min(out_t, int(round(orig_w * out_t / bucket_w))))
+                    if raw.ndim >= 3:
+                        return raw[:, :orig_t, :]
+                    return raw[:orig_t, :]
+                except Exception:
+                    self._coreml_enabled = False
+
+        outputs = self.session.run([self.output_name], {self.input_name: tensor})
+        return np.asarray(outputs[0], dtype=np.float32)
 
     def recognize_lines(
         self,
@@ -474,8 +795,7 @@ class OnnxCtcOpticalEngine:
 
         def _infer_one(item: tuple[int, TextLine, np.ndarray]) -> tuple[int, TextLine]:
             idx, line, tensor = item
-            outputs = self.session.run([self.output_name], {self.input_name: tensor})
-            logits = np.asarray(outputs[0], dtype=np.float32)
+            logits = self._run_logits(tensor)
 
             text, mean_conf, min_char_conf = ctc_greedy_decode(
                 logits,
@@ -497,9 +817,28 @@ class OnnxCtcOpticalEngine:
                 updated.styles = detect_rubric_spans(rgb_np, updated)
             return idx, updated
 
-        if self.line_workers > 1 and len(pending) > 1:
+        # If CoreML bucketed execution is enabled, pre-warm needed buckets once sequentially before concurrent dispatch,
+        # or run sequentially if max_workers=1. Note: CPU fallback still uses full LPT workers.
+        if self._coreml_enabled and pending:
+            w_axis = 3 if self.meta.input_layout == "NCHW" else 2
+            needed_buckets = sorted(
+                {
+                    b
+                    for _, _, ten in pending
+                    if (b := _pick_coreml_bucket(int(ten.shape[w_axis]), self._coreml_buckets)) is not None
+                }
+            )
+            for bw in needed_buckets:
+                try:
+                    self._get_coreml_bucket_session(bw)
+                except Exception:
+                    self._coreml_enabled = False
+                    break
+
+        effective_workers = min(2, self.line_workers) if self._coreml_enabled else self.line_workers
+        if effective_workers > 1 and len(pending) > 1:
             scheduled = sorted(pending, key=lambda item: (-int(item[2].shape[-1]), item[0]))
-            with ThreadPoolExecutor(max_workers=min(self.line_workers, len(scheduled))) as executor:
+            with ThreadPoolExecutor(max_workers=min(effective_workers, len(scheduled))) as executor:
                 for idx, updated in executor.map(_infer_one, scheduled):
                     out[idx] = updated
         else:

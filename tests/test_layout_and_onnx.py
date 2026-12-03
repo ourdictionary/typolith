@@ -18,6 +18,9 @@ from typolith.engines.export_onnx import _build_alphabet_from_codec, quantize_on
 from typolith.engines.layout import ProjectionLayoutEngine
 from typolith.engines.optical import (
     OnnxCtcOpticalEngine,
+    _build_coreml_static_model,
+    _pick_coreml_bucket,
+    _resolve_coreml_mode,
     clear_optical_session_cache,
     resolve_onnx_line_workers,
     resolve_onnx_threads,
@@ -754,5 +757,161 @@ def test_quantize_onnx_model_and_cli(tmp_path: Path) -> None:
     assert cli_out.with_name("quant_cli.typolith-model.json").is_file()
     rec_cli = OnnxCtcOpticalEngine(cli_out).recognize_lines(scan_path, lines)
     assert [ln.text for ln in rec_cli] == ["АБ", "АБ"]
+
+
+def _build_gather_qkv_ctc_onnx(out_onnx: Path, alphabet: list[str]) -> Path:
+    """Create a dynamic-width ONNX CTC graph containing scalar-index Gather (axis=0) nodes."""
+    num_classes = len(alphabet)
+    shape_const = helper.make_tensor("qkv_shape", TensorProto.INT64, [3], [3, 1, 16])
+    idx0 = helper.make_tensor("idx0", TensorProto.INT64, [], [0])
+    idx1 = helper.make_tensor("idx1", TensorProto.INT64, [], [1])
+    w_proj = np.zeros((16, 2 * num_classes), dtype=np.float32)
+    w_proj[0, 1] = 0.0
+    w_init = helper.make_tensor("w_proj", TensorProto.FLOAT, [16, 2 * num_classes], w_proj.flatten().tolist())
+    bias = np.full((1, 2, num_classes), -2.0, dtype=np.float32)
+    bias[0, 0, 1] = 8.0
+    bias[0, 1, 2] = 8.0
+    bias_init = helper.make_tensor("bias_logits", TensorProto.FLOAT, [1, 2, num_classes], bias.flatten().tolist())
+    out_shape = helper.make_tensor("out_shape", TensorProto.INT64, [3], [1, 2, num_classes])
+
+    n0 = helper.make_node("ReduceMean", inputs=["input"], outputs=["mean_w"], axes=[1, 2], keepdims=0)
+    n1 = helper.make_node("ReduceMean", inputs=["mean_w"], outputs=["scalar_m"], axes=[1], keepdims=0)
+    # Build (3, 1, 16) via Expand / Reshape of Add? Simpler: ConstantOfShape or Mul on constant (3,1,16)
+    qkv_base = np.linspace(-0.2, 0.2, 3 * 1 * 16, dtype=np.float32).reshape(3, 1, 16)
+    qkv_init = helper.make_tensor("qkv_base", TensorProto.FLOAT, [3, 1, 16], qkv_base.flatten().tolist())
+    n_add_qkv = helper.make_node("Add", inputs=["qkv_base", "scalar_m"], outputs=["qkv"])
+    n_g0 = helper.make_node("Gather", inputs=["qkv", "idx0"], outputs=["q_slice"], axis=0)
+    n_g1 = helper.make_node("Gather", inputs=["qkv", "idx1"], outputs=["k_slice"], axis=0)
+    n_sum = helper.make_node("Add", inputs=["q_slice", "k_slice"], outputs=["qk"])
+    n_mm = helper.make_node("MatMul", inputs=["qk", "w_proj"], outputs=["mm"])
+    n_rsh = helper.make_node("Reshape", inputs=["mm", "out_shape"], outputs=["rsh"])
+    n_out = helper.make_node("Add", inputs=["rsh", "bias_logits"], outputs=["logits"])
+
+    graph = helper.make_graph(
+        [n0, n1, n_add_qkv, n_g0, n_g1, n_sum, n_mm, n_rsh, n_out],
+        "GatherQkvCTC",
+        [helper.make_tensor_value_info("input", TensorProto.FLOAT, [1, 1, 48, "width"])],
+        [helper.make_tensor_value_info("logits", TensorProto.FLOAT, [1, 2, num_classes])],
+        initializer=[idx0, idx1, w_init, bias_init, out_shape, qkv_init, shape_const],
+    )
+    model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 17)])
+    model.ir_version = 9
+    onnx.checker.check_model(model)
+    out_onnx.write_bytes(model.SerializeToString())
+    out_onnx.with_name(f"{out_onnx.stem}.typolith-model.json").write_text(
+        json.dumps(
+            {
+                "model_id": out_onnx.stem,
+                "alphabet": alphabet,
+                "blank_index": 0,
+                "input_height": 48,
+                "channels": 1,
+                "mean": 0.5,
+                "std": 0.5,
+                "input_layout": "NCHW",
+                "normalize_unicode": "NFC",
+                "max_width": 2048,
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    return out_onnx
+
+
+def test_coreml_bucket_static_rewrite_and_static_int8_cli(tmp_path: Path, monkeypatch) -> None:
+    import onnxruntime as ort
+
+    clear_optical_session_cache()
+    assert _pick_coreml_bucket(10) == 256
+    assert _pick_coreml_bucket(256) == 256
+    assert _pick_coreml_bucket(257) == 384
+    assert _pick_coreml_bucket(2048) == 2048
+    assert _pick_coreml_bucket(2049) is None
+
+    monkeypatch.delenv("TYPOLITH_ONNX_USE_COREML", raising=False)
+    assert _resolve_coreml_mode() == "auto"
+    monkeypatch.setenv("TYPOLITH_ONNX_USE_COREML", "0")
+    assert _resolve_coreml_mode() == "off"
+    monkeypatch.setenv("TYPOLITH_ONNX_USE_COREML", "1")
+    assert _resolve_coreml_mode() == "on"
+    monkeypatch.setenv("TYPOLITH_ONNX_USE_COREML", "0")
+
+    src_onnx = _build_gather_qkv_ctc_onnx(tmp_path / "gather_qkv.onnx", alphabet=["", "А", "Б", "В"])
+    eng = OnnxCtcOpticalEngine(src_onnx, power_mode="normal")
+    static_out, out_t = _build_coreml_static_model(
+        src_onnx,
+        bucket_w=512,
+        input_height=48,
+        channels=1,
+        input_layout="NCHW",
+        cpu_session=eng.session,
+        out_path=tmp_path / "static_512.onnx",
+    )
+    assert out_t == 2
+    assert static_out.is_file()
+    static_model = onnx.load(str(static_out))
+    onnx.checker.check_model(static_model)
+    assert [n.op_type for n in static_model.graph.node if n.op_type == "Gather"] == []
+    assert len([n for n in static_model.graph.node if n.op_type == "Slice"]) >= 2
+
+    x = np.random.RandomState(42).randn(1, 1, 48, 512).astype(np.float32)
+    y_dyn = eng.session.run(None, {"input": x})[0]
+    s_static = ort.InferenceSession(str(static_out), providers=["CPUExecutionProvider"])
+    y_stat = s_static.run(None, {"input": x})[0]
+    assert np.allclose(y_dyn, y_stat, atol=1e-5)
+
+    # Static INT8 API + CLI calibration test
+    calib_dir = tmp_path / "calib_imgs"
+    calib_dir.mkdir()
+    for idx in range(4):
+        im = Image.new("L", (160, 48), 245)
+        dr = ImageDraw.Draw(im)
+        dr.rectangle((10 + idx * 5, 14, 120, 32), fill=20)
+        im.save(calib_dir / f"c{idx}.png")
+
+    static_q_out, static_q_meta = quantize_onnx_model(
+        src_onnx,
+        tmp_path / "static_qdq.onnx",
+        mode="linear",
+        weight_type="quint8",
+        quant_type="static",
+        calib_images=sorted(calib_dir.glob("*.png")),
+        calib_limit=4,
+        quant_format="qdq",
+        calib_method="minmax",
+    )
+    assert static_q_out.is_file() and static_q_meta.is_file()
+
+    cli_static_out = tmp_path / "static_cli.onnx"
+    rc = cli_main(
+        [
+            "quantize-onnx",
+            str(src_onnx),
+            "--out",
+            str(cli_static_out),
+            "--mode",
+            "linear",
+            "--weight-type",
+            "quint8",
+            "--quant-type",
+            "static",
+            "--calib-dir",
+            str(calib_dir),
+            "--calib-limit",
+            "4",
+            "--quant-format",
+            "qdq",
+        ]
+    )
+    assert rc == 0
+    assert cli_static_out.is_file()
+
+    scan_path = tmp_path / "qpage_static.png"
+    _make_one_col_page(scan_path)
+    lines = ProjectionLayoutEngine().segment_page(scan_path, page_id="p0001", raise_top_px=52)[0].lines
+    rec_static = OnnxCtcOpticalEngine(cli_static_out).recognize_lines(scan_path, lines)
+    assert [ln.text for ln in rec_static] == ["АБ", "АБ"]
+
 
 

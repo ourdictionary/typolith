@@ -264,9 +264,15 @@ def quantize_onnx_model(
     mode: Literal["all", "linear"] = "all",
     weight_type: Literal["quint8", "qint8"] = "quint8",
     pre_process: bool = False,
+    quant_type: Literal["dynamic", "static"] = "dynamic",
+    calib_images: list[Path] | None = None,
+    calib_limit: int = 64,
+    quant_format: Literal["qdq", "qop"] = "qdq",
+    activation_type: Literal["quint8", "qint8"] = "quint8",
+    calib_method: Literal["minmax", "percentile", "entropy"] = "minmax",
 ) -> tuple[Path, Path]:
-    """Dynamically quantize an exported ONNX CTC model to INT8/UINT8 for faster CPU inference."""
-    from typolith.engines.optical import resolve_model_meta_path
+    """Quantize an exported ONNX CTC model (dynamic or static calibrated INT8/UINT8)."""
+    from typolith.engines.optical import OnnxModelMeta, prepare_onnx_line_tensor, resolve_model_meta_path
 
     src_model = Path(model_path).resolve()
     if not src_model.is_file():
@@ -279,19 +285,36 @@ def quantize_onnx_model(
         raise ValueError(f"Unknown quantization mode: {mode!r}")
     if weight_type not in {"quint8", "qint8"}:
         raise ValueError(f"Unknown weight_type: {weight_type!r}")
+    if quant_type not in {"dynamic", "static"}:
+        raise ValueError(f"Unknown quant_type: {quant_type!r}")
+    if quant_format not in {"qdq", "qop"}:
+        raise ValueError(f"Unknown quant_format: {quant_format!r}")
+    if activation_type not in {"quint8", "qint8"}:
+        raise ValueError(f"Unknown activation_type: {activation_type!r}")
+    if calib_method not in {"minmax", "percentile", "entropy"}:
+        raise ValueError(f"Unknown calib_method: {calib_method!r}")
 
     try:
-        from onnxruntime.quantization import QuantType, quantize_dynamic
+        import onnxruntime as ort
+        from onnxruntime.quantization import (
+            CalibrationDataReader,
+            CalibrationMethod,
+            QuantFormat,
+            QuantType,
+            quantize_dynamic,
+            quantize_static,
+        )
     except ImportError as exc:
         raise RuntimeError(
             "ONNX quantization requires `onnxruntime` with `onnxruntime.quantization`."
         ) from exc
 
-    qtype = QuantType.QUInt8 if weight_type == "quint8" else QuantType.QInt8
-    op_types = ["MatMul", "Gemm"] if mode == "linear" else None
+    q_weight = QuantType.QUInt8 if weight_type == "quint8" else QuantType.QInt8
+    q_act = QuantType.QUInt8 if activation_type == "quint8" else QuantType.QInt8
 
     out_path = Path(out_onnx).resolve()
     out_path.parent.mkdir(parents=True, exist_ok=True)
+    raw_meta = json.loads(src_meta.read_text(encoding="utf-8"))
 
     with tempfile.TemporaryDirectory() as tmp_dir:
         quant_input = src_model
@@ -306,13 +329,68 @@ def quantize_onnx_model(
             quant_pre_process(str(src_model), str(pre_path))
             quant_input = pre_path
 
-        quant_kwargs: dict[str, Any] = {"weight_type": qtype}
-        if op_types is not None:
-            quant_kwargs["op_types_to_quantize"] = op_types
-        quantize_dynamic(str(quant_input), str(out_path), **quant_kwargs)
+        if quant_type == "dynamic":
+            op_types = ["MatMul", "Gemm"] if mode == "linear" else None
+            quant_kwargs: dict[str, Any] = {"weight_type": q_weight}
+            if op_types is not None:
+                quant_kwargs["op_types_to_quantize"] = op_types
+            quantize_dynamic(str(quant_input), str(out_path), **quant_kwargs)
+        else:
+            img_paths = [Path(p) for p in (calib_images or []) if Path(p).is_file()]
+            if not img_paths:
+                raise ValueError("Static quantization requires non-empty `calib_images`")
+            img_paths = img_paths[: max(1, int(calib_limit))]
 
-    meta = json.loads(src_meta.read_text(encoding="utf-8"))
-    meta["model_id"] = out_path.stem
+            from PIL import Image
+
+            model_meta = OnnxModelMeta.model_validate(raw_meta)
+            sess_probe = ort.InferenceSession(str(quant_input), providers=["CPUExecutionProvider"])
+            input_name = sess_probe.get_inputs()[0].name
+            cal_samples: list[dict[str, Any]] = []
+            for img_p in img_paths:
+                with Image.open(img_p) as im:
+                    ten = prepare_onnx_line_tensor(
+                        im.convert("RGB"),
+                        model_meta,
+                        rubric_preprocess="off",
+                        restore_scan="off",
+                    )
+                cal_samples.append({input_name: ten})
+
+            class _LineCalibReader(CalibrationDataReader):
+                def __init__(self, samples: list[dict[str, Any]]) -> None:
+                    self._samples = samples
+                    self._idx = 0
+
+                def get_next(self) -> dict[str, Any] | None:
+                    if self._idx >= len(self._samples):
+                        return None
+                    item = self._samples[self._idx]
+                    self._idx += 1
+                    return item
+
+                def rewind(self) -> None:
+                    self._idx = 0
+
+            qfmt = QuantFormat.QDQ if quant_format == "qdq" else QuantFormat.QOperator
+            cmethod_map = {
+                "minmax": CalibrationMethod.MinMax,
+                "percentile": CalibrationMethod.Percentile,
+                "entropy": CalibrationMethod.Entropy,
+            }
+            static_ops = ["MatMul", "Gemm"] if mode == "linear" else ["Conv", "MatMul", "Gemm"]
+            quantize_static(
+                str(quant_input),
+                str(out_path),
+                _LineCalibReader(cal_samples),
+                quant_format=qfmt,
+                activation_type=q_act,
+                weight_type=q_weight,
+                calibrate_method=cmethod_map[calib_method],
+                op_types_to_quantize=static_ops,
+            )
+
+    raw_meta["model_id"] = out_path.stem
     out_meta = out_path.with_name(f"{out_path.stem}.typolith-model.json")
-    out_meta.write_text(json.dumps(meta, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    out_meta.write_text(json.dumps(raw_meta, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     return out_path, out_meta

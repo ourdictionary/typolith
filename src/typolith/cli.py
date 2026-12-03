@@ -158,12 +158,26 @@ def _cmd_export_onnx(args: argparse.Namespace) -> int:
 def _cmd_quantize_onnx(args: argparse.Namespace) -> int:
     src = Path(args.model)
     out = Path(args.out) if args.out else src.with_name(f"{src.stem}_int8.onnx")
+    calib_images: list[Path] | None = None
+    if args.quant_type == "static":
+        if not args.calib_dir:
+            raise ValueError("--calib-dir is required when --quant-type=static")
+        calib_root = Path(args.calib_dir)
+        exts = {".png", ".jpg", ".jpeg", ".tif", ".tiff"}
+        calib_images = sorted(
+            p for p in calib_root.rglob("*") if p.is_file() and p.suffix.lower() in exts
+        )
     out_onnx, meta_path = quantize_onnx_model(
         model_path=src,
         out_onnx=out,
         mode=args.mode,
         weight_type=args.weight_type,
         pre_process=args.pre_process,
+        quant_type=args.quant_type,
+        calib_images=calib_images,
+        calib_limit=args.calib_limit,
+        quant_format=args.quant_format,
+        calib_method=args.calib_method,
     )
     size_mb = out_onnx.stat().st_size / (1024 * 1024)
     print(f"Quantized ONNX model ({size_mb:.2f} MB) to {out_onnx} and metadata to {meta_path}")
@@ -723,12 +737,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_exp.add_argument("--opset", type=int, default=17, help="ONNX opset version")
     p_exp.set_defaults(func=_cmd_export_onnx)
 
-    p_q = sub.add_parser("quantize-onnx", help="Quantize an optical ONNX model to dynamic INT8/UINT8 + metadata JSON")
+    p_q = sub.add_parser("quantize-onnx", help="Quantize an optical ONNX model to dynamic or static INT8/UINT8 + metadata JSON")
     p_q.add_argument("model", help="Source .onnx optical model path")
     p_q.add_argument("--out", default=None, help="Output quantized .onnx file path (default: <stem>_int8.onnx)")
     p_q.add_argument("--mode", choices=["all", "linear"], default="all", help="Quantize all supported ops or linear layers only (default: all)")
-    p_q.add_argument("--weight-type", choices=["quint8", "qint8"], default="quint8", help="Dynamic quantization weight type (default: quint8)")
+    p_q.add_argument("--weight-type", choices=["quint8", "qint8"], default="quint8", help="Quantization weight type (default: quint8)")
     p_q.add_argument("--pre-process", action="store_true", help="Run ONNX shape inference preprocessing before quantization")
+    p_q.add_argument("--quant-type", choices=["dynamic", "static"], default="dynamic", help="Dynamic or static calibrated quantization (default: dynamic)")
+    p_q.add_argument("--calib-dir", default=None, help="Directory with representative line images for static INT8 calibration")
+    p_q.add_argument("--calib-limit", type=int, default=64, help="Maximum calibration images for static quantization (default: 64)")
+    p_q.add_argument("--quant-format", choices=["qdq", "qop"], default="qdq", help="Static quantization ONNX format (default: qdq)")
+    p_q.add_argument("--calib-method", choices=["minmax", "percentile", "entropy"], default="minmax", help="Static calibration range method (default: minmax)")
     p_q.set_defaults(func=_cmd_quantize_onnx)
 
     p_ver = sub.add_parser("verify", help="Verify flagged or anomalous lines with an OpenAI-compatible VLM")
