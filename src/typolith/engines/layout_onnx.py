@@ -310,23 +310,36 @@ def _detect_vertical_separators(
 def _split_wide_or_multi_row_component(
     ys: np.ndarray,
     xs: np.ndarray,
+    p_base: np.ndarray | None = None,
 ) -> list[tuple[np.ndarray, np.ndarray]]:
     x_min, x_max = int(xs.min()), int(xs.max())
     y_min, y_max = int(ys.min()), int(ys.max())
-    if (y_max - y_min + 1) < 5:
+    if (y_max - y_min + 1) < 4:
         return [(ys, xs)]
 
     two_peak_cols = 0
     split_ys: list[float] = []
     for x in range(x_min, x_max + 1):
         cy = np.sort(ys[xs == x])
-        if len(cy) >= 2:
-            diffs = np.diff(cy)
-            big = np.flatnonzero(diffs >= 3)
-            if len(big) > 0:
-                two_peak_cols += 1
-                gap_idx = int(big[0])
-                split_ys.append(0.5 * (float(cy[gap_idx]) + float(cy[gap_idx + 1])))
+        if len(cy) < 2:
+            continue
+        diffs = np.diff(cy)
+        big = np.flatnonzero(diffs >= 3)
+        if len(big) > 0:
+            two_peak_cols += 1
+            gap_idx = int(big[0])
+            split_ys.append(0.5 * (float(cy[gap_idx]) + float(cy[gap_idx + 1])))
+            continue
+        if p_base is not None and len(cy) >= 3:
+            col_probs = p_base[cy, x]
+            for k in range(1, len(cy) - 1):
+                left_max = float(col_probs[:k].max())
+                right_max = float(col_probs[k + 1 :].max())
+                val = float(col_probs[k])
+                if val < 0.60 * min(left_max, right_max) and min(left_max, right_max) >= 0.45:
+                    two_peak_cols += 1
+                    split_ys.append(float(cy[k]))
+                    break
 
     if two_peak_cols >= max(4, int(0.35 * (x_max - x_min + 1))) and split_ys:
         ymid = float(np.median(split_ys))
@@ -674,7 +687,7 @@ def vectorize_layout(
         ys, xs = np.nonzero(labels == cid)
         if len(ys) < 2:
             continue
-        sub_ccs = _split_wide_or_multi_row_component(ys, xs)
+        sub_ccs = _split_wide_or_multi_row_component(ys, xs, p_base)
         for sys_, sxs_ in sub_ccs:
             gw_cc = int(sxs_.max()) - int(sxs_.min()) + 1
             if gw_cc < 2:
@@ -708,7 +721,7 @@ def vectorize_layout(
         p_end=p_end,
     )
 
-    built_lines: list[dict[str, Any]] = []
+    pre_lines: list[dict[str, Any]] = []
     roof_grid = geom_pred[0]
     desc_grid = geom_pred[1]
 
@@ -744,7 +757,45 @@ def vectorize_layout(
 
         roofs_sm = _smooth_1d(roofs_orig, win=3)
         descs_sm = _smooth_1d(descs_orig, win=3)
+        xs_l = [p[0] for p in bl_orig]
+        ys_l = [p[1] for p in bl_orig]
+        x0_o, x1_o = min(xs_l), max(xs_l)
+        if (x1_o - x0_o) < 4:
+            continue
 
+        pre_lines.append(
+            {
+                "idx": idx,
+                "it": it,
+                "bl_orig": bl_orig,
+                "roofs_sm": roofs_sm,
+                "descs_sm": descs_sm,
+                "x0": x0_o,
+                "x1": x1_o,
+                "y_med": float(np.median(ys_l)),
+            }
+        )
+
+    # Apply titlo-safe +1.5px roof cushion clamped below the baseline above.
+    for i, pl in enumerate(pre_lines):
+        min_gap = float(orig_h)
+        for j, other in enumerate(pre_lines):
+            if i == j:
+                continue
+            if min(pl["x1"], other["x1"]) - max(pl["x0"], other["x0"]) <= 4:
+                continue
+            if other["y_med"] < pl["y_med"] - 2.0:
+                gap = pl["y_med"] - other["y_med"] - 3.0
+                if gap < min_gap:
+                    min_gap = gap
+        pl["roofs_sm"] = [min(r + 1.5, max(r, min_gap)) for r in pl["roofs_sm"]]
+
+    built_lines: list[dict[str, Any]] = []
+    for pl in pre_lines:
+        bl_orig = pl["bl_orig"]
+        roofs_sm = pl["roofs_sm"]
+        descs_sm = pl["descs_sm"]
+        it = pl["it"]
         top_pts = [
             (ox, max(0, int(round(float(oy) - rk))))
             for (ox, oy), rk in zip(bl_orig, roofs_sm)
@@ -754,15 +805,10 @@ def vectorize_layout(
             for (ox, oy), dk in zip(bl_orig, descs_sm)
         ]
         poly = top_pts + list(reversed(bot_pts))
-        xs_l = [p[0] for p in bl_orig]
-        ys_l = [p[1] for p in bl_orig]
-        x0_o, x1_o = min(xs_l), max(xs_l)
-        if (x1_o - x0_o) < 4:
-            continue
 
         built_lines.append(
             {
-                "id": f"l_{idx + 1:04d}",
+                "id": f"l_{pl['idx'] + 1:04d}",
                 "region_type": it["region_type"],
                 "baseline": bl_orig,
                 "polygon": poly,
@@ -770,10 +816,10 @@ def vectorize_layout(
                 "desc_pts": descs_sm,
                 "roof_avg": sum(roofs_sm) / float(len(roofs_sm)),
                 "desc_avg": sum(descs_sm) / float(len(descs_sm)),
-                "x0": x0_o,
-                "x1": x1_o,
-                "x_mid": 0.5 * float(x0_o + x1_o),
-                "y_med": float(np.median(ys_l)),
+                "x0": pl["x0"],
+                "x1": pl["x1"],
+                "x_mid": 0.5 * float(pl["x0"] + pl["x1"]),
+                "y_med": pl["y_med"],
                 "rubric_ratio": float(it["rubric_votes"]) / float(max(1, it["rubric_count"])),
             }
         )

@@ -399,3 +399,42 @@ def test_onnx_layout_engine_and_paper_tone_crop(tmp_path: Path) -> None:
         _make_one_col_page(synth)
         regs = eng.segment_page(synth, page_id="p0001")
         assert sum(len(r.lines) for r in regs) >= 1
+
+
+def test_onnx_layout_valley_split_and_roof_cushion() -> None:
+    from typolith.engines.layout_onnx import _split_wide_or_multi_row_component, vectorize_layout
+
+    # Two stacked baselines at y=10 and y=13 separated by a valley at y=11..12 inside one CC
+    p_base = np.zeros((40, 60), dtype=np.float32)
+    p_base[10, 10:35] = 0.90
+    p_base[11, 10:35] = 0.42
+    p_base[12, 10:35] = 0.42
+    p_base[13, 10:35] = 0.88
+    ys, xs = np.nonzero(p_base >= 0.40)
+    parts = _split_wide_or_multi_row_component(ys, xs, p_base)
+    assert len(parts) == 2
+
+    # Vectorizer splits the two close lines and applies +1.5px roof cushion safely without crossing
+    line_probs = np.zeros((4, 40, 60), dtype=np.float32)
+    line_probs[0] = p_base
+    geom_pred = np.zeros((2, 40, 60), dtype=np.float32)
+    geom_pred[0, :, :] = 16.0 / 64.0
+    geom_pred[1, :, :] = 4.0 / 64.0
+    region_probs = np.zeros((11, 40, 60), dtype=np.float32)
+    region_probs[0, :, :] = 0.90
+
+    res = vectorize_layout(
+        line_probs=line_probs,
+        geom_pred=geom_pred,
+        region_probs=region_probs,
+        orig_w=240,
+        orig_h=160,
+        scale_x=1.0,
+        scale_y=1.0,
+    )
+    assert len(res["lines"]) == 2
+    top_line, bot_line = res["lines"][0], res["lines"][1]
+    assert abs(top_line["roof_avg"] - 17.5) < 1e-4
+    # Lower line baseline is ~12px below top line, so roof cushion clamps below top baseline
+    assert bot_line["roof_avg"] <= 16.0
+
