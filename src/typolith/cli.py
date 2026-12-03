@@ -17,6 +17,7 @@ import uvicorn
 from typolith.api.app import create_app
 from typolith.engines.base import OpenAIVLMConfig
 from typolith.engines.export_onnx import export_kraken_to_onnx
+from typolith.engines.preprocess import DEFAULT_RESTORE_MODE
 from typolith.eval import (
     compare_models_ab,
     evaluate_against_reference,
@@ -113,6 +114,7 @@ def _cmd_ocr(args: argparse.Namespace) -> int:
             detect_rubric=not args.no_rubric,
             rubric_preprocess=args.rubric_preprocess,
             normalize_dark=args.normalize_dark,
+            restore_scan=args.restore_scan,
             power_mode=args.power_mode,
             secondary_model_path=sec_path,
             auto_verify_agree=args.auto_verify_agree,
@@ -272,7 +274,7 @@ def _cmd_batch(args: argparse.Namespace) -> int:
     if args.model:
         model_p = Path(args.model)
         for pid in targets:
-            proj.recognize_page(pid, model_path=model_p, backend="auto")
+            proj.recognize_page(pid, model_path=model_p, backend="auto", restore_scan=args.restore_scan)
 
     exports: dict[str, object] = {}
     if args.export_pdf:
@@ -342,6 +344,7 @@ def _cmd_accuracy_verified(args: argparse.Namespace) -> int:
         power_mode=args.power_mode,
         rubric_preprocess=args.rubric_preprocess,
         normalize_dark=args.normalize_dark,
+        restore_scan=args.restore_scan,
         max_lines=args.max_lines,
     )
     if args.json:
@@ -404,6 +407,7 @@ def _cmd_accuracy_reference(args: argparse.Namespace) -> int:
         power_mode=args.power_mode,
         rubric_preprocess=args.rubric_preprocess,
         normalize_dark=args.normalize_dark,
+        restore_scan=args.restore_scan,
         max_lines=args.max_lines,
     )
     if args.json:
@@ -441,6 +445,7 @@ def _cmd_accuracy_compare(args: argparse.Namespace) -> int:
         power_mode=args.power_mode,
         rubric_preprocess=args.rubric_preprocess,
         normalize_dark=args.normalize_dark,
+        restore_scan=args.restore_scan,
     )
     if args.json:
         print(json.dumps(result, ensure_ascii=False, indent=2))
@@ -616,6 +621,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Lift underexposed shadow-dark line crops before optical OCR",
     )
     p_ocr.add_argument(
+        "--restore-scan",
+        choices=["off", "auto", "restore"],
+        default=DEFAULT_RESTORE_MODE,
+        help="Scan restoration mode before optical OCR (default: off)",
+    )
+    p_ocr.add_argument(
         "--power-mode",
         choices=["quiet", "normal", "max"],
         default="normal",
@@ -697,6 +708,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_bat.add_argument("--dpi", type=int, default=300, help="DPI for PDF import and export")
     p_bat.add_argument("--backend", default="auto", choices=["auto", "onnx-layout", "projection", "blla"], help="Layout backend")
     p_bat.add_argument("--model", default=None, help="Optional optical model path (.onnx / .safetensors)")
+    p_bat.add_argument(
+        "--restore-scan",
+        choices=["off", "auto", "restore"],
+        default=DEFAULT_RESTORE_MODE,
+        help="Scan restoration mode before optical OCR (default: off)",
+    )
     p_bat.add_argument("--export-pdf", default=None, help="Optional Searchable PDF output path")
     p_bat.add_argument("--export-reprint-pdf", default=None, help="Optional 1:1 Digital Reprint PDF output path")
     p_bat.add_argument("--export-alto", default=None, help="Optional ALTO 4.4 folder or .zip output path")
@@ -747,6 +764,12 @@ def build_parser() -> argparse.ArgumentParser:
             "--normalize-dark",
             action="store_true",
             help="Lift underexposed shadow-dark line crops before dry-run OCR",
+        )
+        p.add_argument(
+            "--restore-scan",
+            choices=["off", "auto", "restore"],
+            default=DEFAULT_RESTORE_MODE,
+            help="Scan restoration mode before dry-run OCR (default: off)",
         )
         p.add_argument("--json", action="store_true", help="Print full machine-readable JSON output")
 

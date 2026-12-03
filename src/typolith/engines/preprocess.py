@@ -1,16 +1,278 @@
-"""Cinnabar (red ink) channel extraction and dark-photo normalization for optical OCR."""
+"""Cinnabar enhancement, dark-photo normalization, and digital scan restoration for OCR."""
 
 from __future__ import annotations
 
+import math
 from typing import Literal
 
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageDraw, ImageFilter
+
+from typolith.ir.models import TextLine
+
+RestoreMode = Literal["off", "auto", "restore"]
+DEFAULT_RESTORE_MODE: RestoreMode = "off"
 
 
 def _non_mask_pixels(rgb: np.ndarray) -> np.ndarray:
     """Return boolean mask excluding pure white polygon-mask padding."""
     return ~((rgb[:, :, 0] >= 254) & (rgb[:, :, 1] >= 254) & (rgb[:, :, 2] >= 254))
+
+
+def _estimate_mask_bg_rgb(crop_np: np.ndarray, mask_np: np.ndarray | None = None) -> tuple[int, int, int]:
+    """Estimate natural paper RGB from inside a crop or polygon mask."""
+    if mask_np is not None and np.any(mask_np):
+        vals = np.percentile(crop_np[mask_np], 80.0, axis=0)
+    else:
+        fg = _non_mask_pixels(crop_np)
+        sample = crop_np[fg] if np.any(fg) else crop_np.reshape(-1, 3)
+        vals = np.percentile(sample, 80.0, axis=0)
+    return (int(round(float(vals[0]))), int(round(float(vals[1]))), int(round(float(vals[2]))))
+
+
+def crop_masked_line(rgb_image: Image.Image, line: TextLine, pad_x: int = 4) -> Image.Image:
+    """Crop a text line tightly around its polygon and fill outside pixels with paper tone."""
+    w, h = rgb_image.size
+    pts = line.polygon or line.baseline
+    if not pts:
+        return rgb_image
+    pad = max(0, int(pad_x))
+    xs = [p[0] for p in pts]
+    ys = [p[1] for p in pts]
+    x0 = max(0, min(xs) - pad)
+    y0 = max(0, min(ys))
+    x1 = min(w, max(xs) + 1 + pad)
+    y1 = min(h, max(ys) + 1)
+    cw, ch = max(1, x1 - x0), max(1, y1 - y0)
+    region_crop = rgb_image.crop((x0, y0, x0 + cw, y0 + ch))
+    if len(line.polygon) >= 3:
+        mask = Image.new("L", (cw, ch), 0)
+        poly_xs = [p[0] for p in line.polygon]
+        px_min, px_max = min(poly_xs), max(poly_xs)
+        shifted: list[tuple[int, int]] = []
+        for px, py in line.polygon:
+            sx = px - x0
+            if pad > 0:
+                if px <= px_min + 2:
+                    sx = max(0, sx - pad)
+                elif px >= px_max - 2:
+                    sx = min(cw - 1, sx + pad)
+            shifted.append((sx, py - y0))
+        ImageDraw.Draw(mask).polygon(shifted, fill=255)
+        crop_np = np.asarray(region_crop, dtype=np.uint8)
+        mask_np = np.asarray(mask, dtype=np.uint8) > 0
+        bg = _estimate_mask_bg_rgb(crop_np, mask_np)
+        canvas = Image.new("RGB", (cw, ch), bg)
+        canvas.paste(region_crop, (0, 0), mask)
+        return canvas
+    return region_crop
+
+
+def _sorted_unique_baseline(baseline: list[tuple[int, int]]) -> tuple[np.ndarray, np.ndarray]:
+    """Sort baseline points by x, averaging duplicate x coordinates."""
+    by_x: dict[int, list[float]] = {}
+    for x, y in baseline:
+        by_x.setdefault(int(x), []).append(float(y))
+    xs = sorted(by_x)
+    ys = [sum(by_x[x]) / len(by_x[x]) for x in xs]
+    return np.asarray(xs, dtype=np.float32), np.asarray(ys, dtype=np.float32)
+
+
+def dewarp_baseline_crop(
+    rgb_image: Image.Image,
+    line: TextLine,
+    *,
+    pad_x: int = 4,
+    min_bend_px: float = 2.0,
+) -> tuple[Image.Image, bool]:
+    """Straighten curved or tilted line crops along their baseline, passing straight lines untouched."""
+    crop = crop_masked_line(rgb_image, line, pad_x=pad_x)
+    if len(line.baseline) < 2:
+        return crop, False
+
+    base_ys = [p[1] for p in line.baseline]
+    if float(max(base_ys) - min(base_ys)) < float(min_bend_px):
+        return crop, False
+
+    pts = line.polygon or line.baseline
+    xs = [p[0] for p in pts]
+    ys = [p[1] for p in pts]
+    w, h = rgb_image.size
+    pad = max(0, int(pad_x))
+    x0 = max(0, min(xs) - pad)
+    y0 = max(0, min(ys))
+    x1 = min(w, max(xs) + 1 + pad)
+    y1 = min(h, max(ys) + 1)
+    cw, ch = crop.size
+    if cw < 2 or ch < 2 or x1 <= x0 or y1 <= y0:
+        return crop, False
+
+    bx_abs, by_abs = _sorted_unique_baseline(line.baseline)
+    bx_rel = bx_abs - float(x0)
+    by_rel = by_abs - float(y0)
+    col_x = np.arange(cw, dtype=np.float32)
+    y_base = np.interp(col_x, bx_rel, by_rel).astype(np.float32)
+
+    if len(line.polygon) >= 3:
+        rel_dys = [
+            float(py - y0) - float(y_base[min(cw - 1, max(0, px - x0))])
+            for px, py in line.polygon
+        ]
+        min_dy = min(-8, int(math.floor(min(rel_dys))))
+        max_dy = max(4, int(math.ceil(max(rel_dys))))
+    else:
+        min_dy = min(-8, -int(math.ceil(float(np.max(y_base)))))
+        max_dy = max(4, int(math.ceil(float(ch - 1) - float(np.min(y_base)))))
+
+    out_h = max(8, min(max(ch * 2, 256), max_dy - min_dy + 1))
+    ref_y = float(-min_dy)
+
+    src_u8 = np.asarray(crop.convert("RGB"), dtype=np.uint8)
+    src_f = src_u8.astype(np.float32)
+    bg_rgb = np.asarray(_estimate_mask_bg_rgb(src_u8), dtype=np.float32)
+
+    y_out = np.arange(out_h, dtype=np.float32)[:, np.newaxis]
+    y_src = y_base[np.newaxis, :] + (y_out - ref_y)
+    valid = (y_src >= 0.0) & (y_src <= float(ch - 1))
+
+    y0_idx = np.clip(np.floor(y_src).astype(np.int32), 0, ch - 1)
+    y1_idx = np.clip(y0_idx + 1, 0, ch - 1)
+    wy = np.clip(y_src - y0_idx.astype(np.float32), 0.0, 1.0)[:, :, np.newaxis]
+    col_idx = np.arange(cw, dtype=np.int32)[np.newaxis, :]
+
+    sampled = src_f[y0_idx, col_idx] * (1.0 - wy) + src_f[y1_idx, col_idx] * wy
+    warped = np.where(valid[:, :, np.newaxis], sampled, bg_rgb[np.newaxis, np.newaxis, :])
+    out_u8 = np.clip(np.rint(warped), 0, 255).astype(np.uint8)
+    return Image.fromarray(out_u8, mode="RGB"), True
+
+
+def _estimate_local_background(rgb_u8: np.ndarray) -> np.ndarray:
+    """Estimate smooth 2D RGB paper background quickly via column 88th-percentile and box smoothing."""
+    h, w = rgb_u8.shape[:2]
+    fg = _non_mask_pixels(rgb_u8)
+    if np.any(fg) and not np.all(fg):
+        paper_rgb = np.percentile(rgb_u8[fg], 85.0, axis=0).astype(np.float32)
+        work_f = np.where(fg[:, :, np.newaxis], rgb_u8.astype(np.float32), paper_rgb[np.newaxis, np.newaxis, :])
+    else:
+        work_f = rgb_u8.astype(np.float32)
+
+    col_bg = np.percentile(work_f, 88.0, axis=0)  # (W, 3)
+    k = max(2, min(32, max(8, w // 10)))
+    padded = np.pad(col_bg, ((k, k), (0, 0)), mode="edge")
+    cs = np.cumsum(padded, axis=0, dtype=np.float64)
+    # Moving average across width: window (2*k) centered on each column
+    smoothed = ((cs[2 * k :] - cs[:-2 * k]) / float(2 * k)).astype(np.float32)
+    return np.broadcast_to(smoothed[np.newaxis, :, :], (h, w, 3)).copy()
+
+
+def flatten_illumination_crop(
+    crop: Image.Image,
+    *,
+    mode: RestoreMode = "auto",
+    target_bg: float = 232.0,
+    uneven_span_threshold: float = 28.0,
+    dark_p90_threshold: float = 135.0,
+    max_gain: float = 2.0,
+) -> tuple[Image.Image, bool]:
+    """Flatten shadows and uneven paper brightness while preserving RGB ratios for cinnabar ink."""
+    if mode == "off" or mode not in ("auto", "restore"):
+        return crop, False
+    if crop.mode not in ("L", "RGB", "RGBA"):
+        return crop, False
+
+    was_gray = crop.mode == "L"
+    rgb_img = crop.convert("RGB") if crop.mode != "RGB" else crop
+    rgb_u8 = np.asarray(rgb_img, dtype=np.uint8)
+    fg = _non_mask_pixels(rgb_u8)
+    if not np.any(fg):
+        fg = np.ones(rgb_u8.shape[:2], dtype=bool)
+
+    bg_map = _estimate_local_background(rgb_u8)
+    bg_lum = 0.299 * bg_map[:, :, 0] + 0.587 * bg_map[:, :, 1] + 0.114 * bg_map[:, :, 2]
+
+    bg_p05, bg_p90, bg_p95 = np.percentile(bg_lum[fg], [5.0, 90.0, 95.0])
+    span = float(bg_p95 - bg_p05)
+    if mode == "auto" and span < float(uneven_span_threshold) and float(bg_p90) >= float(dark_p90_threshold):
+        return crop, False
+
+    gain = np.clip(float(target_bg) / np.maximum(bg_lum, 35.0), 0.88, float(max_gain))
+    out_f = rgb_u8.astype(np.float32) * gain[:, :, np.newaxis]
+    out_u8 = np.clip(np.rint(out_f), 0, 255).astype(np.uint8)
+    out_img = Image.fromarray(out_u8, mode="RGB")
+    if was_gray:
+        out_img = out_img.convert("L")
+    return out_img, True
+
+
+def suppress_bleedthrough_crop(
+    crop: Image.Image,
+    *,
+    mode: RestoreMode = "auto",
+    strength: float = 0.72,
+) -> tuple[Image.Image, bool]:
+    """Gently attenuate faint verso show-through toward local paper tone while protecting ink and cinnabar."""
+    if mode == "off" or mode not in ("auto", "restore"):
+        return crop, False
+    if crop.mode not in ("L", "RGB", "RGBA"):
+        return crop, False
+
+    was_gray = crop.mode == "L"
+    rgb_img = crop.convert("RGB") if crop.mode != "RGB" else crop
+    rgb_u8 = np.asarray(rgb_img, dtype=np.uint8)
+    fg = _non_mask_pixels(rgb_u8)
+    if not np.any(fg):
+        fg = np.ones(rgb_u8.shape[:2], dtype=bool)
+
+    alpha_red, _, _, _ = detect_cinnabar_strength(rgb_u8)
+    bg_map = _estimate_local_background(rgb_u8)
+    bg_lum = 0.299 * bg_map[:, :, 0] + 0.587 * bg_map[:, :, 1] + 0.114 * bg_map[:, :, 2]
+
+    rgb_f = rgb_u8.astype(np.float32)
+    lum = 0.299 * rgb_f[:, :, 0] + 0.587 * rgb_f[:, :, 1] + 0.114 * rgb_f[:, :, 2]
+    ink_depth = np.maximum(0.0, bg_lum - lum)
+
+    ink_p98 = float(np.percentile(ink_depth[fg], 98.0))
+    if ink_p98 < 65.0:
+        return crop, False
+
+    low_thr = float(np.clip(0.14 * ink_p98, 12.0, 32.0))
+    high_thr = float(np.clip(0.32 * ink_p98, 30.0, 64.0))
+
+    if mode == "auto":
+        faint_mask = (ink_depth > 12.0) & (ink_depth < high_thr) & (alpha_red < 0.2) & fg
+        faint_frac = float(np.sum(faint_mask)) / float(max(1, int(np.sum(fg))))
+        if faint_frac <= 0.05 or ink_p98 < 80.0:
+            return crop, False
+
+    t = np.clip((ink_depth - low_thr) / max(1.0, high_thr - low_thr), 0.0, 1.0)
+    smooth = t * t * (3.0 - 2.0 * t)
+    keep = np.maximum(smooth, alpha_red)
+    blend = np.where(ink_depth > 8.0, float(strength) * (1.0 - keep), 0.0)[:, :, np.newaxis]
+
+    out_f = rgb_f * (1.0 - blend) + bg_map * blend
+    out_u8 = np.clip(np.rint(out_f), 0, 255).astype(np.uint8)
+    out_img = Image.fromarray(out_u8, mode="RGB")
+    if was_gray:
+        out_img = out_img.convert("L")
+    return out_img, True
+
+
+def restore_line_crop(
+    crop: Image.Image,
+    *,
+    mode: RestoreMode = "auto",
+    bleedthrough_in_auto: bool = False,
+) -> tuple[Image.Image, dict[str, bool]]:
+    """Run local illumination flattening and bleed-through suppression on a line crop."""
+    if mode == "off" or mode not in ("auto", "restore"):
+        return crop, {"illumination": False, "bleedthrough": False}
+
+    work, illum_applied = flatten_illumination_crop(crop, mode=mode)
+    if mode == "auto" and not bleedthrough_in_auto:
+        bleed_applied = False
+    else:
+        work, bleed_applied = suppress_bleedthrough_crop(work, mode=mode)
+    return work, {"illumination": illum_applied, "bleedthrough": bleed_applied}
 
 
 def detect_cinnabar_strength(rgb: np.ndarray) -> tuple[np.ndarray, float, int, np.ndarray]:

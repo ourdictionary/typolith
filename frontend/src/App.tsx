@@ -47,6 +47,7 @@ import type {
   RecognizeResponse,
   ReplaceResponse,
   ReprintPaper,
+  RestoreScanMode,
   ScriptProfile,
   SearchHit,
   SegmentResponse,
@@ -106,6 +107,11 @@ export default function App() {
     if (saved === "quiet" || saved === "normal" || saved === "max") return saved;
     return "normal";
   });
+  const [restoreScan, setRestoreScan] = useState<RestoreScanMode>(() => {
+    const saved = localStorage.getItem("typolith_restore_scan");
+    if (saved === "off" || saved === "auto" || saved === "restore") return saved;
+    return "off";
+  });
 
   const t = useMemo(() => getMessages(lang), [lang]);
 
@@ -131,6 +137,10 @@ export default function App() {
   useEffect(() => {
     localStorage.setItem("typolith_power_mode", powerMode);
   }, [powerMode]);
+
+  useEffect(() => {
+    localStorage.setItem("typolith_restore_scan", restoreScan);
+  }, [restoreScan]);
 
   const handleChangeFontSize = useCallback((delta: number) => {
     setEditorFontSize((prev) => Math.max(17, Math.min(30, prev + delta)));
@@ -761,6 +771,7 @@ export default function App() {
             model_path: selectedModel,
             backend: "auto",
             power_mode: powerMode,
+            restore_scan: restoreScan,
           };
           if (dualActive) {
             reqBody.secondary_model_path = secondaryModel;
@@ -834,6 +845,7 @@ export default function App() {
       secondaryModel,
       autoVerifyAgree,
       powerMode,
+      restoreScan,
       pages,
       engines,
       activePageId,
@@ -1598,6 +1610,7 @@ export default function App() {
         secondaryModel={secondaryModel}
         autoVerifyAgree={autoVerifyAgree}
         powerMode={powerMode}
+        restoreScan={restoreScan}
         busyAction={busyAction}
         workspaceMode={workspaceMode}
         canUndo={historyStack.past.length > 0}
@@ -1611,6 +1624,7 @@ export default function App() {
         onChangeSecondaryModel={setSecondaryModel}
         onChangeAutoVerifyAgree={setAutoVerifyAgree}
         onChangePowerMode={setPowerMode}
+        onChangeRestoreScan={setRestoreScan}
         onSegmentCurrent={() => void handleSegmentCurrent()}
         onSegmentSelected={() => void handleSegmentSelected()}
         onSegmentAll={() => void handleSegmentAll()}

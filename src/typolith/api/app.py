@@ -20,6 +20,7 @@ from typolith import __version__
 from typolith.engines.base import OpenAIVLMConfig
 from typolith.engines.layout import available_layout_backends
 from typolith.engines.optical import OnnxModelMeta, available_optical_backends
+from typolith.engines.preprocess import DEFAULT_RESTORE_MODE, RestoreMode
 from typolith.engines.registry import ModelInstaller, load_model_registry
 from typolith.eval import compare_models_ab, evaluate_against_reference, evaluate_verified_lines
 from typolith.exporters import export_project
@@ -101,6 +102,7 @@ class RecognizeRequest(BaseModel):
     detect_rubric: bool = True
     rubric_preprocess: Literal["auto", "off", "cinnabar"] = "auto"
     normalize_dark: bool = False
+    restore_scan: RestoreMode = DEFAULT_RESTORE_MODE
     power_mode: Literal["quiet", "normal", "max"] = "normal"
     secondary_model_path: str | None = None
     secondary_backend: str = "auto"
@@ -150,6 +152,7 @@ class EvalVerifiedRequest(BaseModel):
     power_mode: Literal["quiet", "normal", "max"] = "normal"
     rubric_preprocess: Literal["auto", "off", "cinnabar"] = "auto"
     normalize_dark: bool = False
+    restore_scan: RestoreMode = DEFAULT_RESTORE_MODE
 
 
 class EvalReferenceRequest(BaseModel):
@@ -161,6 +164,7 @@ class EvalReferenceRequest(BaseModel):
     power_mode: Literal["quiet", "normal", "max"] = "normal"
     rubric_preprocess: Literal["auto", "off", "cinnabar"] = "auto"
     normalize_dark: bool = False
+    restore_scan: RestoreMode = DEFAULT_RESTORE_MODE
 
 
 class EvalCompareModelsRequest(BaseModel):
@@ -171,6 +175,7 @@ class EvalCompareModelsRequest(BaseModel):
     power_mode: Literal["quiet", "normal", "max"] = "normal"
     rubric_preprocess: Literal["auto", "off", "cinnabar"] = "auto"
     normalize_dark: bool = False
+    restore_scan: RestoreMode = DEFAULT_RESTORE_MODE
 
 
 class WordClusterTarget(BaseModel):
@@ -324,6 +329,7 @@ def create_app(
                 detect_rubric=body.detect_rubric,
                 rubric_preprocess=body.rubric_preprocess,
                 normalize_dark=body.normalize_dark,
+                restore_scan=body.restore_scan,
                 power_mode=body.power_mode,
                 secondary_model_path=Path(body.secondary_model_path) if body.secondary_model_path else None,
                 secondary_backend=body.secondary_backend,
@@ -516,6 +522,7 @@ def create_app(
                     detect_rubric=body.detect_rubric,
                     rubric_preprocess=body.rubric_preprocess,
                     normalize_dark=body.normalize_dark,
+                    restore_scan=body.restore_scan,
                     power_mode=body.power_mode,
                     secondary_model_path=Path(body.secondary_model_path) if body.secondary_model_path else None,
                     secondary_backend=body.secondary_backend,
@@ -618,6 +625,7 @@ def create_app(
                 power_mode=req.power_mode,
                 rubric_preprocess=req.rubric_preprocess,
                 normalize_dark=req.normalize_dark,
+                restore_scan=req.restore_scan,
             )
         except (KeyError, FileNotFoundError) as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
@@ -639,6 +647,7 @@ def create_app(
                 power_mode=body.power_mode,
                 rubric_preprocess=body.rubric_preprocess,
                 normalize_dark=body.normalize_dark,
+                restore_scan=body.restore_scan,
             )
         except (KeyError, FileNotFoundError) as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
@@ -660,6 +669,7 @@ def create_app(
                 power_mode=body.power_mode,
                 rubric_preprocess=body.rubric_preprocess,
                 normalize_dark=body.normalize_dark,
+                restore_scan=body.restore_scan,
             )
         except (KeyError, FileNotFoundError) as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc

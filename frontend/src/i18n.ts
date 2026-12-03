@@ -218,6 +218,16 @@ const RU = {
     "Обычный (половина ядер): баланс скорости и комфорта. Рекомендуется по умолчанию для повседневной работы.",
   powerModeMaxTip:
     "Максимальный (все ядра): наибольшая скорость на больших книгах, но компьютер может шуметь и сильнее нагружаться.",
+  restoreScanLabel: "Реставрация скана",
+  restoreScanOff: "Выкл",
+  restoreScanAuto: "Авто",
+  restoreScanRestore: "Усиленная",
+  restoreScanOffTip:
+    "Без предобработки формы и фона — быстрее и лучше всего для чистых типографских сканов.",
+  restoreScanAutoTip:
+    "Авто: выравнивает кривые базовые строки и мягко вытягивает глубокие тени или недоэкспонированные фото.",
+  restoreScanRestoreTip:
+    "Усиленная: выпрямляет строки, выравнивает освещённость и приглушает просвечивание оборота, сохраняя киноварь.",
   profileCuDesc: "Церковнославянский синодальный (титла, ударения)",
   profilePre1918Desc: "Дореформенная русская орфография (ять, фита, ижица)",
   profileBelDesc: "Старобелорусские и исторические словари (HSBM)",
@@ -635,6 +645,16 @@ const EN: typeof RU = {
     "Normal (half of CPU cores): balanced speed and responsiveness. Recommended default for daily work.",
   powerModeMaxTip:
     "Maximum (all CPU cores): fastest throughput for large books, with higher CPU load and fan noise.",
+  restoreScanLabel: "Scan restoration",
+  restoreScanOff: "Off",
+  restoreScanAuto: "Auto",
+  restoreScanRestore: "Strong",
+  restoreScanOffTip:
+    "No geometric or illumination restoration — fastest and safest for clean typographic scans.",
+  restoreScanAutoTip:
+    "Auto: straightens curved baselines and gently lifts deep shadows or dark photos.",
+  restoreScanRestoreTip:
+    "Strong: dewarps curved baselines, flattens uneven lighting, and softens verso bleed-through while keeping cinnabar.",
   profileCuDesc: "Synodal Church Slavonic (titlos, accents, breathings)",
   profilePre1918Desc: "Pre-1918 Russian orthography (yat, fita, izhitsa)",
   profileBelDesc: "Historical Belarusian & archival dictionaries (HSBM)",

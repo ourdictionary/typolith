@@ -426,6 +426,7 @@ class TypolithProject:
         detect_rubric: bool = True,
         rubric_preprocess: Literal["auto", "off", "cinnabar"] = "auto",
         normalize_dark: bool = False,
+        restore_scan: Literal["off", "auto", "restore"] | None = None,
         power_mode: Literal["quiet", "normal", "max"] = "normal",
         secondary_model_path: Path | None = None,
         secondary_backend: str = "auto",
@@ -434,7 +435,9 @@ class TypolithProject:
     ) -> tuple[Page, str]:
         """Run optical CTC recognition (optionally with 2-model arbitration) over segmented lines on a page."""
         from typolith.engines.optical import arbitrate_optical_lines, load_optical_engine
+        from typolith.engines.preprocess import DEFAULT_RESTORE_MODE
 
+        eff_restore = DEFAULT_RESTORE_MODE if restore_scan is None else restore_scan
         page = self.get_page(page_id)
         lines = [line for region in page.regions for line in region.lines]
         if not lines:
@@ -443,6 +446,7 @@ class TypolithProject:
         primary_path = Path(model_path)
         image_path = self.pages_dir / page.image_filename
 
+        extra_kw: dict[str, Any] = {"restore_scan": eff_restore} if eff_restore != "off" else {}
         if secondary_model_path is None:
             self.last_arbitration_report = None
             engine = load_optical_engine(model_path=primary_path, backend=backend, power_mode=power_mode)
@@ -453,6 +457,7 @@ class TypolithProject:
                 detect_rubric=detect_rubric,
                 rubric_preprocess=rubric_preprocess,
                 normalize_dark=normalize_dark,
+                **extra_kw,
             )
             engine_label = engine.name
         else:
@@ -472,6 +477,7 @@ class TypolithProject:
                 detect_rubric=detect_rubric,
                 rubric_preprocess=rubric_preprocess,
                 normalize_dark=normalize_dark,
+                **extra_kw,
             )
             secondary_lines = engine_b.recognize_lines(
                 image_path=image_path,
@@ -480,6 +486,7 @@ class TypolithProject:
                 detect_rubric=False,
                 rubric_preprocess=rubric_preprocess,
                 normalize_dark=normalize_dark,
+                **extra_kw,
             )
             recognized, report = arbitrate_optical_lines(
                 lines,

@@ -18,7 +18,15 @@ from pydantic import BaseModel, Field
 
 from typolith.engines.base import OpticalEngine
 from typolith.engines.geometry import detect_rubric_spans
-from typolith.engines.preprocess import enhance_cinnabar_crop, normalize_dark_crop
+from typolith.engines.preprocess import (
+    DEFAULT_RESTORE_MODE,
+    RestoreMode,
+    crop_masked_line,
+    dewarp_baseline_crop,
+    enhance_cinnabar_crop,
+    normalize_dark_crop,
+    restore_line_crop,
+)
 from typolith.ir.models import Hypothesis, Page, TextLine, TextRegion
 from typolith.storage.pagexml import read_page_xml, write_page_xml
 
@@ -151,44 +159,7 @@ def resolve_model_meta_path(model_path: Path, meta_path: Path | None = None) -> 
 
 
 def _crop_masked_line(rgb_image: Image.Image, line: TextLine, pad_x: int = 4) -> Image.Image:
-    w, h = rgb_image.size
-    pts = line.polygon or line.baseline
-    if not pts:
-        return rgb_image
-    pad = max(0, int(pad_x))
-    xs = [p[0] for p in pts]
-    ys = [p[1] for p in pts]
-    x0 = max(0, min(xs) - pad)
-    y0 = max(0, min(ys))
-    x1 = min(w, max(xs) + 1 + pad)
-    y1 = min(h, max(ys) + 1)
-    cw, ch = max(1, x1 - x0), max(1, y1 - y0)
-    region_crop = rgb_image.crop((x0, y0, x0 + cw, y0 + ch))
-    if len(line.polygon) >= 3:
-        mask = Image.new("L", (cw, ch), 0)
-        poly_xs = [p[0] for p in line.polygon]
-        px_min, px_max = min(poly_xs), max(poly_xs)
-        shifted: list[tuple[int, int]] = []
-        for px, py in line.polygon:
-            sx = px - x0
-            if pad > 0:
-                if px <= px_min + 2:
-                    sx = max(0, sx - pad)
-                elif px >= px_max - 2:
-                    sx = min(cw - 1, sx + pad)
-            shifted.append((sx, py - y0))
-        ImageDraw.Draw(mask).polygon(shifted, fill=255)
-        crop_np = np.asarray(region_crop, dtype=np.uint8)
-        mask_np = np.asarray(mask, dtype=np.uint8) > 0
-        if np.any(mask_np):
-            bg_vals = np.percentile(crop_np[mask_np], 80, axis=0)
-            bg = (int(round(float(bg_vals[0]))), int(round(float(bg_vals[1]))), int(round(float(bg_vals[2]))))
-        else:
-            bg = (255, 255, 255)
-        canvas = Image.new("RGB", (cw, ch), bg)
-        canvas.paste(region_crop, (0, 0), mask)
-        return canvas
-    return region_crop
+    return crop_masked_line(rgb_image, line, pad_x=pad_x)
 
 
 def _upsert_optical_hypothesis(line: TextLine, text: str, conf: float, model_id: str) -> None:
@@ -364,8 +335,10 @@ class OnnxCtcOpticalEngine:
         *,
         rubric_preprocess: Literal["auto", "off", "cinnabar"] = "auto",
         normalize_dark: bool = False,
+        restore_scan: RestoreMode = DEFAULT_RESTORE_MODE,
     ) -> np.ndarray:
-        work_crop, _ = enhance_cinnabar_crop(crop, mode=rubric_preprocess)
+        work_crop, _ = restore_line_crop(crop, mode=restore_scan)
+        work_crop, _ = enhance_cinnabar_crop(work_crop, mode=rubric_preprocess)
         if normalize_dark:
             work_crop, _ = normalize_dark_crop(work_crop)
         mode = "L" if self.meta.channels == 1 else "RGB"
@@ -414,6 +387,7 @@ class OnnxCtcOpticalEngine:
         detect_rubric: bool = True,
         rubric_preprocess: Literal["auto", "off", "cinnabar"] = "auto",
         normalize_dark: bool = False,
+        restore_scan: RestoreMode = DEFAULT_RESTORE_MODE,
     ) -> list[TextLine]:
         with Image.open(image_path) as im:
             rgb_img = im.convert("RGB")
@@ -425,11 +399,15 @@ class OnnxCtcOpticalEngine:
                 out.append(line)
                 continue
 
-            crop = _crop_masked_line(rgb_img, line)
+            if restore_scan != "off":
+                crop, _ = dewarp_baseline_crop(rgb_img, line)
+            else:
+                crop = _crop_masked_line(rgb_img, line)
             tensor = self._prepare_tensor(
                 crop,
                 rubric_preprocess=rubric_preprocess,
                 normalize_dark=normalize_dark,
+                restore_scan=restore_scan,
             )
             outputs = self.session.run([self.output_name], {self.input_name: tensor})
             logits = np.asarray(outputs[0], dtype=np.float32)
@@ -480,6 +458,7 @@ class KrakenOpticalEngine:
         detect_rubric: bool = True,
         rubric_preprocess: Literal["auto", "off", "cinnabar"] = "auto",
         normalize_dark: bool = False,
+        restore_scan: RestoreMode = DEFAULT_RESTORE_MODE,
     ) -> list[TextLine]:
         exe = self.kraken_bin or shutil.which("kraken")
         if not exe:

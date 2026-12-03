@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from typolith.engines.optical import PowerMode, load_optical_engine
+from typolith.engines.preprocess import DEFAULT_RESTORE_MODE, RestoreMode
 from typolith.ir.models import Page, TextLine
 from typolith.storage.pagexml import read_page_xml
 from typolith.storage.project import TypolithProject
@@ -229,18 +230,21 @@ def dry_run_model_on_page(
     *,
     rubric_preprocess: Literal["auto", "off", "cinnabar"] = "auto",
     normalize_dark: bool = False,
+    restore_scan: RestoreMode = DEFAULT_RESTORE_MODE,
 ) -> dict[str, tuple[str, float]]:
     """Run an optical engine non-destructively in memory without skipping verified lines."""
     if not target_lines:
         return {}
     work_lines = [ln.model_copy(deep=True, update={"status": "ok"}) for ln in target_lines]
     img_path = project.page_image_path(page_id)
+    extra_kw: dict[str, Any] = {"restore_scan": restore_scan} if restore_scan != "off" else {}
     recognized = engine.recognize_lines(
         image_path=img_path,
         lines=work_lines,
         detect_rubric=False,
         rubric_preprocess=rubric_preprocess,
         normalize_dark=normalize_dark,
+        **extra_kw,
     )
     return {rec.id: (rec.text, float(rec.conf or 0.0)) for rec in recognized}
 
@@ -373,6 +377,7 @@ def evaluate_verified_lines(
     power_mode: PowerMode = "normal",
     rubric_preprocess: Literal["auto", "off", "cinnabar"] = "auto",
     normalize_dark: bool = False,
+    restore_scan: RestoreMode = DEFAULT_RESTORE_MODE,
     max_lines: int = 200,
 ) -> dict[str, Any]:
     """Mode 1: Compute CER on verified lines against stored optical hypotheses & optional dry-run model."""
@@ -442,6 +447,7 @@ def evaluate_verified_lines(
                 engine,
                 rubric_preprocess=rubric_preprocess,
                 normalize_dark=normalize_dark,
+                restore_scan=restore_scan,
             )
             for ln in v_lines:
                 pred_text, _ = preds.get(ln.id, ("", 0.0))
@@ -570,6 +576,7 @@ def evaluate_against_reference(
     power_mode: PowerMode = "normal",
     rubric_preprocess: Literal["auto", "off", "cinnabar"] = "auto",
     normalize_dark: bool = False,
+    restore_scan: RestoreMode = DEFAULT_RESTORE_MODE,
     max_lines: int = 200,
 ) -> dict[str, Any]:
     """Mode 2: Evaluate a page's recognition or an installed model against reference text/TSV/PageXML."""
@@ -595,6 +602,7 @@ def evaluate_against_reference(
             engine,
             rubric_preprocess=rubric_preprocess,
             normalize_dark=normalize_dark,
+            restore_scan=restore_scan,
         )
         elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 1)
         hyp_by_id = {ln.id: preds.get(ln.id, ("", 0.0))[0] for ln in page_lines}
@@ -795,6 +803,7 @@ def compare_models_ab(
     power_mode: PowerMode = "normal",
     rubric_preprocess: Literal["auto", "off", "cinnabar"] = "auto",
     normalize_dark: bool = False,
+    restore_scan: RestoreMode = DEFAULT_RESTORE_MODE,
 ) -> dict[str, Any]:
     """Mode 3: Reference-free A/B comparison of two installed models on a page."""
     script_profile = project.manifest.script_profile
@@ -818,6 +827,7 @@ def compare_models_ab(
         eng_a,
         rubric_preprocess=rubric_preprocess,
         normalize_dark=normalize_dark,
+        restore_scan=restore_scan,
     )
     elapsed_ms_a = round((time.perf_counter() - t0) * 1000.0, 1)
 
@@ -829,6 +839,7 @@ def compare_models_ab(
         eng_b,
         rubric_preprocess=rubric_preprocess,
         normalize_dark=normalize_dark,
+        restore_scan=restore_scan,
     )
     elapsed_ms_b = round((time.perf_counter() - t1) * 1000.0, 1)
 

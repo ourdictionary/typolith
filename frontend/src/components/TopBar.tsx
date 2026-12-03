@@ -38,6 +38,7 @@ import type {
   PageSummary,
   PowerMode,
   ProjectInfo,
+  RestoreScanMode,
   ThemeMode,
   WorkspaceMode,
 } from "../types";
@@ -58,6 +59,7 @@ interface TopBarProps {
   secondaryModel: string;
   autoVerifyAgree: boolean;
   powerMode: PowerMode;
+  restoreScan: RestoreScanMode;
   busyAction: string | null;
   workspaceMode: WorkspaceMode;
   canUndo: boolean;
@@ -71,6 +73,7 @@ interface TopBarProps {
   onChangeSecondaryModel: (m: string) => void;
   onChangeAutoVerifyAgree: (enabled: boolean) => void;
   onChangePowerMode: (mode: PowerMode) => void;
+  onChangeRestoreScan: (mode: RestoreScanMode) => void;
   onSegmentCurrent: () => void;
   onSegmentSelected: () => void;
   onSegmentAll: () => void;
@@ -107,6 +110,7 @@ export function TopBar({
   secondaryModel,
   autoVerifyAgree,
   powerMode,
+  restoreScan,
   busyAction,
   workspaceMode,
   canUndo,
@@ -120,6 +124,7 @@ export function TopBar({
   onChangeSecondaryModel,
   onChangeAutoVerifyAgree,
   onChangePowerMode,
+  onChangeRestoreScan,
   onSegmentCurrent,
   onSegmentSelected,
   onSegmentAll,
@@ -437,6 +442,34 @@ export function TopBar({
                           className={`seg-btn ${powerMode === opt.value ? "active" : ""}`}
                           title={opt.tip}
                           onClick={() => onChangePowerMode(opt.value)}
+                        >
+                          {opt.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                  <div className="popover-power-row">
+                    <span className="popover-power-label">{t.restoreScanLabel}</span>
+                    <div
+                      className="segmented-control power-mode-seg power-mode-seg-sm"
+                      role="radiogroup"
+                      aria-label={t.restoreScanLabel}
+                    >
+                      {(
+                        [
+                          { value: "off", label: t.restoreScanOff, tip: t.restoreScanOffTip },
+                          { value: "auto", label: t.restoreScanAuto, tip: t.restoreScanAutoTip },
+                          { value: "restore", label: t.restoreScanRestore, tip: t.restoreScanRestoreTip },
+                        ] as const
+                      ).map((opt) => (
+                        <button
+                          key={opt.value}
+                          type="button"
+                          role="radio"
+                          aria-checked={restoreScan === opt.value}
+                          className={`seg-btn ${restoreScan === opt.value ? "active" : ""}`}
+                          title={opt.tip}
+                          onClick={() => onChangeRestoreScan(opt.value)}
                         >
                           {opt.label}
                         </button>

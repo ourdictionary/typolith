@@ -17,9 +17,14 @@ from typolith.engines.geometry import is_rubric_mask
 from typolith.engines.optical import OnnxCtcOpticalEngine
 from typolith.engines.preprocess import (
     detect_cinnabar_strength,
+    dewarp_baseline_crop,
     enhance_cinnabar_crop,
+    flatten_illumination_crop,
     normalize_dark_crop,
+    restore_line_crop,
+    suppress_bleedthrough_crop,
 )
+from typolith.ir.models import TextLine
 from typolith.storage.project import TypolithProject
 
 
@@ -224,3 +229,152 @@ def test_onnx_engine_cli_and_api_with_rubric_preprocess(tmp_path: Path) -> None:
     ten_auto = eng._prepare_tensor(im.crop((35, 70, 395, 115)), rubric_preprocess="auto", normalize_dark=True)
     ten_off = eng._prepare_tensor(im.crop((35, 70, 395, 115)), rubric_preprocess="off", normalize_dark=False)
     assert not np.allclose(ten_auto, ten_off)
+
+
+def test_dewarp_baseline_crop_straightens_curve_and_skips_flat() -> None:
+    w, h = 240, 90
+    arr = np.full((h, w, 3), 240, dtype=np.uint8)
+    # Draw dark stroke following a curved baseline y_base(x)
+    bx = np.linspace(10, 230, 12, dtype=np.float32)
+    by = 54.0 + 10.0 * np.sin(np.pi * (bx - 10.0) / 220.0)
+    for x in range(10, 231):
+        yb = int(round(float(np.interp(x, bx, by))))
+        arr[max(0, yb - 6) : min(h, yb), x] = 20
+
+    page_img = Image.fromarray(arr, mode="RGB")
+    curved_pts = [(int(round(float(x))), int(round(float(y)))) for x, y in zip(bx, by)]
+    curved_poly = (
+        [(10, 20), (230, 20)]
+        + [(x, y + 10) for x, y in reversed(curved_pts)]
+    )
+    curved_line = TextLine(id="l_curved", reading_order=0, baseline=curved_pts, polygon=curved_poly)
+
+    dewarped, applied = dewarp_baseline_crop(page_img, curved_line)
+    assert applied is True
+    dw_lum = _to_luma(np.asarray(dewarped, dtype=np.uint8))
+    # Darkest row centroids on left vs center should be closely aligned horizontally
+    left_y = int(np.argmin(dw_lum[:, 25]))
+    mid_y = int(np.argmin(dw_lum[:, 115]))
+    assert abs(left_y - mid_y) <= 2
+
+    flat_line = TextLine(
+        id="l_flat",
+        reading_order=1,
+        baseline=[(10, 54), (230, 54)],
+        polygon=[(10, 30), (230, 30), (230, 62), (10, 62)],
+    )
+    flat_crop, applied_flat = dewarp_baseline_crop(page_img, flat_line)
+    assert applied_flat is False
+    assert flat_crop.size[0] >= 220
+
+
+def test_flatten_illumination_preserves_cinnabar_and_skips_clean() -> None:
+    h, w = 56, 200
+    x_grad = np.linspace(0.35, 1.0, w, dtype=np.float32)[np.newaxis, :, np.newaxis]
+    paper = np.clip(np.rint(np.array([235.0, 228.0, 210.0]) * x_grad), 0, 255).astype(np.uint8)
+    shaded = np.broadcast_to(paper, (h, w, 3)).copy()
+    # Add cinnabar word inside shaded left side + black word on right
+    shaded[16:38, 20:65] = (105, 28, 24)
+    shaded[16:38, 120:175] = (20, 20, 20)
+
+    out_img, applied = flatten_illumination_crop(Image.fromarray(shaded, mode="RGB"), mode="auto")
+    assert applied is True
+    out_arr = np.asarray(out_img, dtype=np.uint8)
+    # Left shadow paper (~83 luma) should brighten ~2x while preserving cinnabar
+    out_lum = _to_luma(out_arr)
+    assert float(np.median(out_lum[:, 5])) >= 160.0
+    # Cinnabar pixels remain red-dominant so detect_cinnabar_strength still detects them
+    alpha, _, rubric_px, _ = detect_cinnabar_strength(out_arr)
+    assert rubric_px >= 400
+    assert float(alpha[26, 40]) > 0.5
+
+    # Clean bright crop is passed untouched in auto mode
+    clean = np.full((48, 160, 3), 238, dtype=np.uint8)
+    clean[12:34, 25:125] = 22
+    clean_out, clean_applied = flatten_illumination_crop(Image.fromarray(clean, mode="RGB"), mode="auto")
+    assert clean_applied is False
+    assert np.array_equal(np.asarray(clean_out), clean)
+
+
+def test_suppress_bleedthrough_attenuates_faint_verso_and_protects_ink() -> None:
+    arr = np.full((56, 200, 3), 236, dtype=np.uint8)
+    # Faint verso bleed-through (~38 luma levels below paper) covering > 10%
+    arr[10:44, 15:95] = 196
+    # Real dark ink + real cinnabar ink
+    arr[14:38, 105:145] = (20, 20, 20)
+    arr[14:38, 155:190] = (185, 42, 36)
+
+    out_img, applied = suppress_bleedthrough_crop(Image.fromarray(arr, mode="RGB"), mode="auto")
+    assert applied is True
+    out_arr = np.asarray(out_img, dtype=np.uint8)
+    out_lum = _to_luma(out_arr)
+
+    # Bleed-through region should be noticeably lifted closer to paper (>= +18 luma)
+    assert float(out_lum[25, 50]) - float(_to_luma(arr)[25, 50]) >= 18.0
+    # Primary black ink stays dark and cinnabar stays strongly red
+    assert float(out_lum[25, 125]) <= 40.0
+    assert is_rubric_mask(out_arr)[25, 170]
+
+    # restore_line_crop off leaves image untouched, restore applies full cleanup
+    off_img, flags = restore_line_crop(Image.fromarray(arr, mode="RGB"), mode="off")
+    assert flags == {"illumination": False, "bleedthrough": False}
+    assert np.array_equal(np.asarray(off_img), arr)
+
+    res_img, res_flags = restore_line_crop(Image.fromarray(arr, mode="RGB"), mode="restore")
+    assert res_flags["bleedthrough"] is True
+    assert float(_to_luma(np.asarray(res_img, dtype=np.uint8))[25, 50]) - float(_to_luma(arr)[25, 50]) >= 18.0
+
+
+def test_restore_scan_integration_api_and_cli(tmp_path: Path) -> None:
+    scan_path = tmp_path / "restore_curved.png"
+    im = Image.new("RGB", (460, 220), (236, 228, 212))
+    dr = ImageDraw.Draw(im)
+    dr.rectangle((40, 82, 130, 108), fill=(190, 40, 35))
+    dr.rectangle((145, 76, 390, 106), fill=(22, 22, 22))
+    im.save(scan_path)
+
+    proj_dir = tmp_path / "proj_restore"
+    assert cli_main(["init", str(proj_dir), "--name", "Restore Test"]) == 0
+    assert cli_main(["import", str(proj_dir), str(scan_path)]) == 0
+    assert cli_main(["segment", str(proj_dir), "--backend", "projection"]) == 0
+
+    proj = TypolithProject.open_project(proj_dir)
+    page = proj.get_page("p0001")
+    line = page.regions[0].lines[0]
+    line.baseline = [(40, 106), (210, 96), (390, 108)]
+    proj.save_page(page)
+
+    onnx_path = _make_synthetic_onnx(tmp_path / "m_res.onnx", ["", "С", "л", "о", "в", "о"], [1, 2, 3, 4, 5])
+
+    assert (
+        cli_main(
+            [
+                "ocr",
+                str(proj_dir),
+                "--model",
+                str(onnx_path),
+                "--restore-scan",
+                "restore",
+            ]
+        )
+        == 0
+    )
+
+    page_after = proj.get_page("p0001")
+    assert page_after.regions[0].lines[0].text == "Слово"
+
+    client = TestClient(create_app(project_dir=proj_dir))
+    resp = client.post(
+        "/api/pages/p0001/recognize",
+        json={
+            "model_path": str(onnx_path),
+            "backend": "onnx",
+            "restore_scan": "auto",
+        },
+    )
+    assert resp.status_code == 200
+    assert resp.json()["page"]["regions"][0]["lines"][0]["text"] == "Слово"
+
+    eng = OnnxCtcOpticalEngine(onnx_path)
+    out_lines = eng.recognize_lines(scan_path, [line.model_copy(deep=True, update={"status": "ok"})], restore_scan="restore")
+    assert out_lines[0].text == "Слово"
