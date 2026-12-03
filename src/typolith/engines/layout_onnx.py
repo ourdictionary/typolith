@@ -423,6 +423,25 @@ def _assign_lines_reading_order(
     if not lines:
         return False, [], []
 
+    def _is_valid_spread_split(cand_x: float) -> bool:
+        meta_cross = sum(
+            1
+            for ln in lines
+            if ln["region_type"] in ("header", "footnote")
+            and ln["x0"] < cand_x - 18
+            and ln["x1"] > cand_x + 18
+        )
+        if meta_cross > 0:
+            return False
+        if page_w >= page_h * 1.05:
+            return True
+        if page_w >= page_h * 0.98:
+            pn_or_hdr = [ln for ln in lines if ln["region_type"] in ("header", "page-number")]
+            left_hdr = any(ln["x1"] < cand_x - 8 for ln in pn_or_hdr)
+            right_hdr = any(ln["x0"] > cand_x + 8 for ln in pn_or_hdr)
+            return left_hdr and right_hdr
+        return False
+
     spread_split_x: float | None = None
     body_lines = [ln for ln in lines if ln["region_type"] in ("paragraph", "heading", "table")]
     if len(body_lines) >= 6:
@@ -437,7 +456,7 @@ def _assign_lines_reading_order(
             left_n = sum(1 for ln in body_lines if ln["x1"] <= sx + 12)
             right_n = sum(1 for ln in body_lines if ln["x0"] >= sx - 12)
             cross_n = sum(1 for ln in body_lines if ln["x0"] < sx - 18 and ln["x1"] > sx + 18)
-            if left_n >= 3 and right_n >= 3 and cross_n <= 1:
+            if left_n >= 3 and right_n >= 3 and cross_n <= 1 and _is_valid_spread_split(sx):
                 spread_split_x = sx
         else:
             best_gx = None
@@ -451,12 +470,8 @@ def _assign_lines_reading_order(
                     if score > best_score:
                         best_score = score
                         best_gx = float(gx)
-            if best_gx is not None:
-                pn_or_hdr = [ln for ln in lines if ln["region_type"] in ("header", "page-number")]
-                left_hdr = any(ln["x_mid"] < best_gx for ln in pn_or_hdr)
-                right_hdr = any(ln["x_mid"] > best_gx for ln in pn_or_hdr)
-                if page_w > page_h * 1.05 or (left_hdr and right_hdr):
-                    spread_split_x = best_gx
+            if best_gx is not None and _is_valid_spread_split(best_gx):
+                spread_split_x = best_gx
 
     is_spread = spread_split_x is not None
     if is_spread and spread_split_x is not None:
@@ -564,13 +579,23 @@ def _assign_lines_reading_order(
                 if not any(ln["x0"] < sx - 12 and ln["x1"] > sx + 12 for sx in col_splits)
             ]
             col_mid_y = float(np.median(non_span_ys)) if non_span_ys else 0.5 * page_h
+            para_ys = [ln["y_med"] for ln in main_pool if ln["region_type"] == "paragraph"]
+            min_para_y = min(para_ys) if para_ys else None
             for ln in main_pool:
                 crosses = any(ln["x0"] < sx - 12 and ln["x1"] > sx + 12 for sx in col_splits)
+                is_centered_top_heading = (
+                    ln["region_type"] == "heading"
+                    and min_para_y is not None
+                    and ln["y_med"] < min_para_y - 4.0
+                    and (hx0 + 0.25 * hw) <= ln["x_mid"] <= (hx0 + 0.75 * hw)
+                )
                 if crosses:
                     if ln["y_med"] <= col_mid_y:
                         spanning_top.append(ln)
                     else:
                         spanning_bot.append(ln)
+                elif is_centered_top_heading:
+                    spanning_top.append(ln)
                 else:
                     b_idx = 0
                     while b_idx < len(col_splits) and ln["x_mid"] >= col_splits[b_idx]:

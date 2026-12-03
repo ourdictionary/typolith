@@ -438,3 +438,80 @@ def test_onnx_layout_valley_split_and_roof_cushion() -> None:
     # Lower line baseline is ~12px below top line, so roof cushion clamps below top baseline
     assert bot_line["roof_avg"] <= 16.0
 
+
+def test_onnx_layout_portrait_two_col_not_spread() -> None:
+    from typolith.engines.layout_onnx import REGION_CLASSES, vectorize_layout
+
+    # 1. Portrait 880x1240 two-column dictionary page with central vertical separator (must NOT be flagged as spread)
+    gh, gw = 310, 220
+    line_probs = np.zeros((4, gh, gw), dtype=np.float32)
+    geom_pred = np.zeros((2, gh, gw), dtype=np.float32)
+    geom_pred[0, :, :] = 16.0 / 64.0
+    geom_pred[1, :, :] = 4.0 / 64.0
+    region_probs = np.zeros((11, gh, gw), dtype=np.float32)
+
+    def _add_line(y: int, x0: int, x1: int, zone: str) -> None:
+        line_probs[0, y, x0:x1] = 0.90
+        region_probs[REGION_CLASSES.index(zone), max(0, y - 1) : y + 2, x0:x1] = 0.90
+
+    # Central column divider spanning > 0.45 * page_h
+    region_probs[REGION_CLASSES.index("separator"), 40:270, 110] = 0.90
+    _add_line(18, 60, 160, "header")
+    _add_line(32, 92, 114, "heading")
+    for yy in (55, 75, 95, 115):
+        _add_line(yy, 18, 100, "paragraph")
+        _add_line(yy, 120, 202, "paragraph")
+    _add_line(285, 20, 135, "footnote")
+
+    res_dict = vectorize_layout(
+        line_probs=line_probs,
+        geom_pred=geom_pred,
+        region_probs=region_probs,
+        orig_w=880,
+        orig_h=1240,
+        scale_x=1.0,
+        scale_y=1.0,
+    )
+    assert res_dict["is_spread"] is False
+    types = [ln["region_type"] for ln in res_dict["lines"]]
+    assert types == ["header", "heading"] + ["paragraph"] * 8 + ["footnote"]
+    para_lines = [ln for ln in res_dict["lines"] if ln["region_type"] == "paragraph"]
+    assert all(ln["x_mid"] < 440 for ln in para_lines[:4])
+    assert all(ln["x_mid"] > 440 for ln in para_lines[4:])
+
+    # 2. Landscape 1536x1080 spread with central vertical separator (must be flagged as spread)
+    s_gh, s_gw = 270, 384
+    s_line = np.zeros((4, s_gh, s_gw), dtype=np.float32)
+    s_geom = np.zeros((2, s_gh, s_gw), dtype=np.float32)
+    s_geom[0, :, :] = 16.0 / 64.0
+    s_geom[1, :, :] = 4.0 / 64.0
+    s_reg = np.zeros((11, s_gh, s_gw), dtype=np.float32)
+
+    def _add_spread_line(y: int, x0: int, x1: int, zone: str) -> None:
+        s_line[0, y, x0:x1] = 0.90
+        s_reg[REGION_CLASSES.index(zone), max(0, y - 1) : y + 2, x0:x1] = 0.90
+
+    s_reg[REGION_CLASSES.index("separator"), 15:255, 192] = 0.90
+    _add_spread_line(15, 60, 130, "header")
+    _add_spread_line(15, 250, 320, "header")
+    for yy in (45, 65, 85, 105):
+        _add_spread_line(yy, 30, 170, "paragraph")
+        _add_spread_line(yy, 214, 354, "paragraph")
+
+    res_spread = vectorize_layout(
+        line_probs=s_line,
+        geom_pred=s_geom,
+        region_probs=s_reg,
+        orig_w=1536,
+        orig_h=1080,
+        scale_x=1.0,
+        scale_y=1.0,
+    )
+    assert res_spread["is_spread"] is True
+    assert len(res_spread["lines"]) == 10
+    assert all(ln["x_mid"] < 768 for ln in res_spread["lines"][:5])
+    assert all(ln["x_mid"] >= 768 for ln in res_spread["lines"][5:])
+    assert res_spread["lines"][0]["region_type"] == "header"
+    assert res_spread["lines"][5]["region_type"] == "header"
+
+
