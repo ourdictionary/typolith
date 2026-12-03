@@ -473,4 +473,72 @@ def test_multifont_pdf_docx_and_bundled_fonts_in_reader(tmp_path: Path) -> None:
     ponomar_runs = [
         r for p in d.paragraphs for r in p.runs if r.font.name == "Ponomar Unicode"
     ]
+    gentium_runs = [
+        r for p in d.paragraphs for r in p.runs if r.font.name == "Gentium Plus"
+    ]
     assert any("А҆покалѵѱі́съ" in r.text or "Бг҃ъ" in r.text or "Гⷢ҇ла" in r.text for r in ponomar_runs)
+    assert any("ἀπόστολος" in r.text for r in gentium_runs)
+    assert not any("ἀπόστολος" in r.text for r in ponomar_runs)
+    from docx.oxml.ns import qn
+
+    for r in gentium_runs:
+        rfonts = r._element.rPr.find(qn("w:rFonts"))
+        assert rfonts is not None and rfonts.get(qn("w:ascii")) == "Gentium Plus"
+
+
+def test_searchable_pdf_preserves_lines_and_markdown_alto_train_bundle_fixes(tmp_path: Path) -> None:
+    proj = _build_demo_project(tmp_path)
+
+    # Searchable PDF should keep words on one extracted line per TextLine instead of 1 word per line
+    out_pdf = tmp_path / "lines.pdf"
+    export_project(proj, "pdf", out_pdf, dpi=300)
+    doc = pymupdf.open(out_pdf)
+    extracted = doc[0].get_text("text").strip().splitlines()
+    doc.close()
+    assert len(extracted) == 2
+    assert "Слꙋ́жба Гдⷭ҇и поми́лꙋй" in extracted[0]
+
+    # Markdown trailing space stays outside bold delimiters
+    from typolith.exporters.markdown import format_line_markdown
+
+    ln = TextLine(
+        id="p0001_l9",
+        reading_order=0,
+        text="слово далее",
+        styles=[ColorSpan(offset=0, length=6, color="#000000", kind="bold")],
+    )
+    assert format_line_markdown(ln) == "**слово** далее"
+
+    # ALTO emits Illustration & GraphicalElement for line-less ornament and separator regions
+    pg1 = proj.get_page("p0001")
+    pg1.regions.extend(
+        [
+            TextRegion(
+                id="p0001_orn",
+                reading_order=1,
+                region_type="ornament",
+                polygon=[(20, 200), (120, 200), (120, 260), (20, 260)],
+                lines=[],
+            ),
+            TextRegion(
+                id="p0001_sep",
+                reading_order=2,
+                region_type="separator",
+                polygon=[(400, 10), (404, 10), (404, 280), (400, 280)],
+                lines=[],
+            ),
+        ]
+    )
+    proj.save_page(pg1)
+    alto_zip = tmp_path / "alto_struct.zip"
+    export_project(proj, "alto", alto_zip, page_ids=["p0001"])
+    with zipfile.ZipFile(alto_zip) as zf:
+        root = etree.fromstring(zf.read("p0001.alto.xml"))
+        assert len(root.xpath(".//a:Illustration", namespaces={"a": ALTO_NS})) == 1
+        assert len(root.xpath(".//a:GraphicalElement", namespaces={"a": ALTO_NS})) == 1
+
+    # Train bundle respects page_ids filtering
+    train_zip = tmp_path / "train_p1.zip"
+    res_t = export_project(proj, "train-bundle", train_zip, page_ids=["p0001"], only_verified=True)
+    assert res_t["train_pages"] == ["p0001"] and res_t["val_pages"] == []
+

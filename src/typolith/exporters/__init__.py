@@ -71,6 +71,7 @@ def export_project(
             project,
             out_zip=out_path,
             only_verified=only_verified,
+            page_ids=page_ids,
         )
     raise ValueError(f"Unsupported export format: {fmt!r}")
 

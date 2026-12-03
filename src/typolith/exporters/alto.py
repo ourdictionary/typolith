@@ -71,9 +71,36 @@ def build_alto_tree(page: Page) -> etree._ElementTree:
         attrib={"HPOS": "0", "VPOS": "0", "WIDTH": str(page.width), "HEIGHT": str(page.height)},
     )
 
-    for r_idx, region in enumerate(page.regions):
-        r_pts = region.polygon or [pt for ln in region.lines for pt in (ln.polygon or ln.baseline)]
+    for r_idx, region in enumerate(sorted(page.regions, key=lambda r: r.reading_order)):
+        sorted_lines = sorted(region.lines, key=lambda ln: ln.reading_order)
+        r_pts = region.polygon or [pt for ln in sorted_lines for pt in (ln.polygon or ln.baseline)]
         rx, ry, rw, rh = _bbox(r_pts, (0, 0, page.width, page.height))
+        if not sorted_lines:
+            if region.region_type == "ornament":
+                etree.SubElement(
+                    print_space,
+                    _tag("Illustration"),
+                    attrib={
+                        "ID": region.id or f"r_{r_idx}",
+                        "HPOS": str(rx),
+                        "VPOS": str(ry),
+                        "WIDTH": str(rw),
+                        "HEIGHT": str(rh),
+                    },
+                )
+            elif region.region_type == "separator":
+                etree.SubElement(
+                    print_space,
+                    _tag("GraphicalElement"),
+                    attrib={
+                        "ID": region.id or f"r_{r_idx}",
+                        "HPOS": str(rx),
+                        "VPOS": str(ry),
+                        "WIDTH": str(rw),
+                        "HEIGHT": str(rh),
+                    },
+                )
+            continue
         block = etree.SubElement(
             print_space,
             _tag("TextBlock"),
@@ -85,7 +112,7 @@ def build_alto_tree(page: Page) -> etree._ElementTree:
                 "HEIGHT": str(rh),
             },
         )
-        for l_idx, line in enumerate(region.lines):
+        for l_idx, line in enumerate(sorted_lines):
             lx, ly, lw, lh = _bbox(line.polygon or line.baseline, (rx, ry, rw, 24))
             line_el = etree.SubElement(
                 block,
@@ -99,7 +126,7 @@ def build_alto_tree(page: Page) -> etree._ElementTree:
                     "BASELINE": _baseline_str(line),
                 },
             )
-            words = [w for w in line.text.split(" ") if w]
+            words = [w for w in line.text.split() if w]
             if not words:
                 continue
             total_chars = sum(len(w) for w in words) + max(0, len(words) - 1)

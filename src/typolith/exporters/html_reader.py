@@ -455,8 +455,9 @@ _READER_INDEX_HTML = """<!doctype html>
       }).join("");
     } else {
       textPane.innerHTML = pg.lines.map(function (ln) {
-        return '<div class="text-line" data-lid="' + escHtml(ln.id) + '">' +
-          renderStyledHtml(ln.text, ln.styles) + "</div>";
+        var hasText = ln.text && ln.text.trim();
+        return '<div class="text-line' + (hasText ? "" : " empty") + '" data-lid="' + escHtml(ln.id) + '">' +
+          (hasText ? renderStyledHtml(ln.text, ln.styles) : '<span style="color:var(--muted);font-style:italic">—</span>') + "</div>";
       }).join("");
       var rows = textPane.querySelectorAll(".text-line");
       for (var j = 0; j < rows.length; j++) {

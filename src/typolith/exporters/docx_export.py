@@ -33,11 +33,37 @@ def _resolve_chunk_font(
     default_font: str | None,
     active_kinds: set[str],
 ) -> str | None:
-    if "cs" in active_kinds or _CS_EXCLUSIVE_RE.search(chunk):
-        return "Ponomar Unicode"
     if "greek" in active_kinds or _GREEK_RE.search(chunk):
         return "Gentium Plus"
-    return default_font
+    if "cs" in active_kinds or _CS_EXCLUSIVE_RE.search(chunk):
+        return "Ponomar Unicode"
+    return default_font or "Gentium Plus"
+
+
+def _set_run_font(run: object, font_name: str) -> None:
+    from docx.oxml import OxmlElement
+    from docx.oxml.ns import qn
+
+    run.font.name = font_name  # type: ignore[attr-defined]
+    rpr = run._element.get_or_add_rPr()  # type: ignore[attr-defined]
+    rfonts = rpr.find(qn("w:rFonts"))
+    if rfonts is None:
+        rfonts = OxmlElement("w:rFonts")
+        rpr.insert(0, rfonts)
+    for attr in ("w:ascii", "w:hAnsi", "w:cs", "w:eastAsia"):
+        rfonts.set(qn(attr), font_name)
+
+
+def _set_run_spaced(run: object, val: int = 24) -> None:
+    from docx.oxml import OxmlElement
+    from docx.oxml.ns import qn
+
+    rpr = run._element.get_or_add_rPr()  # type: ignore[attr-defined]
+    spacing = rpr.find(qn("w:spacing"))
+    if spacing is None:
+        spacing = OxmlElement("w:spacing")
+        rpr.append(spacing)
+    spacing.set(qn("w:val"), str(val))
 
 
 def _add_shaped_runs(
@@ -48,25 +74,43 @@ def _add_shaped_runs(
     active_kinds: set[str],
     is_bold: bool,
     is_italic: bool,
+    is_spaced: bool,
     rubric_rgb: tuple[int, int, int] | None,
 ) -> None:
     from docx.shared import RGBColor
 
-    # When explicit cs/greek span or default Slavonic font covers whole chunk, emit single run
-    if default_font or "cs" in active_kinds or "greek" in active_kinds:
+    # Split into word/whitespace runs unless explicit cs/greek span locks the whole chunk
+    if "cs" in active_kinds or "greek" in active_kinds:
         tokens = [chunk]
     else:
         tokens = [tok for tok in _WS_SPLIT_RE.split(chunk) if tok]
 
+    grouped: list[tuple[str, str | None]] = []
     for tok in tokens:
-        run = paragraph.add_run(tok)  # type: ignore[attr-defined]
+        if tok.isspace():
+            if grouped:
+                prev_txt, prev_font = grouped[-1]
+                grouped[-1] = (prev_txt + tok, prev_font)
+            else:
+                grouped.append((tok, _resolve_chunk_font(tok, default_font, active_kinds)))
+            continue
         chosen_font = _resolve_chunk_font(tok, default_font, active_kinds)
+        if grouped and grouped[-1][1] == chosen_font:
+            prev_txt, prev_font = grouped[-1]
+            grouped[-1] = (prev_txt + tok, prev_font)
+        else:
+            grouped.append((tok, chosen_font))
+
+    for run_text, chosen_font in grouped:
+        run = paragraph.add_run(run_text)  # type: ignore[attr-defined]
         if chosen_font:
-            run.font.name = chosen_font
+            _set_run_font(run, chosen_font)
         if is_bold:
             run.bold = True
         if is_italic:
             run.italic = True
+        if is_spaced:
+            _set_run_spaced(run)
         if rubric_rgb is not None:
             r, g, bl = rubric_rgb
             run.font.color.rgb = RGBColor(r, g, bl)
@@ -85,6 +129,7 @@ def _append_styled_line(paragraph: object, line: TextLine, font_name: str | None
             active_kinds=set(),
             is_bold=False,
             is_italic=False,
+            is_spaced=False,
             rubric_rgb=None,
         )
         return
@@ -112,6 +157,7 @@ def _append_styled_line(paragraph: object, line: TextLine, font_name: str | None
             active_kinds=kinds,
             is_bold="bold" in kinds,
             is_italic="italic" in kinds,
+            is_spaced="spaced" in kinds,
             rubric_rgb=_parse_hex_rgb(rubric_sp.color) if rubric_sp is not None else None,
         )
 
@@ -145,8 +191,9 @@ def export_docx(
     for pid in targets:
         page = project.get_page(pid)
         doc.add_heading(page.id, level=1)
-        for region in page.regions:
-            non_empty = [ln for ln in region.lines if ln.text.strip()]
+        for region in sorted(page.regions, key=lambda r: r.reading_order):
+            sorted_lines = sorted(region.lines, key=lambda ln: ln.reading_order)
+            non_empty = [ln for ln in sorted_lines if ln.text.strip()]
             if not non_empty:
                 continue
             if region.region_type == "heading":
@@ -155,7 +202,7 @@ def export_docx(
                 para = doc.add_paragraph()
             if dehyphenate:
                 joined = join_region_lines_dehyphenated(
-                    region.lines, region_id=region.id, region_type=region.region_type
+                    sorted_lines, region_id=region.id, region_type=region.region_type
                 )
                 joins_merged += len(joined["joins"])
                 _append_styled_line(para, joined["merged_line"], font_name=font_name)

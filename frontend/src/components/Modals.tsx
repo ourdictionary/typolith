@@ -390,26 +390,34 @@ export function ExportModal({
         />
       </label>
 
-      <div className="form-grid-2">
-        <label className="field">
-          <span>{t.exportDpi}</span>
-          <input
-            type="number"
-            min={72}
-            max={1200}
-            value={dpi}
-            onChange={(e) => setDpi(Number(e.target.value) || 300)}
-          />
-        </label>
-        <label className="checkbox-field">
-          <input
-            type="checkbox"
-            checked={onlyVerified}
-            onChange={(e) => setOnlyVerified(e.target.checked)}
-          />
-          <span>{t.exportOnlyVerified}</span>
-        </label>
-      </div>
+      {(selected === "pdf" ||
+        selected === "reprint-pdf" ||
+        selected === "train-bundle") && (
+        <div className="form-grid-2">
+          {(selected === "pdf" || selected === "reprint-pdf") && (
+            <label className="field">
+              <span>{t.exportDpi}</span>
+              <input
+                type="number"
+                min={72}
+                max={1200}
+                value={dpi}
+                onChange={(e) => setDpi(Number(e.target.value) || 300)}
+              />
+            </label>
+          )}
+          {selected === "train-bundle" && (
+            <label className="checkbox-field">
+              <input
+                type="checkbox"
+                checked={onlyVerified}
+                onChange={(e) => setOnlyVerified(e.target.checked)}
+              />
+              <span>{t.exportOnlyVerified}</span>
+            </label>
+          )}
+        </div>
+      )}
 
       {selected === "reprint-pdf" && (
         <div className="form-grid-2">
@@ -461,11 +469,15 @@ export function ExportModal({
             await onExport(
               selected,
               dpi,
-              onlyVerified,
+              selected === "train-bundle" ? onlyVerified : false,
               resolvedPageIds,
               selected === "reprint-pdf"
                 ? { paper, includeOrnaments }
-                : selected === "markdown" || selected === "docx"
+                : selected === "markdown" ||
+                    selected === "docx" ||
+                    selected === "tei" ||
+                    selected === "tei-lex0" ||
+                    selected === "html-reader"
                   ? { dehyphenate }
                   : undefined
             );

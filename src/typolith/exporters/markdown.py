@@ -38,10 +38,20 @@ def format_line_markdown(line: TextLine, include_rubric_html: bool = True) -> st
         chunk = text[a:b]
         active = [sp for sp in valid_spans if sp.offset <= a and (sp.offset + sp.length) >= b]
         kinds = {sp.kind for sp in active}
-        if "bold" in kinds:
-            chunk = f"**{chunk}**"
-        if "italic" in kinds:
-            chunk = f"*{chunk}*"
+        if "bold" in kinds or "italic" in kinds:
+            lead = len(chunk) - len(chunk.lstrip())
+            trail = len(chunk) - len(chunk.rstrip())
+            core = chunk[lead : len(chunk) - trail if trail else len(chunk)]
+            if core:
+                if "bold" in kinds:
+                    core = f"**{core}**"
+                if "italic" in kinds:
+                    core = f"*{core}*"
+                chunk = (
+                    chunk[:lead]
+                    + core
+                    + (chunk[len(chunk) - trail :] if trail else "")
+                )
         if include_rubric_html and "rubric" in kinds:
             rubric_color = next((sp.color for sp in active if sp.kind == "rubric"), "#B22222")
             chunk = f'<span style="color:{html.escape(rubric_color, quote=True)}">{chunk}</span>'
@@ -70,10 +80,11 @@ def export_markdown(
         page = project.get_page(pid)
         sections.append(f"## {page.id}")
         sections.append("")
-        for region in page.regions:
+        for region in sorted(page.regions, key=lambda r: r.reading_order):
+            sorted_lines = sorted(region.lines, key=lambda ln: ln.reading_order)
             if dehyphenate:
                 joined = join_region_lines_dehyphenated(
-                    region.lines, region_id=region.id, region_type=region.region_type
+                    sorted_lines, region_id=region.id, region_type=region.region_type
                 )
                 merged_line = joined["merged_line"]
                 joins_merged += len(joined["joins"])
@@ -86,10 +97,10 @@ def export_markdown(
                     else:
                         sections.append(rendered)
                     sections.append("")
-                    exported_lines += sum(1 for ln in region.lines if ln.text.strip())
+                    exported_lines += sum(1 for ln in sorted_lines if ln.text.strip())
                 continue
             lines_out = []
-            for line in region.lines:
+            for line in sorted_lines:
                 rendered = format_line_markdown(line, include_rubric_html=include_rubric_html)
                 if rendered.strip():
                     lines_out.append(rendered)

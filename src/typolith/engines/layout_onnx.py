@@ -340,7 +340,7 @@ def _split_wide_or_multi_row_component(
                 left_max = float(col_probs[:k].max())
                 right_max = float(col_probs[k + 1 :].max())
                 val = float(col_probs[k])
-                if val < 0.60 * min(left_max, right_max) and min(left_max, right_max) >= 0.45:
+                if val < 0.50 * min(left_max, right_max) and min(left_max, right_max) >= 0.45:
                     two_peak_cols += 1
                     split_ys.append(float(cy[k]))
                     break
@@ -354,6 +354,10 @@ def _split_wide_or_multi_row_component(
             res.append((ys[top_m], xs[top_m]))
         if int(bot_m.sum()) >= 2:
             res.append((ys[bot_m], xs[bot_m]))
+        if len(res) == 2:
+            if abs(float(np.median(res[1][0])) - float(np.median(res[0][0]))) < 2.0:
+                return [(ys, xs)]
+            return res
         if res:
             return res
     return [(ys, xs)]
@@ -410,6 +414,7 @@ def _stitch_collinear_baselines(
                         "x1": max(cur["x1"], cand["x1"]),
                         "rubric_votes": cur["rubric_votes"] + cand["rubric_votes"],
                         "rubric_count": cur["rubric_count"] + cand["rubric_count"],
+                        "base_score": max(cur.get("base_score", 0.7), cand.get("base_score", 0.7)),
                     }
                     used[j] = True
                     changed = True
@@ -674,6 +679,66 @@ def _assign_lines_reading_order(
     return is_spread, ordered_all, regions_out
 
 
+def _interp_y(bl: list[tuple[int, int]], x: float) -> float:
+    """Linearly interpolate baseline Y at horizontal coordinate x."""
+    if not bl:
+        return 0.0
+    if len(bl) == 1 or x <= bl[0][0]:
+        return float(bl[0][1])
+    for (x0, y0), (x1, y1) in zip(bl, bl[1:]):
+        if x <= x1:
+            dx = float(x1 - x0)
+            if dx <= 1e-6:
+                return float(y0)
+            return float(y0) + float(y1 - y0) * ((x - float(x0)) / dx)
+    return float(bl[-1][1])
+
+
+def _deduplicate_overlapping_baselines(pre_lines: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Suppress duplicate or ghost baselines overlapping a stronger baseline on the same text row."""
+    if len(pre_lines) < 2:
+        return pre_lines
+
+    metrics: list[tuple[float, float, float]] = []
+    for pl in pre_lines:
+        w = max(1.0, float(pl["x1"] - pl["x0"]))
+        r_avg = sum(pl["roofs_sm"]) / float(max(1, len(pl["roofs_sm"])))
+        d_avg = sum(pl["descs_sm"]) / float(max(1, len(pl["descs_sm"])))
+        h = max(8.0, r_avg + d_avg)
+        base_score = float(pl["it"].get("base_score", 0.7))
+        score = w * (0.5 + 0.5 * base_score)
+        metrics.append((w, h, score))
+
+    order = sorted(range(len(pre_lines)), key=lambda idx: metrics[idx][2], reverse=True)
+    kept_indices: list[int] = []
+    kept_set: set[int] = set()
+
+    for idx in order:
+        cand = pre_lines[idx]
+        cand_w, cand_h, _ = metrics[idx]
+        suppressed = False
+        for k_idx in kept_indices:
+            kept = pre_lines[k_idx]
+            ix = min(cand["x1"], kept["x1"]) - max(cand["x0"], kept["x0"])
+            if ix <= 0:
+                continue
+            k_w, k_h, _ = metrics[k_idx]
+            x_ov_ratio = float(ix) / max(1.0, min(cand_w, k_w))
+            if x_ov_ratio < 0.45:
+                continue
+            x_mid_ov = 0.5 * float(max(cand["x0"], kept["x0"]) + min(cand["x1"], kept["x1"]))
+            dy = abs(_interp_y(cand["bl_orig"], x_mid_ov) - _interp_y(kept["bl_orig"], x_mid_ov))
+            ref_h = min(cand_h, k_h)
+            if dy <= max(6.0, 0.48 * ref_h):
+                suppressed = True
+                break
+        if not suppressed:
+            kept_indices.append(idx)
+            kept_set.add(idx)
+
+    return [pl for i, pl in enumerate(pre_lines) if i in kept_set]
+
+
 def vectorize_layout(
     line_probs: np.ndarray,
     geom_pred: np.ndarray,
@@ -740,6 +805,7 @@ def vectorize_layout(
                     "y_med": float(np.median(sys_)),
                     "rubric_votes": float(rub_vals.sum()),
                     "rubric_count": int(len(rub_vals)),
+                    "base_score": float(p_base[sys_, sxs_].mean()),
                 }
             )
 
@@ -804,6 +870,8 @@ def vectorize_layout(
                 "y_med": float(np.median(ys_l)),
             }
         )
+
+    pre_lines = _deduplicate_overlapping_baselines(pre_lines)
 
     # Apply titlo-safe +1.5px roof cushion clamped below the baseline above.
     for i, pl in enumerate(pre_lines):

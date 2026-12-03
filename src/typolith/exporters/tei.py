@@ -242,7 +242,10 @@ def export_tei_xml(
                 prev_el: etree._Element | None = None
                 for line in sorted_lines:
                     zone_id = f"facs_{page.id}_{line.id}"
-                    lb = etree.Element(_tei("lb"), n=line.id, facs=f"#{zone_id}")
+                    lb_attrs = {"n": line.id}
+                    if line.polygon or line.baseline:
+                        lb_attrs["facs"] = f"#{zone_id}"
+                    lb = etree.Element(_tei("lb"), **lb_attrs)
                     if prev_el is None:
                         ab.append(lb)
                     else:

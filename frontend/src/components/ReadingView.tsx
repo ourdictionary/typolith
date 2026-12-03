@@ -611,11 +611,7 @@ export function ReadingView({
       setPreviewLoading(false);
       return;
     }
-    const useDehyphenParam = XML_FORMATS.has(previewFormat)
-      ? false
-      : previewFormat === "tei"
-        ? dehyphenate
-        : effectiveDehyphenate;
+    const useDehyphenParam = effectiveDehyphenate;
     const reqSig = `${pageSig}@@${previewFormat}@@${useDehyphenParam ? "1" : "0"}`;
     if (previewData && previewSig === reqSig) {
       return;

@@ -537,4 +537,29 @@ def test_resolve_default_layout_model_prefers_v2_with_v1_fallback(tmp_path: Path
     assert layout_onnx.resolve_default_layout_model_path() == v1_path
 
 
+def test_deduplicate_overlapping_baselines() -> None:
+    from typolith.engines.layout_onnx import _deduplicate_overlapping_baselines
+
+    def _mk(idx: int, x0: int, x1: int, y: int, roof: float, desc: float, score: float) -> dict:
+        return {
+            "idx": idx,
+            "it": {"region_type": "paragraph", "base_score": score},
+            "bl_orig": [(x0, y), (x1, y)],
+            "roofs_sm": [roof, roof],
+            "descs_sm": [desc, desc],
+            "x0": x0,
+            "x1": x1,
+            "y_med": float(y),
+        }
+
+    # Row 1: main line (y=460, h=54) + duplicate/ghost at dy=13 (y=473) and dy=0 (y=460)
+    # Row 2: tight next line at dy=38 (y=498, roof=32, desc=8 -> min_h=40; 38 > 0.5*40=20)
+    items = [
+        _mk(0, 40, 680, 460, 44.0, 10.0, 0.92),
+        _mk(1, 50, 600, 473, 44.0, 10.0, 0.72),
+        _mk(2, 120, 480, 460, 44.0, 10.0, 0.65),
+        _mk(3, 40, 680, 498, 32.0, 8.0, 0.90),
+    ]
+    kept = _deduplicate_overlapping_baselines(items)
+    assert [it["idx"] for it in kept] == [0, 3]
 

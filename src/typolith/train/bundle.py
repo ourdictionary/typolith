@@ -241,13 +241,15 @@ def export_train_bundle(
     val_ratio: float = 0.15,
     seed: int = 42,
     only_verified: bool = True,
+    page_ids: list[str] | None = None,
 ) -> dict[str, Any]:
     """Export verified lines into a page-disjoint training bundle ZIP archive."""
     if not (0.0 < val_ratio < 0.8):
         raise ValueError(f"val_ratio must be between 0.0 and 0.8, got {val_ratio}")
 
+    targets = list(page_ids) if page_ids is not None else list(project.manifest.pages)
     pages_lines: dict[str, list[tuple[str, str]]] = {}
-    for pid in project.manifest.pages:
+    for pid in targets:
         page = project.get_page(pid)
         collected: list[tuple[str, str]] = []
         for region in page.regions:
@@ -299,7 +301,7 @@ def export_train_bundle(
             ):
                 for pid in split_pages:
                     for lid, text in pages_lines[pid]:
-                        stem = f"lines/{pid}_{lid}"
+                        stem = f"lines/{lid}" if lid.startswith(f"{pid}_") else f"lines/{pid}_{lid}"
                         png_bytes = project.crop_line_png(pid, lid, pad=6)
                         zf.writestr(f"{stem}.png", png_bytes)
                         zf.writestr(f"{stem}.gt.txt", (text + "\n").encode("utf-8"))
