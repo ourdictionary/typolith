@@ -1,4 +1,4 @@
-"""Document exporters for Typolith (Searchable PDF, ALTO 4.4, TEI P5, DOCX, Markdown, PAGE XML)."""
+"""Document exporters for Typolith (Searchable PDF, ALTO 4.4, TEI P5/Lex-0, DOCX, Markdown, HTML Reader, PAGE XML)."""
 
 from __future__ import annotations
 
@@ -7,10 +7,11 @@ from typing import TYPE_CHECKING, Any
 
 from .alto import build_alto_tree, export_alto
 from .docx_export import export_docx
+from .html_reader import export_html_reader
 from .markdown import export_markdown, format_line_markdown
 from .pagexml_bundle import export_pagexml_bundle
 from .pdf import export_reprint_pdf, export_searchable_pdf, find_unicode_font, subset_font_for_text
-from .tei import export_tei_xml
+from .tei import export_tei_lex0, export_tei_xml
 
 if TYPE_CHECKING:
     from typolith.storage.project import TypolithProject
@@ -51,7 +52,11 @@ def export_project(
     if key == "alto":
         return export_alto(project, out_path=out_path, page_ids=page_ids)
     if key == "tei":
-        return export_tei_xml(project, out_path=out_path, page_ids=page_ids)
+        return export_tei_xml(project, out_path=out_path, page_ids=page_ids, dehyphenate=dehyphenate)
+    if key in {"tei-lex0", "lex0"}:
+        return export_tei_lex0(project, out_path=out_path, page_ids=page_ids, dehyphenate=dehyphenate)
+    if key in {"html-reader", "html", "reader"}:
+        return export_html_reader(project, out_path=out_path, page_ids=page_ids, dehyphenate=dehyphenate)
     if key == "docx":
         return export_docx(project, out_docx=out_path, page_ids=page_ids, dehyphenate=dehyphenate)
     if key in {"md", "markdown"}:
@@ -73,11 +78,13 @@ __all__ = [
     "build_alto_tree",
     "export_alto",
     "export_docx",
+    "export_html_reader",
     "export_markdown",
     "export_pagexml_bundle",
     "export_project",
     "export_reprint_pdf",
     "export_searchable_pdf",
+    "export_tei_lex0",
     "export_tei_xml",
     "find_unicode_font",
     "format_line_markdown",

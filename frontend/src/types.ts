@@ -353,9 +353,11 @@ export type ExportFormat =
   | "reprint-pdf"
   | "alto"
   | "tei"
+  | "tei-lex0"
   | "docx"
   | "markdown"
   | "pagexml"
+  | "html-reader"
   | "train-bundle";
 
 export type ReprintPaper = "white" | "warm";
@@ -611,4 +613,44 @@ export interface DetectStylesResponse {
   total_suggestions: number;
   by_kind: Record<string, number>;
   suggestions: DetectedStyleSuggestion[];
+}
+
+export interface BookLexiconRule {
+  src: string;
+  dst: string;
+  count: number;
+  unchanged_count: number;
+  precision: number;
+  unverified_hits: number;
+  examples: Array<{ page_id: string; line_id: string }>;
+}
+
+export interface BookLexiconMatch {
+  page_id: string;
+  page_index: number;
+  line_id: string;
+  before: string;
+  after: string;
+  applied_rules: Array<{ src: string; dst: string }>;
+}
+
+export interface BookLexiconResponse {
+  ready: boolean;
+  min_verified_pages: number;
+  verified_pages: number;
+  verified_lines_with_optical: number;
+  rules_count: number;
+  rules: BookLexiconRule[];
+  total_matches: number;
+  matches: BookLexiconMatch[];
+  truncated_matches: number;
+}
+
+export interface BookLexiconApplyResponse {
+  rules_applied: number;
+  pages_changed: number;
+  lines_changed: number;
+  occurrences_replaced: number;
+  skipped_verified: number;
+  stats: ProjectStats;
 }

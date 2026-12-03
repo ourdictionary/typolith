@@ -1,0 +1,555 @@
+"""Standalone offline interactive HTML+scan reader ZIP exporter."""
+
+from __future__ import annotations
+
+import json
+import os
+import tempfile
+import unicodedata
+import zipfile
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
+
+from PIL import Image
+
+from typolith.proofread.structure import build_dehyphenated_page
+
+if TYPE_CHECKING:
+    from typolith.storage.project import TypolithProject
+
+
+_READER_INDEX_HTML = """<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Typolith Offline Reader</title>
+<style>
+  :root {
+    --bg: #f6f3ec;
+    --panel: #fffdf8;
+    --ink: #1f1b16;
+    --muted: #6c645a;
+    --border: #dfd6c7;
+    --accent: #8b261d;
+    --accent-soft: rgba(139, 38, 29, 0.14);
+    --box: rgba(139, 38, 29, 0.38);
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--ink);
+    font-family: "Georgia", "Times New Roman", serif;
+    display: flex;
+    flex-direction: column;
+    height: 100vh;
+    overflow: hidden;
+  }
+  header {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+    padding: 8px 14px;
+    background: var(--panel);
+    border-bottom: 1px solid var(--border);
+    font-family: system-ui, -apple-system, sans-serif;
+    font-size: 13px;
+  }
+  .brand { font-weight: 700; margin-right: 8px; color: var(--accent); }
+  button, select, input[type="search"] {
+    font: inherit;
+    border: 1px solid var(--border);
+    background: #fff;
+    color: var(--ink);
+    border-radius: 6px;
+    padding: 4px 9px;
+  }
+  button { cursor: pointer; }
+  button.active {
+    background: var(--accent);
+    color: #fff;
+    border-color: var(--accent);
+  }
+  .search-wrap { position: relative; margin-left: auto; min-width: 220px; }
+  .search-wrap input { width: 100%; }
+  .search-results {
+    position: absolute;
+    top: calc(100% + 4px);
+    right: 0;
+    width: 380px;
+    max-width: 90vw;
+    max-height: 360px;
+    overflow: auto;
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    box-shadow: 0 8px 24px rgba(0,0,0,0.12);
+    z-index: 40;
+    display: none;
+  }
+  .search-results.open { display: block; }
+  .search-hit {
+    display: block;
+    width: 100%;
+    text-align: left;
+    border: 0;
+    border-bottom: 1px solid var(--border);
+    border-radius: 0;
+    padding: 8px 10px;
+    background: transparent;
+  }
+  .search-hit:hover { background: var(--accent-soft); }
+  .search-meta { font-size: 11px; color: var(--muted); }
+  main {
+    flex: 1;
+    min-height: 0;
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+  }
+  main.overview { display: block; overflow: auto; padding: 16px; }
+  .scan-pane, .text-pane {
+    overflow: auto;
+    padding: 14px;
+    min-height: 0;
+  }
+  .scan-pane { border-right: 1px solid var(--border); background: #eae4d8; text-align: center; }
+  .scan-stage { position: relative; display: inline-block; transform-origin: top center; }
+  .scan-stage img { display: block; max-width: 100%; height: auto; user-select: none; }
+  .scan-stage svg { position: absolute; inset: 0; width: 100%; height: 100%; }
+  .scan-stage svg.hidden { display: none; }
+  .line-poly {
+    fill: transparent;
+    stroke: var(--box);
+    stroke-width: 2;
+    cursor: pointer;
+    transition: fill 0.12s, stroke 0.12s;
+  }
+  .line-poly:hover, .line-poly.active {
+    fill: var(--accent-soft);
+    stroke: var(--accent);
+    stroke-width: 3;
+  }
+  .text-line {
+    padding: 4px 8px;
+    border-radius: 5px;
+    cursor: pointer;
+    line-height: 1.55;
+    font-size: 17px;
+  }
+  .text-line:hover, .text-line.active { background: var(--accent-soft); }
+  .region-block { margin-bottom: 14px; line-height: 1.65; font-size: 17px; }
+  .sp-rubric { color: #a92626; }
+  .sp-bold { font-weight: 700; }
+  .sp-italic { font-style: italic; }
+  .sp-spaced { letter-spacing: 0.12em; }
+  .sp-cs { font-family: "Ponomar Unicode", "Monomakh Unicode", "Georgia", serif; }
+  .overview-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(180px, 1fr));
+    gap: 14px;
+  }
+  .overview-card {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 8px;
+    text-align: left;
+  }
+  .overview-card img { width: 100%; height: auto; border-radius: 4px; display: block; }
+  .overview-card .cap { margin-top: 6px; font-size: 12px; color: var(--muted); }
+  @media (max-width: 820px) {
+    main { grid-template-columns: 1fr; grid-template-rows: 46vh 1fr; }
+    .scan-pane { border-right: 0; border-bottom: 1px solid var(--border); }
+  }
+</style>
+</head>
+<body>
+<header>
+  <span class="brand" id="bookTitle">Typolith Reader</span>
+  <button type="button" id="prevBtn">&#8592;</button>
+  <select id="pageSelect"></select>
+  <button type="button" id="nextBtn">&#8594;</button>
+  <button type="button" id="overviewBtn">Grid</button>
+  <button type="button" id="dehyphBtn">Dehyphenated</button>
+  <button type="button" id="boxesBtn" class="active">Boxes</button>
+  <button type="button" id="zoomOutBtn">-</button>
+  <button type="button" id="zoomResetBtn">100%</button>
+  <button type="button" id="zoomInBtn">+</button>
+  <div class="search-wrap">
+    <input type="search" id="searchInput" placeholder="Search text...">
+    <div class="search-results" id="searchResults"></div>
+  </div>
+</header>
+<main id="mainArea">
+  <div class="scan-pane" id="scanPane"></div>
+  <div class="text-pane" id="textPane"></div>
+</main>
+<script src="data.js"></script>
+<script>
+(function () {
+  var data = window.TYPOLITH_READER_DATA || { title: "Typolith", default_dehyphenate: false, pages: [] };
+  var state = {
+    pageIdx: 0,
+    activeLineId: null,
+    dehyphenate: !!data.default_dehyphenate,
+    showBoxes: true,
+    overview: false,
+    zoom: 1.0
+  };
+  var SPAN_ORDER = ["rubric", "bold", "italic", "spaced", "cs", "greek", "latin"];
+  var titleEl = document.getElementById("bookTitle");
+  var pageSelect = document.getElementById("pageSelect");
+  var prevBtn = document.getElementById("prevBtn");
+  var nextBtn = document.getElementById("nextBtn");
+  var overviewBtn = document.getElementById("overviewBtn");
+  var dehyphBtn = document.getElementById("dehyphBtn");
+  var boxesBtn = document.getElementById("boxesBtn");
+  var mainArea = document.getElementById("mainArea");
+  var scanPane = document.getElementById("scanPane");
+  var textPane = document.getElementById("textPane");
+  var searchInput = document.getElementById("searchInput");
+  var searchResults = document.getElementById("searchResults");
+
+  titleEl.textContent = data.title || "Typolith Reader";
+  document.title = (data.title || "Typolith") + " — Offline Reader";
+
+  function escHtml(str) {
+    return String(str)
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
+  }
+
+  function renderStyledHtml(text, styles) {
+    var s = String(text || "");
+    if (!styles || !styles.length) return escHtml(s);
+    var valid = [];
+    var bounds = { 0: true };
+    bounds[s.length] = true;
+    for (var i = 0; i < styles.length; i++) {
+      var sp = styles[i];
+      var a = Math.max(0, sp.offset | 0);
+      var b = Math.min(s.length, a + (sp.length | 0));
+      if (b > a) {
+        valid.push({ a: a, b: b, kind: sp.kind || "rubric", color: sp.color || "" });
+        bounds[a] = true;
+        bounds[b] = true;
+      }
+    }
+    if (!valid.length) return escHtml(s);
+    var pts = Object.keys(bounds).map(Number).sort(function (x, y) { return x - y; });
+    var out = [];
+    for (var j = 0; j < pts.length - 1; j++) {
+      var start = pts[j], end = pts[j + 1];
+      if (end <= start) continue;
+      var kinds = [];
+      var rubricColor = "";
+      for (var k = 0; k < valid.length; k++) {
+        if (valid[k].a <= start && valid[k].b >= end) {
+          if (kinds.indexOf(valid[k].kind) === -1) kinds.push(valid[k].kind);
+          if (valid[k].kind === "rubric" && valid[k].color && /^#[0-9a-fA-F]{3,8}$/.test(valid[k].color)) {
+            rubricColor = valid[k].color;
+          }
+        }
+      }
+      kinds.sort(function (x, y) {
+        var ix = SPAN_ORDER.indexOf(x), iy = SPAN_ORDER.indexOf(y);
+        return (ix < 0 ? 99 : ix) - (iy < 0 ? 99 : iy);
+      });
+      var chunk = escHtml(s.slice(start, end));
+      if (!kinds.length) {
+        out.push(chunk);
+      } else {
+        var cls = kinds.map(function (kd) { return "sp-" + kd; }).join(" ");
+        var st = rubricColor ? ' style="color:' + escHtml(rubricColor) + '"' : "";
+        out.push('<span class="' + cls + '"' + st + ">" + chunk + "</span>");
+      }
+    }
+    return out.join("");
+  }
+
+  for (var i = 0; i < data.pages.length; i++) {
+    var opt = document.createElement("option");
+    opt.value = String(i);
+    opt.textContent = (i + 1) + ". " + data.pages[i].id;
+    pageSelect.appendChild(opt);
+  }
+
+  function highlightLine(lineId, scrollTarget) {
+    state.activeLineId = lineId;
+    var polys = scanPane.querySelectorAll(".line-poly");
+    for (var i = 0; i < polys.length; i++) {
+      polys[i].classList.toggle("active", polys[i].getAttribute("data-lid") === lineId);
+    }
+    var rows = textPane.querySelectorAll(".text-line");
+    for (var j = 0; j < rows.length; j++) {
+      var match = rows[j].getAttribute("data-lid") === lineId;
+      rows[j].classList.toggle("active", match);
+      if (match && scrollTarget === "text") {
+        rows[j].scrollIntoView({ block: "nearest", behavior: "smooth" });
+      }
+    }
+    if (scrollTarget === "scan") {
+      var targetPoly = scanPane.querySelector('.line-poly[data-lid="' + lineId.replace(/"/g, "") + '"]');
+      if (targetPoly) targetPoly.scrollIntoView({ block: "nearest", behavior: "smooth" });
+    }
+  }
+
+  function render() {
+    overviewBtn.classList.toggle("active", state.overview);
+    dehyphBtn.classList.toggle("active", state.dehyphenate);
+    boxesBtn.classList.toggle("active", state.showBoxes);
+    if (!data.pages.length) {
+      scanPane.innerHTML = "<p>No pages.</p>";
+      textPane.innerHTML = "";
+      return;
+    }
+    if (state.overview) {
+      mainArea.classList.add("overview");
+      scanPane.style.display = "none";
+      textPane.style.display = "none";
+      var oldGrid = mainArea.querySelector(".overview-grid");
+      if (oldGrid) oldGrid.remove();
+      var grid = document.createElement("div");
+      grid.className = "overview-grid";
+      data.pages.forEach(function (pg, idx) {
+        var card = document.createElement("button");
+        card.type = "button";
+        card.className = "overview-card";
+        card.innerHTML = '<img src="' + escHtml(pg.image) + '" alt=""><div class="cap">' + escHtml(pg.id) + " (" + pg.lines.length + ")</div>";
+        card.addEventListener("click", function () {
+          state.pageIdx = idx;
+          state.overview = false;
+          render();
+        });
+        grid.appendChild(card);
+      });
+      mainArea.appendChild(grid);
+      return;
+    }
+
+    mainArea.classList.remove("overview");
+    var existingGrid = mainArea.querySelector(".overview-grid");
+    if (existingGrid) existingGrid.remove();
+    scanPane.style.display = "";
+    textPane.style.display = "";
+
+    var pg = data.pages[state.pageIdx];
+    pageSelect.value = String(state.pageIdx);
+    prevBtn.disabled = state.pageIdx <= 0;
+    nextBtn.disabled = state.pageIdx >= data.pages.length - 1;
+
+    var polySvg = pg.lines.map(function (ln) {
+      if (!ln.polygon || ln.polygon.length < 2) return "";
+      var pts = ln.polygon.map(function (p) { return p[0] + "," + p[1]; }).join(" ");
+      return '<polygon class="line-poly" data-lid="' + escHtml(ln.id) + '" points="' + pts + '"></polygon>';
+    }).join("");
+
+    scanPane.innerHTML =
+      '<div class="scan-stage" style="width:' + Math.round(state.zoom * 100) + '%">' +
+      '<img src="' + escHtml(pg.image) + '" alt="">' +
+      '<svg class="' + (state.showBoxes ? "" : "hidden") + '" viewBox="0 0 ' + pg.width + " " + pg.height + '">' +
+      polySvg +
+      "</svg></div>";
+
+    var polys = scanPane.querySelectorAll(".line-poly");
+    for (var i = 0; i < polys.length; i++) {
+      polys[i].addEventListener("click", function () {
+        highlightLine(this.getAttribute("data-lid"), "text");
+      });
+    }
+
+    if (state.dehyphenate && pg.dehyphenated && pg.dehyphenated.length) {
+      textPane.innerHTML = pg.dehyphenated.map(function (reg) {
+        return '<div class="region-block">' + renderStyledHtml(reg.text, reg.styles) + "</div>";
+      }).join("");
+    } else {
+      textPane.innerHTML = pg.lines.map(function (ln) {
+        return '<div class="text-line" data-lid="' + escHtml(ln.id) + '">' +
+          renderStyledHtml(ln.text, ln.styles) + "</div>";
+      }).join("");
+      var rows = textPane.querySelectorAll(".text-line");
+      for (var j = 0; j < rows.length; j++) {
+        rows[j].addEventListener("click", function () {
+          highlightLine(this.getAttribute("data-lid"), "scan");
+        });
+      }
+    }
+
+    if (state.activeLineId) highlightLine(state.activeLineId, null);
+  }
+
+  prevBtn.addEventListener("click", function () {
+    if (state.pageIdx > 0) { state.pageIdx--; state.activeLineId = null; render(); }
+  });
+  nextBtn.addEventListener("click", function () {
+    if (state.pageIdx < data.pages.length - 1) { state.pageIdx++; state.activeLineId = null; render(); }
+  });
+  pageSelect.addEventListener("change", function () {
+    state.pageIdx = Number(this.value) || 0;
+    state.activeLineId = null;
+    state.overview = false;
+    render();
+  });
+  overviewBtn.addEventListener("click", function () { state.overview = !state.overview; render(); });
+  dehyphBtn.addEventListener("click", function () { state.dehyphenate = !state.dehyphenate; render(); });
+  boxesBtn.addEventListener("click", function () { state.showBoxes = !state.showBoxes; render(); });
+  document.getElementById("zoomOutBtn").addEventListener("click", function () {
+    state.zoom = Math.max(0.5, state.zoom - 0.15); render();
+  });
+  document.getElementById("zoomResetBtn").addEventListener("click", function () {
+    state.zoom = 1.0; render();
+  });
+  document.getElementById("zoomInBtn").addEventListener("click", function () {
+    state.zoom = Math.min(2.2, state.zoom + 0.15); render();
+  });
+
+  searchInput.addEventListener("input", function () {
+    var q = this.value.trim().toLowerCase();
+    if (!q) { searchResults.classList.remove("open"); searchResults.innerHTML = ""; return; }
+    var hits = [];
+    for (var pi = 0; pi < data.pages.length && hits.length < 40; pi++) {
+      var pg = data.pages[pi];
+      for (var li = 0; li < pg.lines.length && hits.length < 40; li++) {
+        var ln = pg.lines[li];
+        if ((ln.text || "").toLowerCase().indexOf(q) !== -1) {
+          hits.push({ pageIdx: pi, pageId: pg.id, lineId: ln.id, text: ln.text });
+        }
+      }
+    }
+    if (!hits.length) {
+      searchResults.innerHTML = '<div class="search-hit"><span class="search-meta">No matches</span></div>';
+    } else {
+      searchResults.innerHTML = hits.map(function (h) {
+        return '<button type="button" class="search-hit" data-pi="' + h.pageIdx + '" data-lid="' + escHtml(h.lineId) + '">' +
+          '<div class="search-meta">' + escHtml(h.pageId) + "</div>" +
+          "<div>" + escHtml(h.text) + "</div></button>";
+      }).join("");
+      var btns = searchResults.querySelectorAll(".search-hit[data-pi]");
+      for (var k = 0; k < btns.length; k++) {
+        btns[k].addEventListener("click", function () {
+          state.pageIdx = Number(this.getAttribute("data-pi")) || 0;
+          state.activeLineId = this.getAttribute("data-lid");
+          state.overview = false;
+          state.dehyphenate = false;
+          searchResults.classList.remove("open");
+          render();
+          highlightLine(state.activeLineId, "text");
+        });
+      }
+    }
+    searchResults.classList.add("open");
+  });
+
+  document.addEventListener("click", function (ev) {
+    if (!searchResults.contains(ev.target) && ev.target !== searchInput) {
+      searchResults.classList.remove("open");
+    }
+  });
+
+  render();
+})();
+</script>
+</body>
+</html>
+"""
+
+
+def export_html_reader(
+    project: TypolithProject,
+    out_path: Path,
+    page_ids: list[str] | None = None,
+    *,
+    dehyphenate: bool = False,
+    max_image_width: int = 1600,
+    jpeg_quality: int = 86,
+) -> dict[str, Any]:
+    """Export an offline self-contained HTML+scan interactive reader ZIP archive."""
+    targets = page_ids if page_ids is not None else list(project.manifest.pages)
+    if not targets:
+        raise ValueError("No pages to export")
+
+    pages_payload: list[dict[str, Any]] = []
+    image_entries: list[tuple[str, bytes]] = []
+    total_lines = 0
+
+    for pid in targets:
+        page = project.get_page(pid)
+        img_path = project.page_image_path(pid)
+        with Image.open(img_path) as im:
+            rgb = im.convert("RGB")
+            if rgb.width > max_image_width:
+                new_h = max(1, round(rgb.height * (max_image_width / rgb.width)))
+                rgb = rgb.resize((max_image_width, new_h), Image.Resampling.LANCZOS)
+            import io
+
+            buf = io.BytesIO()
+            rgb.save(buf, format="JPEG", quality=jpeg_quality, optimize=True)
+            image_entries.append((f"images/{page.id}.jpg", buf.getvalue()))
+
+        lines_payload: list[dict[str, Any]] = []
+        for reg in sorted(page.regions, key=lambda r: r.reading_order):
+            for ln in sorted(reg.lines, key=lambda item: item.reading_order):
+                total_lines += 1
+                lines_payload.append(
+                    {
+                        "id": ln.id,
+                        "region_id": reg.id,
+                        "region_type": reg.region_type,
+                        "reading_order": ln.reading_order,
+                        "text": unicodedata.normalize("NFC", ln.text),
+                        "polygon": ln.polygon or ln.baseline,
+                        "styles": [sp.model_dump() for sp in ln.styles],
+                        "status": ln.status,
+                    }
+                )
+
+        dehyph = build_dehyphenated_page(page)
+        pages_payload.append(
+            {
+                "id": page.id,
+                "index": page.index,
+                "image": f"images/{page.id}.jpg",
+                "width": page.width,
+                "height": page.height,
+                "status": page.status,
+                "lines": lines_payload,
+                "dehyphenated": dehyph["regions"],
+            }
+        )
+
+    reader_data = {
+        "title": project.manifest.name,
+        "script_profile": project.manifest.script_profile,
+        "default_dehyphenate": bool(dehyphenate),
+        "pages": pages_payload,
+    }
+    data_js = (
+        "window.TYPOLITH_READER_DATA = "
+        + json.dumps(reader_data, ensure_ascii=False).replace("</script>", "<\\/script>")
+        + ";\n"
+    )
+
+    out = Path(out_path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(
+        dir=out.parent, prefix=f".{out.name}.", suffix=".tmp", delete=False
+    ) as tf:
+        tmp_path = Path(tf.name)
+    try:
+        with zipfile.ZipFile(tmp_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("index.html", _READER_INDEX_HTML.encode("utf-8"))
+            zf.writestr("data.js", data_js.encode("utf-8"))
+            for rel_name, raw_jpg in image_entries:
+                zf.writestr(rel_name, raw_jpg, compress_type=zipfile.ZIP_STORED)
+        os.replace(tmp_path, out)
+    except BaseException:
+        if tmp_path.exists():
+            tmp_path.unlink()
+        raise
+
+    return {"pages": len(targets), "lines": total_lines, "bytes": out.stat().st_size}

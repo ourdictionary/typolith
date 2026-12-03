@@ -1,0 +1,180 @@
+"""Tests for book-specific correction lexicon learning and safe application."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+from fastapi.testclient import TestClient
+from PIL import Image
+
+from typolith.api.app import create_app
+from typolith.cli import main as cli_main
+from typolith.ir.models import ColorSpan, Hypothesis, TextLine, TextRegion
+from typolith.proofread.book_adapt import apply_book_lexicon, learn_book_lexicon
+from typolith.storage.project import TypolithProject
+
+
+def _build_lexicon_project(tmp_path: Path) -> TypolithProject:
+    proj = TypolithProject.create_project(
+        tmp_path / "book_lex", name="Lexicon Demo", script_profile="belarusian-hist"
+    )
+    pages_spec = [
+        # 3 verified pages
+        (
+            "verified",
+            [
+                ("l1", "старыи слоўнік і город старыи", "старый слоўнік і город старый", []),
+                ("l2", "другі город побач", "другі город побач", []),
+            ],
+        ),
+        (
+            "verified",
+            [
+                ("l1", "старыи запіс і город", "старый запіс і горад", []),
+                ("l2", "усе словы город добрыя", "усе словы город добрыя", []),
+            ],
+        ),
+        (
+            "verified",
+            [
+                ("l1", "гэты старыи сшытак", "гэты старый сшытак", []),
+            ],
+        ),
+        # 1 unverified page (with styling and without pre-existing optical hypothesis on l2)
+        (
+            "ok",
+            [
+                (
+                    "l1",
+                    "",
+                    "Загаловак старыи тэкст тут",
+                    [
+                        ColorSpan(offset=10, length=6, color="#000000", kind="italic"),
+                        ColorSpan(offset=17, length=5, color="#B22222", kind="rubric"),
+                    ],
+                ),
+                ("l2", "", "чистый город старыи беларускій", []),
+            ],
+        ),
+    ]
+
+    for idx, (status, lines_spec) in enumerate(pages_spec, start=1):
+        img_p = tmp_path / f"p{idx}.png"
+        Image.new("RGB", (600, 200), (255, 255, 255)).save(img_p)
+        proj.import_source(img_p)
+        pid = f"p{idx:04d}"
+        pg = proj.get_page(pid)
+        ir_lines: list[TextLine] = []
+        for row, (lid, opt_txt, active_txt, styles) in enumerate(lines_spec):
+            hyps = []
+            if opt_txt:
+                hyps.append(Hypothesis(source="optical", text=opt_txt, conf=0.81, model_id="m1"))
+            ir_lines.append(
+                TextLine(
+                    id=f"{pid}_{lid}",
+                    reading_order=row,
+                    baseline=[(20, 40 + row * 40), (520, 40 + row * 40)],
+                    polygon=[(20, 20 + row * 40), (520, 20 + row * 40), (520, 50 + row * 40), (20, 50 + row * 40)],
+                    text=active_txt,
+                    conf=0.81 if status != "verified" else 0.99,
+                    status=status,  # type: ignore[arg-type]
+                    hypotheses=hyps,
+                    styles=styles,
+                )
+            )
+        pg.regions = [
+            TextRegion(
+                id=f"{pid}_r1",
+                reading_order=0,
+                region_type="paragraph",
+                polygon=[(10, 10), (580, 10), (580, 180), (10, 180)],
+                lines=ir_lines,
+            )
+        ]
+        proj.save_page(pg)
+
+    return proj
+
+
+def test_learn_and_apply_book_lexicon_preserves_verified_and_styles(tmp_path: Path) -> None:
+    proj = _build_lexicon_project(tmp_path)
+
+    learned = learn_book_lexicon(proj, min_verified_pages=3, min_count=2, min_precision=0.85)
+    assert learned["ready"] is True
+    assert learned["verified_pages"] == 3
+    assert learned["verified_lines_with_optical"] == 5
+
+    rule_map = {r["src"]: r for r in learned["rules"]}
+    assert "старыи" in rule_map
+    assert rule_map["старыи"]["dst"] == "старый"
+    assert rule_map["старыи"]["count"] == 4
+    assert rule_map["старыи"]["precision"] == 1.0
+    assert rule_map["старыи"]["unverified_hits"] == 2
+    # "город" was kept unchanged 3 times vs 1 correction -> must be blocked by precision guard
+    assert "город" not in rule_map
+
+    assert learned["total_matches"] == 2
+    assert learned["matches"][0]["page_id"] == "p0004"
+
+    # Explicit rule containing a word that also appears on verified pages -> verified must be skipped
+    res = apply_book_lexicon(proj, rules=[("старыи", "старый"), ("город", "горад")])
+    assert res["skipped_verified"] >= 1
+    assert res["lines_changed"] == 2
+    assert res["pages_changed"] == 1
+
+    # Verified page p0001 must remain untouched
+    p1 = proj.get_page("p0001")
+    assert p1.regions[0].lines[0].text == "старый слоўнік і город старый"
+    assert p1.regions[0].lines[1].text == "другі город побач"
+
+    # Unverified page p0004 must preserve optical draft and valid style spans
+    p4 = proj.get_page("p0004")
+    l1 = p4.regions[0].lines[0]
+    assert l1.text == "Загаловак старый тэкст тут"
+    assert any(h.source == "optical" and h.text == "Загаловак старыи тэкст тут" for h in l1.hypotheses)
+    assert len(l1.styles) == 2
+    assert l1.text[l1.styles[0].offset : l1.styles[0].offset + l1.styles[0].length] == "старый"
+    assert l1.text[l1.styles[1].offset : l1.styles[1].offset + l1.styles[1].length] == "тэкст"
+
+    l2 = p4.regions[0].lines[1]
+    assert l2.text == "чистый горад старый беларускій"
+    assert any(h.source == "optical" and h.text == "чистый город старыи беларускій" for h in l2.hypotheses)
+
+
+def test_book_lexicon_api_and_cli(tmp_path: Path, capsys) -> None:
+    proj_dir_api = tmp_path / "api_proj"
+    proj_api = _build_lexicon_project(proj_dir_api)
+    app = create_app(project_dir=proj_api.root)
+    client = TestClient(app)
+
+    resp_get = client.get("/api/project/book-lexicon")
+    assert resp_get.status_code == 200
+    data_get = resp_get.json()
+    assert data_get["ready"] is True
+    assert data_get["rules_count"] == 1
+    assert data_get["rules"][0]["src"] == "старыи"
+
+    resp_post = client.post(
+        "/api/project/book-lexicon/apply",
+        json={"rules": [{"src": "старыи", "dst": "старый"}]},
+    )
+    assert resp_post.status_code == 200
+    data_post = resp_post.json()
+    assert data_post["lines_changed"] == 2
+    assert data_post["occurrences_replaced"] == 2
+
+    # CLI dry-run + --apply
+    proj_dir_cli = tmp_path / "cli_proj"
+    proj_cli = _build_lexicon_project(proj_dir_cli)
+    capsys.readouterr()
+    rc_dry = cli_main(["book-lexicon", str(proj_cli.root)])
+    assert rc_dry == 0
+    dry_out = json.loads(capsys.readouterr().out)
+    assert dry_out["rules_count"] == 1
+
+    rc_apply = cli_main(["book-lexicon", str(proj_cli.root), "--apply"])
+    assert rc_apply == 0
+    apply_out = json.loads(capsys.readouterr().out)
+    assert apply_out["lines_changed"] == 2
+    assert apply_out["pages_changed"] == 1

@@ -1,5 +1,9 @@
 """Book-wide proofreading utilities for Typolith."""
 
+from typolith.proofread.book_adapt import (
+    apply_book_lexicon,
+    learn_book_lexicon,
+)
 from typolith.proofread.clusters import (
     VALID_CLUSTER_FILTERS,
     analyze_word_clusters,
@@ -23,12 +27,14 @@ __all__ = [
     "VALID_CLUSTER_FILTERS",
     "alphabet_sort_key",
     "analyze_word_clusters",
+    "apply_book_lexicon",
     "apply_word_cluster_fix",
     "audit_dictionary_order",
     "build_dehyphenated_page",
     "detect_dictionary_headwords",
     "detect_page_styles",
     "join_region_lines_dehyphenated",
+    "learn_book_lexicon",
     "resolve_alphabet_profile",
     "tokenize_words",
     "word_skeleton",

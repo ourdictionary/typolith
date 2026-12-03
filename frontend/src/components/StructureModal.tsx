@@ -1,8 +1,10 @@
-import { AlertTriangle, BookA, CheckCircle2, Sparkles, WrapText } from "lucide-react";
+import { AlertTriangle, BookA, BookMarked, CheckCircle2, Sparkles, WrapText } from "lucide-react";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import type { Messages } from "../i18n";
 import { apiUrl } from "../platform";
 import type {
+  BookLexiconApplyResponse,
+  BookLexiconResponse,
   DehyphenatedPageResponse,
   DetectStylesResponse,
   DictionaryAlphabetProfile,
@@ -11,7 +13,7 @@ import type {
 import { CustomSelect, type SelectOption } from "./CustomSelect";
 import { ModalFrame } from "./Modals";
 
-type StructureTab = "alphabet" | "dehyphen" | "styles";
+type StructureTab = "alphabet" | "dehyphen" | "styles" | "lexicon";
 
 interface StructureModalProps {
   t: Messages;
@@ -35,6 +37,11 @@ export function StructureModal({
   const [dehyphData, setDehypData] = useState<DehyphenatedPageResponse | null>(null);
   const [analyzeVisual, setAnalyzeVisual] = useState(true);
   const [styleData, setStyleData] = useState<DetectStylesResponse | null>(null);
+  const [lexiconData, setLexiconData] = useState<BookLexiconResponse | null>(null);
+  const [selectedRules, setSelectedRules] = useState<Record<string, boolean>>({});
+  const [lexiconApplyResult, setLexiconApplyResult] = useState<BookLexiconApplyResponse | null>(
+    null
+  );
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -113,13 +120,64 @@ export function StructureModal({
     [analyzeVisual, onRefreshPage]
   );
 
+  const loadLexicon = useCallback(async () => {
+    setLoading(true);
+    setError(null);
+    try {
+      const res = await fetch(apiUrl("/api/project/book-lexicon"));
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const payload = (await res.json()) as BookLexiconResponse;
+      setLexiconData(payload);
+      const nextSelected: Record<string, boolean> = {};
+      for (const r of payload.rules) {
+        nextSelected[`${r.src}->${r.dst}`] = true;
+      }
+      setSelectedRules(nextSelected);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  const runApplyLexicon = useCallback(async () => {
+    if (!lexiconData) return;
+    const chosen = lexiconData.rules
+      .filter((r) => selectedRules[`${r.src}->${r.dst}`])
+      .map((r) => ({ src: r.src, dst: r.dst }));
+    if (chosen.length === 0) return;
+
+    setLoading(true);
+    setError(null);
+    try {
+      const res = await fetch(apiUrl("/api/project/book-lexicon/apply"), {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ rules: chosen }),
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const applied = (await res.json()) as BookLexiconApplyResponse;
+      setLexiconApplyResult(applied);
+      if (applied.lines_changed > 0) {
+        await onRefreshPage();
+      }
+      await loadLexicon();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setLoading(false);
+    }
+  }, [lexiconData, selectedRules, onRefreshPage, loadLexicon]);
+
   useEffect(() => {
     if (tab === "alphabet") {
       void loadAudit(alphabet);
     } else if (tab === "dehyphen" && activePageId) {
       void loadDehyphen(activePageId);
+    } else if (tab === "lexicon") {
+      void loadLexicon();
     }
-  }, [tab, alphabet, activePageId, loadAudit, loadDehyphen]);
+  }, [tab, alphabet, activePageId, loadAudit, loadDehyphen, loadLexicon]);
 
   return (
     <ModalFrame title={t.structureTitle} subtitle={t.structureSub} onClose={onClose} wide>
@@ -153,6 +211,16 @@ export function StructureModal({
         >
           <Sparkles size={14} />
           <span>{t.structTabStyles}</span>
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={tab === "lexicon"}
+          className={tab === "lexicon" ? "filter-pill active" : "filter-pill"}
+          onClick={() => setTab("lexicon")}
+        >
+          <BookMarked size={14} />
+          <span>{t.structTabLexicon}</span>
         </button>
       </div>
 
@@ -393,6 +461,151 @@ export function StructureModal({
                       ))
                     )}
                   </div>
+                </>
+              )}
+            </>
+          )}
+        </div>
+      )}
+
+      {tab === "lexicon" && (
+        <div className="struct-panel">
+          {lexiconData && (
+            <>
+              <div className="struct-kpis">
+                <span className={lexiconData.ready ? "struct-kpi ok" : "struct-kpi warn"}>
+                  <strong>
+                    {lexiconData.verified_pages}/{lexiconData.min_verified_pages}
+                  </strong>{" "}
+                  {t.structLexiconVerifiedPages}
+                </span>
+                <span className="struct-kpi">
+                  <strong>{lexiconData.rules_count}</strong> {t.structLexiconRulesCount}
+                </span>
+                <span className="struct-kpi">
+                  <strong>{lexiconData.total_matches}</strong> {t.structLexiconMatchesCount}
+                </span>
+              </div>
+
+              {!lexiconData.ready && (
+                <p className="muted">
+                  {t.structLexiconNeedMorePages} {lexiconData.min_verified_pages}{" "}
+                  {t.structLexiconNeedMorePagesTail}
+                </p>
+              )}
+
+              {lexiconApplyResult && (
+                <div className="struct-ok-box">
+                  <CheckCircle2 size={16} />
+                  <span>
+                    {t.structLexiconAppliedPrefix} <strong>{lexiconApplyResult.lines_changed}</strong>{" "}
+                    ({t.structLexiconAppliedOccurrences} {lexiconApplyResult.occurrences_replaced},{" "}
+                    {t.structLexiconSkippedVerified} {lexiconApplyResult.skipped_verified})
+                  </span>
+                </div>
+              )}
+
+              {lexiconData.rules.length === 0 ? (
+                <div className="struct-ok-box">{t.structLexiconNoRules}</div>
+              ) : (
+                <>
+                  <div className="struct-toolbar">
+                    <div className="struct-actions">
+                      <button
+                        type="button"
+                        className="tb-btn"
+                        disabled={loading}
+                        onClick={() => {
+                          const all: Record<string, boolean> = {};
+                          for (const r of lexiconData.rules) {
+                            all[`${r.src}->${r.dst}`] = true;
+                          }
+                          setSelectedRules(all);
+                        }}
+                      >
+                        {t.structLexiconSelectAll}
+                      </button>
+                      <button
+                        type="button"
+                        className="tb-btn"
+                        disabled={loading}
+                        onClick={() => setSelectedRules({})}
+                      >
+                        {t.structLexiconSelectNone}
+                      </button>
+                    </div>
+                    <button
+                      type="button"
+                      className="btn-primary"
+                      disabled={
+                        loading ||
+                        !lexiconData.rules.some((r) => selectedRules[`${r.src}->${r.dst}`])
+                      }
+                      onClick={() => void runApplyLexicon()}
+                    >
+                      {t.structLexiconApplyBtn}
+                    </button>
+                  </div>
+
+                  <div className="struct-list">
+                    {lexiconData.rules.map((r) => {
+                      const key = `${r.src}->${r.dst}`;
+                      return (
+                        <label key={key} className="struct-row">
+                          <div className="struct-row-main">
+                            <div className="struct-row-title">
+                              <input
+                                type="checkbox"
+                                checked={Boolean(selectedRules[key])}
+                                onChange={(e) =>
+                                  setSelectedRules((prev) => ({
+                                    ...prev,
+                                    [key]: e.target.checked,
+                                  }))
+                                }
+                              />
+                              <span className="archival-text">{r.src}</span>
+                              <span>→</span>
+                              <strong className="archival-text">{r.dst}</strong>
+                            </div>
+                            <span className="muted mono-num">
+                              ×{r.count} · {Math.round(r.precision * 100)}% · {r.unverified_hits}{" "}
+                              {t.structLexiconHitsLabel}
+                            </span>
+                          </div>
+                        </label>
+                      );
+                    })}
+                  </div>
+
+                  {lexiconData.matches.length > 0 && (
+                    <>
+                      <div className="muted">{t.structLexiconPreviewHeading}</div>
+                      <div className="struct-list">
+                        {lexiconData.matches.map((m) => (
+                          <div key={`${m.page_id}-${m.line_id}`} className="struct-row">
+                            <div className="struct-row-main">
+                              <div className="muted mono-num">{m.page_id}</div>
+                              <div className="archival-text">{m.before}</div>
+                              <div className="archival-text">
+                                → <strong>{m.after}</strong>
+                              </div>
+                            </div>
+                            <button
+                              type="button"
+                              className="mini-link-btn"
+                              onClick={() => {
+                                onJumpLine(m.page_id, m.line_id);
+                                onClose();
+                              }}
+                            >
+                              {t.accuracyJumpBtn}
+                            </button>
+                          </div>
+                        ))}
+                      </div>
+                    </>
+                  )}
                 </>
               )}
             </>

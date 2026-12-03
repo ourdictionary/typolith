@@ -27,10 +27,12 @@ from typolith.exporters import export_project
 from typolith.ir.models import ColorSpan, LineStatus, PageStatus, Point, TextRegion
 from typolith.proofread import (
     analyze_word_clusters,
+    apply_book_lexicon,
     apply_word_cluster_fix,
     audit_dictionary_order,
     build_dehyphenated_page,
     detect_page_styles,
+    learn_book_lexicon,
 )
 from typolith.storage.project import TypolithProject
 
@@ -125,7 +127,18 @@ class VerifyRequest(BaseModel):
 
 
 class ExportRequest(BaseModel):
-    format: Literal["pdf", "reprint-pdf", "alto", "tei", "docx", "markdown", "pagexml", "train-bundle"]
+    format: Literal[
+        "pdf",
+        "reprint-pdf",
+        "alto",
+        "tei",
+        "tei-lex0",
+        "docx",
+        "markdown",
+        "pagexml",
+        "html-reader",
+        "train-bundle",
+    ]
     out_path: str | None = None
     page_ids: list[str] | None = None
     dpi: int = 300
@@ -201,6 +214,19 @@ class WordClusterApplyRequest(BaseModel):
 class DetectStylesRequest(BaseModel):
     analyze_visual: bool = True
     apply: bool = False
+
+
+class BookLexiconRuleItem(BaseModel):
+    src: str
+    dst: str
+
+
+class BookLexiconApplyRequest(BaseModel):
+    rules: list[BookLexiconRuleItem] | None = None
+    page_ids: list[str] | None = None
+    min_verified_pages: int = 3
+    min_count: int = 2
+    min_precision: float = 0.85
 
 
 def create_app(
@@ -387,12 +413,14 @@ def create_app(
             "reprint-pdf": ("document_reprint.pdf", "application/pdf"),
             "alto": ("alto_export.zip", "application/zip"),
             "tei": ("document.tei.xml", "application/xml; charset=utf-8"),
+            "tei-lex0": ("dictionary.lex0.tei.xml", "application/xml; charset=utf-8"),
             "docx": (
                 "document.docx",
                 "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
             ),
             "markdown": ("document.md", "text/markdown; charset=utf-8"),
             "pagexml": ("pagexml_bundle.zip", "application/zip"),
+            "html-reader": ("offline_reader.zip", "application/zip"),
             "train-bundle": ("typolith-train-bundle.zip", "application/zip"),
         }
         default_name, media_type = ext_map[fmt]
@@ -657,6 +685,47 @@ def create_app(
                 apply=req.apply,
             )
         except (KeyError, FileNotFoundError) as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/api/project/book-lexicon")
+    def project_book_lexicon_endpoint(
+        min_verified_pages: int = Query(default=3, ge=1, le=500),
+        min_count: int = Query(default=2, ge=1, le=100),
+        min_precision: float = Query(default=0.85, gt=0.0, le=1.0),
+        max_preview_matches: int = Query(default=120, ge=1, le=1000),
+    ) -> dict:
+        proj = _project()
+        try:
+            return learn_book_lexicon(
+                proj,
+                min_verified_pages=min_verified_pages,
+                min_count=min_count,
+                min_precision=min_precision,
+                max_preview_matches=max_preview_matches,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/project/book-lexicon/apply")
+    def apply_book_lexicon_endpoint(body: BookLexiconApplyRequest) -> dict:
+        proj = _project()
+        rules_list = (
+            [(item.src, item.dst) for item in body.rules]
+            if body.rules is not None
+            else None
+        )
+        try:
+            return apply_book_lexicon(
+                proj,
+                rules=rules_list,
+                page_ids=body.page_ids,
+                min_verified_pages=body.min_verified_pages,
+                min_count=body.min_count,
+                min_precision=body.min_precision,
+            )
+        except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc

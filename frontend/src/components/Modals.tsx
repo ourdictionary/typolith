@@ -254,6 +254,14 @@ const EXPORT_CARDS: Array<{
     Icon: Code2,
   },
   {
+    id: "tei-lex0",
+    title: "TEI Lex-0",
+    ext: ".lex0.tei.xml",
+    descRu: "Структурированный XML словаря (<entry>/<form>/<orth>/<sense>) и зоны.",
+    descEn: "Structured dictionary TEI Lex-0 XML (<entry>/<form>/<orth>/<sense>) with zones.",
+    Icon: BookOpen,
+  },
+  {
     id: "docx",
     title: "Word (DOCX)",
     ext: ".docx",
@@ -268,6 +276,14 @@ const EXPORT_CARDS: Array<{
     descRu: "Чистый структурированный текст с пагинацией и стилями.",
     descEn: "Clean structured Markdown with regions and inline emphasis.",
     Icon: FileSpreadsheet,
+  },
+  {
+    id: "html-reader",
+    title: "Offline HTML Reader",
+    ext: ".zip",
+    descRu: "Автономный HTML-просмотрщик (скан + текст с синхронизацией и поиском, работает без сети).",
+    descEn: "Self-contained offline HTML+scan reader archive with bidirectional sync and search.",
+    Icon: ExternalLink,
   },
   {
     id: "pagexml",
@@ -417,7 +433,11 @@ export function ExportModal({
         </div>
       )}
 
-      {(selected === "markdown" || selected === "docx") && (
+      {(selected === "markdown" ||
+        selected === "docx" ||
+        selected === "tei" ||
+        selected === "tei-lex0" ||
+        selected === "html-reader") && (
         <label className="checkbox-field">
           <input
             type="checkbox"

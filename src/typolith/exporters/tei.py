@@ -1,4 +1,4 @@
-"""TEI P5 XML exporter with <facsimile> zones and inline rubrication markup."""
+"""TEI P5 XML and TEI Lex-0 exporters with <facsimile> zones and inline styles."""
 
 from __future__ import annotations
 
@@ -6,117 +6,30 @@ import os
 import tempfile
 import unicodedata
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from lxml import etree
 
+from typolith.ir.models import ColorSpan, TextLine
+from typolith.proofread.structure import (
+    detect_dictionary_headwords,
+    join_region_lines_dehyphenated,
+)
+
 if TYPE_CHECKING:
-    from typolith.ir.models import ColorSpan, TextLine
     from typolith.storage.project import TypolithProject
 
 TEI_NS = "http://www.tei-c.org/ns/1.0"
 XML_NS = "http://www.w3.org/XML/1998/namespace"
+_CANONICAL_SPAN_ORDER = ("rubric", "bold", "italic", "spaced", "cs", "greek", "latin")
+_CANONICAL_RANK = {kind: idx for idx, kind in enumerate(_CANONICAL_SPAN_ORDER)}
 
 
 def _tei(name: str) -> str:
     return f"{{{TEI_NS}}}{name}"
 
 
-def _append_line_content(parent: etree._Element, line: TextLine) -> None:
-    text = unicodedata.normalize("NFC", line.text)
-    if not text:
-        return
-    rubrics: list[ColorSpan] = sorted(
-        (s for s in line.styles if s.length > 0 and s.offset < len(text)),
-        key=lambda s: s.offset,
-    )
-    if not rubrics:
-        parent.tail = (parent.tail or "") + text
-        return
-
-    # Append leading plain text onto parent.tail, then alternating <hi> and tail text
-    cursor = 0
-    prev_el: etree._Element = parent
-    for span in rubrics:
-        start = max(cursor, span.offset)
-        end = min(len(text), span.offset + span.length)
-        if start > cursor:
-            chunk = text[cursor:start]
-            prev_el.tail = (prev_el.tail or "") + chunk
-        if end > start:
-            hi = etree.Element(_tei("hi"), rend=span.kind)
-            hi.text = text[start:end]
-            # Insert right after prev_el inside the containing <ab>
-            container = parent.getparent()
-            if container is not None:
-                container.insert(container.index(prev_el) + 1, hi)
-                prev_el = hi
-                cursor = end
-    if cursor < len(text):
-        prev_el.tail = (prev_el.tail or "") + text[cursor:]
-
-
-def export_tei_xml(
-    project: TypolithProject,
-    out_path: Path,
-    page_ids: list[str] | None = None,
-) -> dict[str, int]:
-    """Export project pages, zones, and transcriptions as a TEI P5 XML document."""
-    targets = page_ids if page_ids is not None else list(project.manifest.pages)
-    if not targets:
-        raise ValueError("No pages to export")
-
-    root = etree.Element(_tei("TEI"), nsmap={None: TEI_NS})
-    header = etree.SubElement(root, _tei("teiHeader"))
-    file_desc = etree.SubElement(header, _tei("fileDesc"))
-    title_stmt = etree.SubElement(file_desc, _tei("titleStmt"))
-    title_el = etree.SubElement(title_stmt, _tei("title"))
-    title_el.text = project.manifest.name
-    pub_stmt = etree.SubElement(file_desc, _tei("publicationStmt"))
-    pub_p = etree.SubElement(pub_stmt, _tei("p"))
-    pub_p.text = f"Exported by Typolith (script_profile={project.manifest.script_profile})."
-    src_desc = etree.SubElement(file_desc, _tei("sourceDesc"))
-    src_p = etree.SubElement(src_desc, _tei("p"))
-    src_p.text = f"Pages: {len(targets)}"
-
-    facsimile = etree.SubElement(root, _tei("facsimile"))
-    text_el = etree.SubElement(root, _tei("text"))
-    body = etree.SubElement(text_el, _tei("body"))
-
-    total_lines = 0
-    for pid in targets:
-        page = project.get_page(pid)
-        facs_page_id = f"facs_{page.id}"
-        surface = etree.SubElement(
-            facsimile,
-            _tei("surface"),
-            ulx="0",
-            uly="0",
-            lrx=str(page.width),
-            lry=str(page.height),
-        )
-        surface.set(f"{{{XML_NS}}}id", facs_page_id)
-        etree.SubElement(surface, _tei("graphic"), url=f"pages/{page.image_filename}")
-
-        div = etree.SubElement(body, _tei("div"), type="page", n=page.id)
-        etree.SubElement(div, _tei("pb"), n=page.id, facs=f"#{facs_page_id}")
-
-        for region in sorted(page.regions, key=lambda r: r.reading_order):
-            ab = etree.SubElement(div, _tei("ab"), type=region.region_type, n=region.id)
-            for line in sorted(region.lines, key=lambda ln: ln.reading_order):
-                total_lines += 1
-                zone_id = f"facs_{page.id}_{line.id}"
-                pts = line.polygon or line.baseline
-                if pts:
-                    zone = etree.SubElement(
-                        surface,
-                        _tei("zone"),
-                        points=" ".join(f"{x},{y}" for x, y in pts),
-                    )
-                    zone.set(f"{{{XML_NS}}}id", zone_id)
-                lb = etree.SubElement(ab, _tei("lb"), n=line.id, facs=f"#{zone_id}")
-                _append_line_content(lb, line)
-
+def _atomic_write_xml(root: etree._Element, out_path: Path) -> None:
     out = Path(out_path)
     out.parent.mkdir(parents=True, exist_ok=True)
     xml_bytes = etree.tostring(root, encoding="utf-8", xml_declaration=True, pretty_print=True)
@@ -132,4 +45,387 @@ def export_tei_xml(
             tmp_path.unlink()
         raise
 
+
+def _append_text_segment(
+    container: etree._Element,
+    prev_el: etree._Element | None,
+    chunk: str,
+) -> None:
+    if not chunk:
+        return
+    if prev_el is None:
+        container.text = (container.text or "") + chunk
+    else:
+        prev_el.tail = (prev_el.tail or "") + chunk
+
+
+def _append_styled_segments(
+    container: etree._Element,
+    text: str,
+    styles: list[ColorSpan],
+    *,
+    after_el: etree._Element | None = None,
+) -> etree._Element | None:
+    """Append styled text with safe splitting across overlapping ``ColorSpan`` ranges."""
+    norm_text = unicodedata.normalize("NFC", text)
+    if not norm_text:
+        return after_el
+
+    valid: list[tuple[int, int, str]] = []
+    n = len(norm_text)
+    for sp in styles:
+        s = max(0, sp.offset)
+        e = min(n, sp.offset + sp.length)
+        if e > s:
+            valid.append((s, e, sp.kind))
+
+    if not valid:
+        _append_text_segment(container, after_el, norm_text)
+        return after_el
+
+    boundaries = sorted({0, n, *(s for s, _e, _k in valid), *(e for _s, e, _k in valid)})
+    segments: list[tuple[int, int, tuple[str, ...]]] = []
+    for idx in range(len(boundaries) - 1):
+        a, b = boundaries[idx], boundaries[idx + 1]
+        if b <= a:
+            continue
+        active_set = {k for s, e, k in valid if s <= a and e >= b}
+        kinds = tuple(
+            sorted(active_set, key=lambda k: (_CANONICAL_RANK.get(k, 100), k))
+        )
+        if segments and segments[-1][2] == kinds:
+            prev_a, _prev_b, _ = segments[-1]
+            segments[-1] = (prev_a, b, kinds)
+        else:
+            segments.append((a, b, kinds))
+
+    prev_el = after_el
+    for a, b, kinds in segments:
+        chunk = norm_text[a:b]
+        if not chunk:
+            continue
+        if not kinds:
+            _append_text_segment(container, prev_el, chunk)
+        else:
+            hi = etree.Element(_tei("hi"), rend=" ".join(kinds))
+            hi.text = chunk
+            if prev_el is None:
+                container.append(hi)
+            else:
+                container.insert(container.index(prev_el) + 1, hi)
+            prev_el = hi
+    return prev_el
+
+
+def _append_line_content(parent: etree._Element, line: TextLine) -> None:
+    container = parent.getparent()
+    if container is None:
+        return
+    _append_styled_segments(container, line.text, line.styles, after_el=parent)
+
+
+def _slice_styles(styles: list[ColorSpan], start: int, end: int) -> list[ColorSpan]:
+    out: list[ColorSpan] = []
+    for sp in styles:
+        s = max(start, sp.offset)
+        e = min(end, sp.offset + sp.length)
+        if e > s:
+            out.append(
+                ColorSpan(
+                    offset=s - start,
+                    length=e - s,
+                    color=sp.color,
+                    kind=sp.kind,
+                )
+            )
+    return out
+
+
+def _build_tei_root(
+    project: TypolithProject,
+    page_count: int,
+    *,
+    encoding_note: str | None = None,
+) -> tuple[etree._Element, etree._Element, etree._Element]:
+    root = etree.Element(_tei("TEI"), nsmap={None: TEI_NS})
+    header = etree.SubElement(root, _tei("teiHeader"))
+    file_desc = etree.SubElement(header, _tei("fileDesc"))
+    title_stmt = etree.SubElement(file_desc, _tei("titleStmt"))
+    title_el = etree.SubElement(title_stmt, _tei("title"))
+    title_el.text = project.manifest.name
+    pub_stmt = etree.SubElement(file_desc, _tei("publicationStmt"))
+    pub_p = etree.SubElement(pub_stmt, _tei("p"))
+    pub_p.text = f"Exported by Typolith (script_profile={project.manifest.script_profile})."
+    src_desc = etree.SubElement(file_desc, _tei("sourceDesc"))
+    src_p = etree.SubElement(src_desc, _tei("p"))
+    src_p.text = f"Pages: {page_count}"
+
+    if encoding_note:
+        enc_desc = etree.SubElement(header, _tei("encodingDesc"))
+        proj_desc = etree.SubElement(enc_desc, _tei("projectDesc"))
+        proj_p = etree.SubElement(proj_desc, _tei("p"))
+        proj_p.text = encoding_note
+
+    facsimile = etree.SubElement(root, _tei("facsimile"))
+    text_el = etree.SubElement(root, _tei("text"))
+    body = etree.SubElement(text_el, _tei("body"))
+    return root, facsimile, body
+
+
+def _add_page_surface_zones(facsimile: etree._Element, page: Any) -> str:
+    facs_page_id = f"facs_{page.id}"
+    surface = etree.SubElement(
+        facsimile,
+        _tei("surface"),
+        ulx="0",
+        uly="0",
+        lrx=str(page.width),
+        lry=str(page.height),
+    )
+    surface.set(f"{{{XML_NS}}}id", facs_page_id)
+    etree.SubElement(surface, _tei("graphic"), url=f"pages/{page.image_filename}")
+
+    for region in sorted(page.regions, key=lambda r: r.reading_order):
+        for line in sorted(region.lines, key=lambda ln: ln.reading_order):
+            zone_id = f"facs_{page.id}_{line.id}"
+            pts = line.polygon or line.baseline
+            if pts:
+                zone = etree.SubElement(
+                    surface,
+                    _tei("zone"),
+                    points=" ".join(f"{x},{y}" for x, y in pts),
+                )
+                zone.set(f"{{{XML_NS}}}id", zone_id)
+    return facs_page_id
+
+
+def export_tei_xml(
+    project: TypolithProject,
+    out_path: Path,
+    page_ids: list[str] | None = None,
+    *,
+    dehyphenate: bool = False,
+) -> dict[str, int]:
+    """Export project pages, zones, and transcriptions as a TEI P5 XML document."""
+    targets = page_ids if page_ids is not None else list(project.manifest.pages)
+    if not targets:
+        raise ValueError("No pages to export")
+
+    root, facsimile, body = _build_tei_root(project, len(targets))
+
+    total_lines = 0
+    for pid in targets:
+        page = project.get_page(pid)
+        facs_page_id = _add_page_surface_zones(facsimile, page)
+
+        div = etree.SubElement(body, _tei("div"), type="page", n=page.id)
+        etree.SubElement(div, _tei("pb"), n=page.id, facs=f"#{facs_page_id}")
+
+        for region in sorted(page.regions, key=lambda r: r.reading_order):
+            sorted_lines = sorted(region.lines, key=lambda ln: ln.reading_order)
+            total_lines += len(sorted_lines)
+            ab = etree.SubElement(div, _tei("ab"), type=region.region_type, n=region.id)
+            if dehyphenate:
+                joined = join_region_lines_dehyphenated(
+                    sorted_lines,
+                    region_id=region.id,
+                    region_type=region.region_type,
+                )
+                if joined["text"]:
+                    _append_styled_segments(
+                        ab,
+                        joined["text"],
+                        [ColorSpan(**sp) for sp in joined["styles"]],
+                        after_el=None,
+                    )
+            else:
+                prev_el: etree._Element | None = None
+                for line in sorted_lines:
+                    zone_id = f"facs_{page.id}_{line.id}"
+                    lb = etree.Element(_tei("lb"), n=line.id, facs=f"#{zone_id}")
+                    if prev_el is None:
+                        ab.append(lb)
+                    else:
+                        ab.insert(ab.index(prev_el) + 1, lb)
+                    res_el = _append_styled_segments(ab, line.text, line.styles, after_el=lb)
+                    prev_el = res_el if res_el is not None else lb
+
+    _atomic_write_xml(root, out_path)
     return {"pages": len(targets), "lines": total_lines}
+
+
+def export_tei_lex0(
+    project: TypolithProject,
+    out_path: Path,
+    page_ids: list[str] | None = None,
+    *,
+    alphabet_profile: str = "auto",
+    dehyphenate: bool = False,
+) -> dict[str, int]:
+    """Export a dictionary project in TEI Lex-0 structured ``<entry>`` markup."""
+    targets = page_ids if page_ids is not None else list(project.manifest.pages)
+    if not targets:
+        raise ValueError("No pages to export")
+
+    pages = [project.get_page(pid) for pid in targets]
+    headwords = detect_dictionary_headwords(
+        pages,
+        alphabet_profile=alphabet_profile,
+        script_profile=project.manifest.script_profile,
+    )
+    hw_by_line = {(h["page_id"], h["line_id"]): h for h in headwords}
+
+    root, facsimile, body = _build_tei_root(
+        project,
+        len(pages),
+        encoding_note=(
+            f"TEI Lex-0 dictionary encoding exported by Typolith "
+            f"(script_profile={project.manifest.script_profile})."
+        ),
+    )
+
+    for page in pages:
+        _add_page_surface_zones(facsimile, page)
+
+    front_div: etree._Element | None = None
+    cur_sense: etree._Element | None = None
+    entry_count = 0
+    total_lines = 0
+    last_pb_container: etree._Element | None = None
+    last_pb_page_id: str | None = None
+
+    def _ensure_front() -> etree._Element:
+        nonlocal front_div
+        if front_div is None:
+            front_div = etree.SubElement(body, _tei("div"), type="front")
+        return front_div
+
+    def _emit_pb_if_needed(container: etree._Element, page_id: str) -> etree._Element | None:
+        nonlocal last_pb_container, last_pb_page_id
+        if last_pb_container is container and last_pb_page_id == page_id:
+            return None
+        pb = etree.SubElement(container, _tei("pb"), n=page_id, facs=f"#facs_{page_id}")
+        last_pb_container = container
+        last_pb_page_id = page_id
+        return pb
+
+    def _flush_lines_slice(
+        container: etree._Element,
+        page_id: str,
+        reg_id: str,
+        reg_type: str,
+        lines_slice: list[TextLine],
+    ) -> None:
+        if not lines_slice:
+            return
+        _emit_pb_if_needed(container, page_id)
+        if dehyphenate:
+            joined = join_region_lines_dehyphenated(
+                lines_slice,
+                region_id=reg_id,
+                region_type=reg_type,
+            )
+            if joined["text"]:
+                holder_tag = "ab" if container is front_div else "seg"
+                holder = etree.SubElement(container, _tei(holder_tag))
+                _append_styled_segments(
+                    holder,
+                    joined["text"],
+                    [ColorSpan(**sp) for sp in joined["styles"]],
+                )
+        else:
+            block = etree.SubElement(container, _tei("ab"), type=reg_type, n=reg_id) if container is front_div else container
+            prev_el: etree._Element | None = block[-1] if len(block) > 0 else None
+            for ln in lines_slice:
+                if not unicodedata.normalize("NFC", ln.text).strip():
+                    continue
+                lb = etree.Element(_tei("lb"), n=ln.id, facs=f"#facs_{page_id}_{ln.id}")
+                if prev_el is None:
+                    block.append(lb)
+                else:
+                    block.insert(block.index(prev_el) + 1, lb)
+                res_el = _append_styled_segments(block, ln.text, ln.styles, after_el=lb)
+                prev_el = res_el if res_el is not None else lb
+
+    for page in pages:
+        for reg in sorted(page.regions, key=lambda r: r.reading_order):
+            sorted_lines = sorted(reg.lines, key=lambda ln: ln.reading_order)
+            total_lines += len(sorted_lines)
+            if reg.region_type in {"ornament", "separator"}:
+                continue
+            if reg.region_type in {"header", "page-number"}:
+                fw_type = "header" if reg.region_type == "header" else "pageNum"
+                target = cur_sense if cur_sense is not None else _ensure_front()
+                _emit_pb_if_needed(target, page.id)
+                fw_text = " ".join(
+                    unicodedata.normalize("NFC", ln.text).strip()
+                    for ln in sorted_lines
+                    if ln.text.strip()
+                )
+                if fw_text:
+                    fw = etree.SubElement(target, _tei("fw"), type=fw_type)
+                    fw.text = fw_text
+                continue
+
+            pending: list[TextLine] = []
+            for ln in sorted_lines:
+                hw = hw_by_line.get((page.id, ln.id))
+                if hw is None:
+                    pending.append(ln)
+                    continue
+
+                if pending:
+                    target = cur_sense if cur_sense is not None else _ensure_front()
+                    _flush_lines_slice(target, page.id, reg.id, reg.region_type, pending)
+                    pending = []
+
+                entry_count += 1
+                entry_id = f"entry_{entry_count:04d}"
+                norm_line = unicodedata.normalize("NFC", ln.text)
+                hw_text = unicodedata.normalize("NFC", str(hw["headword"]))
+                lstrip_len = len(norm_line) - len(norm_line.lstrip())
+                pos = norm_line.find(hw_text, lstrip_len)
+                if pos < 0:
+                    pos = lstrip_len
+                lemma_end = min(len(norm_line), pos + len(hw_text))
+
+                entry_el = etree.SubElement(
+                    body,
+                    _tei("entry"),
+                    n=hw_text,
+                    facs=f"#facs_{page.id}_{ln.id}",
+                )
+                entry_el.set(f"{{{XML_NS}}}id", entry_id)
+
+                form_el = etree.SubElement(entry_el, _tei("form"), type="lemma")
+                orth_el = etree.SubElement(form_el, _tei("orth"))
+                _append_styled_segments(
+                    orth_el,
+                    norm_line[pos:lemma_end] or hw_text,
+                    _slice_styles(ln.styles, pos, lemma_end),
+                )
+
+                sense_el = etree.SubElement(entry_el, _tei("sense"))
+                sense_el.set(f"{{{XML_NS}}}id", f"{entry_id}_s1")
+                cur_sense = sense_el
+                _emit_pb_if_needed(sense_el, page.id)
+
+                rest_text = norm_line[lemma_end:].lstrip()
+                if rest_text:
+                    rest_offset = len(norm_line) - len(rest_text)
+                    rest_line = TextLine(
+                        id=ln.id,
+                        reading_order=ln.reading_order,
+                        baseline=ln.baseline,
+                        polygon=ln.polygon,
+                        text=rest_text,
+                        styles=_slice_styles(ln.styles, rest_offset, len(norm_line)),
+                    )
+                    pending.append(rest_line)
+
+            if pending:
+                target = cur_sense if cur_sense is not None else _ensure_front()
+                _flush_lines_slice(target, page.id, reg.id, reg.region_type, pending)
+
+    _atomic_write_xml(root, out_path)
+    return {"pages": len(pages), "lines": total_lines, "entries": entry_count}

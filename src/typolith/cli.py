@@ -26,8 +26,10 @@ from typolith.eval import (
 from typolith.exporters import export_project
 from typolith.proofread import (
     VALID_ALPHABET_PROFILES,
+    apply_book_lexicon,
     audit_dictionary_order,
     detect_page_styles,
+    learn_book_lexicon,
 )
 from typolith.storage.project import TypolithProject
 from typolith.train.metrics import compute_cer
@@ -329,6 +331,28 @@ def _cmd_detect_styles(args: argparse.Namespace) -> int:
         apply=args.apply,
     )
     print(json.dumps(report, ensure_ascii=False, indent=2))
+    return 0
+
+
+def _cmd_book_lexicon(args: argparse.Namespace) -> int:
+    proj = TypolithProject.open_project(Path(args.project))
+    if args.apply:
+        target_pages = _resolve_target_pages(proj, args.pages) if args.pages else None
+        result = apply_book_lexicon(
+            proj,
+            page_ids=target_pages,
+            min_verified_pages=args.min_verified_pages,
+            min_count=args.min_count,
+            min_precision=args.min_precision,
+        )
+    else:
+        result = learn_book_lexicon(
+            proj,
+            min_verified_pages=args.min_verified_pages,
+            min_count=args.min_count,
+            min_precision=args.min_precision,
+        )
+    print(json.dumps(result, ensure_ascii=False, indent=2))
     return 0
 
 
@@ -694,12 +718,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_ver.add_argument("--force-all", action="store_true", help="Verify all non-verified lines")
     p_ver.set_defaults(func=_cmd_verify)
 
-    p_ex = sub.add_parser("export", help="Export project to Searchable PDF, Reprint PDF 1:1, ALTO, TEI, DOCX, Markdown, PAGE XML, or train bundle")
+    p_ex = sub.add_parser("export", help="Export project to Searchable PDF, Reprint PDF 1:1, ALTO, TEI, TEI Lex-0, DOCX, Markdown, Offline HTML Reader, PAGE XML, or train bundle")
     p_ex.add_argument("project", help="Existing Typolith project directory")
     p_ex.add_argument(
         "--format",
         required=True,
-        choices=["pdf", "reprint-pdf", "alto", "tei", "docx", "markdown", "pagexml", "train-bundle"],
+        choices=["pdf", "reprint-pdf", "alto", "tei", "tei-lex0", "docx", "markdown", "pagexml", "html-reader", "train-bundle"],
         help="Target export format",
     )
     p_ex.add_argument("--out", required=True, help="Output file or directory path")
@@ -725,7 +749,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_ex.add_argument(
         "--dehyphenate",
         action="store_true",
-        help="Join end-of-line broken words in Markdown and DOCX exports",
+        help="Join end-of-line broken words in Markdown, DOCX, TEI, TEI Lex-0, and HTML Reader exports",
     )
     p_ex.set_defaults(func=_cmd_export)
 
@@ -794,6 +818,37 @@ def build_parser() -> argparse.ArgumentParser:
         help="Write detected non-overlapping spans into PAGE XML line styles",
     )
     p_ds.set_defaults(func=_cmd_detect_styles)
+
+    p_bl = sub.add_parser(
+        "book-lexicon",
+        help="Learn high-precision word correction rules from verified pages and apply to unverified lines",
+    )
+    p_bl.add_argument("project", help="Existing Typolith project directory")
+    p_bl.add_argument(
+        "--min-verified-pages",
+        type=int,
+        default=3,
+        help="Minimum verified pages required for book readiness indicator (default: 3)",
+    )
+    p_bl.add_argument(
+        "--min-count",
+        type=int,
+        default=2,
+        help="Minimum occurrences of an optical -> verified replacement rule (default: 2)",
+    )
+    p_bl.add_argument(
+        "--min-precision",
+        type=float,
+        default=0.85,
+        help="Minimum rule precision over verified occurrences (default: 0.85)",
+    )
+    p_bl.add_argument("--pages", default=None, help="Comma-separated page IDs for --apply (default: all)")
+    p_bl.add_argument(
+        "--apply",
+        action="store_true",
+        help="Apply learned rules to unverified lines (preserving Verified lines)",
+    )
+    p_bl.set_defaults(func=_cmd_book_lexicon)
 
     p_ih = sub.add_parser("import-hypotheses", help="Import secondary model readings from TSV and flag disagreements")
     p_ih.add_argument("project", help="Existing Typolith project directory")

@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import json
 import zipfile
 from pathlib import Path
 
+from fastapi.testclient import TestClient
 import pikepdf
 import pymupdf
 import pytest
@@ -12,8 +14,10 @@ from docx import Document
 from lxml import etree
 from PIL import Image, ImageDraw
 
+from typolith.api.app import create_app
 from typolith.exporters import export_project
 from typolith.exporters.alto import ALTO_NS
+from typolith.exporters.tei import TEI_NS
 from typolith.ir.models import ColorSpan, TextLine, TextRegion
 from typolith.storage.project import TypolithProject
 
@@ -233,3 +237,153 @@ def test_reprint_pdf_layout_rubric_ornaments_and_actualtext(tmp_path: Path) -> N
 
     with pytest.raises(ValueError, match="Unsupported paper tone"):
         export_project(proj, "reprint-pdf", tmp_path / "bad.pdf", paper="sepia")
+
+
+def test_tei_overlapping_dehyphen_lex0_and_html_reader(tmp_path: Path) -> None:
+    proj_dir = tmp_path / "dict_demo"
+    proj = TypolithProject.create_project(
+        proj_dir, name="Dictionary Demo", script_profile="belarusian-hist"
+    )
+    img_p1 = tmp_path / "d1.png"
+    img_p2 = tmp_path / "d2.png"
+    Image.new("RGB", (900, 400), (255, 255, 255)).save(img_p1)
+    Image.new("RGB", (900, 400), (255, 255, 255)).save(img_p2)
+    proj.import_source(img_p1)
+    proj.import_source(img_p2)
+
+    p1 = proj.get_page("p0001")
+    p1.regions = [
+        TextRegion(
+            id="p0001_r1",
+            reading_order=0,
+            region_type="paragraph",
+            polygon=[(40, 20), (840, 20), (840, 340), (40, 340)],
+            lines=[
+                TextLine(
+                    id="p0001_l0",
+                    reading_order=0,
+                    baseline=[(40, 40), (400, 40)],
+                    polygon=[(40, 20), (400, 20), (400, 45), (40, 45)],
+                    text="Прадмова да выдання",
+                    conf=0.95,
+                    status="verified",
+                ),
+                TextLine(
+                    id="p0001_l1",
+                    reading_order=1,
+                    baseline=[(40, 90), (800, 90)],
+                    polygon=[(40, 65), (800, 65), (800, 95), (40, 95)],
+                    text="БОГ, назоўнік слоў-",
+                    conf=0.96,
+                    status="verified",
+                    styles=[
+                        ColorSpan(offset=0, length=8, color="#000000", kind="bold"),
+                        ColorSpan(offset=5, length=8, color="#000000", kind="italic"),
+                    ],
+                ),
+                TextLine(
+                    id="p0001_l2",
+                    reading_order=2,
+                    baseline=[(40, 140), (500, 140)],
+                    polygon=[(40, 115), (500, 115), (500, 145), (40, 145)],
+                    text="нік беларускі",
+                    conf=0.97,
+                    status="verified",
+                ),
+            ],
+        )
+    ]
+    proj.save_page(p1)
+
+    p2 = proj.get_page("p0002")
+    p2.regions = [
+        TextRegion(
+            id="p0002_r1",
+            reading_order=0,
+            region_type="paragraph",
+            polygon=[(40, 20), (840, 20), (840, 240), (40, 240)],
+            lines=[
+                TextLine(
+                    id="p0002_l1",
+                    reading_order=0,
+                    baseline=[(40, 80), (700, 80)],
+                    polygon=[(40, 55), (700, 55), (700, 85), (40, 85)],
+                    text="БОЯРИН, наз. Баярын.",
+                    conf=0.96,
+                    status="verified",
+                    styles=[ColorSpan(offset=0, length=6, color="#000000", kind="bold")],
+                ),
+            ],
+        )
+    ]
+    proj.save_page(p2)
+
+    ns = {"t": TEI_NS}
+
+    # 1. TEI P5 with overlapping styles and dehyphenate=True
+    tei_raw = tmp_path / "raw.tei.xml"
+    export_project(proj, "tei", tei_raw, dehyphenate=False)
+    root_raw = etree.fromstring(tei_raw.read_bytes())
+    rends = [el.attrib.get("rend", "") for el in root_raw.xpath(".//t:hi", namespaces=ns)]
+    assert "bold italic" in rends
+
+    tei_dehyph = tmp_path / "dehyph.tei.xml"
+    export_project(proj, "tei", tei_dehyph, dehyphenate=True)
+    root_dehyph = etree.fromstring(tei_dehyph.read_bytes())
+    joined_p1 = "".join(root_dehyph.xpath(".//t:div[@n='p0001']//t:ab//text()", namespaces=ns))
+    assert "слоўнік" in joined_p1
+
+    # 2. TEI Lex-0 (raw and dehyphenated)
+    lex0_path = tmp_path / "dict.lex0.tei.xml"
+    res_lex0 = export_project(proj, "tei-lex0", lex0_path, dehyphenate=False)
+    assert res_lex0["pages"] == 2
+    assert res_lex0["entries"] == 2
+    root_lex0 = etree.fromstring(lex0_path.read_bytes())
+    assert len(root_lex0.xpath(".//t:encodingDesc", namespaces=ns)) == 1
+    assert len(root_lex0.xpath(".//t:facsimile/t:surface/t:zone", namespaces=ns)) == 4
+    entries = root_lex0.xpath(".//t:entry", namespaces=ns)
+    assert len(entries) == 2
+    assert entries[0].attrib["{http://www.w3.org/XML/1998/namespace}id"] == "entry_0001"
+    orths = ["".join(el.itertext()).strip() for el in root_lex0.xpath(".//t:entry/t:form/t:orth", namespaces=ns)]
+    assert orths == ["БОГ", "БОЯРИН"]
+    assert len(root_lex0.xpath(".//t:entry/t:sense", namespaces=ns)) == 2
+
+    lex0_dehyph_path = tmp_path / "dict_dehyph.lex0.tei.xml"
+    res_lex0_d = export_project(proj, "tei-lex0", lex0_dehyph_path, dehyphenate=True)
+    assert res_lex0_d["entries"] == 2
+    root_lex0_d = etree.fromstring(lex0_dehyph_path.read_bytes())
+    sense1_txt = "".join(
+        root_lex0_d.xpath(".//t:entry[@n='БОГ']/t:sense//text()", namespaces=ns)
+    )
+    assert "слоўнік" in sense1_txt
+
+    # 3. Standalone offline HTML Reader ZIP
+    reader_zip = tmp_path / "reader.zip"
+    res_reader = export_project(proj, "html-reader", reader_zip, dehyphenate=True)
+    assert res_reader["pages"] == 2
+    assert res_reader["lines"] == 4
+    with zipfile.ZipFile(reader_zip) as zf:
+        names = set(zf.namelist())
+        assert {"index.html", "data.js", "images/p0001.jpg", "images/p0002.jpg"}.issubset(names)
+        html_str = zf.read("index.html").decode("utf-8")
+        assert "http://" not in html_str and "https://" not in html_str
+        data_js_str = zf.read("data.js").decode("utf-8")
+        prefix = "window.TYPOLITH_READER_DATA = "
+        assert data_js_str.startswith(prefix)
+        payload = json.loads(data_js_str[len(prefix) :].rstrip(";\n "))
+        assert payload["default_dehyphenate"] is True
+        assert len(payload["pages"]) == 2
+        assert payload["pages"][0]["lines"][1]["text"] == "БОГ, назоўнік слоў-"
+        assert "слоўнік" in payload["pages"][0]["dehyphenated"][0]["text"]
+
+    # 4. FastAPI /api/export for tei-lex0 and html-reader
+    client = TestClient(create_app(project_dir=proj.root))
+    r_lex0 = client.post("/api/export", json={"format": "tei-lex0", "dehyphenate": True})
+    assert r_lex0.status_code == 200
+    assert "dictionary.lex0.tei.xml" in r_lex0.headers.get("content-disposition", "")
+    assert b"<entry" in r_lex0.content
+
+    r_html = client.post("/api/export", json={"format": "html-reader", "dehyphenate": False})
+    assert r_html.status_code == 200
+    assert "offline_reader.zip" in r_html.headers.get("content-disposition", "")
+    assert len(r_html.content) > 200
