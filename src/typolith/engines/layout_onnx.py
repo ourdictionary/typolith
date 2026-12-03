@@ -55,9 +55,13 @@ def resolve_default_layout_model_path(model_path: Path | None = None) -> Path | 
         if env_p.is_file():
             return env_p
 
+    models_dir = Path(__file__).resolve().parents[3] / "models"
+    cwd_models_dir = Path.cwd() / "models"
     candidates = [
-        Path(__file__).resolve().parents[3] / "models" / "typolith_layout_v1.onnx",
-        Path.cwd() / "models" / "typolith_layout_v1.onnx",
+        models_dir / "typolith_layout_v2.onnx",
+        cwd_models_dir / "typolith_layout_v2.onnx",
+        models_dir / "typolith_layout_v1.onnx",
+        cwd_models_dir / "typolith_layout_v1.onnx",
     ]
     for cand in candidates:
         if cand.is_file():
@@ -901,8 +905,8 @@ class OnnxLayoutEngine:
         resolved = resolve_default_layout_model_path(model_path)
         if resolved is None or not resolved.is_file():
             raise FileNotFoundError(
-                "Typolith-Layout ONNX model not found (expected models/typolith_layout_v1.onnx "
-                "or TYPOLITH_LAYOUT_MODEL)."
+                "Typolith-Layout ONNX model not found (expected models/typolith_layout_v2.onnx, "
+                "models/typolith_layout_v1.onnx, or TYPOLITH_LAYOUT_MODEL)."
             )
         self.model_path = resolved.resolve()
         self.power_mode: PowerMode = power_mode

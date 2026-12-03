@@ -531,7 +531,7 @@ def get_layout_engine(backend: str = "auto", kraken_bin: str | None = None) -> L
     if backend == "onnx-layout":
         if not OnnxLayoutEngine.is_available():
             raise RuntimeError(
-                "Requested layout backend 'onnx-layout', but onnxruntime or models/typolith_layout_v1.onnx is missing."
+                "Requested layout backend 'onnx-layout', but onnxruntime or models/typolith_layout_v2.onnx (or v1) is missing."
             )
         return OnnxLayoutEngine()
     if backend == "blla":
