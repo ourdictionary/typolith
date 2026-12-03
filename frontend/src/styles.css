@@ -2408,16 +2408,15 @@ button:disabled {
 }
 
 .reading-header {
-  height: 50px;
   min-height: 50px;
-  padding: 0 16px;
+  padding: 6px 16px;
   background: var(--surface-panel);
   border-bottom: 1px solid var(--border-subtle);
   display: flex;
   align-items: center;
   justify-content: space-between;
+  flex-wrap: wrap;
   gap: 8px;
-  overflow: hidden;
 }
 
 .reading-header-left {
@@ -2425,15 +2424,14 @@ button:disabled {
   align-items: center;
   gap: 8px;
   min-width: 0;
-  overflow: hidden;
   white-space: nowrap;
 }
 
 .reading-header-actions {
   display: flex;
   align-items: center;
-  gap: 8px;
-  flex-shrink: 0;
+  flex-wrap: wrap;
+  gap: 6px;
 }
 
 .reading-sheet {
@@ -2460,7 +2458,8 @@ button:disabled {
   line-height: 1.7;
 }
 
-.reading-line:hover {
+.reading-line:hover,
+.reading-line.hovered {
   background: var(--surface-hover);
 }
 
@@ -4303,14 +4302,21 @@ kbd {
   transition: fill 0.12s ease, stroke 0.12s ease;
 }
 
-.reprint-svg-line:hover .reprint-line-hit {
-  fill: rgba(59, 130, 246, 0.08);
-  stroke: rgba(59, 130, 246, 0.28);
+.reprint-svg-line:hover .reprint-line-hit,
+.reprint-svg-line.hovered .reprint-line-hit {
+  fill: rgba(59, 130, 246, 0.10);
+  stroke: rgba(59, 130, 246, 0.38);
 }
 
 .reprint-svg-line.selected .reprint-line-hit {
   fill: rgba(185, 28, 28, 0.08);
   stroke: rgba(185, 28, 28, 0.45);
+}
+
+.pdf-line-hit {
+  fill: rgba(59, 130, 246, 0.03);
+  stroke: rgba(59, 130, 246, 0.18);
+  stroke-width: 1.5;
 }
 
 .reprint-svg-text {
@@ -4325,9 +4331,10 @@ kbd {
   cursor: pointer;
 }
 
-.reprint-scan-poly:hover {
-  fill: rgba(59, 130, 246, 0.10);
-  stroke: rgba(59, 130, 246, 0.55);
+.reprint-scan-poly:hover,
+.reprint-scan-poly.hovered {
+  fill: rgba(59, 130, 246, 0.12);
+  stroke: rgba(59, 130, 246, 0.65);
 }
 
 .reprint-scan-poly.selected {
@@ -4814,4 +4821,350 @@ kbd {
   border: 1px solid var(--border-subtle);
   background: var(--surface-subtle);
   line-height: 1.6;
+}
+
+/* ---------------- Multi-Format Parallel Page View ---------------- */
+
+.preview-format-picker {
+  min-width: 190px;
+}
+
+.preview-stage {
+  flex: 1;
+  min-height: 0;
+  padding: 14px 16px;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.preview-split-stage {
+  flex: 1;
+  min-height: 0;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px;
+}
+
+.preview-single-stage {
+  flex: 1;
+  min-height: 0;
+  width: 100%;
+  max-width: 980px;
+  margin: 0 auto;
+  display: flex;
+  flex-direction: column;
+}
+
+.preview-pane-shell {
+  min-width: 0;
+  min-height: 0;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--border-subtle);
+  border-radius: 10px;
+  background: var(--surface-panel);
+  box-shadow: var(--shadow-sm);
+  overflow: hidden;
+}
+
+.preview-pane-bar {
+  height: 34px;
+  min-height: 34px;
+  padding: 0 12px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ink-secondary);
+  background: var(--surface-subtle);
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.preview-pane-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  padding: 14px;
+  background: var(--surface-bg);
+}
+
+.preview-pane-scroll .reading-sheet {
+  flex: none;
+  margin: 0 auto;
+  width: 100%;
+  max-width: 820px;
+  overflow: visible;
+}
+
+.preview-svg-wrap {
+  width: 100%;
+  max-width: 820px;
+  margin: 0 auto;
+}
+
+/* Word (DOCX) sheet preview */
+
+.docx-sheet {
+  max-width: 780px;
+  margin: 0 auto;
+  padding: 36px 44px;
+  background: #ffffff;
+  color: #1c1917;
+  border: 1px solid var(--border-subtle);
+  border-radius: 4px;
+  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.08);
+  font-family: "Times New Roman", var(--font-archival), serif;
+}
+
+.docx-doc-title {
+  font-size: 22px;
+  font-weight: 700;
+  margin-bottom: 6px;
+  border-bottom: 2px solid #2b579a;
+  padding-bottom: 6px;
+  color: #1f3b68;
+}
+
+.docx-page-heading {
+  font-size: 13px;
+  font-weight: 600;
+  color: #57534e;
+  margin-bottom: 16px;
+}
+
+.docx-region {
+  margin-bottom: 14px;
+}
+
+.docx-region-heading {
+  margin: 14px 0 8px;
+  font-size: calc(var(--editor-font-size, 20px) + 2px);
+  font-weight: 700;
+  color: #1f3b68;
+}
+
+.docx-para {
+  margin: 0 0 12px;
+  font-size: var(--editor-font-size, 20px);
+  line-height: 1.65;
+  text-align: justify;
+}
+
+.docx-line,
+.md-line,
+.lex-entry-line {
+  padding: 3px 7px;
+  border-radius: var(--radius-sm);
+  cursor: pointer;
+  font-size: var(--editor-font-size, 20px);
+  line-height: 1.65;
+  transition: background-color 0.12s ease;
+}
+
+.docx-line:hover,
+.docx-line.hovered {
+  background: rgba(43, 87, 154, 0.09);
+}
+
+.docx-line.selected {
+  background: rgba(185, 28, 28, 0.12);
+}
+
+/* Markdown rendered preview */
+
+.md-sheet {
+  line-height: 1.65;
+}
+
+.md-h1 {
+  margin: 0 0 4px;
+  font-size: 22px;
+  font-weight: 700;
+  padding-bottom: 6px;
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.md-h2 {
+  margin: 0 0 14px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--ink-muted);
+}
+
+.md-h3 {
+  margin: 10px 0 6px;
+  font-weight: 700;
+}
+
+.md-region {
+  margin-bottom: 12px;
+}
+
+.md-line:hover,
+.md-line.hovered,
+.lex-entry-line:hover,
+.lex-entry-line.hovered {
+  background: var(--surface-hover);
+}
+
+.md-line.selected,
+.lex-entry-line.selected {
+  background: var(--accent-soft);
+}
+
+.md-heading-line {
+  font-weight: 700;
+}
+
+/* TEI Lex-0 dictionary preview */
+
+.lex-sheet {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.lex-running-headers {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding-bottom: 8px;
+  border-bottom: 1px dashed var(--border-subtle);
+}
+
+.lex-header-pill {
+  border: 1px solid var(--border-subtle);
+  background: var(--surface-subtle);
+  color: var(--ink-secondary);
+  border-radius: 999px;
+  padding: 2px 10px;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.lex-header-pill.hovered {
+  border-color: rgba(59, 130, 246, 0.55);
+}
+
+.lex-header-pill.selected {
+  border-color: var(--rubric);
+  color: var(--rubric);
+}
+
+.lex-front-block,
+.lex-entries-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.lex-card {
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  background: var(--surface-bg);
+  padding: 10px 12px;
+}
+
+.lex-card-head {
+  padding: 4px 8px;
+  border-radius: var(--radius-sm);
+  cursor: pointer;
+  line-height: 1.6;
+  font-size: var(--editor-font-size, 20px);
+}
+
+.lex-card-head:hover,
+.lex-card-head.hovered {
+  background: var(--surface-hover);
+}
+
+.lex-card-head.selected {
+  background: var(--accent-soft);
+}
+
+.lex-headword {
+  display: inline-block;
+  padding: 1px 8px;
+  border-radius: 5px;
+  background: rgba(169, 38, 38, 0.12);
+  color: var(--rubric, #a92626);
+  font-weight: 700;
+}
+
+.lex-entry-lines {
+  margin-top: 4px;
+  padding-left: 10px;
+  border-left: 2px solid var(--border-subtle);
+}
+
+.lex-entry-joined {
+  margin: 6px 0 0;
+  padding: 4px 8px;
+  font-size: var(--editor-font-size, 20px);
+  line-height: 1.65;
+  cursor: pointer;
+}
+
+/* XML / Source synchronized code preview */
+
+.xml-preview-sheet {
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  background: var(--surface-panel);
+  padding: 6px 0;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.xml-code-line {
+  display: grid;
+  grid-template-columns: 44px minmax(0, 1fr);
+  align-items: baseline;
+  padding: 1px 10px 1px 0;
+  border-left: 3px solid transparent;
+}
+
+.xml-code-line.interactive {
+  cursor: pointer;
+}
+
+.xml-code-line.interactive:hover,
+.xml-code-line.hovered {
+  background: rgba(59, 130, 246, 0.10);
+  border-left-color: rgba(59, 130, 246, 0.55);
+}
+
+.xml-code-line.selected {
+  background: var(--accent-soft);
+  border-left-color: var(--rubric, #a92626);
+}
+
+.xml-line-num {
+  text-align: right;
+  padding-right: 10px;
+  color: var(--ink-muted);
+  user-select: none;
+  font-size: 11px;
+}
+
+.xml-line-text {
+  margin: 0;
+  white-space: pre-wrap;
+  word-break: break-word;
+  font-family: inherit;
+}
+
+@media (max-width: 960px) {
+  .preview-split-stage {
+    grid-template-columns: 1fr;
+    grid-template-rows: minmax(220px, 1fr) minmax(220px, 1fr);
+  }
+  .docx-sheet {
+    padding: 20px;
+  }
 }

@@ -360,6 +360,48 @@ export type ExportFormat =
   | "html-reader"
   | "train-bundle";
 
+export type PagePreviewFormat =
+  | "reprint-pdf"
+  | "pdf"
+  | "html-reader"
+  | "docx"
+  | "markdown"
+  | "tei-lex0"
+  | "tei"
+  | "alto"
+  | "pagexml";
+
+export interface PagePreviewEntryLine {
+  line_id: string;
+  text: string;
+  styles: ColorSpan[];
+  region_type?: string;
+}
+
+export interface PagePreviewLexEntry {
+  id: string;
+  headword: string;
+  headword_line_id: string;
+  rest_first_line: string;
+  rest_first_styles: ColorSpan[];
+  lines: PagePreviewEntryLine[];
+  joined_text?: string;
+  joined_styles?: ColorSpan[];
+}
+
+export interface PagePreviewResponse {
+  page_id: string;
+  format: PagePreviewFormat;
+  filename: string;
+  media_type: string;
+  dehyphenate: boolean;
+  content: string;
+  entries?: PagePreviewLexEntry[];
+  front_lines?: PagePreviewEntryLine[];
+  headers?: Array<{ region_type: string; text: string; line_id: string }>;
+  meta?: Record<string, number | string>;
+}
+
 export type ReprintPaper = "white" | "warm";
 
 export interface ReplacePreviewItem {

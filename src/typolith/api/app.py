@@ -24,7 +24,7 @@ from typolith.engines.optical import OnnxModelMeta, available_optical_backends
 from typolith.engines.preprocess import DEFAULT_RESTORE_MODE, RestoreMode
 from typolith.engines.registry import ModelInstaller, load_model_registry
 from typolith.eval import compare_models_ab, evaluate_against_reference, evaluate_verified_lines
-from typolith.exporters import export_project
+from typolith.exporters import build_page_preview, export_project
 from typolith.ir.models import ColorSpan, LineStatus, PageStatus, Point, TextRegion
 from typolith.proofread import (
     analyze_word_clusters,
@@ -706,6 +706,32 @@ def create_app(
         except (KeyError, FileNotFoundError) as exc:
             raise HTTPException(status_code=404, detail=_exc_message(exc)) from exc
         return build_dehyphenated_page(page)
+
+    @app.get("/api/pages/{page_id}/preview")
+    def page_preview_endpoint(
+        page_id: str,
+        format: Literal[
+            "reprint-pdf",
+            "pdf",
+            "html-reader",
+            "docx",
+            "markdown",
+            "tei-lex0",
+            "tei",
+            "alto",
+            "pagexml",
+        ] = Query(default="markdown"),
+        dehyphenate: bool = Query(default=False),
+    ) -> dict:
+        proj = _project()
+        try:
+            return build_page_preview(
+                proj, page_id=page_id, fmt=format, dehyphenate=dehyphenate
+            )
+        except (KeyError, FileNotFoundError) as exc:
+            raise HTTPException(status_code=404, detail=_exc_message(exc)) from exc
+        except (ValueError, RuntimeError) as exc:
+            raise HTTPException(status_code=400, detail=_exc_message(exc)) from exc
 
     @app.post("/api/pages/{page_id}/detect-styles")
     def page_detect_styles_endpoint(

@@ -11,6 +11,7 @@ from .html_reader import export_html_reader
 from .markdown import export_markdown, format_line_markdown
 from .pagexml_bundle import export_pagexml_bundle
 from .pdf import export_reprint_pdf, export_searchable_pdf, find_unicode_font, subset_font_for_text
+from .preview import SUPPORTED_PREVIEW_FORMATS, build_page_preview
 from .tei import export_tei_lex0, export_tei_xml
 
 if TYPE_CHECKING:
@@ -75,7 +76,9 @@ def export_project(
 
 
 __all__ = [
+    "SUPPORTED_PREVIEW_FORMATS",
     "build_alto_tree",
+    "build_page_preview",
     "export_alto",
     "export_docx",
     "export_html_reader",

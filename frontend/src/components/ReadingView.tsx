@@ -1,8 +1,37 @@
-import { Check, ChevronLeft, ChevronRight, Columns2, Copy, Download, WrapText } from "lucide-react";
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import {
+  Check,
+  ChevronLeft,
+  ChevronRight,
+  Columns2,
+  Copy,
+  Download,
+  Link2,
+  WrapText,
+} from "lucide-react";
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
+import { extractApiError, formatUserError } from "../errors";
 import type { Messages } from "../i18n";
 import { apiUrl } from "../platform";
-import type { ColorSpan, DehyphenatedPageResponse, Page, Point, ReprintPaper, TextLine, TextRegion } from "../types";
+import type {
+  ColorSpan,
+  DehyphenatedPageResponse,
+  LangCode,
+  Page,
+  PagePreviewFormat,
+  PagePreviewResponse,
+  Point,
+  ReprintPaper,
+  TextLine,
+  TextRegion,
+} from "../types";
+import { CustomSelect, type SelectOption } from "./CustomSelect";
 import { renderStyledLineText } from "./VirtualizedLineList";
 
 interface ReadingViewProps {
@@ -12,13 +41,18 @@ interface ReadingViewProps {
   editorFontSize: number;
   selectedLineId: string | null;
   busy?: boolean;
+  lang: LangCode;
+  projectName?: string;
   t: Messages;
   onChangeFontSize: (delta: number) => void;
   onPrevPage: () => void;
   onNextPage: () => void;
   onSelectLine: (lineId: string) => void;
   onOpenLineInStudio?: (lineId: string) => void;
-  onExportReprintPage?: (paper: ReprintPaper) => void;
+  onExportPage?: (
+    fmt: PagePreviewFormat,
+    opts?: { paper?: ReprintPaper; includeOrnaments?: boolean; dehyphenate?: boolean }
+  ) => void;
   onCopySuccess: (msg: string) => void;
 }
 
@@ -30,7 +64,29 @@ interface TextSegment {
   spaced: boolean;
 }
 
-function getLineBbox(line: TextLine, pageW: number, pageH: number): [number, number, number, number] {
+const SERVER_PREVIEW_FORMATS = new Set<PagePreviewFormat>([
+  "markdown",
+  "tei-lex0",
+  "tei",
+  "alto",
+  "pagexml",
+]);
+
+const XML_FORMATS = new Set<PagePreviewFormat>(["tei", "alto", "pagexml"]);
+
+const DEHYPHEN_FORMATS = new Set<PagePreviewFormat>([
+  "html-reader",
+  "docx",
+  "markdown",
+  "tei-lex0",
+  "tei",
+]);
+
+function getLineBbox(
+  line: TextLine,
+  pageW: number,
+  pageH: number
+): [number, number, number, number] {
   const pts: Point[] = line.polygon.length > 0 ? line.polygon : line.baseline;
   if (pts.length === 0) {
     return [0, 0, pageW, Math.max(16, Math.floor(pageH / 20))];
@@ -60,7 +116,11 @@ function getBaselineY(line: TextLine, y0: number, y1: number): number {
   return y0 + 0.8 * Math.max(1, y1 - y0);
 }
 
-function getPolygonBbox(pts: Point[], pageW: number, pageH: number): [number, number, number, number] | null {
+function getPolygonBbox(
+  pts: Point[],
+  pageW: number,
+  pageH: number
+): [number, number, number, number] | null {
   if (pts.length === 0) return null;
   let x0 = pageW;
   let y0 = pageH;
@@ -88,7 +148,11 @@ function computeMedian(values: number[]): number {
   return (sorted[mid - 1] + sorted[mid]) / 2;
 }
 
-function getRegionMedianHeight(region: TextRegion, pageW: number, pageH: number): number {
+function getRegionMedianHeight(
+  region: TextRegion,
+  pageW: number,
+  pageH: number
+): number {
   const heights: number[] = [];
   for (const ln of region.lines) {
     if (!ln.text.trim()) continue;
@@ -107,12 +171,23 @@ function splitLineSegments(line: TextLine, defaultFill: string): TextSegment[] {
     .map((sp) => ({
       ...sp,
       offset: Math.max(0, Math.min(n, sp.offset)),
-      length: Math.max(0, Math.min(n, sp.offset + sp.length) - Math.max(0, Math.min(n, sp.offset))),
+      length: Math.max(
+        0,
+        Math.min(n, sp.offset + sp.length) - Math.max(0, Math.min(n, sp.offset))
+      ),
     }))
     .filter((sp) => sp.length > 0);
 
   if (valid.length === 0) {
-    return [{ text: text.trim(), fill: defaultFill, bold: false, italic: false, spaced: false }];
+    return [
+      {
+        text: text.trim(),
+        fill: defaultFill,
+        bold: false,
+        italic: false,
+        spaced: false,
+      },
+    ];
   }
 
   const ptsSet = new Set<number>([0, n]);
@@ -133,7 +208,13 @@ function splitLineSegments(line: TextLine, defaultFill: string): TextSegment[] {
     const spaced = active.some((sp) => sp.kind === "spaced");
     const fill = rubric ? rubric.color || "#A92626" : defaultFill;
     const prev = segs[segs.length - 1];
-    if (prev && prev.fill === fill && prev.bold === bold && prev.italic === italic && prev.spaced === spaced) {
+    if (
+      prev &&
+      prev.fill === fill &&
+      prev.bold === bold &&
+      prev.italic === italic &&
+      prev.spaced === spaced
+    ) {
       prev.text += chunk;
     } else {
       segs.push({ text: chunk, fill, bold, italic, spaced });
@@ -147,6 +228,116 @@ function splitLineSegments(line: TextLine, defaultFill: string): TextSegment[] {
   return segs.filter((s) => s.text.length > 0);
 }
 
+function extractXmlLineId(
+  xmlLine: string,
+  pageId: string,
+  knownLineIds: Set<string>
+): string | null {
+  const attrRe = /\b(?:n|ID|id)="([^"]+)"/g;
+  let match: RegExpExecArray | null;
+  while ((match = attrRe.exec(xmlLine)) !== null) {
+    if (knownLineIds.has(match[1])) {
+      return match[1];
+    }
+  }
+  const facsPrefix = `#facs_${pageId}_`;
+  const facsRe = /facs="([^"]+)"/g;
+  while ((match = facsRe.exec(xmlLine)) !== null) {
+    const val = match[1];
+    if (val.startsWith(facsPrefix)) {
+      const candidate = val.slice(facsPrefix.length);
+      if (knownLineIds.has(candidate)) {
+        return candidate;
+      }
+    }
+  }
+  return null;
+}
+
+interface SourcePreviewSheetProps {
+  content: string;
+  pageId: string;
+  knownLineIds: Set<string>;
+  selectedLineId: string | null;
+  hoveredLineId: string | null;
+  isXml: boolean;
+  onSelectLine: (lineId: string) => void;
+  onHoverLine: (lineId: string | null) => void;
+  onOpenLineInStudio?: (lineId: string) => void;
+}
+
+function SourcePreviewSheet({
+  content,
+  pageId,
+  knownLineIds,
+  selectedLineId,
+  hoveredLineId,
+  isXml,
+  onSelectLine,
+  onHoverLine,
+  onOpenLineInStudio,
+}: SourcePreviewSheetProps) {
+  const rowRefs = useRef<Map<string, HTMLDivElement>>(new Map());
+
+  const rows = useMemo(() => {
+    const lines = content.split(/\r?\n/);
+    return lines.map((lineText, idx) => ({
+      num: idx + 1,
+      text: lineText,
+      lineId: isXml ? extractXmlLineId(lineText, pageId, knownLineIds) : null,
+    }));
+  }, [content, pageId, knownLineIds, isXml]);
+
+  useEffect(() => {
+    if (!selectedLineId || !isXml) return;
+    const el = rowRefs.current.get(selectedLineId);
+    if (el) {
+      el.scrollIntoView({ block: "nearest", behavior: "smooth" });
+    }
+  }, [selectedLineId, isXml, rows]);
+
+  rowRefs.current.clear();
+
+  return (
+    <div className="xml-preview-sheet" role="region" aria-label={pageId}>
+      {rows.map((row) => {
+        const isSel = row.lineId !== null && row.lineId === selectedLineId;
+        const isHov = row.lineId !== null && row.lineId === hoveredLineId;
+        const cls = [
+          "xml-code-line",
+          row.lineId ? "interactive" : "",
+          isSel ? "selected" : "",
+          isHov ? "hovered" : "",
+        ]
+          .filter(Boolean)
+          .join(" ");
+        return (
+          <div
+            key={row.num}
+            ref={(el) => {
+              if (el && row.lineId && !rowRefs.current.has(row.lineId)) {
+                rowRefs.current.set(row.lineId, el);
+              }
+            }}
+            className={cls}
+            onClick={row.lineId ? () => onSelectLine(row.lineId!) : undefined}
+            onDoubleClick={
+              row.lineId && onOpenLineInStudio
+                ? () => onOpenLineInStudio(row.lineId!)
+                : undefined
+            }
+            onMouseEnter={row.lineId ? () => onHoverLine(row.lineId!) : undefined}
+            onMouseLeave={row.lineId ? () => onHoverLine(null) : undefined}
+          >
+            <span className="xml-line-num mono-num">{row.num}</span>
+            <pre className="xml-line-text">{row.text || " "}</pre>
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
 export function ReadingView({
   page,
   pageIndex,
@@ -154,38 +345,108 @@ export function ReadingView({
   editorFontSize,
   selectedLineId,
   busy = false,
+  lang,
+  projectName,
   t,
   onChangeFontSize,
   onPrevPage,
   onNextPage,
   onSelectLine,
   onOpenLineInStudio,
-  onExportReprintPage,
+  onExportPage,
   onCopySuccess,
 }: ReadingViewProps) {
   const [copied, setCopied] = useState(false);
-  const [layoutMode, setLayoutMode] = useState<"flow" | "reprint">("flow");
+  const [previewFormat, setPreviewFormat] =
+    useState<PagePreviewFormat>("reprint-pdf");
+  const [compareScan, setCompareScan] = useState(true);
+  const [syncScroll, setSyncScroll] = useState(true);
   const [paper, setPaper] = useState<ReprintPaper>("warm");
-  const [compareScan, setCompareScan] = useState(false);
+  const [pdfLayerStrength, setPdfLayerStrength] = useState<"strong" | "subtle">(
+    "strong"
+  );
+  const [sourceMode, setSourceMode] = useState<"rendered" | "source">("rendered");
   const [dehyphenate, setDehyphenate] = useState(false);
-  const [dehyphData, setDehypData] = useState<DehyphenatedPageResponse | null>(null);
+  const [hoveredLineId, setHoveredLineId] = useState<string | null>(null);
+
+  const [dehyphData, setDehypData] = useState<DehyphenatedPageResponse | null>(
+    null
+  );
   const [dehyphSig, setDehypSig] = useState<string>("");
 
-  const pageSig = useMemo(
-    () =>
-      page
-        ? `${page.id}::${page.regions.map((r) => r.lines.map((l) => l.text).join("|")).join(";")}`
-        : "",
-    [page]
+  const [previewData, setPreviewData] = useState<PagePreviewResponse | null>(
+    null
+  );
+  const [previewSig, setPreviewSig] = useState<string>("");
+  const [previewLoading, setPreviewLoading] = useState(false);
+  const [previewError, setPreviewError] = useState<string | null>(null);
+
+  const scanPaneRef = useRef<HTMLDivElement | null>(null);
+  const previewPaneRef = useRef<HTMLDivElement | null>(null);
+  const scrollLockRef = useRef<"scan" | "preview" | null>(null);
+
+  const formatOptions = useMemo<Array<SelectOption<PagePreviewFormat>>>(
+    () => [
+      { value: "reprint-pdf", label: t.previewFmtReprint, badge: "1:1" },
+      { value: "pdf", label: t.previewFmtPdf, badge: "PDF" },
+      { value: "html-reader", label: t.previewFmtHtmlReader, badge: "HTML" },
+      { value: "docx", label: t.previewFmtDocx, badge: "DOCX" },
+      { value: "markdown", label: t.previewFmtMarkdown, badge: "MD" },
+      { value: "tei-lex0", label: t.previewFmtTeiLex0, badge: "Lex-0" },
+      { value: "tei", label: t.previewFmtTei, badge: "TEI" },
+      { value: "alto", label: t.previewFmtAlto, badge: "ALTO" },
+      { value: "pagexml", label: t.previewFmtPageXml, badge: "PAGE" },
+    ],
+    [t]
   );
 
+  const pageSig = useMemo(() => {
+    if (!page) return "";
+    return `${page.id}::${page.regions
+      .map(
+        (r) =>
+          `${r.id}[${r.region_type}]:` +
+          r.lines
+            .map(
+              (l) =>
+                `${l.id}=${l.text}#${l.styles
+                  .map((s) => `${s.offset}:${s.length}:${s.kind}`)
+                  .join(",")}`
+            )
+            .join("|")
+      )
+      .join(";")}`;
+  }, [page]);
+
+  const knownLineIds = useMemo(() => {
+    const ids = new Set<string>();
+    if (!page) return ids;
+    for (const reg of page.regions) {
+      for (const ln of reg.lines) {
+        ids.add(ln.id);
+      }
+    }
+    return ids;
+  }, [page]);
+
+  const effectiveDehyphenate = dehyphenate && DEHYPHEN_FORMATS.has(previewFormat);
+
+  // Fetch lightweight dehyphenated regions for client-rendered HTML Reader & DOCX
   useEffect(() => {
-    if (!dehyphenate || !page || layoutMode !== "flow") return;
+    const needsClientDehyphen =
+      effectiveDehyphenate &&
+      (previewFormat === "html-reader" || previewFormat === "docx");
+    if (!needsClientDehyphen || !page) return;
     if (dehyphData && dehyphSig === pageSig) return;
     let cancelled = false;
     fetch(apiUrl(`/api/pages/${encodeURIComponent(page.id)}/dehyphenated`))
-      .then((res) => (res.ok ? res.json() : Promise.reject(new Error(`HTTP ${res.status}`))))
-      .then((payload: DehyphenatedPageResponse) => {
+      .then(async (res) => {
+        if (!res.ok) {
+          throw await extractApiError(res, lang, "structure");
+        }
+        return (await res.json()) as DehyphenatedPageResponse;
+      })
+      .then((payload) => {
         if (!cancelled) {
           setDehypData(payload);
           setDehypSig(pageSig);
@@ -197,7 +458,74 @@ export function ReadingView({
     return () => {
       cancelled = true;
     };
-  }, [dehyphenate, layoutMode, page, pageSig, dehyphData, dehyphSig]);
+  }, [
+    effectiveDehyphenate,
+    previewFormat,
+    page,
+    pageSig,
+    dehyphData,
+    dehyphSig,
+    lang,
+  ]);
+
+  // Fetch exact single-page backend preview for Markdown / TEI Lex-0 / TEI / ALTO / PAGE XML
+  useEffect(() => {
+    if (!page || !SERVER_PREVIEW_FORMATS.has(previewFormat)) {
+      setPreviewError(null);
+      setPreviewLoading(false);
+      return;
+    }
+    const useDehyphenParam = XML_FORMATS.has(previewFormat)
+      ? false
+      : previewFormat === "tei"
+        ? dehyphenate
+        : effectiveDehyphenate;
+    const reqSig = `${pageSig}@@${previewFormat}@@${useDehyphenParam ? "1" : "0"}`;
+    if (previewData && previewSig === reqSig) {
+      return;
+    }
+    let cancelled = false;
+    setPreviewLoading(true);
+    setPreviewError(null);
+    const params = new URLSearchParams({
+      format: previewFormat,
+      dehyphenate: String(useDehyphenParam),
+    });
+    fetch(
+      apiUrl(`/api/pages/${encodeURIComponent(page.id)}/preview?${params.toString()}`)
+    )
+      .then(async (res) => {
+        if (!res.ok) {
+          throw await extractApiError(res, lang, "export");
+        }
+        return (await res.json()) as PagePreviewResponse;
+      })
+      .then((payload) => {
+        if (!cancelled) {
+          setPreviewData(payload);
+          setPreviewSig(reqSig);
+          setPreviewLoading(false);
+        }
+      })
+      .catch((err) => {
+        if (!cancelled) {
+          setPreviewError(formatUserError(err, lang, "export"));
+          setPreviewLoading(false);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    page,
+    pageSig,
+    previewFormat,
+    effectiveDehyphenate,
+    dehyphenate,
+    previewData,
+    previewSig,
+    lang,
+  ]);
 
   const textRefs = useRef<Map<string, SVGTextElement>>(new Map());
   const setTextRef = useCallback((lineId: string, el: SVGTextElement | null) => {
@@ -208,7 +536,7 @@ export function ReadingView({
     }
   }, []);
 
-  const reprintLines = useMemo(() => {
+  const svgLines = useMemo(() => {
     if (!page) return [];
     const out: Array<{
       line: TextLine;
@@ -223,14 +551,16 @@ export function ReadingView({
     for (const reg of page.regions) {
       const medianH = getRegionMedianHeight(reg, page.width, page.height);
       const factor = reg.region_type === "drop-capital" ? 0.76 : 0.56;
-      const defaultFill = reg.region_type === "drop-capital" ? "#A92626" : "#18181A";
+      const defaultFill =
+        reg.region_type === "drop-capital" ? "#A92626" : "#18181A";
       for (const line of reg.lines) {
         if (!line.text.trim()) continue;
         const segments = splitLineSegments(line, defaultFill);
         if (segments.length === 0) continue;
         const [x0, y0, x1, y1] = getLineBbox(line, page.width, page.height);
         const boxH = Math.max(8, y1 - y0);
-        const effH = boxH > medianH * 1.45 || boxH < medianH * 0.65 ? boxH : medianH;
+        const effH =
+          boxH > medianH * 1.45 || boxH < medianH * 0.65 ? boxH : medianH;
         const fontSize = Math.max(10, Math.min(300, effH * factor));
         const baseY = getBaselineY(line, y0, y1);
         out.push({ line, x0, y0, x1, y1, baseY, fontSize, segments });
@@ -251,8 +581,10 @@ export function ReadingView({
     return out;
   }, [page]);
 
+  const isSvgFormat = previewFormat === "reprint-pdf" || previewFormat === "pdf";
+
   useLayoutEffect(() => {
-    if (layoutMode !== "reprint" || !page) return;
+    if (!isSvgFormat || !page) return;
     let cancelled = false;
 
     const fitWidths = () => {
@@ -284,7 +616,29 @@ export function ReadingView({
     return () => {
       cancelled = true;
     };
-  }, [layoutMode, page, paper, compareScan, reprintLines]);
+  }, [isSvgFormat, previewFormat, page, paper, pdfLayerStrength, compareScan, svgLines]);
+
+  const handlePaneScroll = useCallback(
+    (source: "scan" | "preview") => {
+      if (!compareScan || !syncScroll) return;
+      if (scrollLockRef.current && scrollLockRef.current !== source) return;
+      const srcEl = source === "scan" ? scanPaneRef.current : previewPaneRef.current;
+      const dstEl = source === "scan" ? previewPaneRef.current : scanPaneRef.current;
+      if (!srcEl || !dstEl) return;
+      const srcMax = srcEl.scrollHeight - srcEl.clientHeight;
+      const dstMax = dstEl.scrollHeight - dstEl.clientHeight;
+      if (srcMax <= 0 || dstMax <= 0) return;
+      scrollLockRef.current = source;
+      const ratio = srcEl.scrollTop / srcMax;
+      dstEl.scrollTop = ratio * dstMax;
+      window.requestAnimationFrame(() => {
+        if (scrollLockRef.current === source) {
+          scrollLockRef.current = null;
+        }
+      });
+    },
+    [compareScan, syncScroll]
+  );
 
   if (!page) {
     return (
@@ -296,20 +650,28 @@ export function ReadingView({
   }
 
   const allText =
-    layoutMode === "flow" && dehyphenate && dehyphData
+    effectiveDehyphenate && dehyphData
       ? dehyphData.regions.map((r) => r.text).filter(Boolean).join("\n\n")
       : page.regions
           .map((r) => r.lines.map((l) => l.text).filter(Boolean).join("\n"))
           .filter(Boolean)
           .join("\n\n");
 
+  const isSourceActive =
+    XML_FORMATS.has(previewFormat) ||
+    ((previewFormat === "markdown" || previewFormat === "tei-lex0") &&
+      sourceMode === "source");
+
+  const copyPayload =
+    isSourceActive && previewData?.content ? previewData.content : allText;
+
   async function handleCopy() {
-    if (!allText) return;
+    if (!copyPayload) return;
     try {
-      await navigator.clipboard.writeText(allText);
+      await navigator.clipboard.writeText(copyPayload);
     } catch {
       const ta = document.createElement("textarea");
-      ta.value = allText;
+      ta.value = copyPayload;
       ta.style.position = "fixed";
       ta.style.opacity = "0";
       document.body.appendChild(ta);
@@ -322,79 +684,574 @@ export function ReadingView({
     window.setTimeout(() => setCopied(false), 1800);
   }
 
-  const reprintSvg = (
-    <svg
-      className={paper === "warm" ? "reprint-sheet-svg reprint-paper-warm" : "reprint-sheet-svg reprint-paper-white"}
-      viewBox={`0 0 ${page.width} ${page.height}`}
-      style={{ aspectRatio: `${page.width} / ${page.height}` }}
-      role="img"
-      aria-label={`${page.id} ${t.readingModeReprint}`}
-    >
-      <defs>
-        {ornamentRegions.map(({ id, bbox: [bx0, by0, bx1, by1] }) => (
-          <clipPath key={`clip-${id}`} id={`orn-clip-${page.id}-${id}`}>
-            <rect x={bx0} y={by0} width={bx1 - bx0} height={by1 - by0} />
-          </clipPath>
-        ))}
-      </defs>
+  const pageImageUrl = apiUrl(`/api/pages/${encodeURIComponent(page.id)}/image`);
+  const activeFmtOption = formatOptions.find((opt) => opt.value === previewFormat);
+  const totalLinesOnPage = page.regions.reduce((acc, r) => acc + r.lines.length, 0);
 
-      {ornamentRegions.map(({ id }) => (
-        <image
-          key={`orn-${id}`}
-          href={apiUrl(`/api/pages/${encodeURIComponent(page.id)}/image`)}
-          x={0}
-          y={0}
-          width={page.width}
-          height={page.height}
-          clipPath={`url(#orn-clip-${page.id}-${id})`}
-          style={{ mixBlendMode: "multiply" }}
-        />
-      ))}
+  const renderSvgSheet = (mode: "reprint-pdf" | "pdf") => {
+    const isPdfOverlay = mode === "pdf";
+    const sheetClass = isPdfOverlay
+      ? "reprint-sheet-svg reprint-paper-white"
+      : paper === "warm"
+        ? "reprint-sheet-svg reprint-paper-warm"
+        : "reprint-sheet-svg reprint-paper-white";
 
-      {reprintLines.map(({ line, x0, y0, x1, y1, baseY, fontSize, segments }) => {
-        const isSelected = line.id === selectedLineId;
-        const targetW = Math.max(8, x1 - x0);
-        return (
-          <g
-            key={line.id}
-            className={isSelected ? "reprint-svg-line selected" : "reprint-svg-line"}
-            onClick={() => onSelectLine(line.id)}
-            onDoubleClick={() => onOpenLineInStudio?.(line.id)}
-          >
-            <title>{onOpenLineInStudio ? t.readingDoubleClickHint : line.text}</title>
-            <rect
-              className="reprint-line-hit"
-              x={x0}
-              y={y0}
-              width={targetW}
-              height={Math.max(8, y1 - y0)}
-              rx={3}
-            />
-            <text
-              ref={(el) => setTextRef(line.id, el)}
-              data-target-width={targetW}
-              x={x0}
-              y={Math.max(fontSize, baseY)}
-              fontSize={fontSize}
-              className="reprint-svg-text archival-text"
-            >
-              {segments.map((seg, idx) => (
-                <tspan
-                  key={`${line.id}-seg-${idx}`}
-                  fill={seg.fill}
-                  fontWeight={seg.bold ? 700 : 400}
-                  fontStyle={seg.italic ? "italic" : "normal"}
-                  letterSpacing={seg.spaced ? "0.14em" : undefined}
-                >
-                  {seg.text}
-                </tspan>
+    return (
+      <svg
+        className={sheetClass}
+        viewBox={`0 0 ${page.width} ${page.height}`}
+        style={{ aspectRatio: `${page.width} / ${page.height}` }}
+        role="img"
+        aria-label={`${page.id} ${activeFmtOption?.label ?? mode}`}
+      >
+        {!isPdfOverlay && (
+          <>
+            <defs>
+              {ornamentRegions.map(({ id, bbox: [bx0, by0, bx1, by1] }) => (
+                <clipPath key={`clip-${id}`} id={`orn-clip-${page.id}-${id}`}>
+                  <rect x={bx0} y={by0} width={bx1 - bx0} height={by1 - by0} />
+                </clipPath>
               ))}
-            </text>
-          </g>
+            </defs>
+            {ornamentRegions.map(({ id }) => (
+              <image
+                key={`orn-${id}`}
+                href={pageImageUrl}
+                x={0}
+                y={0}
+                width={page.width}
+                height={page.height}
+                clipPath={`url(#orn-clip-${page.id}-${id})`}
+                style={{ mixBlendMode: "multiply" }}
+              />
+            ))}
+          </>
+        )}
+
+        {isPdfOverlay && (
+          <image
+            href={pageImageUrl}
+            x={0}
+            y={0}
+            width={page.width}
+            height={page.height}
+            opacity={pdfLayerStrength === "strong" ? 0.3 : 0.86}
+            className="pdf-overlay-scan"
+          />
+        )}
+
+        {svgLines.map(({ line, x0, y0, x1, y1, baseY, fontSize, segments }) => {
+          const isSelected = line.id === selectedLineId;
+          const isHovered = line.id === hoveredLineId;
+          const targetW = Math.max(8, x1 - x0);
+          const lineCls = [
+            "reprint-svg-line",
+            isSelected ? "selected" : "",
+            isHovered ? "hovered" : "",
+          ]
+            .filter(Boolean)
+            .join(" ");
+          return (
+            <g
+              key={line.id}
+              className={lineCls}
+              onClick={() => onSelectLine(line.id)}
+              onDoubleClick={() => onOpenLineInStudio?.(line.id)}
+              onMouseEnter={() => setHoveredLineId(line.id)}
+              onMouseLeave={() => setHoveredLineId(null)}
+            >
+              <title>{onOpenLineInStudio ? t.previewEditHint : line.text}</title>
+              <rect
+                className={isPdfOverlay ? "reprint-line-hit pdf-line-hit" : "reprint-line-hit"}
+                x={x0}
+                y={y0}
+                width={targetW}
+                height={Math.max(8, y1 - y0)}
+                rx={3}
+              />
+              <text
+                ref={(el) => setTextRef(line.id, el)}
+                data-target-width={targetW}
+                x={x0}
+                y={Math.max(fontSize, baseY)}
+                fontSize={fontSize}
+                className="reprint-svg-text archival-text"
+                fillOpacity={isPdfOverlay && pdfLayerStrength === "subtle" ? 0.72 : 1}
+              >
+                {segments.map((seg, idx) => (
+                  <tspan
+                    key={`${line.id}-seg-${idx}`}
+                    fill={
+                      isPdfOverlay && pdfLayerStrength === "subtle"
+                        ? "#1d4ed8"
+                        : seg.fill
+                    }
+                    fontWeight={seg.bold ? 700 : 400}
+                    fontStyle={seg.italic ? "italic" : "normal"}
+                    letterSpacing={seg.spaced ? "0.14em" : undefined}
+                  >
+                    {seg.text}
+                  </tspan>
+                ))}
+              </text>
+            </g>
+          );
+        })}
+      </svg>
+    );
+  };
+
+  const renderLineRow = (
+    line: {
+      id: string;
+      text: string;
+      styles: ColorSpan[];
+      reading_order?: number;
+      status?: TextLine["status"];
+    },
+    extraClass = "reading-line archival-text",
+    showGutter = true
+  ) => {
+    const isSel = line.id === selectedLineId;
+    const isHov = line.id === hoveredLineId;
+    const cls = [extraClass, isSel ? "selected" : "", isHov ? "hovered" : ""]
+      .filter(Boolean)
+      .join(" ");
+    return (
+      <div
+        key={line.id}
+        onClick={() => onSelectLine(line.id)}
+        onDoubleClick={() => onOpenLineInStudio?.(line.id)}
+        onMouseEnter={() => setHoveredLineId(line.id)}
+        onMouseLeave={() => setHoveredLineId(null)}
+        title={t.previewEditHint}
+        className={cls}
+      >
+        {showGutter && (
+          <span
+            className={`reading-gutter status-${line.status ?? "ok"} mono-num`}
+          >
+            {(line.reading_order ?? 0) + 1}
+          </span>
+        )}
+        <span className="reading-line-body">
+          {renderStyledLineText(line.text, line.styles, t.emptyLinePlaceholder)}
+        </span>
+      </div>
+    );
+  };
+
+  const renderPreviewBody = () => {
+    if (previewFormat === "reprint-pdf" || previewFormat === "pdf") {
+      if (!allText && ornamentRegions.length === 0) {
+        return (
+          <article className="reading-sheet">
+            <p className="reading-empty">{t.readingEmpty}</p>
+          </article>
         );
-      })}
-    </svg>
+      }
+      return (
+        <div className="preview-svg-wrap">{renderSvgSheet(previewFormat)}</div>
+      );
+    }
+
+    if (SERVER_PREVIEW_FORMATS.has(previewFormat)) {
+      if (previewLoading && !previewData) {
+        return (
+          <article className="reading-sheet">
+            <p className="muted">{t.previewLoading}</p>
+          </article>
+        );
+      }
+      if (previewError) {
+        return (
+          <article className="reading-sheet">
+            <p className="reading-empty">{previewError}</p>
+          </article>
+        );
+      }
+    }
+
+    if (XML_FORMATS.has(previewFormat)) {
+      return (
+        <SourcePreviewSheet
+          content={previewData?.content ?? ""}
+          pageId={page.id}
+          knownLineIds={knownLineIds}
+          selectedLineId={selectedLineId}
+          hoveredLineId={hoveredLineId}
+          isXml={true}
+          onSelectLine={onSelectLine}
+          onHoverLine={setHoveredLineId}
+          onOpenLineInStudio={onOpenLineInStudio}
+        />
+      );
+    }
+
+    if (previewFormat === "markdown") {
+      if (sourceMode === "source") {
+        return (
+          <SourcePreviewSheet
+            content={previewData?.content ?? ""}
+            pageId={page.id}
+            knownLineIds={knownLineIds}
+            selectedLineId={selectedLineId}
+            hoveredLineId={hoveredLineId}
+            isXml={false}
+            onSelectLine={onSelectLine}
+            onHoverLine={setHoveredLineId}
+            onOpenLineInStudio={onOpenLineInStudio}
+          />
+        );
+      }
+      return (
+        <article className="reading-sheet md-sheet">
+          <h1 className="md-h1">{projectName || "Typolith"}</h1>
+          <h2 className="md-h2 mono-num">{page.id}</h2>
+          {!allText ? (
+            <p className="reading-empty">{t.readingEmpty}</p>
+          ) : (
+            page.regions.map((reg) => {
+              const nonEmpty = reg.lines.filter((ln) => ln.text.trim());
+              if (nonEmpty.length === 0) return null;
+              const isHeading = reg.region_type === "heading";
+              return (
+                <section key={reg.id} className="md-region">
+                  {isHeading ? (
+                    <div className="md-h3">
+                      {nonEmpty.map((ln) =>
+                        renderLineRow(ln, "md-line md-heading-line archival-text", false)
+                      )}
+                    </div>
+                  ) : effectiveDehyphenate && dehyphData ? (
+                    <p className="reading-joined-para archival-text">
+                      {renderStyledLineText(
+                        dehyphData.regions.find((r) => r.region_id === reg.id)?.text ??
+                          nonEmpty.map((l) => l.text).join(" "),
+                        dehyphData.regions.find((r) => r.region_id === reg.id)?.styles ??
+                          [],
+                        t.emptyLinePlaceholder
+                      )}
+                    </p>
+                  ) : (
+                    nonEmpty.map((ln) =>
+                      renderLineRow(ln, "md-line archival-text", false)
+                    )
+                  )}
+                </section>
+              );
+            })
+          )}
+        </article>
+      );
+    }
+
+    if (previewFormat === "tei-lex0") {
+      if (sourceMode === "source") {
+        return (
+          <SourcePreviewSheet
+            content={previewData?.content ?? ""}
+            pageId={page.id}
+            knownLineIds={knownLineIds}
+            selectedLineId={selectedLineId}
+            hoveredLineId={hoveredLineId}
+            isXml={true}
+            onSelectLine={onSelectLine}
+            onHoverLine={setHoveredLineId}
+            onOpenLineInStudio={onOpenLineInStudio}
+          />
+        );
+      }
+
+      const lexHeaders = previewData?.headers ?? [];
+      const lexFront = previewData?.front_lines ?? [];
+      const lexEntries = previewData?.entries ?? [];
+
+      return (
+        <article className="reading-sheet lex-sheet">
+          {lexHeaders.length > 0 && (
+            <div className="lex-running-headers">
+              {lexHeaders.map((hdr) => (
+                <button
+                  key={`hdr-${hdr.line_id}`}
+                  type="button"
+                  className={
+                    hdr.line_id === selectedLineId
+                      ? "lex-header-pill selected"
+                      : hdr.line_id === hoveredLineId
+                        ? "lex-header-pill hovered"
+                        : "lex-header-pill"
+                  }
+                  onClick={() => onSelectLine(hdr.line_id)}
+                  onMouseEnter={() => setHoveredLineId(hdr.line_id)}
+                  onMouseLeave={() => setHoveredLineId(null)}
+                >
+                  {hdr.text}
+                </button>
+              ))}
+            </div>
+          )}
+
+          {lexEntries.length === 0 && (
+            <div className="reading-dehyphen-banner">
+              <span className="muted">{t.previewLexNoEntries}</span>
+            </div>
+          )}
+
+          {lexFront.length > 0 && (
+            <section className="lex-front-block">
+              {lexFront.map((ln) =>
+                renderLineRow(
+                  { id: ln.line_id, text: ln.text, styles: ln.styles },
+                  "lex-entry-line archival-text",
+                  false
+                )
+              )}
+            </section>
+          )}
+
+          <div className="lex-entries-list">
+            {lexEntries.map((entry) => {
+              const isHeadSel = entry.headword_line_id === selectedLineId;
+              const isHeadHov = entry.headword_line_id === hoveredLineId;
+              return (
+                <section key={entry.id} className="lex-card">
+                  <div
+                    className={[
+                      "lex-card-head",
+                      isHeadSel ? "selected" : "",
+                      isHeadHov ? "hovered" : "",
+                    ]
+                      .filter(Boolean)
+                      .join(" ")}
+                    onClick={() => onSelectLine(entry.headword_line_id)}
+                    onDoubleClick={() => onOpenLineInStudio?.(entry.headword_line_id)}
+                    onMouseEnter={() => setHoveredLineId(entry.headword_line_id)}
+                    onMouseLeave={() => setHoveredLineId(null)}
+                    title={t.previewEditHint}
+                  >
+                    <span className="lex-headword archival-text">
+                      {entry.headword}
+                    </span>
+                    {entry.rest_first_line && !effectiveDehyphenate && (
+                      <span className="lex-head-rest archival-text">
+                        {" "}
+                        {renderStyledLineText(
+                          entry.rest_first_line,
+                          entry.rest_first_styles,
+                          ""
+                        )}
+                      </span>
+                    )}
+                  </div>
+
+                  {effectiveDehyphenate && entry.joined_text ? (
+                    <p
+                      className="lex-entry-joined archival-text"
+                      onClick={() => onSelectLine(entry.headword_line_id)}
+                    >
+                      {renderStyledLineText(
+                        entry.joined_text,
+                        entry.joined_styles ?? [],
+                        ""
+                      )}
+                    </p>
+                  ) : (
+                    entry.lines.length > 0 && (
+                      <div className="lex-entry-lines">
+                        {entry.lines.map((ln) =>
+                          renderLineRow(
+                            { id: ln.line_id, text: ln.text, styles: ln.styles },
+                            "lex-entry-line archival-text",
+                            false
+                          )
+                        )}
+                      </div>
+                    )
+                  )}
+                </section>
+              );
+            })}
+          </div>
+        </article>
+      );
+    }
+
+    if (previewFormat === "docx") {
+      return (
+        <article className="docx-sheet">
+          <div className="docx-doc-title">{projectName || "Typolith"}</div>
+          <div className="docx-page-heading mono-num">{page.id}</div>
+          {!allText ? (
+            <p className="reading-empty">{t.readingEmpty}</p>
+          ) : effectiveDehyphenate && dehyphData ? (
+            <>
+              <div className="reading-dehyphen-banner">
+                <span className="cluster-reason-tag">
+                  {t.structJoinsCount}: {dehyphData.total_joins}
+                </span>
+                <span className="muted">{t.structOriginalPreservedNote}</span>
+              </div>
+              {dehyphData.regions.map((reg) =>
+                reg.region_type === "heading" ? (
+                  <h3 key={reg.region_id} className="docx-region-heading archival-text">
+                    {renderStyledLineText(reg.text, reg.styles, t.emptyLinePlaceholder)}
+                  </h3>
+                ) : (
+                  <p key={reg.region_id} className="docx-para archival-text">
+                    {renderStyledLineText(reg.text, reg.styles, t.emptyLinePlaceholder)}
+                  </p>
+                )
+              )}
+            </>
+          ) : (
+            page.regions.map((reg) => {
+              const nonEmpty = reg.lines.filter((ln) => ln.text.trim());
+              if (nonEmpty.length === 0) return null;
+              const isHeading = reg.region_type === "heading";
+              return (
+                <section
+                  key={reg.id}
+                  className={isHeading ? "docx-region docx-region-heading" : "docx-region"}
+                >
+                  {nonEmpty.map((ln) =>
+                    renderLineRow(
+                      ln,
+                      isHeading
+                        ? "docx-line docx-line-heading archival-text"
+                        : "docx-line archival-text",
+                      false
+                    )
+                  )}
+                </section>
+              );
+            })
+          )}
+        </article>
+      );
+    }
+
+    // Default: html-reader
+    return (
+      <article className="reading-sheet">
+        {!allText ? (
+          <p className="reading-empty">{t.readingEmpty}</p>
+        ) : effectiveDehyphenate && dehyphData ? (
+          <>
+            <div className="reading-dehyphen-banner">
+              <span className="cluster-reason-tag">
+                {t.structJoinsCount}: {dehyphData.total_joins}
+              </span>
+              <span className="muted">{t.structOriginalPreservedNote}</span>
+            </div>
+            {dehyphData.regions.map((reg) => (
+              <section key={reg.region_id} className="reading-region">
+                <p className="reading-joined-para archival-text">
+                  {renderStyledLineText(
+                    reg.text,
+                    reg.styles,
+                    t.emptyLinePlaceholder
+                  )}
+                </p>
+              </section>
+            ))}
+          </>
+        ) : (
+          page.regions.map((reg) => (
+            <section key={reg.id} className="reading-region">
+              {reg.lines.map((line) => renderLineRow(line))}
+            </section>
+          ))
+        )}
+      </article>
+    );
+  };
+
+  const scanPaneNode = (
+    <div className="preview-pane-shell">
+      <div className="preview-pane-bar">
+        <span>{t.previewScanPaneTitle}</span>
+        <span className="mono-num muted">
+          {page.width}×{page.height} · {totalLinesOnPage} {t.linesCount}
+        </span>
+      </div>
+      <div
+        ref={scanPaneRef}
+        className="preview-pane-scroll preview-scan-scroll"
+        onScroll={() => handlePaneScroll("scan")}
+      >
+        <div className="preview-svg-wrap">
+          <svg
+            className="reprint-sheet-svg"
+            viewBox={`0 0 ${page.width} ${page.height}`}
+            style={{ aspectRatio: `${page.width} / ${page.height}` }}
+            role="img"
+            aria-label={page.id}
+          >
+            <image
+              href={pageImageUrl}
+              x={0}
+              y={0}
+              width={page.width}
+              height={page.height}
+            />
+            {page.regions.flatMap((r) => r.lines).map((ln) => {
+              const pts = ln.polygon.length > 0 ? ln.polygon : ln.baseline;
+              if (pts.length === 0) return null;
+              const pointsAttr = pts.map(([px, py]) => `${px},${py}`).join(" ");
+              const isSel = ln.id === selectedLineId;
+              const isHov = ln.id === hoveredLineId;
+              const polyCls = [
+                "reprint-scan-poly",
+                isSel ? "selected" : "",
+                isHov ? "hovered" : "",
+              ]
+                .filter(Boolean)
+                .join(" ");
+              return (
+                <polygon
+                  key={`scan-hit-${ln.id}`}
+                  points={pointsAttr}
+                  className={polyCls}
+                  onClick={() => onSelectLine(ln.id)}
+                  onDoubleClick={() => onOpenLineInStudio?.(ln.id)}
+                  onMouseEnter={() => setHoveredLineId(ln.id)}
+                  onMouseLeave={() => setHoveredLineId(null)}
+                >
+                  <title>{ln.text || t.emptyLinePlaceholder}</title>
+                </polygon>
+              );
+            })}
+          </svg>
+        </div>
+      </div>
+    </div>
   );
+
+  const previewPaneNode = (
+    <div className="preview-pane-shell">
+      <div className="preview-pane-bar">
+        <span>{activeFmtOption?.label ?? previewFormat}</span>
+        <span className="mono-num muted">
+          {previewData?.filename ?? page.id}
+        </span>
+      </div>
+      <div
+        ref={previewPaneRef}
+        className="preview-pane-scroll"
+        onScroll={() => handlePaneScroll("preview")}
+      >
+        {renderPreviewBody()}
+      </div>
+    </div>
+  );
+
+  const showSourceSwitch =
+    previewFormat === "markdown" || previewFormat === "tei-lex0";
+  const showDehyphenBtn =
+    DEHYPHEN_FORMATS.has(previewFormat) &&
+    !(showSourceSwitch && sourceMode === "source" && previewFormat === "tei-lex0");
+  const showFontControls = !isSvgFormat && !isSourceActive;
 
   return (
     <div className="reading-view">
@@ -430,69 +1287,108 @@ export function ReadingView({
         </div>
 
         <div className="reading-header-actions">
-          <div className="reprint-seg-toggle" role="tablist" aria-label={t.readingModeReprint}>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={layoutMode === "flow"}
-              className={layoutMode === "flow" ? "reprint-seg-btn active" : "reprint-seg-btn"}
-              onClick={() => setLayoutMode("flow")}
-            >
-              {t.readingModeFlow}
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={layoutMode === "reprint"}
-              className={layoutMode === "reprint" ? "reprint-seg-btn active" : "reprint-seg-btn"}
-              onClick={() => setLayoutMode("reprint")}
-            >
-              {t.readingModeReprint}
-            </button>
+          <div className="preview-format-picker">
+            <CustomSelect<PagePreviewFormat>
+              value={previewFormat}
+              options={formatOptions}
+              onChange={(fmt) => setPreviewFormat(fmt)}
+              size="sm"
+              ariaLabel={t.previewFormatLabel}
+            />
           </div>
 
-          {layoutMode === "reprint" ? (
+          <button
+            type="button"
+            className={compareScan ? "mini-action-btn active" : "mini-action-btn"}
+            onClick={() => setCompareScan((prev) => !prev)}
+            title={t.reprintCompareScan}
+          >
+            <Columns2 size={14} />
+            <span>{t.reprintCompareScan}</span>
+          </button>
+
+          {compareScan && (
+            <button
+              type="button"
+              className={syncScroll ? "mini-action-btn active" : "mini-action-btn"}
+              onClick={() => setSyncScroll((prev) => !prev)}
+              title={t.previewSyncScrollTip}
+            >
+              <Link2 size={14} />
+              <span>{t.previewSyncScroll}</span>
+            </button>
+          )}
+
+          {previewFormat === "reprint-pdf" && (
+            <button
+              type="button"
+              className="mini-action-btn"
+              onClick={() => setPaper((prev) => (prev === "warm" ? "white" : "warm"))}
+              title={paper === "warm" ? t.reprintPaperWarm : t.reprintPaperWhite}
+            >
+              <span>{paper === "warm" ? t.reprintPaperWarm : t.reprintPaperWhite}</span>
+            </button>
+          )}
+
+          {previewFormat === "pdf" && (
+            <button
+              type="button"
+              className={
+                pdfLayerStrength === "subtle" ? "mini-action-btn active" : "mini-action-btn"
+              }
+              onClick={() =>
+                setPdfLayerStrength((prev) => (prev === "strong" ? "subtle" : "strong"))
+              }
+            >
+              <span>
+                {pdfLayerStrength === "strong"
+                  ? t.previewPdfOverlayStrong
+                  : t.previewPdfOverlayDim}
+              </span>
+            </button>
+          )}
+
+          {showSourceSwitch && (
+            <div className="reprint-seg-toggle" role="tablist">
+              <button
+                type="button"
+                role="tab"
+                aria-selected={sourceMode === "rendered"}
+                className={
+                  sourceMode === "rendered" ? "reprint-seg-btn active" : "reprint-seg-btn"
+                }
+                onClick={() => setSourceMode("rendered")}
+              >
+                {t.previewViewRendered}
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={sourceMode === "source"}
+                className={
+                  sourceMode === "source" ? "reprint-seg-btn active" : "reprint-seg-btn"
+                }
+                onClick={() => setSourceMode("source")}
+              >
+                {t.previewViewSource}
+              </button>
+            </div>
+          )}
+
+          {showDehyphenBtn && (
+            <button
+              type="button"
+              className={dehyphenate ? "mini-action-btn active" : "mini-action-btn"}
+              onClick={() => setDehyphenate((prev) => !prev)}
+              title={t.readingDehyphenTip}
+            >
+              <WrapText size={14} />
+              <span>{t.readingDehyphenBtn}</span>
+            </button>
+          )}
+
+          {showFontControls && (
             <>
-              <button
-                type="button"
-                className={compareScan ? "mini-action-btn active" : "mini-action-btn"}
-                onClick={() => setCompareScan((prev) => !prev)}
-                title={t.reprintCompareScan}
-              >
-                <Columns2 size={14} />
-                <span>{t.reprintCompareScan}</span>
-              </button>
-              <button
-                type="button"
-                className="mini-action-btn"
-                onClick={() => setPaper((prev) => (prev === "warm" ? "white" : "warm"))}
-                title={paper === "warm" ? t.reprintPaperWarm : t.reprintPaperWhite}
-              >
-                <span>{paper === "warm" ? t.reprintPaperWarm : t.reprintPaperWhite}</span>
-              </button>
-              {onExportReprintPage && (
-                <button
-                  type="button"
-                  className="tb-btn"
-                  disabled={busy || !allText}
-                  onClick={() => onExportReprintPage(paper)}
-                >
-                  <Download size={14} />
-                  <span>{t.reprintDownloadPdf}</span>
-                </button>
-              )}
-            </>
-          ) : (
-            <>
-              <button
-                type="button"
-                className={dehyphenate ? "mini-action-btn active" : "mini-action-btn"}
-                onClick={() => setDehyphenate((prev) => !prev)}
-                title={t.readingDehyphenTip}
-              >
-                <WrapText size={14} />
-                <span>{t.readingDehyphenBtn}</span>
-              </button>
               <button
                 type="button"
                 className="mini-action-btn"
@@ -514,105 +1410,46 @@ export function ReadingView({
             </>
           )}
 
-          <button type="button" className="tb-btn" disabled={!allText} onClick={() => void handleCopy()}>
+          {onExportPage && (
+            <button
+              type="button"
+              className="tb-btn"
+              disabled={busy || (!allText && ornamentRegions.length === 0)}
+              onClick={() =>
+                onExportPage(previewFormat, {
+                  paper,
+                  includeOrnaments: true,
+                  dehyphenate: effectiveDehyphenate,
+                })
+              }
+            >
+              <Download size={14} />
+              <span>{t.previewDownloadPage}</span>
+            </button>
+          )}
+
+          <button
+            type="button"
+            className="tb-btn"
+            disabled={!copyPayload}
+            onClick={() => void handleCopy()}
+          >
             {copied ? <Check size={15} /> : <Copy size={15} />}
-            <span>{t.copyPageText}</span>
+            <span>{isSourceActive ? t.previewCopyCode : t.copyPageText}</span>
           </button>
         </div>
       </div>
 
-      {layoutMode === "flow" ? (
-        <article className="reading-sheet">
-          {!allText ? (
-            <p className="reading-empty">{t.readingEmpty}</p>
-          ) : dehyphenate && dehyphData ? (
-            <>
-              <div className="reading-dehyphen-banner">
-                <span className="cluster-reason-tag">
-                  {t.structJoinsCount}: {dehyphData.total_joins}
-                </span>
-                <span className="muted">{t.structOriginalPreservedNote}</span>
-              </div>
-              {dehyphData.regions.map((reg) => (
-                <section key={reg.region_id} className="reading-region">
-                  <p className="reading-joined-para archival-text">
-                    {renderStyledLineText(reg.text, reg.styles, t.emptyLinePlaceholder)}
-                  </p>
-                </section>
-              ))}
-            </>
-          ) : (
-            page.regions.map((reg) => (
-              <section key={reg.id} className="reading-region">
-                {reg.lines.map((line) => (
-                  <div
-                    key={line.id}
-                    onClick={() => onSelectLine(line.id)}
-                    onDoubleClick={() => onOpenLineInStudio?.(line.id)}
-                    title={onOpenLineInStudio ? t.readingDoubleClickHint : undefined}
-                    className={
-                      line.id === selectedLineId ? "reading-line selected archival-text" : "reading-line archival-text"
-                    }
-                  >
-                    <span className={`reading-gutter status-${line.status} mono-num`}>
-                      {line.reading_order + 1}
-                    </span>
-                    <span className="reading-line-body">
-                      {renderStyledLineText(line.text, line.styles, t.emptyLinePlaceholder)}
-                    </span>
-                  </div>
-                ))}
-              </section>
-            ))
-          )}
-        </article>
-      ) : (
-        <div className="reprint-stage">
-          {!allText && ornamentRegions.length === 0 ? (
-            <div className="reading-sheet">
-              <p className="reading-empty">{t.readingEmpty}</p>
-            </div>
-          ) : compareScan ? (
-            <div className="reprint-side-by-side">
-              <div className="reprint-pane">
-                <svg
-                  className="reprint-sheet-svg"
-                  viewBox={`0 0 ${page.width} ${page.height}`}
-                  style={{ aspectRatio: `${page.width} / ${page.height}` }}
-                  role="img"
-                  aria-label={page.id}
-                >
-                  <image
-                    href={apiUrl(`/api/pages/${encodeURIComponent(page.id)}/image`)}
-                    x={0}
-                    y={0}
-                    width={page.width}
-                    height={page.height}
-                  />
-                  {page.regions.flatMap((r) => r.lines).map((ln) => {
-                    const pts = ln.polygon.length > 0 ? ln.polygon : ln.baseline;
-                    if (pts.length === 0) return null;
-                    const pointsAttr = pts.map(([px, py]) => `${px},${py}`).join(" ");
-                    const isSel = ln.id === selectedLineId;
-                    return (
-                      <polygon
-                        key={`scan-hit-${ln.id}`}
-                        points={pointsAttr}
-                        className={isSel ? "reprint-scan-poly selected" : "reprint-scan-poly"}
-                        onClick={() => onSelectLine(ln.id)}
-                        onDoubleClick={() => onOpenLineInStudio?.(ln.id)}
-                      />
-                    );
-                  })}
-                </svg>
-              </div>
-              <div className="reprint-pane">{reprintSvg}</div>
-            </div>
-          ) : (
-            <div className="reprint-single-wrap">{reprintSvg}</div>
-          )}
-        </div>
-      )}
+      <div className="preview-stage">
+        {compareScan ? (
+          <div className="preview-split-stage">
+            {scanPaneNode}
+            {previewPaneNode}
+          </div>
+        ) : (
+          <div className="preview-single-stage">{previewPaneNode}</div>
+        )}
+      </div>
     </div>
   );
 }

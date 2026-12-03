@@ -1688,6 +1688,8 @@ export default function App() {
                 editorFontSize={editorFontSize}
                 selectedLineId={selectedLineId}
                 busy={busyAction !== null}
+                lang={lang}
+                projectName={project?.manifest.name}
                 t={t}
                 onChangeFontSize={handleChangeFontSize}
                 onPrevPage={handlePrevPage}
@@ -1697,12 +1699,9 @@ export default function App() {
                   setSelectedLineId(lid);
                   setWorkspaceMode("studio");
                 }}
-                onExportReprintPage={(paper) => {
+                onExportPage={(fmt, opts) => {
                   if (activePageId) {
-                    void handleExportDownload("reprint-pdf", 300, true, [activePageId], {
-                      paper,
-                      includeOrnaments: true,
-                    });
+                    void handleExportDownload(fmt, 300, false, [activePageId], opts);
                   }
                 }}
                 onCopySuccess={showNotice}
