@@ -8,7 +8,10 @@ import os
 import shutil
 import subprocess
 import tempfile
+import threading
 import unicodedata
+from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Literal
 
@@ -143,6 +146,34 @@ def resolve_onnx_threads(
         inter = 1 if cores <= 4 else min(2, max(1, cores // 4))
         return (cores, inter)
     raise ValueError(f"Unknown power_mode: {power_mode!r}")
+
+
+def resolve_onnx_line_workers(
+    power_mode: PowerMode = "normal",
+    cpu_count: int | None = None,
+) -> tuple[int, int]:
+    """Resolve (line_workers, intra_op_num_threads) for parallel ONNX CTC line inference."""
+    cores = max(1, int(cpu_count if cpu_count is not None else (os.cpu_count() or 4)))
+    if power_mode == "quiet":
+        intra, _ = resolve_onnx_threads("quiet", cpu_count=cores)
+        return (1, intra)
+    if power_mode == "normal":
+        workers = max(1, (cores * 3) // 4) if cores >= 4 else max(1, cores // 2)
+        return (workers, 1)
+    if power_mode == "max":
+        return (cores, 1)
+    raise ValueError(f"Unknown power_mode: {power_mode!r}")
+
+
+_OPTICAL_SESSION_CACHE: OrderedDict[tuple[Any, ...], Any] = OrderedDict()
+_OPTICAL_SESSION_CACHE_LOCK = threading.Lock()
+_OPTICAL_SESSION_CACHE_MAX = 4
+
+
+def clear_optical_session_cache() -> None:
+    """Clear cached ONNX Runtime optical inference sessions."""
+    with _OPTICAL_SESSION_CACHE_LOCK:
+        _OPTICAL_SESSION_CACHE.clear()
 
 
 def resolve_model_meta_path(model_path: Path, meta_path: Path | None = None) -> Path:
@@ -311,21 +342,49 @@ class OnnxCtcOpticalEngine:
             raise FileNotFoundError(f"ONNX model metadata not found: {resolved_meta}")
         self.meta = OnnxModelMeta.model_validate_json(resolved_meta.read_text(encoding="utf-8"))
 
-        intra_threads, inter_threads = resolve_onnx_threads(power_mode)
+        line_workers, intra_threads = resolve_onnx_line_workers(power_mode)
+        inter_threads = 1
         self.power_mode: PowerMode = power_mode
+        self.line_workers = line_workers
         self.intra_op_num_threads = intra_threads
         self.inter_op_num_threads = inter_threads
 
-        sess_options = ort.SessionOptions()
-        sess_options.intra_op_num_threads = intra_threads
-        sess_options.inter_op_num_threads = inter_threads
-
         self.providers = select_onnx_providers(ort.get_available_providers())
-        self.session = ort.InferenceSession(
-            str(self.model_path),
-            sess_options=sess_options,
-            providers=self.providers,
+        resolved_model = self.model_path.resolve()
+        st = resolved_model.stat()
+        cache_key = (
+            str(resolved_model),
+            st.st_mtime_ns,
+            st.st_size,
+            intra_threads,
+            inter_threads,
+            tuple(self.providers),
         )
+        with _OPTICAL_SESSION_CACHE_LOCK:
+            session = _OPTICAL_SESSION_CACHE.get(cache_key)
+            if session is not None:
+                _OPTICAL_SESSION_CACHE.move_to_end(cache_key)
+        if session is None:
+            sess_options = ort.SessionOptions()
+            sess_options.intra_op_num_threads = intra_threads
+            sess_options.inter_op_num_threads = inter_threads
+            sess_options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+            created = ort.InferenceSession(
+                str(resolved_model),
+                sess_options=sess_options,
+                providers=self.providers,
+            )
+            with _OPTICAL_SESSION_CACHE_LOCK:
+                existing = _OPTICAL_SESSION_CACHE.get(cache_key)
+                if existing is not None:
+                    _OPTICAL_SESSION_CACHE.move_to_end(cache_key)
+                    session = existing
+                else:
+                    _OPTICAL_SESSION_CACHE[cache_key] = created
+                    while len(_OPTICAL_SESSION_CACHE) > _OPTICAL_SESSION_CACHE_MAX:
+                        _OPTICAL_SESSION_CACHE.popitem(last=False)
+                    session = created
+        self.session = session
         self.input_name = self.session.get_inputs()[0].name
         self.output_name = self.session.get_outputs()[0].name
 
@@ -391,12 +450,14 @@ class OnnxCtcOpticalEngine:
     ) -> list[TextLine]:
         with Image.open(image_path) as im:
             rgb_img = im.convert("RGB")
+            rgb_img.load()
             rgb_np = np.asarray(rgb_img, dtype=np.uint8)
 
-        out: list[TextLine] = []
-        for line in lines:
+        out: list[TextLine | None] = [None] * len(lines)
+        pending: list[tuple[int, TextLine, np.ndarray]] = []
+        for idx, line in enumerate(lines):
             if line.status == "verified":
-                out.append(line)
+                out[idx] = line
                 continue
 
             if restore_scan != "off":
@@ -409,6 +470,10 @@ class OnnxCtcOpticalEngine:
                 normalize_dark=normalize_dark,
                 restore_scan=restore_scan,
             )
+            pending.append((idx, line, tensor))
+
+        def _infer_one(item: tuple[int, TextLine, np.ndarray]) -> tuple[int, TextLine]:
+            idx, line, tensor = item
             outputs = self.session.run([self.output_name], {self.input_name: tensor})
             logits = np.asarray(outputs[0], dtype=np.float32)
 
@@ -430,9 +495,19 @@ class OnnxCtcOpticalEngine:
             )
             if detect_rubric:
                 updated.styles = detect_rubric_spans(rgb_np, updated)
-            out.append(updated)
+            return idx, updated
 
-        return out
+        if self.line_workers > 1 and len(pending) > 1:
+            scheduled = sorted(pending, key=lambda item: (-int(item[2].shape[-1]), item[0]))
+            with ThreadPoolExecutor(max_workers=min(self.line_workers, len(scheduled))) as executor:
+                for idx, updated in executor.map(_infer_one, scheduled):
+                    out[idx] = updated
+        else:
+            for item in pending:
+                idx, updated = _infer_one(item)
+                out[idx] = updated
+
+        return [ln for ln in out if ln is not None]
 
 
 class KrakenOpticalEngine:

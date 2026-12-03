@@ -14,10 +14,12 @@ from PIL import Image, ImageDraw
 
 from typolith.api.app import create_app
 from typolith.cli import main as cli_main
-from typolith.engines.export_onnx import _build_alphabet_from_codec
+from typolith.engines.export_onnx import _build_alphabet_from_codec, quantize_onnx_model
 from typolith.engines.layout import ProjectionLayoutEngine
 from typolith.engines.optical import (
     OnnxCtcOpticalEngine,
+    clear_optical_session_cache,
+    resolve_onnx_line_workers,
     resolve_onnx_threads,
     select_onnx_providers,
 )
@@ -562,4 +564,195 @@ def test_deduplicate_overlapping_baselines() -> None:
     ]
     kept = _deduplicate_overlapping_baselines(items)
     assert [it["idx"] for it in kept] == [0, 3]
+
+
+def test_resolve_onnx_line_workers_and_parallel_consistency(tmp_path: Path) -> None:
+    from typolith.ir.models import TextLine
+
+    assert resolve_onnx_line_workers("quiet", cpu_count=1) == (1, 1)
+    assert resolve_onnx_line_workers("quiet", cpu_count=2) == (1, 1)
+    assert resolve_onnx_line_workers("quiet", cpu_count=4) == (1, 1)
+    assert resolve_onnx_line_workers("quiet", cpu_count=8) == (1, 2)
+    assert resolve_onnx_line_workers("quiet", cpu_count=16) == (1, 2)
+
+    assert resolve_onnx_line_workers("normal", cpu_count=1) == (1, 1)
+    assert resolve_onnx_line_workers("normal", cpu_count=2) == (1, 1)
+    assert resolve_onnx_line_workers("normal", cpu_count=4) == (3, 1)
+    assert resolve_onnx_line_workers("normal", cpu_count=8) == (6, 1)
+    assert resolve_onnx_line_workers("normal", cpu_count=16) == (12, 1)
+
+    assert resolve_onnx_line_workers("max", cpu_count=1) == (1, 1)
+    assert resolve_onnx_line_workers("max", cpu_count=2) == (2, 1)
+    assert resolve_onnx_line_workers("max", cpu_count=4) == (4, 1)
+    assert resolve_onnx_line_workers("max", cpu_count=8) == (8, 1)
+    assert resolve_onnx_line_workers("max", cpu_count=16) == (16, 1)
+
+    with pytest.raises(ValueError, match="Unknown power_mode"):
+        resolve_onnx_line_workers("turbo", cpu_count=8)  # type: ignore[arg-type]
+
+    # Multi-line page with varying line widths (so LPT reorders scheduling) + verified line protection
+    scan_path = tmp_path / "multiline.png"
+    im = Image.new("RGB", (600, 420), (255, 255, 255))
+    dr = ImageDraw.Draw(im)
+    widths = [90, 420, 180, 310, 60]
+    lines: list[TextLine] = []
+    for idx, w in enumerate(widths):
+        y0 = 30 + idx * 70
+        dr.rectangle((40, y0, 40 + w, y0 + 24), fill=(20, 20, 20))
+        ln = TextLine(
+            id=f"p0001_l{idx + 1:03d}",
+            reading_order=idx,
+            baseline=[(40, y0 + 22), (40 + w, y0 + 22)],
+            polygon=[(40, y0 - 6), (40 + w, y0 - 6), (40 + w, y0 + 28), (40, y0 + 28)],
+        )
+        if idx == 2:
+            ln.text = "Проверено"
+            ln.status = "verified"
+        lines.append(ln)
+    im.save(scan_path)
+
+    onnx_path = _build_synthetic_ctc_onnx(
+        tmp_path / "parallel.onnx",
+        alphabet=["", "С", "л", "о", "в", "о"],
+        sequence_indices=[1, 2, 3, 4, 5],
+        high_logit=8.0,
+    )
+    res_quiet = OnnxCtcOpticalEngine(onnx_path, power_mode="quiet").recognize_lines(scan_path, lines)
+    res_norm = OnnxCtcOpticalEngine(onnx_path, power_mode="normal").recognize_lines(scan_path, lines)
+    res_max = OnnxCtcOpticalEngine(onnx_path, power_mode="max").recognize_lines(scan_path, lines)
+
+    for res in (res_norm, res_max):
+        assert [ln.id for ln in res] == [ln.id for ln in res_quiet]
+        assert [ln.reading_order for ln in res] == [0, 1, 2, 3, 4]
+        assert [ln.text for ln in res] == [ln.text for ln in res_quiet]
+        assert [ln.status for ln in res] == [ln.status for ln in res_quiet]
+        assert res[2].status == "verified"
+        assert res[2].text == "Проверено"
+
+
+def test_optical_session_cache_reuse_and_invalidation(tmp_path: Path) -> None:
+    clear_optical_session_cache()
+    onnx_path = _build_synthetic_ctc_onnx(
+        tmp_path / "cached.onnx",
+        alphabet=["", "А", "Б"],
+        sequence_indices=[1, 2],
+        high_logit=8.0,
+    )
+    eng1 = OnnxCtcOpticalEngine(onnx_path, power_mode="normal")
+    eng2 = OnnxCtcOpticalEngine(onnx_path, power_mode="normal")
+    assert eng1.session is eng2.session
+
+    # Overwriting the model file (new size/mtime_ns) must invalidate cached session automatically
+    _build_synthetic_ctc_onnx(
+        onnx_path,
+        alphabet=["", "В", "Г", "Д"],
+        sequence_indices=[1, 2, 3],
+        high_logit=8.0,
+    )
+    eng3 = OnnxCtcOpticalEngine(onnx_path, power_mode="normal")
+    assert eng3.session is not eng1.session
+
+    clear_optical_session_cache()
+    eng4 = OnnxCtcOpticalEngine(onnx_path, power_mode="normal")
+    assert eng4.session is not eng3.session
+
+
+def _build_matmul_ctc_onnx(out_onnx: Path, alphabet: list[str]) -> Path:
+    """Create a valid ONNX CTC graph with a MatMul weight matrix so dynamic quantization converts it."""
+    num_classes = len(alphabet)
+    # Pool input (1, 1, 48, W) to (1, 1, 48) via ReduceMean across W? Use static time=2 with MatMul!
+    # Simpler: ReduceMean axes=[1,2] keeps (1, 1, W)? Let's use (1, 48) -> MatMul (48, C) -> Reshaped (1, 2, C)
+    # Build: ReduceMean(axes=[1, 3], keepdims=0) -> (1, 48) -> MatMul(W_proj[48, 2*C]) -> Reshape(1, 2, C)
+    w_proj = np.zeros((48, 2 * num_classes), dtype=np.float32)
+    # Bias outputs toward index 1 then index 2 via Add constant after MatMul
+    bias_vals = np.full((1, 2, num_classes), -2.0, dtype=np.float32)
+    bias_vals[0, 0, 1] = 8.0
+    bias_vals[0, 1, 2] = 8.0
+
+    w_init = helper.make_tensor("w_proj", TensorProto.FLOAT, list(w_proj.shape), w_proj.flatten().tolist())
+    shape_init = helper.make_tensor("out_shape", TensorProto.INT64, [3], [1, 2, num_classes])
+    bias_init = helper.make_tensor("bias_logits", TensorProto.FLOAT, list(bias_vals.shape), bias_vals.flatten().tolist())
+
+    n1 = helper.make_node("ReduceMean", inputs=["input"], outputs=["pooled"], axes=[1, 3], keepdims=0)
+    n2 = helper.make_node("MatMul", inputs=["pooled", "w_proj"], outputs=["mm"])
+    n3 = helper.make_node("Reshape", inputs=["mm", "out_shape"], outputs=["reshaped"])
+    n4 = helper.make_node("Add", inputs=["reshaped", "bias_logits"], outputs=["logits"])
+
+    graph = helper.make_graph(
+        [n1, n2, n3, n4],
+        "MatMulCTC",
+        [helper.make_tensor_value_info("input", TensorProto.FLOAT, [1, 1, 48, "width"])],
+        [helper.make_tensor_value_info("logits", TensorProto.FLOAT, [1, 2, num_classes])],
+        initializer=[w_init, shape_init, bias_init],
+    )
+    model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 17)])
+    model.ir_version = 9
+    onnx.checker.check_model(model)
+    out_onnx.write_bytes(model.SerializeToString())
+
+    meta_path = out_onnx.with_name(f"{out_onnx.stem}.typolith-model.json")
+    meta_path.write_text(
+        json.dumps(
+            {
+                "model_id": out_onnx.stem,
+                "alphabet": alphabet,
+                "blank_index": 0,
+                "input_height": 48,
+                "channels": 1,
+                "mean": 0.5,
+                "std": 0.5,
+                "input_layout": "NCHW",
+                "normalize_unicode": "NFC",
+                "max_width": 2048,
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    return out_onnx
+
+
+def test_quantize_onnx_model_and_cli(tmp_path: Path) -> None:
+    clear_optical_session_cache()
+    src_onnx = _build_matmul_ctc_onnx(tmp_path / "base_mm.onnx", alphabet=["", "А", "Б", "В"])
+    scan_path = tmp_path / "qpage.png"
+    _make_one_col_page(scan_path)
+    lines = ProjectionLayoutEngine().segment_page(scan_path, page_id="p0001", raise_top_px=52)[0].lines
+
+    q_out, q_meta = quantize_onnx_model(
+        src_onnx,
+        tmp_path / "quant_direct.onnx",
+        mode="all",
+        weight_type="qint8",
+        pre_process=False,
+    )
+    assert q_out.is_file() and q_meta.is_file()
+    meta_json = json.loads(q_meta.read_text(encoding="utf-8"))
+    assert meta_json["model_id"] == "quant_direct"
+    assert meta_json["alphabet"] == ["", "А", "Б", "В"]
+
+    eng_q = OnnxCtcOpticalEngine(q_out, power_mode="normal")
+    rec_q = eng_q.recognize_lines(scan_path, lines)
+    assert [ln.text for ln in rec_q] == ["АБ", "АБ"]
+
+    # CLI end-to-end check
+    cli_out = tmp_path / "quant_cli.onnx"
+    rc = cli_main(
+        [
+            "quantize-onnx",
+            str(src_onnx),
+            "--out",
+            str(cli_out),
+            "--mode",
+            "linear",
+            "--weight-type",
+            "quint8",
+        ]
+    )
+    assert rc == 0
+    assert cli_out.is_file()
+    assert cli_out.with_name("quant_cli.typolith-model.json").is_file()
+    rec_cli = OnnxCtcOpticalEngine(cli_out).recognize_lines(scan_path, lines)
+    assert [ln.text for ln in rec_cli] == ["АБ", "АБ"]
+
 

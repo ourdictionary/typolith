@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import json
+import tempfile
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 
 def _unwrap_index(val: object) -> int:
@@ -254,3 +255,64 @@ def export_kraken_to_onnx(weights_path: Path, out_onnx: Path, opset: int = 18) -
     meta_path = out_path.with_name(f"{out_path.stem}.typolith-model.json")
     meta_path.write_text(json.dumps(meta, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     return out_path, meta_path
+
+
+def quantize_onnx_model(
+    model_path: Path,
+    out_onnx: Path,
+    *,
+    mode: Literal["all", "linear"] = "all",
+    weight_type: Literal["quint8", "qint8"] = "quint8",
+    pre_process: bool = False,
+) -> tuple[Path, Path]:
+    """Dynamically quantize an exported ONNX CTC model to INT8/UINT8 for faster CPU inference."""
+    from typolith.engines.optical import resolve_model_meta_path
+
+    src_model = Path(model_path).resolve()
+    if not src_model.is_file():
+        raise FileNotFoundError(f"ONNX model not found: {src_model}")
+    src_meta = resolve_model_meta_path(src_model)
+    if not src_meta.is_file():
+        raise FileNotFoundError(f"ONNX model metadata not found: {src_meta}")
+
+    if mode not in {"all", "linear"}:
+        raise ValueError(f"Unknown quantization mode: {mode!r}")
+    if weight_type not in {"quint8", "qint8"}:
+        raise ValueError(f"Unknown weight_type: {weight_type!r}")
+
+    try:
+        from onnxruntime.quantization import QuantType, quantize_dynamic
+    except ImportError as exc:
+        raise RuntimeError(
+            "ONNX quantization requires `onnxruntime` with `onnxruntime.quantization`."
+        ) from exc
+
+    qtype = QuantType.QUInt8 if weight_type == "quint8" else QuantType.QInt8
+    op_types = ["MatMul", "Gemm"] if mode == "linear" else None
+
+    out_path = Path(out_onnx).resolve()
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        quant_input = src_model
+        if pre_process:
+            try:
+                from onnxruntime.quantization.shape_inference import quant_pre_process
+            except ImportError as exc:
+                raise RuntimeError(
+                    "ONNX quantization preprocessing requires `onnxruntime.quantization.shape_inference`."
+                ) from exc
+            pre_path = Path(tmp_dir) / f"{src_model.stem}.pre.onnx"
+            quant_pre_process(str(src_model), str(pre_path))
+            quant_input = pre_path
+
+        quant_kwargs: dict[str, Any] = {"weight_type": qtype}
+        if op_types is not None:
+            quant_kwargs["op_types_to_quantize"] = op_types
+        quantize_dynamic(str(quant_input), str(out_path), **quant_kwargs)
+
+    meta = json.loads(src_meta.read_text(encoding="utf-8"))
+    meta["model_id"] = out_path.stem
+    out_meta = out_path.with_name(f"{out_path.stem}.typolith-model.json")
+    out_meta.write_text(json.dumps(meta, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    return out_path, out_meta

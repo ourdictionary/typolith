@@ -1,7 +1,7 @@
 """Engine plugin interfaces and implementations for Typolith."""
 
 from .base import LayoutEngine, OpenAIVLMConfig, OpticalEngine, VLMVerifierEngine
-from .export_onnx import export_kraken_to_onnx
+from .export_onnx import export_kraken_to_onnx, quantize_onnx_model
 from .geometry import detect_rubric_spans, interpolate_baseline, is_rubric_mask, raise_polygon_top
 from .layout import (
     KrakenBllaLayoutEngine,
@@ -15,8 +15,10 @@ from .optical import (
     OnnxCtcOpticalEngine,
     OnnxModelMeta,
     available_optical_backends,
+    clear_optical_session_cache,
     ctc_greedy_decode,
     load_optical_engine,
+    resolve_onnx_line_workers,
     select_onnx_providers,
 )
 from .preprocess import detect_cinnabar_strength, enhance_cinnabar_crop, normalize_dark_crop
@@ -36,6 +38,7 @@ __all__ = [
     "VLMVerifierEngine",
     "available_layout_backends",
     "available_optical_backends",
+    "clear_optical_session_cache",
     "ctc_greedy_decode",
     "detect_cinnabar_strength",
     "detect_rubric_spans",
@@ -48,7 +51,9 @@ __all__ = [
     "needs_vlm_verification",
     "normalize_dark_crop",
     "prompt_for_profile",
+    "quantize_onnx_model",
     "raise_polygon_top",
     "resolve_default_layout_model_path",
+    "resolve_onnx_line_workers",
     "select_onnx_providers",
 ]

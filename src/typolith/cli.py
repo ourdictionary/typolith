@@ -16,7 +16,7 @@ import uvicorn
 
 from typolith.api.app import create_app
 from typolith.engines.base import OpenAIVLMConfig
-from typolith.engines.export_onnx import export_kraken_to_onnx
+from typolith.engines.export_onnx import export_kraken_to_onnx, quantize_onnx_model
 from typolith.engines.preprocess import DEFAULT_RESTORE_MODE
 from typolith.eval import (
     compare_models_ab,
@@ -152,6 +152,21 @@ def _cmd_export_onnx(args: argparse.Namespace) -> int:
         opset=args.opset,
     )
     print(f"Exported ONNX model to {out_onnx} and metadata to {meta_path}")
+    return 0
+
+
+def _cmd_quantize_onnx(args: argparse.Namespace) -> int:
+    src = Path(args.model)
+    out = Path(args.out) if args.out else src.with_name(f"{src.stem}_int8.onnx")
+    out_onnx, meta_path = quantize_onnx_model(
+        model_path=src,
+        out_onnx=out,
+        mode=args.mode,
+        weight_type=args.weight_type,
+        pre_process=args.pre_process,
+    )
+    size_mb = out_onnx.stat().st_size / (1024 * 1024)
+    print(f"Quantized ONNX model ({size_mb:.2f} MB) to {out_onnx} and metadata to {meta_path}")
     return 0
 
 
@@ -707,6 +722,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_exp.add_argument("out", help="Output .onnx file path")
     p_exp.add_argument("--opset", type=int, default=17, help="ONNX opset version")
     p_exp.set_defaults(func=_cmd_export_onnx)
+
+    p_q = sub.add_parser("quantize-onnx", help="Quantize an optical ONNX model to dynamic INT8/UINT8 + metadata JSON")
+    p_q.add_argument("model", help="Source .onnx optical model path")
+    p_q.add_argument("--out", default=None, help="Output quantized .onnx file path (default: <stem>_int8.onnx)")
+    p_q.add_argument("--mode", choices=["all", "linear"], default="all", help="Quantize all supported ops or linear layers only (default: all)")
+    p_q.add_argument("--weight-type", choices=["quint8", "qint8"], default="quint8", help="Dynamic quantization weight type (default: quint8)")
+    p_q.add_argument("--pre-process", action="store_true", help="Run ONNX shape inference preprocessing before quantization")
+    p_q.set_defaults(func=_cmd_quantize_onnx)
 
     p_ver = sub.add_parser("verify", help="Verify flagged or anomalous lines with an OpenAI-compatible VLM")
     p_ver.add_argument("project", help="Existing Typolith project directory")
