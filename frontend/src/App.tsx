@@ -17,6 +17,7 @@ import {
 import { PageCanvas } from "./components/PageCanvas";
 import { PageSidebar } from "./components/PageSidebar";
 import { ReadingView } from "./components/ReadingView";
+import { StructureModal } from "./components/StructureModal";
 import { TopBar } from "./components/TopBar";
 import { VirtualizedLineList } from "./components/VirtualizedLineList";
 import { WordClustersModal } from "./components/WordClustersModal";
@@ -65,7 +66,7 @@ function isEditableFocus(target: EventTarget | null): boolean {
   return target.isContentEditable;
 }
 
-type ModalKind = "import" | "export" | "vlm" | "train" | "replace" | "qa" | "clusters" | "settings" | "shortcuts" | "models" | "accuracy" | null;
+type ModalKind = "import" | "export" | "vlm" | "train" | "replace" | "qa" | "clusters" | "structure" | "settings" | "shortcuts" | "models" | "accuracy" | null;
 
 export default function App() {
   const [theme, setTheme] = useState<ThemeMode>(() => {
@@ -930,7 +931,7 @@ export default function App() {
       dpi = 300,
       onlyVerified = true,
       pageIds: string[] | null = null,
-      reprintOptions?: { paper?: ReprintPaper; includeOrnaments?: boolean }
+      reprintOptions?: { paper?: ReprintPaper; includeOrnaments?: boolean; dehyphenate?: boolean }
     ) => {
       setBusyAction("export");
       setActivity({
@@ -955,6 +956,7 @@ export default function App() {
             page_ids: pageIds && pageIds.length > 0 ? pageIds : undefined,
             paper: reprintOptions?.paper ?? "white",
             include_ornaments: reprintOptions?.includeOrnaments ?? true,
+            dehyphenate: reprintOptions?.dehyphenate ?? false,
           }),
         });
         if (!res.ok) {
@@ -1679,6 +1681,7 @@ export default function App() {
             onOpenReplace={() => setActiveModal("replace")}
             onOpenQa={() => setActiveModal("qa")}
             onOpenClusters={() => setActiveModal("clusters")}
+            onOpenStructure={() => setActiveModal("structure")}
             searchInputRef={searchInputRef}
           />
         )}
@@ -1914,6 +1917,27 @@ export default function App() {
               setActivePage(refreshed);
             }
             showNotice(`${t.clustersAppliedMsg}: ${res.occurrences_replaced} (${res.lines_changed})`);
+          }}
+          onClose={() => setActiveModal(null)}
+        />
+      )}
+
+      {activeModal === "structure" && (
+        <StructureModal
+          t={t}
+          activePageId={activePageId}
+          onJumpLine={(pid, lid) => {
+            setActivePageId(pid);
+            setSelectedLineId(lid);
+          }}
+          onRefreshPage={async () => {
+            await loadOverview();
+            if (activePageId) {
+              const refreshed = (await fetch(
+                apiUrl(`/api/pages/${encodeURIComponent(activePageId)}`)
+              ).then((r) => r.json())) as Page;
+              setActivePage(refreshed);
+            }
           }}
           onClose={() => setActiveModal(null)}
         />

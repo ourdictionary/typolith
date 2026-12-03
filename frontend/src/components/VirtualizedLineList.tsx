@@ -1,6 +1,6 @@
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { ArrowDown, ArrowUp, ArrowUpDown, CheckCheck, ScanText } from "lucide-react";
-import { type ReactNode, useEffect, useMemo, useRef } from "react";
+import { type CSSProperties, type ReactNode, useEffect, useMemo, useRef } from "react";
 import type { Messages } from "../i18n";
 import type { ColorSpan, FlaggedSortMode, TextLine } from "../types";
 
@@ -47,14 +47,21 @@ export function renderStyledLineText(
       parts.push(text.slice(cursor, start));
     }
     if (end > start) {
-      const spanStyle =
-        span.kind === "italic"
-          ? { fontStyle: "italic" as const }
-          : span.kind === "bold"
-            ? { fontWeight: 700 }
-            : { color: span.color || "var(--rubric)", fontWeight: 600 };
+      let spanStyle: CSSProperties | undefined;
+      let spanClass = "";
+      if (span.kind === "italic") {
+        spanStyle = { fontStyle: "italic" };
+      } else if (span.kind === "bold") {
+        spanStyle = { fontWeight: 700 };
+      } else if (span.kind === "spaced") {
+        spanStyle = { letterSpacing: "0.14em" };
+      } else if (span.kind === "greek" || span.kind === "latin" || span.kind === "cs") {
+        spanClass = `span-script-${span.kind}`;
+      } else {
+        spanStyle = { color: span.color || "var(--rubric)", fontWeight: 600 };
+      }
       parts.push(
-        <span key={`span-${i}-${start}`} style={spanStyle}>
+        <span key={`span-${i}-${start}`} className={spanClass || undefined} style={spanStyle}>
           {text.slice(start, end)}
         </span>
       );

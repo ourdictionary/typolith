@@ -25,7 +25,13 @@ from typolith.engines.registry import ModelInstaller, load_model_registry
 from typolith.eval import compare_models_ab, evaluate_against_reference, evaluate_verified_lines
 from typolith.exporters import export_project
 from typolith.ir.models import ColorSpan, LineStatus, PageStatus, Point, TextRegion
-from typolith.proofread import analyze_word_clusters, apply_word_cluster_fix
+from typolith.proofread import (
+    analyze_word_clusters,
+    apply_word_cluster_fix,
+    audit_dictionary_order,
+    build_dehyphenated_page,
+    detect_page_styles,
+)
 from typolith.storage.project import TypolithProject
 
 
@@ -126,6 +132,7 @@ class ExportRequest(BaseModel):
     only_verified: bool = True
     paper: Literal["white", "warm"] = "white"
     include_ornaments: bool = True
+    dehyphenate: bool = False
 
 
 class PageSnapshotRequest(BaseModel):
@@ -189,6 +196,11 @@ class WordClusterApplyRequest(BaseModel):
     targets: list[WordClusterTarget] | None = None
     include_verified: bool = False
     mark_verified: bool = False
+
+
+class DetectStylesRequest(BaseModel):
+    analyze_visual: bool = True
+    apply: bool = False
 
 
 def create_app(
@@ -397,6 +409,7 @@ def create_app(
                     only_verified=body.only_verified,
                     paper=body.paper,
                     include_ornaments=body.include_ornaments,
+                    dehyphenate=body.dehyphenate,
                 )
             except (KeyError, FileNotFoundError) as exc:
                 raise HTTPException(status_code=404, detail=str(exc)) from exc
@@ -422,6 +435,7 @@ def create_app(
                     only_verified=body.only_verified,
                     paper=body.paper,
                     include_ornaments=body.include_ornaments,
+                    dehyphenate=body.dehyphenate,
                 )
             except (KeyError, FileNotFoundError) as exc:
                 raise HTTPException(status_code=404, detail=str(exc)) from exc
@@ -603,6 +617,46 @@ def create_app(
                 mark_verified=body.mark_verified,
             )
         except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/api/project/dictionary-audit")
+    def project_dictionary_audit_endpoint(
+        alphabet: str = Query(default="auto"),
+        limit: int = Query(default=300, ge=1, le=2000),
+    ) -> dict:
+        proj = _project()
+        try:
+            return audit_dictionary_order(
+                proj, alphabet_profile=alphabet, limit_entries=limit
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/api/pages/{page_id}/dehyphenated")
+    def page_dehyphenated_endpoint(page_id: str) -> dict:
+        proj = _project()
+        try:
+            page = proj.get_page(page_id)
+        except (KeyError, FileNotFoundError) as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        return build_dehyphenated_page(page)
+
+    @app.post("/api/pages/{page_id}/detect-styles")
+    def page_detect_styles_endpoint(
+        page_id: str, body: DetectStylesRequest | None = None
+    ) -> dict:
+        proj = _project()
+        req = body or DetectStylesRequest()
+        try:
+            return detect_page_styles(
+                proj,
+                page_id=page_id,
+                analyze_visual=req.analyze_visual,
+                apply=req.apply,
+            )
+        except (KeyError, FileNotFoundError) as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc

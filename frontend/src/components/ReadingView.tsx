@@ -1,8 +1,8 @@
-import { Check, ChevronLeft, ChevronRight, Columns2, Copy, Download } from "lucide-react";
-import { useCallback, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { Check, ChevronLeft, ChevronRight, Columns2, Copy, Download, WrapText } from "lucide-react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { Messages } from "../i18n";
 import { apiUrl } from "../platform";
-import type { ColorSpan, Page, Point, ReprintPaper, TextLine, TextRegion } from "../types";
+import type { ColorSpan, DehyphenatedPageResponse, Page, Point, ReprintPaper, TextLine, TextRegion } from "../types";
 import { renderStyledLineText } from "./VirtualizedLineList";
 
 interface ReadingViewProps {
@@ -27,6 +27,7 @@ interface TextSegment {
   fill: string;
   bold: boolean;
   italic: boolean;
+  spaced: boolean;
 }
 
 function getLineBbox(line: TextLine, pageW: number, pageH: number): [number, number, number, number] {
@@ -111,7 +112,7 @@ function splitLineSegments(line: TextLine, defaultFill: string): TextSegment[] {
     .filter((sp) => sp.length > 0);
 
   if (valid.length === 0) {
-    return [{ text: text.trim(), fill: defaultFill, bold: false, italic: false }];
+    return [{ text: text.trim(), fill: defaultFill, bold: false, italic: false, spaced: false }];
   }
 
   const ptsSet = new Set<number>([0, n]);
@@ -129,12 +130,13 @@ function splitLineSegments(line: TextLine, defaultFill: string): TextSegment[] {
     const rubric = active.find((sp) => sp.kind === "rubric");
     const bold = active.some((sp) => sp.kind === "bold");
     const italic = active.some((sp) => sp.kind === "italic");
+    const spaced = active.some((sp) => sp.kind === "spaced");
     const fill = rubric ? rubric.color || "#A92626" : defaultFill;
     const prev = segs[segs.length - 1];
-    if (prev && prev.fill === fill && prev.bold === bold && prev.italic === italic) {
+    if (prev && prev.fill === fill && prev.bold === bold && prev.italic === italic && prev.spaced === spaced) {
       prev.text += chunk;
     } else {
-      segs.push({ text: chunk, fill, bold, italic });
+      segs.push({ text: chunk, fill, bold, italic, spaced });
     }
   }
 
@@ -165,6 +167,37 @@ export function ReadingView({
   const [layoutMode, setLayoutMode] = useState<"flow" | "reprint">("flow");
   const [paper, setPaper] = useState<ReprintPaper>("warm");
   const [compareScan, setCompareScan] = useState(false);
+  const [dehyphenate, setDehyphenate] = useState(false);
+  const [dehyphData, setDehypData] = useState<DehyphenatedPageResponse | null>(null);
+  const [dehyphSig, setDehypSig] = useState<string>("");
+
+  const pageSig = useMemo(
+    () =>
+      page
+        ? `${page.id}::${page.regions.map((r) => r.lines.map((l) => l.text).join("|")).join(";")}`
+        : "",
+    [page]
+  );
+
+  useEffect(() => {
+    if (!dehyphenate || !page || layoutMode !== "flow") return;
+    if (dehyphData && dehyphSig === pageSig) return;
+    let cancelled = false;
+    fetch(apiUrl(`/api/pages/${encodeURIComponent(page.id)}/dehyphenated`))
+      .then((res) => (res.ok ? res.json() : Promise.reject(new Error(`HTTP ${res.status}`))))
+      .then((payload: DehyphenatedPageResponse) => {
+        if (!cancelled) {
+          setDehypData(payload);
+          setDehypSig(pageSig);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) setDehypData(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [dehyphenate, layoutMode, page, pageSig, dehyphData, dehyphSig]);
 
   const textRefs = useRef<Map<string, SVGTextElement>>(new Map());
   const setTextRef = useCallback((lineId: string, el: SVGTextElement | null) => {
@@ -262,10 +295,13 @@ export function ReadingView({
     );
   }
 
-  const allText = page.regions
-    .map((r) => r.lines.map((l) => l.text).filter(Boolean).join("\n"))
-    .filter(Boolean)
-    .join("\n\n");
+  const allText =
+    layoutMode === "flow" && dehyphenate && dehyphData
+      ? dehyphData.regions.map((r) => r.text).filter(Boolean).join("\n\n")
+      : page.regions
+          .map((r) => r.lines.map((l) => l.text).filter(Boolean).join("\n"))
+          .filter(Boolean)
+          .join("\n\n");
 
   async function handleCopy() {
     if (!allText) return;
@@ -348,6 +384,7 @@ export function ReadingView({
                   fill={seg.fill}
                   fontWeight={seg.bold ? 700 : 400}
                   fontStyle={seg.italic ? "italic" : "normal"}
+                  letterSpacing={seg.spaced ? "0.14em" : undefined}
                 >
                   {seg.text}
                 </tspan>
@@ -449,6 +486,15 @@ export function ReadingView({
             <>
               <button
                 type="button"
+                className={dehyphenate ? "mini-action-btn active" : "mini-action-btn"}
+                onClick={() => setDehyphenate((prev) => !prev)}
+                title={t.readingDehyphenTip}
+              >
+                <WrapText size={14} />
+                <span>{t.readingDehyphenBtn}</span>
+              </button>
+              <button
+                type="button"
                 className="mini-action-btn"
                 onClick={() => onChangeFontSize(-2)}
                 disabled={editorFontSize <= 17}
@@ -479,6 +525,22 @@ export function ReadingView({
         <article className="reading-sheet">
           {!allText ? (
             <p className="reading-empty">{t.readingEmpty}</p>
+          ) : dehyphenate && dehyphData ? (
+            <>
+              <div className="reading-dehyphen-banner">
+                <span className="cluster-reason-tag">
+                  {t.structJoinsCount}: {dehyphData.total_joins}
+                </span>
+                <span className="muted">{t.structOriginalPreservedNote}</span>
+              </div>
+              {dehyphData.regions.map((reg) => (
+                <section key={reg.region_id} className="reading-region">
+                  <p className="reading-joined-para archival-text">
+                    {renderStyledLineText(reg.text, reg.styles, t.emptyLinePlaceholder)}
+                  </p>
+                </section>
+              ))}
+            </>
           ) : (
             page.regions.map((reg) => (
               <section key={reg.id} className="reading-region">

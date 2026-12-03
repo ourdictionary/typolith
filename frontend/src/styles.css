@@ -4660,3 +4660,156 @@ kbd {
     max-height: 200px;
   }
 }
+
+.span-script-greek {
+  border-bottom: 1.5px dotted #2b5b84;
+  color: inherit;
+}
+
+.span-script-latin {
+  border-bottom: 1.5px dotted #4a6fa5;
+  color: inherit;
+}
+
+.span-script-cs {
+  border-bottom: 1.5px dotted #7a5c2e;
+  color: inherit;
+}
+
+.reading-dehyphen-banner {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding-bottom: 10px;
+  margin-bottom: 10px;
+  border-bottom: 1px dashed var(--border-subtle);
+  font-size: 12px;
+}
+
+.reading-joined-para {
+  margin: 0 0 10px;
+  line-height: 1.65;
+}
+
+.struct-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 12px;
+}
+
+.struct-tabs .filter-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.struct-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.struct-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.struct-select-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+}
+
+.struct-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.struct-kpis {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  font-size: 12px;
+}
+
+.struct-kpi {
+  padding: 3px 9px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background: var(--surface-subtle);
+}
+
+.struct-kpi.ok {
+  border-color: var(--verified-soft, #4b8a5a);
+}
+
+.struct-kpi.warn {
+  border-color: var(--warning-soft, #d48a28);
+}
+
+.struct-list,
+.struct-joins-list {
+  max-height: 280px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.struct-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 7px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background: var(--surface-panel);
+  font-size: 13px;
+}
+
+.struct-row.warn {
+  border-color: var(--warning-soft, #d48a28);
+}
+
+.struct-row-main {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.struct-row-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.struct-ok-box {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 14px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-subtle);
+  background: var(--surface-subtle);
+  font-size: 13px;
+}
+
+.struct-preview-box {
+  max-height: 220px;
+  overflow-y: auto;
+  padding: 10px 12px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-subtle);
+  background: var(--surface-subtle);
+  line-height: 1.6;
+}

@@ -1,5 +1,6 @@
 import { useVirtualizer } from "@tanstack/react-virtual";
 import {
+  BookA,
   FilePlus2,
   LayoutGrid,
   List,
@@ -37,6 +38,7 @@ interface PageSidebarProps {
   onOpenReplace: () => void;
   onOpenQa: () => void;
   onOpenClusters: () => void;
+  onOpenStructure: () => void;
   searchInputRef: React.RefObject<HTMLInputElement | null>;
 }
 
@@ -59,6 +61,7 @@ export function PageSidebar({
   onOpenReplace,
   onOpenQa,
   onOpenClusters,
+  onOpenStructure,
   searchInputRef,
 }: PageSidebarProps) {
   const [filter, setFilter] = useState<PageFilter>("all");
@@ -135,6 +138,15 @@ export function PageSidebar({
               aria-label={t.clustersBtnTitle}
             >
               <SpellCheck2 size={15} />
+            </button>
+            <button
+              type="button"
+              className="mini-icon"
+              onClick={onOpenStructure}
+              title={t.structureBtnTitle}
+              aria-label={t.structureBtnTitle}
+            >
+              <BookA size={15} />
             </button>
             <button
               type="button"

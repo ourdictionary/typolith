@@ -26,6 +26,7 @@ def export_project(
     only_verified: bool = True,
     paper: str = "white",
     include_ornaments: bool = True,
+    dehyphenate: bool = False,
 ) -> dict[str, Any]:
     """Dispatch export across supported archival, publishing, and training formats."""
     key = fmt.strip().lower()
@@ -52,9 +53,9 @@ def export_project(
     if key == "tei":
         return export_tei_xml(project, out_path=out_path, page_ids=page_ids)
     if key == "docx":
-        return export_docx(project, out_docx=out_path, page_ids=page_ids)
+        return export_docx(project, out_docx=out_path, page_ids=page_ids, dehyphenate=dehyphenate)
     if key in {"md", "markdown"}:
-        return export_markdown(project, out_md=out_path, page_ids=page_ids)
+        return export_markdown(project, out_md=out_path, page_ids=page_ids, dehyphenate=dehyphenate)
     if key in {"pagexml", "page-xml", "page"}:
         return export_pagexml_bundle(project, out_path=out_path, page_ids=page_ids)
     if key in {"train-bundle", "train"}:

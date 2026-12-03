@@ -209,7 +209,7 @@ interface ExportModalProps {
     dpi: number,
     onlyVerified: boolean,
     pageIds?: string[] | null,
-    reprintOptions?: { paper: ReprintPaper; includeOrnaments: boolean }
+    reprintOptions?: { paper?: ReprintPaper; includeOrnaments?: boolean; dehyphenate?: boolean }
   ) => Promise<void>;
 }
 
@@ -305,6 +305,7 @@ export function ExportModal({
   const [onlyVerified, setOnlyVerified] = useState(true);
   const [paper, setPaper] = useState<ReprintPaper>("white");
   const [includeOrnaments, setIncludeOrnaments] = useState(true);
+  const [dehyphenate, setDehyphenate] = useState(false);
   const isRu = t.exportBtn === "Экспорт";
 
   const paperOptions = useMemo<Array<SelectOption<ReprintPaper>>>(
@@ -416,6 +417,17 @@ export function ExportModal({
         </div>
       )}
 
+      {(selected === "markdown" || selected === "docx") && (
+        <label className="checkbox-field">
+          <input
+            type="checkbox"
+            checked={dehyphenate}
+            onChange={(e) => setDehyphenate(e.target.checked)}
+          />
+          <span>{t.exportDehyphenate}</span>
+        </label>
+      )}
+
       <div className="modal-actions-row">
         <button type="button" className="tb-btn" onClick={onClose}>
           {t.modalClose}
@@ -430,7 +442,11 @@ export function ExportModal({
               dpi,
               onlyVerified,
               resolvedPageIds,
-              selected === "reprint-pdf" ? { paper, includeOrnaments } : undefined
+              selected === "reprint-pdf"
+                ? { paper, includeOrnaments }
+                : selected === "markdown" || selected === "docx"
+                  ? { dehyphenate }
+                  : undefined
             );
             onClose();
           }}

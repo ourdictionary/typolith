@@ -42,7 +42,7 @@ _VALID_REGION_TYPES: set[str] = {
     "separator",
     "other",
 }
-_VALID_SPAN_KINDS: set[str] = {"rubric", "bold", "italic", "cs"}
+_VALID_SPAN_KINDS: set[str] = {"rubric", "bold", "italic", "cs", "spaced", "greek", "latin"}
 
 
 def _tag(name: str) -> str:

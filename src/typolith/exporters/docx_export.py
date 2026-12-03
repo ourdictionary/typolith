@@ -65,6 +65,7 @@ def export_docx(
     project: TypolithProject,
     out_docx: Path,
     page_ids: list[str] | None = None,
+    dehyphenate: bool = False,
 ) -> dict[str, int | str]:
     """Export project pages into a Microsoft Word `.docx` document."""
     try:
@@ -73,6 +74,8 @@ def export_docx(
         raise RuntimeError(
             "python-docx is not installed. Install with `pip install 'typolith[docx]'`."
         ) from exc
+
+    from typolith.proofread.structure import join_region_lines_dehyphenated
 
     targets = list(page_ids) if page_ids is not None else list(project.manifest.pages)
     out = Path(out_docx)
@@ -83,6 +86,7 @@ def export_docx(
     doc.add_heading(project.manifest.name, level=0)
 
     exported_lines = 0
+    joins_merged = 0
     for pid in targets:
         page = project.get_page(pid)
         doc.add_heading(page.id, level=1)
@@ -94,6 +98,14 @@ def export_docx(
                 para = doc.add_heading("", level=2)
             else:
                 para = doc.add_paragraph()
+            if dehyphenate:
+                joined = join_region_lines_dehyphenated(
+                    region.lines, region_id=region.id, region_type=region.region_type
+                )
+                joins_merged += len(joined["joins"])
+                _append_styled_line(para, joined["merged_line"], font_name=font_name)
+                exported_lines += len(non_empty)
+                continue
             for idx, ln in enumerate(non_empty):
                 if idx > 0:
                     para.add_run("\n" if region.region_type != "heading" else " ")
@@ -103,4 +115,7 @@ def export_docx(
     tmp = out.with_name(f".{out.name}.tmp")
     doc.save(str(tmp))
     os.replace(tmp, out)
-    return {"pages": len(targets), "lines": exported_lines, "out_path": str(out)}
+    res: dict[str, int | str] = {"pages": len(targets), "lines": exported_lines, "out_path": str(out)}
+    if dehyphenate:
+        res["joins_merged"] = joins_merged
+    return res

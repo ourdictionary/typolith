@@ -1,0 +1,1233 @@
+"""Dictionary headword audit, smart non-destructive dehyphenation, and style/script detection."""
+
+from __future__ import annotations
+
+import bisect
+import re
+import unicodedata
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
+
+import numpy as np
+from PIL import Image
+
+from typolith.engines.preprocess import crop_masked_line
+from typolith.ir.models import ColorSpan, Page, SpanKind, TextLine
+
+if TYPE_CHECKING:
+    from typolith.storage.project import TypolithProject
+
+VALID_ALPHABET_PROFILES = (
+    "auto",
+    "pre-1918",
+    "cu-synodal",
+    "sreznevsky",
+    "belarusian-hist",
+    "modern-ru",
+)
+
+_BREAK_HYPHENS = frozenset(
+    {
+        "-",       # ASCII hyphen-minus
+        "\u2010",  # hyphen
+        "\u2011",  # non-breaking hyphen
+        "\u00ad",  # soft hyphen
+        "\u2012",  # figure dash
+        "\u2013",  # en dash
+        "\u2014",  # em dash (joined only when directly attached without preceding space)
+        "=",       # historical double-hyphen transliteration
+        "\u2e17",  # double oblique hyphen
+    }
+)
+
+_COMPOUND_PREFIXES = frozenset(
+    {
+        "пол",
+        "по",
+        "кое",
+        "кой",
+        "из",
+        "под",
+        "обер",
+        "оберъ",
+        "унтер",
+        "унтеръ",
+        "вице",
+        "штабс",
+        "штабсъ",
+        "экс",
+        "контр",
+        "юго",
+        "северо",
+        "восточно",
+        "западно",
+        "древне",
+        "старо",
+        "ново",
+        "церковно",
+    }
+)
+
+_COMPOUND_SUFFIXES = frozenset({"то", "либо", "нибудь", "таки", "ка", "де"})
+
+_ROMAN_NUMERALS = frozenset(
+    {
+        "i",
+        "ii",
+        "iii",
+        "iv",
+        "v",
+        "vi",
+        "vii",
+        "viii",
+        "ix",
+        "x",
+        "xi",
+        "xii",
+        "xiii",
+        "xiv",
+        "xv",
+        "xvi",
+        "xvii",
+        "xviii",
+        "xix",
+        "xx",
+        "xxx",
+        "xl",
+        "l",
+        "lx",
+        "xc",
+        "c",
+    }
+)
+
+_GRAMMAR_ABBREV_RE = re.compile(
+    r"^(?:м|ж|ср|гл|прил|нар|с|см|мн|ед|несов|сов|безл|межд|предл|союз|част)\."
+)
+_ENTRY_PUNCT = {",", ".", "—", "–", "-", "(", "="}
+
+# Historical collation ranks (groups sharing primary rank sit at the same index).
+_PRE_1918_GROUPS: tuple[tuple[str, ...], ...] = (
+    ("а",),
+    ("б",),
+    ("в",),
+    ("г",),
+    ("д",),
+    ("е", "ё"),
+    ("ж",),
+    ("з",),
+    ("и", "і", "ї", "й"),
+    ("к",),
+    ("л",),
+    ("м",),
+    ("н",),
+    ("о",),
+    ("п",),
+    ("р",),
+    ("с",),
+    ("т",),
+    ("у",),
+    ("ф",),
+    ("х",),
+    ("ц",),
+    ("ч",),
+    ("ш",),
+    ("щ",),
+    ("ъ",),
+    ("ы",),
+    ("ь",),
+    ("ѣ",),
+    ("э",),
+    ("ю",),
+    ("я",),
+    ("ѳ",),
+    ("ѵ", "ѷ"),
+)
+
+_CU_SYNODAL_GROUPS: tuple[tuple[str, ...], ...] = (
+    ("а",),
+    ("б",),
+    ("в",),
+    ("г",),
+    ("д",),
+    ("е", "ѥ", "є", "ё"),
+    ("ж",),
+    ("ѕ",),
+    ("з",),
+    ("и", "і", "ї", "й"),
+    ("к",),
+    ("л",),
+    ("м",),
+    ("н",),
+    ("о", "ѡ", "ѻ", "ꙍ"),
+    ("п",),
+    ("р",),
+    ("с",),
+    ("т",),
+    ("у", "ꙋ", "ѹ"),
+    ("ф",),
+    ("х",),
+    ("ѿ",),
+    ("ц",),
+    ("ч",),
+    ("ш",),
+    ("щ",),
+    ("ъ",),
+    ("ы",),
+    ("ь",),
+    ("ѣ",),
+    ("ю",),
+    ("я", "ѧ", "ѩ", "ꙗ"),
+    ("ѫ",),
+    ("ѭ",),
+    ("ѯ",),
+    ("ѱ",),
+    ("ѳ",),
+    ("ѵ", "ѷ"),
+)
+
+_BELARUSIAN_GROUPS: tuple[tuple[str, ...], ...] = (
+    ("а",),
+    ("б",),
+    ("в",),
+    ("г", "ґ"),
+    ("д",),
+    ("е", "ё", "ѣ"),
+    ("ж",),
+    ("з",),
+    ("и", "і", "ї", "й"),
+    ("к",),
+    ("л",),
+    ("м",),
+    ("н",),
+    ("о",),
+    ("п",),
+    ("р",),
+    ("с",),
+    ("т",),
+    ("у", "ў"),
+    ("ф",),
+    ("х",),
+    ("ц",),
+    ("ч",),
+    ("ш",),
+    ("ы",),
+    ("ь",),
+    ("э",),
+    ("ю",),
+    ("я",),
+)
+
+_MODERN_RU_GROUPS: tuple[tuple[str, ...], ...] = (
+    ("а",),
+    ("б",),
+    ("в",),
+    ("г",),
+    ("д",),
+    ("е", "ё"),
+    ("ж",),
+    ("з",),
+    ("и",),
+    ("й",),
+    ("к",),
+    ("л",),
+    ("м",),
+    ("н",),
+    ("о",),
+    ("п",),
+    ("р",),
+    ("с",),
+    ("т",),
+    ("у",),
+    ("ф",),
+    ("х",),
+    ("ц",),
+    ("ч",),
+    ("ш",),
+    ("щ",),
+    ("ъ",),
+    ("ы",),
+    ("ь",),
+    ("э",),
+    ("ю",),
+    ("я",),
+)
+
+
+def _build_rank_map(groups: tuple[tuple[str, ...], ...]) -> dict[str, int]:
+    mapping: dict[str, int] = {}
+    for rank, chars in enumerate(groups, start=1):
+        for ch in chars:
+            mapping[ch] = rank
+    return mapping
+
+
+_RANK_MAPS: dict[str, dict[str, int]] = {
+    "pre-1918": _build_rank_map(_PRE_1918_GROUPS),
+    "cu-synodal": _build_rank_map(_CU_SYNODAL_GROUPS),
+    "sreznevsky": _build_rank_map(_CU_SYNODAL_GROUPS),
+    "belarusian-hist": _build_rank_map(_BELARUSIAN_GROUPS),
+    "modern-ru": _build_rank_map(_MODERN_RU_GROUPS),
+}
+
+_SPACED_LETTERS_RE = re.compile(
+    r"(?<![^\W\d_])(?:[^\W\d_][\u0300-\u036f\u0483-\u0489]* ){2,}[^\W\d_][\u0300-\u036f\u0483-\u0489]*(?![^\W\d_])"
+)
+
+_CS_PRE1918_IGNORED = frozenset({"ѣ", "Ѣ", "і", "І", "ї", "Ї", "ѳ", "Ѳ", "ѵ", "Ѵ", "ѷ", "Ѷ"})
+_CS_DISTINCT_CHARS = frozenset(
+    {
+        "ѡ",
+        "Ѡ",
+        "ѿ",
+        "Ѿ",
+        "ꙋ",
+        "Ꙋ",
+        "ѹ",
+        "Ѹ",
+        "ѧ",
+        "Ѧ",
+        "ѩ",
+        "Ѩ",
+        "ѫ",
+        "Ѫ",
+        "ѭ",
+        "Ѭ",
+        "ѯ",
+        "Ѯ",
+        "ѱ",
+        "Ѱ",
+        "ѕ",
+        "Ѕ",
+        "ѻ",
+        "Ѻ",
+        "ꙍ",
+        "Ꙍ",
+        "ѥ",
+        "Ѥ",
+        "ꙗ",
+        "Ꙗ",
+        "є",
+        "Є",
+        "\u0483",
+        "\u0486",
+    }
+)
+
+
+def _strip_combining(text: str) -> str:
+    decomposed = unicodedata.normalize("NFKD", text)
+    return "".join(ch for ch in decomposed if unicodedata.category(ch) != "Mn")
+
+
+def _is_letter_or_mark(ch: str) -> bool:
+    cat = unicodedata.category(ch)
+    return cat[0] == "L" or cat in ("Mn", "Mc", "Me")
+
+
+def _is_letter(ch: str) -> bool:
+    return unicodedata.category(ch)[0] == "L"
+
+
+def _is_upper_token(word: str) -> bool:
+    cased = [c for c in word if _is_letter(c) and (c.isupper() or c.islower())]
+    return len(cased) >= 2 and all(c.isupper() for c in cased)
+
+
+def _first_letter(text: str) -> str | None:
+    for ch in text:
+        if _is_letter(ch):
+            return ch
+        if not ch.isspace() and unicodedata.category(ch) not in ("Mn", "Mc", "Me"):
+            return None
+    return None
+
+
+def _leading_word(text: str) -> str:
+    chars: list[str] = []
+    started = False
+    for ch in text.lstrip():
+        if _is_letter_or_mark(ch):
+            chars.append(ch)
+            started = True
+        elif started:
+            break
+        else:
+            break
+    return "".join(chars)
+
+
+def _trailing_word(text: str) -> str:
+    chars: list[str] = []
+    for ch in reversed(text):
+        if _is_letter_or_mark(ch):
+            chars.append(ch)
+        else:
+            break
+    chars.reverse()
+    return "".join(chars)
+
+
+def _should_join_hyphen(left_trimmed: str, right_trimmed: str) -> tuple[bool, bool, str, str]:
+    """Return ``(should_join, keep_hyphen, left_part, right_part)``."""
+    if not left_trimmed or not right_trimmed:
+        return False, False, "", ""
+    last_ch = left_trimmed[-1]
+    if last_ch not in _BREAK_HYPHENS:
+        return False, False, "", ""
+    if len(left_trimmed) < 2 or not _is_letter_or_mark(left_trimmed[-2]):
+        return False, False, "", ""
+
+    left_stem = left_trimmed[:-1]
+    left_word = _trailing_word(left_stem)
+    if not left_word:
+        return False, False, "", ""
+
+    first_right_ch = _first_letter(right_trimmed)
+    if first_right_ch is None:
+        return False, False, "", ""
+    right_word = _leading_word(right_trimmed)
+    if not right_word:
+        return False, False, "", ""
+
+    if not (first_right_ch.islower() or (first_right_ch.isupper() and _is_upper_token(left_word))):
+        return False, False, "", ""
+
+    left_plain = _strip_combining(left_word).lower()
+    right_plain = _strip_combining(right_word).lower()
+    keep_hyphen = (left_plain in _COMPOUND_PREFIXES) or (right_plain in _COMPOUND_SUFFIXES)
+    return True, keep_hyphen, left_word, right_word
+
+
+def _slice_line_spans(
+    line: TextLine,
+    trim_start: int,
+    trim_end: int,
+    dest_offset: int,
+) -> list[ColorSpan]:
+    """Rebase valid inline ColorSpans after trimming outer characters."""
+    out: list[ColorSpan] = []
+    if trim_end <= trim_start:
+        return out
+    for sp in line.styles:
+        if sp.length <= 0:
+            continue
+        s0 = max(trim_start, sp.offset)
+        s1 = min(trim_end, sp.offset + sp.length)
+        if s1 > s0:
+            out.append(
+                ColorSpan(
+                    offset=dest_offset + (s0 - trim_start),
+                    length=s1 - s0,
+                    color=sp.color,
+                    kind=sp.kind,
+                )
+            )
+    return out
+
+
+def _coalesce_spans(spans: list[ColorSpan]) -> list[ColorSpan]:
+    if not spans:
+        return []
+    ordered = sorted(spans, key=lambda s: (s.offset, s.kind, s.color))
+    merged: list[ColorSpan] = []
+    for sp in ordered:
+        if (
+            merged
+            and merged[-1].kind == sp.kind
+            and merged[-1].color == sp.color
+            and merged[-1].offset + merged[-1].length == sp.offset
+        ):
+            merged[-1] = ColorSpan(
+                offset=merged[-1].offset,
+                length=merged[-1].length + sp.length,
+                color=merged[-1].color,
+                kind=merged[-1].kind,
+            )
+        else:
+            merged.append(sp)
+    return merged
+
+
+def join_region_lines_dehyphenated(
+    lines: list[TextLine],
+    *,
+    region_id: str = "",
+    region_type: str = "paragraph",
+) -> dict[str, Any]:
+    """Join lines within a region cleanly without mutating the source IR."""
+    non_empty = [ln for ln in lines if ln.text.strip()]
+    if not non_empty:
+        return {
+            "region_id": region_id,
+            "region_type": region_type,
+            "text": "",
+            "styles": [],
+            "joins": [],
+            "merged_line": TextLine(id=f"{region_id}_merged" if region_id else "merged", text=""),
+        }
+
+    parts: list[str] = []
+    spans: list[ColorSpan] = []
+    joins: list[dict[str, Any]] = []
+    cur_len = 0
+    prev_line: TextLine | None = None
+    prev_trimmed = ""
+
+    for ln in non_empty:
+        raw = unicodedata.normalize("NFC", ln.text)
+        lstrip_len = len(raw) - len(raw.lstrip())
+        trimmed = raw.strip()
+        if not trimmed:
+            continue
+        r_end = lstrip_len + len(trimmed)
+
+        if prev_line is None:
+            parts.append(trimmed)
+            spans.extend(_slice_line_spans(ln, lstrip_len, r_end, cur_len))
+            cur_len += len(trimmed)
+            prev_line = ln
+            prev_trimmed = trimmed
+            continue
+
+        should_join, keep_hyphen, left_w, right_w = _should_join_hyphen(prev_trimmed, trimmed)
+        if should_join:
+            # Strip trailing break hyphen from previous segment & adjust spans ending on it.
+            last_part = parts.pop()
+            parts.append(last_part[:-1])
+            cur_len -= 1
+            adjusted: list[ColorSpan] = []
+            for sp in spans:
+                sp_end = sp.offset + sp.length
+                if sp.offset >= cur_len:
+                    continue
+                if sp_end > cur_len:
+                    new_len = cur_len - sp.offset
+                    if new_len > 0:
+                        adjusted.append(
+                            ColorSpan(
+                                offset=sp.offset,
+                                length=new_len,
+                                color=sp.color,
+                                kind=sp.kind,
+                            )
+                        )
+                else:
+                    adjusted.append(sp)
+            spans = adjusted
+
+            if keep_hyphen:
+                parts.append("-")
+                cur_len += 1
+                merged_word = f"{left_w}-{right_w}"
+            else:
+                merged_word = unicodedata.normalize("NFC", f"{left_w}{right_w}")
+
+            joins.append(
+                {
+                    "region_id": region_id,
+                    "left_line_id": prev_line.id,
+                    "right_line_id": ln.id,
+                    "left_part": left_w,
+                    "right_part": right_w,
+                    "merged_word": merged_word,
+                    "kept_hyphen": keep_hyphen,
+                }
+            )
+            parts.append(trimmed)
+            spans.extend(_slice_line_spans(ln, lstrip_len, r_end, cur_len))
+            cur_len += len(trimmed)
+        else:
+            parts.append(" ")
+            cur_len += 1
+            parts.append(trimmed)
+            spans.extend(_slice_line_spans(ln, lstrip_len, r_end, cur_len))
+            cur_len += len(trimmed)
+
+        prev_line = ln
+        prev_trimmed = trimmed
+
+    joined_text = unicodedata.normalize("NFC", "".join(parts))
+    clean_spans = _coalesce_spans(
+        [
+            sp
+            for sp in spans
+            if sp.offset < len(joined_text) and min(len(joined_text), sp.offset + sp.length) > sp.offset
+        ]
+    )
+    merged_line = TextLine(
+        id=f"{region_id}_merged" if region_id else "merged",
+        reading_order=0,
+        text=joined_text,
+        styles=clean_spans,
+    )
+    return {
+        "region_id": region_id,
+        "region_type": region_type,
+        "text": joined_text,
+        "styles": [sp.model_dump() for sp in clean_spans],
+        "joins": joins,
+        "merged_line": merged_line,
+    }
+
+
+def build_dehyphenated_page(page: Page) -> dict[str, Any]:
+    """Return a non-destructive dehyphenated view of all regions on a page."""
+    regions_out: list[dict[str, Any]] = []
+    all_joins: list[dict[str, Any]] = []
+    for reg in sorted(page.regions, key=lambda r: r.reading_order):
+        joined = join_region_lines_dehyphenated(
+            sorted(reg.lines, key=lambda ln: ln.reading_order),
+            region_id=reg.id,
+            region_type=reg.region_type,
+        )
+        if not joined["text"]:
+            continue
+        regions_out.append(
+            {
+                "region_id": reg.id,
+                "region_type": reg.region_type,
+                "text": joined["text"],
+                "styles": joined["styles"],
+                "joins": joined["joins"],
+            }
+        )
+        all_joins.extend(joined["joins"])
+
+    return {
+        "page_id": page.id,
+        "total_joins": len(all_joins),
+        "regions": regions_out,
+        "joins": all_joins,
+    }
+
+
+def resolve_alphabet_profile(
+    alphabet_profile: str, script_profile: str = "cu-synodal"
+) -> str:
+    """Resolve explicit or ``auto`` historical alphabet profile."""
+    if alphabet_profile not in VALID_ALPHABET_PROFILES:
+        raise ValueError(
+            f"Unknown alphabet profile '{alphabet_profile}'. "
+            f"Expected one of: {', '.join(VALID_ALPHABET_PROFILES)}"
+        )
+    if alphabet_profile != "auto":
+        return alphabet_profile
+    if script_profile == "cu-synodal":
+        return "cu-synodal"
+    if script_profile == "belarusian-hist":
+        return "belarusian-hist"
+    return "pre-1918"
+
+
+def alphabet_sort_key(
+    word: str,
+    profile: str = "pre-1918",
+    *,
+    script_profile: str = "cu-synodal",
+) -> tuple[int, ...]:
+    """Compute historical alphabetical collation key (primary letter ranks)."""
+    resolved = resolve_alphabet_profile(profile, script_profile=script_profile)
+    rank_map = _RANK_MAPS[resolved]
+    plain = _strip_combining(word).lower()
+
+    if resolved in {"cu-synodal", "sreznevsky"}:
+        plain = plain.replace("оу", "ꙋ")
+
+    ranks: list[int] = []
+    for ch in plain:
+        if not _is_letter(ch):
+            continue
+        rank = rank_map.get(ch)
+        if rank is not None:
+            ranks.append(rank)
+        else:
+            ranks.append(100 + ord(ch))
+    return tuple(ranks)
+
+
+def _line_x0(line: TextLine) -> float | None:
+    pts = line.polygon or line.baseline
+    if not pts:
+        return None
+    return float(min(px for px, _ in pts))
+
+
+def _first_token_span(text: str) -> tuple[str, int, int] | None:
+    stripped = text.lstrip()
+    if not stripped:
+        return None
+    offset = len(text) - len(stripped)
+    end = offset
+    while end < len(text) and _is_letter_or_mark(text[end]):
+        end += 1
+    tok = text[offset:end]
+    letters = [c for c in tok if _is_letter(c)]
+    if len(letters) < 2:
+        return None
+    return tok, offset, end
+
+
+def detect_dictionary_headwords(
+    pages: list[Page],
+    *,
+    alphabet_profile: str = "auto",
+    script_profile: str = "cu-synodal",
+) -> list[dict[str, Any]]:
+    """Detect probable dictionary headwords in reading order across pages."""
+    resolved = resolve_alphabet_profile(alphabet_profile, script_profile=script_profile)
+    entries: list[dict[str, Any]] = []
+
+    skip_types = {"header", "page-number", "footnote", "ornament", "separator"}
+    for page in sorted(pages, key=lambda p: p.index):
+        for reg in sorted(page.regions, key=lambda r: r.reading_order):
+            if reg.region_type in skip_types:
+                continue
+            lines = sorted(reg.lines, key=lambda ln: ln.reading_order)
+            x0s = [x for ln in lines if ln.text.strip() and (x := _line_x0(ln)) is not None]
+            median_x0: float | None = None
+            if len(x0s) >= 3:
+                x0s_sorted = sorted(x0s)
+                median_x0 = x0s_sorted[len(x0s_sorted) // 2]
+
+            prev_trimmed = ""
+            for ln in lines:
+                raw = unicodedata.normalize("NFC", ln.text)
+                trimmed = raw.strip()
+                if not trimmed:
+                    continue
+
+                if prev_trimmed and _should_join_hyphen(prev_trimmed, trimmed)[0]:
+                    prev_trimmed = trimmed
+                    continue
+
+                prev_trimmed = trimmed
+                tok_info = _first_token_span(trimmed)
+                if tok_info is None:
+                    continue
+                tok, _, tok_end = tok_info
+                plain_tok = _strip_combining(tok).lower()
+                if plain_tok in _ROMAN_NUMERALS:
+                    continue
+
+                rest = trimmed[tok_end:].lstrip()
+                first_after = trimmed[tok_end : tok_end + 1]
+                rest_char = rest[:1]
+
+                # Skip multi-word all-caps chapter headings (>4 all-caps words)
+                words = [w for w in re.split(r"\s+", trimmed) if any(_is_letter(c) for c in w)]
+                all_caps_count = sum(1 for w in words if _is_upper_token(w))
+                if len(words) > 4 and all_caps_count >= 5:
+                    continue
+
+                lstrip_offset = len(raw) - len(raw.lstrip())
+                has_styled_lead = any(
+                    sp.kind in {"bold", "rubric", "spaced"}
+                    and sp.offset <= lstrip_offset + 1
+                    and (sp.offset + sp.length) >= (lstrip_offset + tok_end)
+                    for sp in ln.styles
+                )
+                has_entry_punct = (first_after in _ENTRY_PUNCT) or (rest_char in _ENTRY_PUNCT)
+                has_grammar = bool(_GRAMMAR_ABBREV_RE.match(rest))
+
+                line_x0 = _line_x0(ln)
+                is_hanging = (
+                    median_x0 is not None
+                    and line_x0 is not None
+                    and (median_x0 - line_x0) >= 12.0
+                    and (tok[0].isupper() if tok else False)
+                    and (has_entry_punct or has_grammar)
+                )
+
+                method: str | None = None
+                if _is_upper_token(tok):
+                    method = "all_caps"
+                elif has_styled_lead and (has_entry_punct or has_grammar):
+                    method = "styled_lead"
+                elif is_hanging:
+                    method = "hanging_indent"
+                elif tok[0].isupper() and (
+                    re.match(r"^,\s*(?:м|ж|ср|гл|прил|нар|с|см|мн)\.", trimmed[tok_end:])
+                    or re.match(r"^\s+[—–-]\s+", trimmed[tok_end:])
+                ):
+                    method = "entry_pattern"
+
+                if method is None:
+                    continue
+
+                sort_key = alphabet_sort_key(tok, resolved, script_profile=script_profile)
+                if not sort_key:
+                    continue
+
+                entries.append(
+                    {
+                        "page_id": page.id,
+                        "page_index": page.index,
+                        "region_id": reg.id,
+                        "line_id": ln.id,
+                        "reading_order": ln.reading_order,
+                        "headword": tok,
+                        "normalized": plain_tok,
+                        "method": method,
+                        "line_text": trimmed,
+                        "sort_key": list(sort_key),
+                        "out_of_order": False,
+                    }
+                )
+    return entries
+
+
+def _lnds_indices(keys: list[tuple[int, ...]]) -> set[int]:
+    """Return indices forming one Longest Non-Decreasing Subsequence in O(N log N)."""
+    n = len(keys)
+    if n == 0:
+        return set()
+    tails: list[tuple[int, ...]] = []
+    tail_idx: list[int] = []
+    prev = [-1] * n
+
+    for i, key in enumerate(keys):
+        pos = bisect.bisect_right(tails, key)
+        if pos == len(tails):
+            tails.append(key)
+            tail_idx.append(i)
+        else:
+            tails[pos] = key
+            tail_idx[pos] = i
+        if pos > 0:
+            prev[i] = tail_idx[pos - 1]
+
+    keep: set[int] = set()
+    cur = tail_idx[-1]
+    while cur != -1:
+        keep.add(cur)
+        cur = prev[cur]
+    return keep
+
+
+def audit_dictionary_order(
+    project: TypolithProject,
+    *,
+    alphabet_profile: str = "auto",
+    limit_entries: int = 300,
+) -> dict[str, Any]:
+    """Audit dictionary headword alphabetical ordering across all pages in a project."""
+    resolved = resolve_alphabet_profile(
+        alphabet_profile, script_profile=project.manifest.script_profile
+    )
+    pages = [project.get_page(pid) for pid in project.manifest.pages]
+    entries = detect_dictionary_headwords(
+        pages,
+        alphabet_profile=resolved,
+        script_profile=project.manifest.script_profile,
+    )
+
+    keys = [tuple(e["sort_key"]) for e in entries]
+    keep = _lnds_indices(keys)
+
+    out_indices = [i for i in range(len(entries)) if i not in keep]
+    out_set = set(out_indices)
+    for idx in out_set:
+        entries[idx]["out_of_order"] = True
+
+    # Group contiguous out-of-order entries on the same page into column-swap blocks vs isolated errors
+    anomalies: list[dict[str, Any]] = []
+    column_swap_suspects = 0
+
+    def _nearest_in_order(start: int, step: int) -> str | None:
+        j = start + step
+        while 0 <= j < len(entries):
+            if j in keep:
+                return str(entries[j]["headword"])
+            j += step
+        return None
+
+    k = 0
+    while k < len(out_indices):
+        run = [out_indices[k]]
+        while (
+            k + 1 < len(out_indices)
+            and out_indices[k + 1] == run[-1] + 1
+            and entries[out_indices[k + 1]]["page_id"] == entries[run[0]]["page_id"]
+        ):
+            k += 1
+            run.append(out_indices[k])
+
+        is_col_swap = (
+            len(run) >= 2
+            and all(keys[a] <= keys[b] for a, b in zip(run, run[1:]))
+        )
+        if is_col_swap:
+            column_swap_suspects += len(run)
+
+        for idx in run:
+            e = entries[idx]
+            anomalies.append(
+                {
+                    "kind": "column_order_swap" if is_col_swap else "out_of_order",
+                    "page_id": e["page_id"],
+                    "line_id": e["line_id"],
+                    "region_id": e["region_id"],
+                    "headword": e["headword"],
+                    "line_text": e["line_text"],
+                    "method": e["method"],
+                    "prev_headword": _nearest_in_order(idx, -1),
+                    "next_headword": _nearest_in_order(idx, 1),
+                }
+            )
+        k += 1
+
+    # Also detect accidental consecutive exact duplicates without homonym marker
+    for i in range(1, len(entries)):
+        if entries[i]["normalized"] == entries[i - 1]["normalized"]:
+            after = entries[i]["line_text"][len(entries[i]["headword"]) :].lstrip(" ,.")
+            if re.match(r"^(?:[1-9]|I|II|III|IV)\b", after):
+                continue
+            anomalies.append(
+                {
+                    "kind": "duplicate_headword",
+                    "page_id": entries[i]["page_id"],
+                    "line_id": entries[i]["line_id"],
+                    "region_id": entries[i]["region_id"],
+                    "headword": entries[i]["headword"],
+                    "line_text": entries[i]["line_text"],
+                    "method": entries[i]["method"],
+                    "prev_headword": entries[i - 1]["headword"],
+                    "next_headword": entries[i + 1]["headword"] if i + 1 < len(entries) else None,
+                }
+            )
+
+    returned_entries = entries[:limit_entries]
+    return {
+        "alphabet_profile": alphabet_profile,
+        "resolved_profile": resolved,
+        "total_pages": len(pages),
+        "total_headwords": len(entries),
+        "anomaly_count": len(anomalies),
+        "column_swap_suspects": column_swap_suspects,
+        "truncated_entries": max(0, len(entries) - len(returned_entries)),
+        "entries": returned_entries,
+        "anomalies": anomalies[:limit_entries],
+    }
+
+
+def _classify_script_char(ch: str, script_profile: str) -> str | None:
+    if not _is_letter(ch) and unicodedata.category(ch) != "Mn":
+        return None
+    cp = ord(ch)
+    if (0x0370 <= cp <= 0x03FF) or (0x1F00 <= cp <= 0x1FFF):
+        return "greek"
+    if (0x0041 <= cp <= 0x024F) or (0x1E00 <= cp <= 0x1EFF):
+        return "latin"
+    if script_profile != "cu-synodal":
+        if ch in _CS_DISTINCT_CHARS:
+            return "cs"
+        if (0x0460 <= cp <= 0x0489) or (0x2DE0 <= cp <= 0x2DFF) or (0xA640 <= cp <= 0xA69F):
+            if script_profile == "pre-1918" and ch in _CS_PRE1918_IGNORED:
+                return None
+            return "cs"
+    return None
+
+
+def _detect_text_spans_for_line(
+    line: TextLine, *, script_profile: str
+) -> list[dict[str, Any]]:
+    text = unicodedata.normalize("NFC", line.text)
+    if not text:
+        return []
+
+    out: list[dict[str, Any]] = []
+
+    # 1. Script switches: Greek & Latin contiguous phrases, plus Church Slavonic words
+    tokens = list(re.finditer(r"\S+", text))
+    # Classify each whitespace-separated token for greek / latin / cs
+    tagged_tokens: list[tuple[int, int, str | None, int]] = []
+    for m in tokens:
+        s, e = m.start(), m.end()
+        tok = text[s:e]
+        kinds: set[str] = set()
+        target_letters = 0
+        other_letters = 0
+        for ch in tok:
+            k = _classify_script_char(ch, script_profile)
+            if k is not None:
+                kinds.add(k)
+                if _is_letter(ch):
+                    target_letters += 1
+            elif _is_letter(ch):
+                other_letters += 1
+        chosen: str | None = None
+        if kinds == {"greek"} and target_letters >= 1 and other_letters == 0:
+            chosen = "greek"
+        elif kinds == {"latin"} and other_letters == 0 and (
+            target_letters >= 2 or (target_letters == 1 and re.fullmatch(r"[A-Za-z][.,;:!?)]*", tok))
+        ):
+            chosen = "latin"
+        elif "cs" in kinds and other_letters == 0 or (
+            "cs" in kinds and "latin" not in kinds and "greek" not in kinds
+        ):
+            # Whole Cyrillic word containing distinctive CS glyphs / titlos
+            chosen = "cs"
+        tagged_tokens.append((s, e, chosen, target_letters))
+
+    idx = 0
+    while idx < len(tagged_tokens):
+        s, e, kind, lcount = tagged_tokens[idx]
+        if kind is None:
+            idx += 1
+            continue
+        run_start, run_end = s, e
+        total_letters = lcount
+        while idx + 1 < len(tagged_tokens) and tagged_tokens[idx + 1][2] == kind:
+            gap = text[run_end : tagged_tokens[idx + 1][0]]
+            if re.fullmatch(r"[\s,.;:–—\-()\[\]]+", gap):
+                idx += 1
+                run_end = tagged_tokens[idx][1]
+                total_letters += tagged_tokens[idx][3]
+            else:
+                break
+
+        # Trim trailing punctuation from highlighted span
+        trimmed_end = run_end
+        while trimmed_end > run_start and not _is_letter_or_mark(text[trimmed_end - 1]):
+            trimmed_end -= 1
+        while run_start < trimmed_end and not _is_letter_or_mark(text[run_start]):
+            run_start += 1
+
+        if trimmed_end > run_start and (kind != "latin" or total_letters >= 2):
+            out.append(
+                {
+                    "line_id": line.id,
+                    "offset": run_start,
+                    "length": trimmed_end - run_start,
+                    "kind": kind,
+                    "snippet": text[run_start:trimmed_end],
+                    "method": "unicode_script",
+                    "score": 1.0,
+                }
+            )
+        idx += 1
+
+    # 2. Textual letter-spacing ("с л о в о")
+    for m in _SPACED_LETTERS_RE.finditer(text):
+        out.append(
+            {
+                "line_id": line.id,
+                "offset": m.start(),
+                "length": m.end() - m.start(),
+                "kind": "spaced",
+                "snippet": m.group(0),
+                "method": "text_spacing",
+                "score": 1.0,
+            }
+        )
+
+    return out
+
+
+def _measure_visual_line_features(crop: Image.Image) -> dict[str, float] | None:
+    """Measure stroke width, italic slant gain, and inter-glyph gap ratio from a crop."""
+    gray = np.asarray(crop.convert("L"), dtype=np.float32)
+    h, w = gray.shape
+    if h < 10 or w < 16:
+        return None
+
+    bg = float(np.percentile(gray, 80.0))
+    ink = gray < (bg - 35.0)
+    if int(np.count_nonzero(ink)) < 80:
+        return None
+
+    # 1. Mean horizontal black-run length inside ink mask
+    padded = np.pad(ink.astype(np.int8), ((0, 0), (1, 1)), mode="constant")
+    diff = np.diff(padded, axis=1)
+    starts = np.where(diff == 1)
+    ends = np.where(diff == -1)
+    runs = ends[1] - starts[1]
+    if runs.size == 0:
+        return None
+    stroke_width = float(np.mean(runs))
+
+    # 2. Shear variance comparison for italic slant
+    ys = np.arange(h, dtype=np.float32) - (0.5 * (h - 1))
+    best_pos_var = 0.0
+    zero_var = 0.0
+    best_k = 0.0
+    ink_f = ink.astype(np.float32)
+    for k in (-0.28, -0.18, -0.09, 0.0, 0.09, 0.18, 0.28):
+        if k == 0.0:
+            proj = np.sum(ink_f, axis=0)
+            zero_var = float(np.var(proj))
+        else:
+            shifted = np.zeros_like(ink_f)
+            shifts = np.round(k * ys).astype(np.int32)
+            for r in range(h):
+                sh = int(shifts[r])
+                if sh == 0:
+                    shifted[r] = ink_f[r]
+                elif sh > 0 and sh < w:
+                    shifted[r, sh:] = ink_f[r, : w - sh]
+                elif sh < 0 and (-sh) < w:
+                    shifted[r, : w + sh] = ink_f[r, -sh:]
+            var_val = float(np.var(np.sum(shifted, axis=0)))
+            if k > 0 and var_val > best_pos_var:
+                best_pos_var = var_val
+                best_k = k
+
+    slant_gain = ((best_pos_var - zero_var) / max(1e-6, zero_var)) if zero_var > 0 else 0.0
+
+    # 3. Median whitespace run between ink columns normalized by crop height
+    col_has_ink = np.any(ink, axis=0)
+    col_indices = np.where(col_has_ink)[0]
+    gap_ratio = 0.0
+    if col_indices.size > 0:
+        inner = col_has_ink[col_indices[0] : col_indices[-1] + 1].astype(np.int8)
+        white = (1 - inner).astype(np.int8)
+        w_pad = np.pad(white, (1, 1), mode="constant")
+        w_diff = np.diff(w_pad)
+        w_starts = np.where(w_diff == 1)[0]
+        w_ends = np.where(w_diff == -1)[0]
+        w_runs = w_ends - w_starts
+        if w_runs.size >= 3:
+            gap_ratio = float(np.median(w_runs)) / float(h)
+
+    return {
+        "stroke_width": stroke_width,
+        "slant_best_k": best_k,
+        "slant_gain": slant_gain,
+        "gap_ratio": gap_ratio,
+    }
+
+
+def detect_page_styles(
+    project: TypolithProject,
+    page_id: str,
+    *,
+    analyze_visual: bool = True,
+    apply: bool = False,
+) -> dict[str, Any]:
+    """Detect script switches and typographic styles on a page (non-destructive unless ``apply=True``)."""
+    page = project.get_page(page_id)
+    script_profile = project.manifest.script_profile
+    suggestions: list[dict[str, Any]] = []
+    lines_by_id: dict[str, TextLine] = {}
+    lines_scanned = 0
+
+    for reg in sorted(page.regions, key=lambda r: r.reading_order):
+        for ln in sorted(reg.lines, key=lambda item: item.reading_order):
+            if not ln.text.strip():
+                continue
+            lines_scanned += 1
+            lines_by_id[ln.id] = ln
+            suggestions.extend(_detect_text_spans_for_line(ln, script_profile=script_profile))
+
+    img_path = project.page_image_path(page.id)
+    if analyze_visual and img_path.is_file():
+        with Image.open(img_path) as im:
+            rgb = im.convert("RGB")
+            feats: list[tuple[TextLine, dict[str, float]]] = []
+            for ln in lines_by_id.values():
+                if not (ln.polygon or ln.baseline):
+                    continue
+                crop = crop_masked_line(rgb, ln, pad_x=4)
+                measured = _measure_visual_line_features(crop)
+                if measured is not None:
+                    feats.append((ln, measured))
+
+        if feats:
+            strokes = sorted(f["stroke_width"] for _, f in feats)
+            gaps = sorted(f["gap_ratio"] for _, f in feats)
+            med_stroke = strokes[len(strokes) // 2]
+            med_gap = gaps[len(gaps) // 2]
+
+            for ln, f in feats:
+                t_len = len(unicodedata.normalize("NFC", ln.text))
+                if t_len == 0:
+                    continue
+                if len(feats) >= 2 and f["stroke_width"] >= max(2.6, med_stroke * 1.32):
+                    suggestions.append(
+                        {
+                            "line_id": ln.id,
+                            "offset": 0,
+                            "length": t_len,
+                            "kind": "bold",
+                            "snippet": ln.text.strip(),
+                            "method": "visual_stroke",
+                            "score": round(f["stroke_width"] / max(1e-6, med_stroke), 3),
+                        }
+                    )
+                if f["slant_best_k"] >= 0.14 and f["slant_gain"] >= 0.18:
+                    suggestions.append(
+                        {
+                            "line_id": ln.id,
+                            "offset": 0,
+                            "length": t_len,
+                            "kind": "italic",
+                            "snippet": ln.text.strip(),
+                            "method": "visual_slant",
+                            "score": round(f["slant_gain"], 3),
+                        }
+                    )
+                non_space_chars = sum(1 for c in ln.text if not c.isspace())
+                if (
+                    len(feats) >= 2
+                    and non_space_chars >= 4
+                    and f["gap_ratio"] >= max(0.28, med_gap * 1.65)
+                ):
+                    suggestions.append(
+                        {
+                            "line_id": ln.id,
+                            "offset": 0,
+                            "length": t_len,
+                            "kind": "spaced",
+                            "snippet": ln.text.strip(),
+                            "method": "visual_spacing",
+                            "score": round(f["gap_ratio"], 3),
+                        }
+                    )
+
+    applied_count = 0
+    if apply and suggestions:
+        color_for_kind: dict[str, str] = {
+            "bold": "#111111",
+            "italic": "#333333",
+            "spaced": "#4A3A28",
+            "cs": "#6B4F2A",
+            "greek": "#2B5B84",
+            "latin": "#3D5A80",
+        }
+        changed = False
+        for item in suggestions:
+            ln = lines_by_id.get(item["line_id"])
+            if ln is None:
+                continue
+            key = (item["offset"], item["length"], item["kind"])
+            existing = {(sp.offset, sp.length, sp.kind) for sp in ln.styles}
+            if key in existing:
+                continue
+            kind: SpanKind = item["kind"]
+            ln.styles.append(
+                ColorSpan(
+                    offset=item["offset"],
+                    length=item["length"],
+                    color=color_for_kind.get(kind, "#333333"),
+                    kind=kind,
+                )
+            )
+            applied_count += 1
+            changed = True
+        if changed:
+            project.save_page(page)
+
+    by_kind: dict[str, int] = {}
+    for s in suggestions:
+        by_kind[s["kind"]] = by_kind.get(s["kind"], 0) + 1
+
+    return {
+        "page_id": page.id,
+        "analyze_visual": analyze_visual,
+        "applied": applied_count if apply else 0,
+        "lines_scanned": lines_scanned,
+        "total_suggestions": len(suggestions),
+        "by_kind": by_kind,
+        "suggestions": suggestions,
+    }

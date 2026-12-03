@@ -54,19 +54,40 @@ def export_markdown(
     out_md: Path,
     page_ids: list[str] | None = None,
     include_rubric_html: bool = True,
+    dehyphenate: bool = False,
 ) -> dict[str, int | str]:
     """Export project pages to a structured Markdown document."""
+    from typolith.proofread.structure import join_region_lines_dehyphenated
+
     targets = list(page_ids) if page_ids is not None else list(project.manifest.pages)
     out = Path(out_md)
     out.parent.mkdir(parents=True, exist_ok=True)
 
     sections: list[str] = [f"# {project.manifest.name}", ""]
     exported_lines = 0
+    joins_merged = 0
     for pid in targets:
         page = project.get_page(pid)
         sections.append(f"## {page.id}")
         sections.append("")
         for region in page.regions:
+            if dehyphenate:
+                joined = join_region_lines_dehyphenated(
+                    region.lines, region_id=region.id, region_type=region.region_type
+                )
+                merged_line = joined["merged_line"]
+                joins_merged += len(joined["joins"])
+                if merged_line.text.strip():
+                    rendered = format_line_markdown(
+                        merged_line, include_rubric_html=include_rubric_html
+                    )
+                    if region.region_type == "heading":
+                        sections.append(f"### {rendered}")
+                    else:
+                        sections.append(rendered)
+                    sections.append("")
+                    exported_lines += sum(1 for ln in region.lines if ln.text.strip())
+                continue
             lines_out = []
             for line in region.lines:
                 rendered = format_line_markdown(line, include_rubric_html=include_rubric_html)
@@ -83,4 +104,7 @@ def export_markdown(
     tmp = out.with_name(f".{out.name}.tmp")
     tmp.write_text("\n".join(sections).rstrip() + "\n", encoding="utf-8")
     os.replace(tmp, out)
-    return {"pages": len(targets), "lines": exported_lines, "out_path": str(out)}
+    res: dict[str, int | str] = {"pages": len(targets), "lines": exported_lines, "out_path": str(out)}
+    if dehyphenate:
+        res["joins_merged"] = joins_merged
+    return res

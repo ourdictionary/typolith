@@ -12,11 +12,13 @@ export type FontPreset = "auto" | "academic" | "slavonic" | "sans" | "mono";
 export type PowerMode = "quiet" | "normal" | "max";
 export type RestoreScanMode = "off" | "auto" | "restore";
 
+export type SpanKind = "rubric" | "bold" | "italic" | "cs" | "spaced" | "greek" | "latin";
+
 export interface ColorSpan {
   offset: number;
   length: number;
   color: string;
-  kind: "rubric" | "bold" | "italic" | "cs";
+  kind: SpanKind;
 }
 
 export interface Hypothesis {
@@ -518,4 +520,95 @@ export interface EvalCompareModelsResponse {
   elapsed_ms_a: number;
   elapsed_ms_b: number;
   lines: AbLineDiff[];
+}
+
+export type DictionaryAlphabetProfile =
+  | "auto"
+  | "pre-1918"
+  | "cu-synodal"
+  | "sreznevsky"
+  | "belarusian-hist"
+  | "modern-ru";
+
+export interface DictionaryHeadwordEntry {
+  page_id: string;
+  page_index: number;
+  region_id: string;
+  line_id: string;
+  reading_order: number;
+  headword: string;
+  normalized: string;
+  method: "all_caps" | "styled_lead" | "hanging_indent" | "entry_pattern";
+  line_text: string;
+  sort_key: number[];
+  out_of_order: boolean;
+}
+
+export interface DictionaryOrderAnomaly {
+  kind: "out_of_order" | "column_order_swap" | "duplicate_headword";
+  page_id: string;
+  line_id: string;
+  region_id: string;
+  headword: string;
+  line_text: string;
+  method: string;
+  prev_headword: string | null;
+  next_headword: string | null;
+}
+
+export interface DictionaryAuditResponse {
+  alphabet_profile: DictionaryAlphabetProfile;
+  resolved_profile: string;
+  total_pages: number;
+  total_headwords: number;
+  anomaly_count: number;
+  column_swap_suspects: number;
+  truncated_entries: number;
+  entries: DictionaryHeadwordEntry[];
+  anomalies: DictionaryOrderAnomaly[];
+}
+
+export interface DehyphenationJoin {
+  region_id: string;
+  left_line_id: string;
+  right_line_id: string;
+  left_part: string;
+  right_part: string;
+  merged_word: string;
+  kept_hyphen: boolean;
+}
+
+export interface DehyphenatedRegion {
+  region_id: string;
+  region_type: string;
+  text: string;
+  styles: ColorSpan[];
+  joins: DehyphenationJoin[];
+}
+
+export interface DehyphenatedPageResponse {
+  page_id: string;
+  total_joins: number;
+  regions: DehyphenatedRegion[];
+  joins: DehyphenationJoin[];
+}
+
+export interface DetectedStyleSuggestion {
+  line_id: string;
+  offset: number;
+  length: number;
+  kind: SpanKind;
+  snippet: string;
+  method: string;
+  score: number;
+}
+
+export interface DetectStylesResponse {
+  page_id: string;
+  analyze_visual: boolean;
+  applied: number;
+  lines_scanned: number;
+  total_suggestions: number;
+  by_kind: Record<string, number>;
+  suggestions: DetectedStyleSuggestion[];
 }

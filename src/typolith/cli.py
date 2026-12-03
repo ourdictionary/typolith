@@ -24,6 +24,11 @@ from typolith.eval import (
     evaluate_verified_lines,
 )
 from typolith.exporters import export_project
+from typolith.proofread import (
+    VALID_ALPHABET_PROFILES,
+    audit_dictionary_order,
+    detect_page_styles,
+)
 from typolith.storage.project import TypolithProject
 from typolith.train.metrics import compute_cer
 
@@ -185,6 +190,7 @@ def _cmd_export(args: argparse.Namespace) -> int:
         only_verified=not args.include_unverified,
         paper=args.paper,
         include_ornaments=not args.no_ornaments,
+        dehyphenate=args.dehyphenate,
     )
     print(json.dumps({"format": args.format, **summary}, ensure_ascii=False, indent=2))
     return 0
@@ -301,6 +307,27 @@ def _cmd_batch(args: argparse.Namespace) -> int:
 def _cmd_qa(args: argparse.Namespace) -> int:
     proj = TypolithProject.open_project(Path(args.project))
     report = proj.run_qa(max_issues=args.max_issues)
+    print(json.dumps(report, ensure_ascii=False, indent=2))
+    return 0
+
+
+def _cmd_dict_audit(args: argparse.Namespace) -> int:
+    proj = TypolithProject.open_project(Path(args.project))
+    report = audit_dictionary_order(
+        proj, alphabet_profile=args.alphabet, limit_entries=args.limit
+    )
+    print(json.dumps(report, ensure_ascii=False, indent=2))
+    return 0
+
+
+def _cmd_detect_styles(args: argparse.Namespace) -> int:
+    proj = TypolithProject.open_project(Path(args.project))
+    report = detect_page_styles(
+        proj,
+        page_id=args.page,
+        analyze_visual=not args.no_visual,
+        apply=args.apply,
+    )
     print(json.dumps(report, ensure_ascii=False, indent=2))
     return 0
 
@@ -695,6 +722,11 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Include unverified lines when exporting train-bundle",
     )
+    p_ex.add_argument(
+        "--dehyphenate",
+        action="store_true",
+        help="Join end-of-line broken words in Markdown and DOCX exports",
+    )
     p_ex.set_defaults(func=_cmd_export)
 
     p_ev = sub.add_parser("eval", help="Compute honest CER with and without combining diacritics")
@@ -725,6 +757,43 @@ def build_parser() -> argparse.ArgumentParser:
     p_qa.add_argument("project", help="Existing Typolith project directory")
     p_qa.add_argument("--max-issues", type=int, default=300, help="Maximum issues to include in output list")
     p_qa.set_defaults(func=_cmd_qa)
+
+    p_da = sub.add_parser(
+        "dict-audit",
+        help="Audit dictionary headword alphabetical ordering across project pages",
+    )
+    p_da.add_argument("project", help="Existing Typolith project directory")
+    p_da.add_argument(
+        "--alphabet",
+        choices=list(VALID_ALPHABET_PROFILES),
+        default="auto",
+        help="Historical alphabet collation rules (default: auto)",
+    )
+    p_da.add_argument(
+        "--limit",
+        type=int,
+        default=300,
+        help="Maximum detected headwords and anomalies to include in JSON output",
+    )
+    p_da.set_defaults(func=_cmd_dict_audit)
+
+    p_ds = sub.add_parser(
+        "detect-styles",
+        help="Detect script switches (CS/Greek/Latin) and typographic styles (bold/italic/spaced) on a page",
+    )
+    p_ds.add_argument("project", help="Existing Typolith project directory")
+    p_ds.add_argument("--page", required=True, help="Target page ID")
+    p_ds.add_argument(
+        "--no-visual",
+        action="store_true",
+        help="Disable Pillow/NumPy visual stroke/slant analysis and inspect text only",
+    )
+    p_ds.add_argument(
+        "--apply",
+        action="store_true",
+        help="Write detected non-overlapping spans into PAGE XML line styles",
+    )
+    p_ds.set_defaults(func=_cmd_detect_styles)
 
     p_ih = sub.add_parser("import-hypotheses", help="Import secondary model readings from TSV and flag disagreements")
     p_ih.add_argument("project", help="Existing Typolith project directory")

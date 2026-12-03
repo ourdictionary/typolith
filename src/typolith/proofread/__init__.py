@@ -7,11 +7,29 @@ from typolith.proofread.clusters import (
     tokenize_words,
     word_skeleton,
 )
+from typolith.proofread.structure import (
+    VALID_ALPHABET_PROFILES,
+    alphabet_sort_key,
+    audit_dictionary_order,
+    build_dehyphenated_page,
+    detect_dictionary_headwords,
+    detect_page_styles,
+    join_region_lines_dehyphenated,
+    resolve_alphabet_profile,
+)
 
 __all__ = [
+    "VALID_ALPHABET_PROFILES",
     "VALID_CLUSTER_FILTERS",
+    "alphabet_sort_key",
     "analyze_word_clusters",
     "apply_word_cluster_fix",
+    "audit_dictionary_order",
+    "build_dehyphenated_page",
+    "detect_dictionary_headwords",
+    "detect_page_styles",
+    "join_region_lines_dehyphenated",
+    "resolve_alphabet_profile",
     "tokenize_words",
     "word_skeleton",
 ]
