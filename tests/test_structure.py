@@ -327,3 +327,75 @@ def test_structure_api_and_cli(tmp_path: Path, capsys: object) -> None:
 
     rc_ds = cli_main(["detect-styles", str(proj_dir), "--page", "p001", "--no-visual"])
     assert rc_ds == 0
+
+
+def test_detect_inline_visual_styles_mixed_line(tmp_path: Path) -> None:
+    proj = TypolithProject.create_project(tmp_path / "inline_styles", name="Inline", script_profile="belarusian-hist")
+    img_path = proj.pages_dir / "p001.png"
+    im = Image.new("RGB", (620, 180), (248, 244, 234))
+    draw = ImageDraw.Draw(im)
+
+    # Line 1: baseline reference thin upright bars
+    for x in range(24, 560, 12):
+        draw.rectangle([x, 22, x + 2, 46], fill=(25, 25, 25))
+
+    # Line 2: left half slanted italic (~0.25 shear), right half upright thin bars
+    for x in range(24, 280, 12):
+        for dy in range(24):
+            sx = int(round(x + (24 - dy) * 0.25))
+            draw.rectangle([sx, 82 + dy, sx + 2, 82 + dy], fill=(25, 25, 25))
+    for x in range(300, 560, 12):
+        draw.rectangle([x, 82, x + 2, 106], fill=(25, 25, 25))
+
+    # Line 3: left quarter bold thick bars (6 px), rest upright thin bars (3 px)
+    for x in range(24, 140, 20):
+        draw.rectangle([x, 132, x + 5, 156], fill=(15, 15, 15))
+    for x in range(160, 560, 12):
+        draw.rectangle([x, 132, x + 2, 156], fill=(25, 25, 25))
+    im.save(img_path)
+
+    page = Page(
+        id="p001",
+        index=0,
+        image_filename="p001.png",
+        width=620,
+        height=180,
+        regions=[
+            TextRegion(
+                id="r1",
+                reading_order=0,
+                lines=[
+                    TextLine(
+                        id="l1",
+                        reading_order=0,
+                        polygon=[(20, 18), (570, 18), (570, 50), (20, 50)],
+                        baseline=[(20, 46), (570, 46)],
+                        text="Обычная прямая строка эталон",
+                    ),
+                    TextLine(
+                        id="l2",
+                        reading_order=1,
+                        polygon=[(20, 78), (570, 78), (570, 110), (20, 110)],
+                        baseline=[(20, 106), (570, 106)],
+                        text="Скарэй хутчэй старое слова",
+                    ),
+                    TextLine(
+                        id="l3",
+                        reading_order=2,
+                        polygon=[(20, 128), (570, 128), (570, 160), (20, 160)],
+                        baseline=[(20, 156), (570, 156)],
+                        text="Богомысльный прым доўгае значэнне",
+                    ),
+                ],
+            )
+        ],
+        status="ocr",
+    )
+    proj.manifest.pages.append("p001")
+    proj._write_manifest(proj.manifest)
+    proj.save_page(page)
+
+    report = detect_page_styles(proj, "p001", analyze_visual=True, apply=True)
+    inline_hits = [s for s in report["suggestions"] if str(s["method"]).startswith("visual_inline_")]
+    assert any(s["line_id"] == "l2" and s["kind"] == "italic" and s["offset"] == 0 for s in inline_hits)
+    assert any(s["line_id"] == "l3" and s["kind"] == "bold" and s["offset"] == 0 for s in inline_hits)

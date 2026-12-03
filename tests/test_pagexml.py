@@ -118,3 +118,46 @@ def test_pagexml_roundtrip_all_region_types(tmp_path: Path) -> None:
     write_page_xml(page, xml_path)
     parsed = read_page_xml(xml_path, page_id="p_regions", index=0)
     assert [r.region_type for r in parsed.regions] == all_types
+
+
+def test_pagexml_text_style_standard_flags_roundtrip(tmp_path: Path) -> None:
+    page = Page(
+        id="p_flags",
+        index=0,
+        image_filename="p_flags.png",
+        width=500,
+        height=200,
+        status="ocr",
+        regions=[
+            TextRegion(
+                id="r1",
+                reading_order=0,
+                lines=[
+                    TextLine(
+                        id="l1",
+                        reading_order=0,
+                        text="Жирное слово курсив разрядка",
+                        styles=[
+                            ColorSpan(offset=0, length=6, color="#111111", kind="bold"),
+                            ColorSpan(offset=13, length=6, color="#333333", kind="italic"),
+                            ColorSpan(offset=20, length=8, color="#4A3A28", kind="spaced"),
+                        ],
+                    )
+                ],
+            )
+        ],
+    )
+    xml_path = tmp_path / "p_flags.xml"
+    write_page_xml(page, xml_path)
+    raw = xml_path.read_text(encoding="utf-8")
+    assert "bold:true;" in raw
+    assert "italic:true;" in raw
+    assert "letterSpaced:true;" in raw
+
+    # Strip explicit `kind:...;` to verify fallback parsing from PAGE XML boolean flags
+    stripped_path = tmp_path / "p_flags_std.xml"
+    stripped = raw.replace(" kind:bold;", "").replace(" kind:italic;", "").replace(" kind:spaced;", "")
+    stripped_path.write_text(stripped, encoding="utf-8")
+    parsed = read_page_xml(stripped_path, page_id="p_flags")
+    kinds = [(sp.offset, sp.length, sp.kind) for sp in parsed.regions[0].lines[0].styles]
+    assert kinds == [(0, 6, "bold"), (13, 6, "italic"), (20, 8, "spaced")]

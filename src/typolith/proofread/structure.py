@@ -1025,16 +1025,25 @@ def _detect_text_spans_for_line(
     return out
 
 
-def _measure_visual_line_features(crop: Image.Image) -> dict[str, float] | None:
-    """Measure stroke width, italic slant gain, and inter-glyph gap ratio from a crop."""
-    gray = np.asarray(crop.convert("L"), dtype=np.float32)
-    h, w = gray.shape
-    if h < 10 or w < 16:
+def _measure_visual_slice_features(
+    gray: np.ndarray,
+    bg: float,
+    x0: int,
+    x1: int,
+    *,
+    min_ink_pixels: int = 32,
+) -> dict[str, float] | None:
+    """Measure stroke width, italic slant gain, and gap ratio on a horizontal slice ``[x0:x1]``."""
+    h, total_w = gray.shape
+    cx0 = max(0, min(total_w, int(x0)))
+    cx1 = max(cx0, min(total_w, int(x1)))
+    sub = gray[:, cx0:cx1]
+    w = sub.shape[1]
+    if h < 10 or w < 12:
         return None
 
-    bg = float(np.percentile(gray, 80.0))
-    ink = gray < (bg - 35.0)
-    if int(np.count_nonzero(ink)) < 80:
+    ink = sub < (bg - 35.0)
+    if int(np.count_nonzero(ink)) < min_ink_pixels:
         return None
 
     # 1. Mean horizontal black-run length inside ink mask
@@ -1098,6 +1107,148 @@ def _measure_visual_line_features(crop: Image.Image) -> dict[str, float] | None:
     }
 
 
+def _measure_visual_line_features(crop: Image.Image) -> dict[str, float] | None:
+    """Measure stroke width, italic slant gain, and inter-glyph gap ratio from a crop."""
+    gray = np.asarray(crop.convert("L"), dtype=np.float32)
+    h, w = gray.shape
+    if h < 10 or w < 16:
+        return None
+    bg = float(np.percentile(gray, 80.0))
+    return _measure_visual_slice_features(gray, bg, 0, w, min_ink_pixels=80)
+
+
+def _snap_boundary_to_low_ink(col_ink_counts: np.ndarray, approx_x: int, min_x: int, max_x: int, radius: int = 8) -> int:
+    lo = max(min_x, approx_x - radius)
+    hi = min(max_x, approx_x + radius)
+    if hi <= lo:
+        return approx_x
+    window = col_ink_counts[lo : hi + 1]
+    best_rel = int(np.argmin(window))
+    return lo + best_rel
+
+
+def _detect_inline_visual_styles(
+    line: TextLine,
+    crop: Image.Image,
+    *,
+    med_stroke: float,
+    whole_line_kinds: set[str],
+) -> list[dict[str, Any]]:
+    """Detect inline bold/italic spans within a line crop using word-window visual features."""
+    if "bold" in whole_line_kinds and "italic" in whole_line_kinds:
+        return []
+    text = unicodedata.normalize("NFC", line.text)
+    if not text.strip():
+        return []
+
+    tokens = [(m.start(), m.end(), m.group(0)) for m in re.finditer(r"\S+", text)]
+    if len(tokens) < 2:
+        return []
+
+    gray = np.asarray(crop.convert("L"), dtype=np.float32)
+    h, w = gray.shape
+    if h < 10 or w < 32:
+        return []
+    bg = float(np.percentile(gray, 80.0))
+    ink_mask = gray < (bg - 35.0)
+    col_counts = np.sum(ink_mask, axis=0)
+    col_has_ink = col_counts > 0
+    ink_cols = np.where(col_has_ink)[0]
+    if ink_cols.size < 20:
+        return []
+    ix0 = int(ink_cols[0])
+    ix1 = int(ink_cols[-1]) + 1
+    ink_span = max(1, ix1 - ix0)
+
+    lstrip_len = len(text) - len(text.lstrip())
+    trimmed_len = max(1, len(text.rstrip()) - lstrip_len)
+
+    def _char_to_x(ch_idx: int) -> int:
+        rel = max(0.0, min(1.0, float(ch_idx - lstrip_len) / float(trimmed_len)))
+        return ix0 + int(round(rel * ink_span))
+
+    # Build token groups (>= 4 letters each when possible, otherwise combine adjacent short tokens)
+    groups: list[tuple[int, int]] = []
+    i = 0
+    while i < len(tokens):
+        s_off = tokens[i][0]
+        e_off = tokens[i][1]
+        letter_cnt = sum(1 for c in text[s_off:e_off] if _is_letter(c))
+        j = i
+        while letter_cnt < 4 and (j + 1) < len(tokens) and (e_off - s_off) < 18:
+            j += 1
+            e_off = tokens[j][1]
+            letter_cnt += sum(1 for c in text[tokens[j][0] : e_off] if _is_letter(c))
+        groups.append((s_off, e_off))
+        i = j + 1
+
+    if len(groups) < 2:
+        return []
+
+    measured_groups: list[tuple[int, int, dict[str, float]]] = []
+    for gs, ge in groups:
+        xs = _snap_boundary_to_low_ink(col_counts, _char_to_x(gs), ix0, ix1 - 1) if gs > lstrip_len else ix0
+        xe = _snap_boundary_to_low_ink(col_counts, _char_to_x(ge), xs + 1, ix1) if ge < lstrip_len + trimmed_len else ix1
+        if xe - xs < 12:
+            continue
+        feat = _measure_visual_slice_features(gray, bg, xs, xe, min_ink_pixels=24)
+        if feat is not None:
+            measured_groups.append((gs, ge, feat))
+
+    if len(measured_groups) < 2:
+        return []
+
+    slice_strokes = sorted(f["stroke_width"] for _, _, f in measured_groups)
+    min_slice_stroke = slice_strokes[0]
+    med_slice_stroke = slice_strokes[len(slice_strokes) // 2]
+
+    raw_hits: dict[str, list[tuple[int, int, float]]] = {"italic": [], "bold": []}
+    for gs, ge, f in measured_groups:
+        if "italic" not in whole_line_kinds:
+            if f["slant_best_k"] >= 0.14 and f["slant_gain"] >= 0.16:
+                raw_hits["italic"].append((gs, ge, f["slant_gain"]))
+        if "bold" not in whole_line_kinds:
+            # Inline bold headwords need both page-relative thickness and intra-line stroke contrast
+            if (
+                f["stroke_width"] >= max(2.6, med_stroke * 1.15, min_slice_stroke * 1.28)
+                and f["stroke_width"] >= med_slice_stroke * 1.12
+            ):
+                ratio = f["stroke_width"] / max(1e-6, med_stroke)
+                raw_hits["bold"].append((gs, ge, ratio))
+
+    out: list[dict[str, Any]] = []
+    for kind, intervals in raw_hits.items():
+        if not intervals:
+            continue
+        # Merge intervals separated only by whitespace/punctuation (not non-matching word characters)
+        merged: list[tuple[int, int, float]] = [intervals[0]]
+        for s_off, e_off, score in intervals[1:]:
+            prev_s, prev_e, prev_score = merged[-1]
+            gap = text[prev_e:s_off]
+            if len(gap) <= 4 and not any(_is_letter(c) for c in gap):
+                merged[-1] = (prev_s, e_off, max(prev_score, score))
+            else:
+                merged.append((s_off, e_off, score))
+
+        # Ignore degenerate case where merged spans cover the entire trimmed line
+        trimmed_span = (lstrip_len, lstrip_len + trimmed_len)
+        for s_off, e_off, score in merged:
+            if len(merged) == 1 and s_off <= trimmed_span[0] and e_off >= trimmed_span[1]:
+                continue
+            out.append(
+                {
+                    "line_id": line.id,
+                    "offset": s_off,
+                    "length": e_off - s_off,
+                    "kind": kind,
+                    "snippet": text[s_off:e_off],
+                    "method": f"visual_inline_{kind}",
+                    "score": round(score, 3),
+                }
+            )
+    return out
+
+
 def detect_page_styles(
     project: TypolithProject,
     page_id: str,
@@ -1124,26 +1275,28 @@ def detect_page_styles(
     if analyze_visual and img_path.is_file():
         with Image.open(img_path) as im:
             rgb = im.convert("RGB")
-            feats: list[tuple[TextLine, dict[str, float]]] = []
+            feats: list[tuple[TextLine, Image.Image, dict[str, float]]] = []
             for ln in lines_by_id.values():
                 if not (ln.polygon or ln.baseline):
                     continue
                 crop = crop_masked_line(rgb, ln, pad_x=4)
                 measured = _measure_visual_line_features(crop)
                 if measured is not None:
-                    feats.append((ln, measured))
+                    feats.append((ln, crop, measured))
 
         if feats:
-            strokes = sorted(f["stroke_width"] for _, f in feats)
-            gaps = sorted(f["gap_ratio"] for _, f in feats)
+            strokes = sorted(f["stroke_width"] for _, _, f in feats)
+            gaps = sorted(f["gap_ratio"] for _, _, f in feats)
             med_stroke = strokes[len(strokes) // 2]
             med_gap = gaps[len(gaps) // 2]
 
-            for ln, f in feats:
+            for ln, crop, f in feats:
                 t_len = len(unicodedata.normalize("NFC", ln.text))
                 if t_len == 0:
                     continue
+                whole_kinds: set[str] = set()
                 if len(feats) >= 2 and f["stroke_width"] >= max(2.6, med_stroke * 1.32):
+                    whole_kinds.add("bold")
                     suggestions.append(
                         {
                             "line_id": ln.id,
@@ -1155,7 +1308,8 @@ def detect_page_styles(
                             "score": round(f["stroke_width"] / max(1e-6, med_stroke), 3),
                         }
                     )
-                if f["slant_best_k"] >= 0.14 and f["slant_gain"] >= 0.18:
+                if f["slant_best_k"] >= 0.14 and f["slant_gain"] >= 0.16:
+                    whole_kinds.add("italic")
                     suggestions.append(
                         {
                             "line_id": ln.id,
@@ -1173,6 +1327,7 @@ def detect_page_styles(
                     and non_space_chars >= 4
                     and f["gap_ratio"] >= max(0.28, med_gap * 1.65)
                 ):
+                    whole_kinds.add("spaced")
                     suggestions.append(
                         {
                             "line_id": ln.id,
@@ -1184,6 +1339,14 @@ def detect_page_styles(
                             "score": round(f["gap_ratio"], 3),
                         }
                     )
+                suggestions.extend(
+                    _detect_inline_visual_styles(
+                        ln,
+                        crop,
+                        med_stroke=med_stroke,
+                        whole_line_kinds=whole_kinds,
+                    )
+                )
 
     applied_count = 0
     if apply and suggestions:

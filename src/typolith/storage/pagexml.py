@@ -108,17 +108,19 @@ def _encode_line_custom(line: TextLine) -> str:
     if line.raw_polygon:
         blocks.append(("typolith_raw_coords", {"points": _encode_points(line.raw_polygon)}))
     for span in line.styles:
-        blocks.append(
-            (
-                "textStyle",
-                {
-                    "offset": str(span.offset),
-                    "length": str(span.length),
-                    "color": span.color,
-                    "kind": span.kind,
-                },
-            )
-        )
+        style_kv: dict[str, str] = {
+            "offset": str(span.offset),
+            "length": str(span.length),
+            "color": span.color,
+            "kind": span.kind,
+        }
+        if span.kind == "bold":
+            style_kv["bold"] = "true"
+        elif span.kind == "italic":
+            style_kv["italic"] = "true"
+        elif span.kind == "spaced":
+            style_kv["letterSpaced"] = "true"
+        blocks.append(("textStyle", style_kv))
     return _format_custom_attr(blocks)
 
 
@@ -294,6 +296,9 @@ def read_page_xml(path: Path, page_id: str | None = None, index: int = 0) -> Pag
                         elif kv.get("bold", "").lower() == "true":
                             kind = "bold"
                             color = kv.get("color", "#111111")
+                        elif kv.get("letterSpaced", "").lower() == "true":
+                            kind = "spaced"
+                            color = kv.get("color", "#4A3A28")
                         elif "color" in kv:
                             kind = "rubric"
                             color = kv["color"]
