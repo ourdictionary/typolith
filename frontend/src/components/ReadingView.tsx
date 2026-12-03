@@ -33,6 +33,7 @@ import type {
 } from "../types";
 import { CustomSelect, type SelectOption } from "./CustomSelect";
 import { renderStyledLineText } from "./VirtualizedLineList";
+import { splitScriptRuns } from "../utils/scriptShaping";
 
 interface ReadingViewProps {
   page: Page | null;
@@ -64,6 +65,7 @@ interface TextSegment {
   bold: boolean;
   italic: boolean;
   spaced: boolean;
+  fontFamily?: string;
 }
 
 const SERVER_PREVIEW_FORMATS = new Set<PagePreviewFormat>([
@@ -194,6 +196,12 @@ function getRegionMedianHeight(
   return computeMedian(heights);
 }
 
+function fontForScriptKind(script: "default" | "cs" | "greek"): string | undefined {
+  if (script === "cs") return '"Ponomar Unicode", var(--font-archival)';
+  if (script === "greek") return '"Gentium Plus", var(--font-archival)';
+  return undefined;
+}
+
 function splitLineSegments(line: TextLine, defaultFill: string): TextSegment[] {
   const text = line.text;
   const n = text.length;
@@ -210,16 +218,36 @@ function splitLineSegments(line: TextLine, defaultFill: string): TextSegment[] {
     }))
     .filter((sp) => sp.length > 0);
 
+  const pushSegment = (
+    segs: TextSegment[],
+    chunk: string,
+    fill: string,
+    bold: boolean,
+    italic: boolean,
+    spaced: boolean,
+    fontFamily?: string
+  ) => {
+    const prev = segs[segs.length - 1];
+    if (
+      prev &&
+      prev.fill === fill &&
+      prev.bold === bold &&
+      prev.italic === italic &&
+      prev.spaced === spaced &&
+      prev.fontFamily === fontFamily
+    ) {
+      prev.text += chunk;
+    } else {
+      segs.push({ text: chunk, fill, bold, italic, spaced, fontFamily });
+    }
+  };
+
+  const segs: TextSegment[] = [];
   if (valid.length === 0) {
-    return [
-      {
-        text: text.trim(),
-        fill: defaultFill,
-        bold: false,
-        italic: false,
-        spaced: false,
-      },
-    ];
+    for (const run of splitScriptRuns(text.trim())) {
+      pushSegment(segs, run.text, defaultFill, false, false, false, fontForScriptKind(run.script));
+    }
+    return segs.filter((s) => s.text.length > 0);
   }
 
   const ptsSet = new Set<number>([0, n]);
@@ -228,7 +256,6 @@ function splitLineSegments(line: TextLine, defaultFill: string): TextSegment[] {
     ptsSet.add(sp.offset + sp.length);
   }
   const pts = Array.from(ptsSet).sort((a, b) => a - b);
-  const segs: TextSegment[] = [];
   for (let i = 0; i < pts.length - 1; i += 1) {
     const a = pts[i];
     const b = pts[i + 1];
@@ -238,18 +265,18 @@ function splitLineSegments(line: TextLine, defaultFill: string): TextSegment[] {
     const bold = active.some((sp) => sp.kind === "bold");
     const italic = active.some((sp) => sp.kind === "italic");
     const spaced = active.some((sp) => sp.kind === "spaced");
+    const hasCs = active.some((sp) => sp.kind === "cs");
+    const hasGreek = active.some((sp) => sp.kind === "greek");
     const fill = rubric ? rubric.color || "#A92626" : defaultFill;
-    const prev = segs[segs.length - 1];
-    if (
-      prev &&
-      prev.fill === fill &&
-      prev.bold === bold &&
-      prev.italic === italic &&
-      prev.spaced === spaced
-    ) {
-      prev.text += chunk;
+
+    if (hasCs) {
+      pushSegment(segs, chunk, fill, bold, italic, spaced, fontForScriptKind("cs"));
+    } else if (hasGreek) {
+      pushSegment(segs, chunk, fill, bold, italic, spaced, fontForScriptKind("greek"));
     } else {
-      segs.push({ text: chunk, fill, bold, italic, spaced });
+      for (const run of splitScriptRuns(chunk)) {
+        pushSegment(segs, run.text, fill, bold, italic, spaced, fontForScriptKind(run.script));
+      }
     }
   }
 
@@ -442,6 +469,33 @@ export function ReadingView({
     handleHoverLine(null);
   }, [page?.id, handleHoverLine]);
 
+  // Reset scroll top on page switch so short/top-heavy pages never appear blank
+  useEffect(() => {
+    ignoreScrollRef.current = null;
+    if (scanPaneRef.current) scanPaneRef.current.scrollTop = 0;
+    if (previewPaneRef.current) previewPaneRef.current.scrollTop = 0;
+  }, [page?.id]);
+
+  // Keep preview pane scroll aligned or reset when switching format / toggling compareScan
+  useEffect(() => {
+    const rafId = window.requestAnimationFrame(() => {
+      const scanEl = scanPaneRef.current;
+      const prevEl = previewPaneRef.current;
+      if (!prevEl) return;
+      if (compareScan && syncScroll && scanEl) {
+        const srcMax = scanEl.scrollHeight - scanEl.clientHeight;
+        const dstMax = prevEl.scrollHeight - prevEl.clientHeight;
+        if (srcMax > 0 && dstMax > 0) {
+          ignoreScrollRef.current = "preview";
+          prevEl.scrollTop = (scanEl.scrollTop / srcMax) * dstMax;
+          return;
+        }
+      }
+      prevEl.scrollTop = 0;
+    });
+    return () => window.cancelAnimationFrame(rafId);
+  }, [previewFormat, compareScan, syncScroll]);
+
   // Preload adjacent page images for instant 120Hz page flips
   useEffect(() => {
     const preloaded: HTMLImageElement[] = [];
@@ -633,6 +687,8 @@ export function ReadingView({
     for (const reg of page.regions) {
       const medianH = getRegionMedianHeight(reg, page.width, page.height);
       const factor = reg.region_type === "drop-capital" ? 0.76 : 0.56;
+      const isFlexibleRegion =
+        reg.region_type === "heading" || reg.region_type === "drop-capital";
       const defaultFill =
         reg.region_type === "drop-capital" ? "#A92626" : "#18181A";
       for (const line of reg.lines) {
@@ -641,8 +697,14 @@ export function ReadingView({
         if (segments.length === 0) continue;
         const [x0, y0, x1, y1] = getLineBbox(line, page.width, page.height);
         const boxH = Math.max(8, y1 - y0);
-        const effH =
-          boxH > medianH * 1.45 || boxH < medianH * 0.65 ? boxH : medianH;
+        let effH: number;
+        if (isFlexibleRegion) {
+          effH = boxH;
+        } else if (boxH >= medianH * 0.75 && boxH <= medianH * 1.35) {
+          effH = medianH;
+        } else {
+          effH = Math.max(medianH * 0.88, Math.min(medianH * 1.14, boxH));
+        }
         const fontSize = Math.max(10, Math.min(300, effH * factor));
         const baseY = getBaselineY(line, y0, y1);
         out.push({ line, x0, y0, x1, y1, baseY, fontSize, segments });
@@ -665,7 +727,7 @@ export function ReadingView({
 
   const isSvgFormat = previewFormat === "reprint-pdf" || previewFormat === "pdf";
 
-  // 3-pass batched SVG width adjustment: 1 layout flush instead of N
+  // Batched SVG width adjustment: shrink font-size gently before spacing/glyph scaling
   useLayoutEffect(() => {
     if (!isSvgFormat || !page) return;
     let cancelled = false;
@@ -673,17 +735,22 @@ export function ReadingView({
 
     const fitWidths = () => {
       if (cancelled) return;
-      const targets: Array<{ el: SVGTextElement; targetW: number }> = [];
+      const targets: Array<{ el: SVGTextElement; targetW: number; baseFs: number }> = [];
       for (const el of textRefs.current.values()) {
         el.removeAttribute("textLength");
         el.removeAttribute("lengthAdjust");
+        const baseFs = Number(el.dataset.baseFontSize || el.getAttribute("font-size") || "0");
+        if (baseFs > 0) {
+          el.setAttribute("font-size", String(baseFs));
+        }
         const targetW = Number(el.dataset.targetWidth || "0");
-        if (targetW > 0) targets.push({ el, targetW });
+        if (targetW > 0) targets.push({ el, targetW, baseFs });
       }
 
       const measurements: Array<{
         el: SVGTextElement;
         targetW: number;
+        baseFs: number;
         natural: number;
       }> = [];
       for (const item of targets) {
@@ -697,15 +764,38 @@ export function ReadingView({
         }
       }
 
-      for (const { el, targetW, natural } of measurements) {
-        if (isPdf) {
+      if (isPdf) {
+        for (const { el, targetW, natural } of measurements) {
           if (natural > 0 && Math.abs(natural - targetW) / targetW > 0.04) {
             el.setAttribute("textLength", String(targetW));
             el.setAttribute("lengthAdjust", "spacingAndGlyphs");
           }
-        } else if (natural > targetW * 1.02) {
-          el.setAttribute("textLength", String(targetW));
-          el.setAttribute("lengthAdjust", "spacingAndGlyphs");
+        }
+        return;
+      }
+
+      const shrunk: Array<{ el: SVGTextElement; targetW: number }> = [];
+      for (const { el, targetW, baseFs, natural } of measurements) {
+        if (natural > targetW * 1.02 && baseFs > 0) {
+          const newFs = Math.max(
+            baseFs * 0.72,
+            baseFs * Math.min(1.0, targetW / natural / 0.96)
+          );
+          el.setAttribute("font-size", String(newFs));
+          shrunk.push({ el, targetW });
+        }
+      }
+
+      for (const { el, targetW } of shrunk) {
+        try {
+          const natural2 = el.getComputedTextLength();
+          if (natural2 > targetW * 1.02) {
+            const ratio2 = targetW / natural2;
+            el.setAttribute("textLength", String(targetW));
+            el.setAttribute("lengthAdjust", ratio2 >= 0.88 ? "spacing" : "spacingAndGlyphs");
+          }
+        } catch {
+          // Ignore detached SVG measurements
         }
       }
     };
@@ -717,8 +807,16 @@ export function ReadingView({
         fitWidths();
       });
     }
+    const observer = new MutationObserver(() => {
+      fitWidths();
+    });
+    observer.observe(document.documentElement, {
+      attributes: true,
+      attributeFilter: ["data-font", "data-script"],
+    });
     return () => {
       cancelled = true;
+      observer.disconnect();
     };
   }, [isSvgFormat, previewFormat, page?.id, svgLines]);
 
@@ -882,6 +980,7 @@ export function ReadingView({
               <text
                 ref={(el) => setTextRef(line.id, el)}
                 data-target-width={targetW}
+                data-base-font-size={fontSize}
                 x={x0}
                 y={Math.max(fontSize, baseY)}
                 fontSize={fontSize}
@@ -899,6 +998,7 @@ export function ReadingView({
                           : "transparent"
                         : seg.fill
                     }
+                    fontFamily={seg.fontFamily}
                     fontWeight={seg.bold ? 700 : 400}
                     fontStyle={seg.italic ? "italic" : "normal"}
                     letterSpacing={seg.spaced ? "0.14em" : undefined}

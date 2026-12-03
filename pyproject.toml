@@ -58,7 +58,7 @@ Issues = "https://github.com/ourdictionary/typolith/issues"
 typolith = "typolith.cli:main"
 
 [tool.hatch.build]
-artifacts = ["src/typolith/static/**"]
+artifacts = ["src/typolith/static/**", "src/typolith/fonts/**"]
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/typolith"]

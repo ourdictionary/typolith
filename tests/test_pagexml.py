@@ -153,6 +153,7 @@ def test_pagexml_text_style_standard_flags_roundtrip(tmp_path: Path) -> None:
     assert "bold:true;" in raw
     assert "italic:true;" in raw
     assert "letterSpaced:true;" in raw
+    assert "color:" not in raw
 
     # Strip explicit `kind:...;` to verify fallback parsing from PAGE XML boolean flags
     stripped_path = tmp_path / "p_flags_std.xml"

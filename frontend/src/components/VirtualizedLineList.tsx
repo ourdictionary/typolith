@@ -3,6 +3,7 @@ import { ArrowDown, ArrowUp, ArrowUpDown, CheckCheck, ScanText } from "lucide-re
 import { type CSSProperties, type ReactNode, useEffect, useMemo, useRef } from "react";
 import type { Messages } from "../i18n";
 import type { ColorSpan, FlaggedSortMode, TextLine } from "../types";
+import { splitScriptRuns } from "../utils/scriptShaping";
 
 interface VirtualizedLineListProps {
   lines: TextLine[];
@@ -20,6 +21,31 @@ interface VirtualizedLineListProps {
   onSegmentCurrent?: () => void;
 }
 
+const STANDARD_RUBRIC_COLORS = new Set(["#a92626", "#b22222", "#8b261d"]);
+
+function renderShapedText(chunk: string, keyPrefix: string): ReactNode {
+  const runs = splitScriptRuns(chunk);
+  if (runs.length === 0) return chunk;
+  if (runs.length === 1 && runs[0].script === "default") return chunk;
+  return runs.map((r, idx) => {
+    if (r.script === "cs") {
+      return (
+        <span key={`${keyPrefix}-cs-${idx}`} className="cs-shaped-word">
+          {r.text}
+        </span>
+      );
+    }
+    if (r.script === "greek") {
+      return (
+        <span key={`${keyPrefix}-grk-${idx}`} className="greek-shaped-word">
+          {r.text}
+        </span>
+      );
+    }
+    return r.text;
+  });
+}
+
 export function renderStyledLineText(
   text: string,
   styles: ColorSpan[],
@@ -34,7 +60,7 @@ export function renderStyledLineText(
     .sort((a, b) => a.offset - b.offset);
 
   if (activeSpans.length === 0) {
-    return text;
+    return renderShapedText(text, "plain");
   }
 
   const parts: ReactNode[] = [];
@@ -44,7 +70,7 @@ export function renderStyledLineText(
     const start = Math.max(cursor, span.offset);
     const end = Math.min(text.length, span.offset + span.length);
     if (start > cursor) {
-      parts.push(text.slice(cursor, start));
+      parts.push(renderShapedText(text.slice(cursor, start), `pre-${i}`));
     }
     if (end > start) {
       let spanStyle: CSSProperties | undefined;
@@ -58,18 +84,26 @@ export function renderStyledLineText(
       } else if (span.kind === "greek" || span.kind === "latin" || span.kind === "cs") {
         spanClass = `span-script-${span.kind}`;
       } else {
-        spanStyle = { color: span.color || "var(--rubric)", fontWeight: 600 };
+        const rawCol = (span.color || "").trim().toLowerCase();
+        const rubricColor =
+          !rawCol || STANDARD_RUBRIC_COLORS.has(rawCol) ? "var(--rubric)" : span.color;
+        spanStyle = { color: rubricColor, fontWeight: 600 };
       }
+      const chunk = text.slice(start, end);
+      const inner =
+        span.kind === "cs" || span.kind === "greek"
+          ? chunk
+          : renderShapedText(chunk, `sp-${i}-${start}`);
       parts.push(
         <span key={`span-${i}-${start}`} className={spanClass || undefined} style={spanStyle}>
-          {text.slice(start, end)}
+          {inner}
         </span>
       );
       cursor = end;
     }
   }
   if (cursor < text.length) {
-    parts.push(text.slice(cursor));
+    parts.push(renderShapedText(text.slice(cursor), "tail"));
   }
   return parts;
 }

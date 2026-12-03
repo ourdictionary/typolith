@@ -3,10 +3,10 @@
 :root,
 :root[data-theme="light"] {
   color-scheme: light;
-  --font-ui: "Inter", -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Roboto, sans-serif;
-  --font-archival: "Gentium Plus", "Charis SIL", "Noto Serif", "PT Serif", "DejaVu Serif", "Times New Roman", "Palatino Linotype", Georgia, serif;
-  --font-mono: ui-monospace, "SFMono-Regular", Menlo, Monaco, Consolas, monospace;
-  --sidebar-w: 248px;
+  --font-ui: "Inter", -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Roboto, "Lucida Grande", "Arial Unicode MS", "Ponomar Marks", "Gentium Plus", sans-serif;
+  --font-archival: "Gentium Plus", "Ponomar Marks", "Charis SIL", "Noto Serif", "PT Serif", "DejaVu Serif", "Times New Roman", "Lucida Grande", "Ponomar Unicode", Georgia, serif;
+  --font-mono: ui-monospace, "SFMono-Regular", Menlo, Monaco, Consolas, "Ponomar Marks", "Gentium Plus", "Lucida Grande", "Ponomar Unicode", monospace;
+  --sidebar-w: 256px;
 
   --surface-bg: #F3F2EE;
   --surface-panel: #FFFFFF;
@@ -222,7 +222,7 @@
 :root:not([data-font])[data-script="cu-synodal"],
 :root[data-font="auto"][data-script="cu-synodal"],
 :root[data-font="slavonic"] {
-  --font-archival: "Ponomar Unicode", "Monomakh Unicode", "Triodion Unicode", "Gentium Plus", "Noto Serif", "DejaVu Serif", "Times New Roman", "Palatino", "Arial Unicode MS", Georgia, serif;
+  --font-archival: "Ponomar Unicode", "Gentium Plus", "Monomakh Unicode", "Noto Serif", "DejaVu Serif", "Times New Roman", "Lucida Grande", "Arial Unicode MS", Georgia, serif;
 }
 
 :root:not([data-font])[data-script="belarusian-hist"],
@@ -230,12 +230,12 @@
 :root[data-font="auto"][data-script="belarusian-hist"],
 :root[data-font="auto"][data-script="pre-1918"],
 :root[data-font="academic"] {
-  --font-archival: "Gentium Plus", "Charis SIL", "Noto Serif", "PT Serif", "DejaVu Serif", "Times New Roman", "Palatino Linotype", Georgia, serif;
+  --font-archival: "Gentium Plus", "Ponomar Marks", "Charis SIL", "Noto Serif", "PT Serif", "DejaVu Serif", "Times New Roman", "Lucida Grande", "Ponomar Unicode", Georgia, serif;
 }
 
 :root:not([data-font])[data-script="polytonic"],
 :root[data-font="auto"][data-script="polytonic"] {
-  --font-archival: "Gentium Plus", "Cardo", "Noto Serif", "Palatino Linotype", "Times New Roman", Georgia, serif;
+  --font-archival: "Gentium Plus", "Ponomar Marks", "Cardo", "Noto Serif", "Palatino Linotype", "Times New Roman", "Lucida Grande", "Ponomar Unicode", Georgia, serif;
 }
 
 :root[data-font="sans"] {
@@ -1217,7 +1217,7 @@ button:disabled {
   flex-direction: column;
   align-items: stretch;
   gap: 8px;
-  padding: 10px 12px;
+  padding: 10px 10px;
   min-width: 0;
   border-bottom: 1px solid var(--border-subtle);
 }
@@ -1226,23 +1226,34 @@ button:disabled {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
+  gap: 4px;
   min-width: 0;
 }
 
 .sidebar-section-title {
-  font-size: 12px;
+  font-size: 11px;
   font-weight: 700;
-  letter-spacing: 0.04em;
+  letter-spacing: 0.03em;
   text-transform: uppercase;
   color: var(--ink-secondary);
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .sidebar-head-actions {
   display: flex;
   align-items: center;
-  gap: 4px;
+  gap: 2px;
   flex-shrink: 0;
+}
+
+.sidebar-head-actions .mini-icon {
+  width: 26px;
+  height: 26px;
+  min-width: 26px;
+  padding: 0;
 }
 
 .search-input-wrap {
@@ -4672,6 +4683,7 @@ kbd {
 }
 
 .span-script-greek {
+  font-family: "Gentium Plus", var(--font-archival);
   border-bottom: 1.5px dotted #2b5b84;
   color: inherit;
 }
@@ -4682,8 +4694,17 @@ kbd {
 }
 
 .span-script-cs {
+  font-family: "Ponomar Unicode", var(--font-archival);
   border-bottom: 1.5px dotted #7a5c2e;
   color: inherit;
+}
+
+.cs-shaped-word {
+  font-family: "Ponomar Unicode", var(--font-archival);
+}
+
+.greek-shaped-word {
+  font-family: "Gentium Plus", var(--font-archival);
 }
 
 .reading-dehyphen-banner {
@@ -4965,7 +4986,7 @@ kbd {
   border: 1px solid var(--border-subtle);
   border-radius: 4px;
   box-shadow: 0 2px 10px rgba(0, 0, 0, 0.08);
-  font-family: "Times New Roman", var(--font-archival), serif;
+  font-family: var(--font-archival);
 }
 
 .docx-doc-title {
@@ -5164,7 +5185,7 @@ kbd {
   border-radius: var(--radius-md);
   background: var(--surface-panel);
   padding: 6px 0;
-  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-family: var(--font-mono);
   font-size: 12px;
   line-height: 1.5;
 }

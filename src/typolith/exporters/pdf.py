@@ -16,8 +16,14 @@ if TYPE_CHECKING:
     from typolith.storage.project import TypolithProject
 
 _BT_ET_RE = re.compile(r"BT\b.*?ET\b", re.DOTALL)
+_CS_EXCLUSIVE_RE = re.compile(
+    r"[\u0460\u0461\u0464-\u0471\u0474-\u0489\u1C80-\u1C8F\u2DE0-\u2DFF\uA640-\uA69F\uFE2E\uFE2F]"
+)
+
+_BUNDLED_PONOMAR_TTF = Path(__file__).resolve().parents[1] / "fonts" / "PonomarUnicode.ttf"
 
 _FONT_CANDIDATES: list[Path] = [
+    _BUNDLED_PONOMAR_TTF,
     Path.home() / "Library" / "Fonts" / "PonomarUnicode.ttf",
     Path.home() / "Library" / "Fonts" / "Ponomar-Regular.ttf",
     Path.home() / "Library" / "Fonts" / "MonomakhUnicode.ttf",
@@ -30,7 +36,62 @@ _FONT_CANDIDATES: list[Path] = [
     Path("/usr/share/fonts/truetype/gentium-plus/GentiumPlus-Regular.ttf"),
     Path("/usr/share/fonts/truetype/dejavu/DejaVuSerif.ttf"),
     Path("/System/Library/Fonts/Supplemental/Times New Roman.ttf"),
+    Path("/System/Library/Fonts/Supplemental/Arial Unicode.ttf"),
 ]
+
+
+def _is_slavonic_font(path: Path) -> bool:
+    return any(tok in path.name for tok in ("Ponomar", "Monomakh", "Triodion"))
+
+
+def find_unicode_fonts(
+    preferred: Path | None = None,
+    script_profile: str = "cu-synodal",
+) -> list[Path]:
+    """Locate primary and complementary fallback TTF/OTF fonts for multi-script PDF export."""
+    if preferred is not None:
+        pref = Path(preferred)
+        if not pref.is_file():
+            raise FileNotFoundError(f"Preferred font not found: {pref}")
+        out: list[Path] = [pref]
+        for cand in _FONT_CANDIDATES:
+            if cand.is_file() and cand.resolve() != pref.resolve():
+                if _is_slavonic_font(pref) != _is_slavonic_font(cand):
+                    out.append(cand)
+                    break
+        return out
+
+    seen: set[Path] = set()
+    existing: list[Path] = []
+    for cand in _FONT_CANDIDATES:
+        if cand.is_file():
+            res = cand.resolve()
+            if res not in seen:
+                seen.add(res)
+                existing.append(cand)
+    if not existing:
+        return []
+
+    slavonic = [p for p in existing if _is_slavonic_font(p)]
+    general = [p for p in existing if not _is_slavonic_font(p)]
+    if "polytonic" in (script_profile or "").lower():
+        general = [
+            *[p for p in general if "Gentium" in p.name],
+            *[p for p in general if "Gentium" not in p.name],
+        ]
+
+    ordered: list[Path] = []
+    if "cu" in (script_profile or "").lower():
+        if slavonic:
+            ordered.append(slavonic[0])
+        if general:
+            ordered.append(general[0])
+    else:
+        if general:
+            ordered.append(general[0])
+        if slavonic:
+            ordered.append(slavonic[0])
+    return ordered or [existing[0]]
 
 
 def find_unicode_font(
@@ -38,22 +99,51 @@ def find_unicode_font(
     script_profile: str = "cu-synodal",
 ) -> Path | None:
     """Locate an open or system TrueType/OpenType font suited to historical scripts."""
-    if preferred is not None:
-        pref = Path(preferred)
-        if pref.is_file():
-            return pref
-        raise FileNotFoundError(f"Preferred font not found: {pref}")
+    fonts = find_unicode_fonts(preferred=preferred, script_profile=script_profile)
+    return fonts[0] if fonts else None
 
-    candidates = list(_FONT_CANDIDATES)
-    if "polytonic" in (script_profile or "").lower():
-        gentium = [p for p in candidates if "Gentium" in p.name]
-        rest = [p for p in candidates if "Gentium" not in p.name]
-        candidates = [*gentium, *rest]
 
-    for cand in candidates:
-        if cand.is_file():
-            return cand
-    return None
+def _load_font_cmap(font_path: Path) -> set[int]:
+    try:
+        from fontTools.ttLib import TTFont
+    except ImportError:
+        return set()
+    try:
+        with TTFont(str(font_path)) as ft:
+            return set((ft.getBestCmap() or {}).keys())
+    except Exception:
+        return set()
+
+
+def _font_covers_token(token: str, cmap: set[int]) -> bool:
+    if not cmap:
+        return True
+    for form in ("NFC", "NFD"):
+        norm = unicodedata.normalize(form, token)
+        if all((ord(ch) in cmap or ch.isspace()) for ch in norm):
+            return True
+    return False
+
+
+def _pick_font_idx(token: str, font_paths: list[Path], cmaps: list[set[int]]) -> int:
+    if len(font_paths) <= 1:
+        return 0
+    if _CS_EXCLUSIVE_RE.search(token):
+        for idx, p in enumerate(font_paths):
+            if _is_slavonic_font(p) and _font_covers_token(token, cmaps[idx]):
+                return idx
+    for idx, cmap in enumerate(cmaps):
+        if _font_covers_token(token, cmap):
+            return idx
+    best_idx = 0
+    best_hits = -1
+    norm = unicodedata.normalize("NFC", token)
+    for idx, cmap in enumerate(cmaps):
+        hits = sum(1 for ch in norm if not ch.isspace() and ord(ch) in cmap)
+        if hits > best_hits:
+            best_hits = hits
+            best_idx = idx
+    return best_idx
 
 
 def subset_font_for_text(font_path: Path, text: str, out_path: Path) -> Path:
@@ -205,20 +295,34 @@ def export_searchable_pdf(
         if line.text.strip()
     )
 
-    resolved_font = find_unicode_font(
+    font_paths = find_unicode_fonts(
         preferred=font_path,
         script_profile=project.manifest.script_profile,
     )
+    cmaps = [_load_font_cmap(fp) for fp in font_paths]
+    routed_chunks: list[list[str]] = [[] for _ in font_paths]
+    if font_paths:
+        for pg in pages:
+            for reg in pg.regions:
+                for line in reg.lines:
+                    for word in line.text.strip().split():
+                        if word:
+                            idx = _pick_font_idx(word, font_paths, cmaps)
+                            routed_chunks[idx].append(word)
 
     with tempfile.TemporaryDirectory() as td:
         tmp_dir = Path(td)
-        active_font: Path | None = None
-        if resolved_font is not None:
-            active_font = subset_font_for_text(
-                resolved_font,
-                all_text or " ",
-                tmp_dir / f"subset_{resolved_font.name}",
+        slot_fonts: dict[int, tuple[str, Path]] = {}
+        for idx, fp in enumerate(font_paths):
+            if idx > 0 and not routed_chunks[idx]:
+                continue
+            subset_txt = " ".join(routed_chunks[idx]) or " "
+            sub_p = subset_font_for_text(
+                fp,
+                subset_txt,
+                tmp_dir / f"subset_{idx}_{fp.name}",
             )
+            slot_fonts[idx] = (f"F{len(slot_fonts)}", sub_p)
 
         doc = pymupdf.open()
         page_words: list[list[str]] = []
@@ -234,11 +338,8 @@ def export_searchable_pdf(
                 pdf_page.insert_image(pymupdf.Rect(0, 0, pdf_w, pdf_h), filename=str(img_path))
 
             words_for_page: list[str] = []
-            if active_font is not None:
-                pdf_page.insert_font(fontname="F0", fontfile=str(active_font))
-                font_name = "F0"
-            else:
-                font_name = "helv"
+            for f_name, f_path in slot_fonts.values():
+                pdf_page.insert_font(fontname=f_name, fontfile=str(f_path))
 
             for reg in pg.regions:
                 for line in reg.lines:
@@ -247,7 +348,13 @@ def export_searchable_pdf(
                         continue
                     exported_lines += 1
                     for word, px, py, fs in placed:
-                        draw_arg = word if active_font is not None else "."
+                        if slot_fonts:
+                            chosen_idx = _pick_font_idx(word, font_paths, cmaps)
+                            font_name = slot_fonts.get(chosen_idx, slot_fonts[0])[0]
+                            draw_arg = word
+                        else:
+                            font_name = "helv"
+                            draw_arg = "."
                         pdf_page.insert_text(
                             pymupdf.Point(px, py),
                             draw_arg,
@@ -269,7 +376,8 @@ def export_searchable_pdf(
         "pages": len(pages),
         "lines": exported_lines,
         "words": exported_words,
-        "subsetted_font": bool(active_font is not None),
+        "subsetted_font": bool(slot_fonts),
+        "fonts_embedded": len(slot_fonts),
         "out_path": str(out),
     }
 
@@ -300,15 +408,15 @@ def _parse_hex_rgb_float(color: str) -> tuple[float, float, float]:
 def _split_line_runs(
     line: TextLine,
     default_color: tuple[float, float, float],
-) -> list[tuple[str, tuple[float, float, float]]]:
-    """Split line.text by ColorSpan boundaries, preserving exact offsets before trimming."""
+) -> list[tuple[str, tuple[float, float, float], bool, bool, bool]]:
+    """Split line.text by ColorSpan boundaries, preserving color and style flags before trimming."""
     text = line.text
     n = len(text)
     if not text.strip():
         return []
 
     if not line.styles:
-        return [(text.strip(), default_color)]
+        return [(text.strip(), default_color, False, False, False)]
 
     boundaries = {0, n}
     valid: list[ColorSpan] = []
@@ -321,30 +429,35 @@ def _split_line_runs(
             valid.append(sp)
 
     if not valid:
-        return [(text.strip(), default_color)]
+        return [(text.strip(), default_color, False, False, False)]
 
     pts = sorted(boundaries)
-    runs: list[tuple[str, tuple[float, float, float]]] = []
+    runs: list[tuple[str, tuple[float, float, float], bool, bool, bool]] = []
     for a, b in zip(pts, pts[1:]):
         chunk = text[a:b]
         active = [sp for sp in valid if sp.offset <= a and (sp.offset + sp.length) >= b]
         rubric_sp = next((sp for sp in active if sp.kind == "rubric"), None)
         col = _parse_hex_rgb_float(rubric_sp.color) if rubric_sp is not None else default_color
-        if runs and runs[-1][1] == col:
-            runs[-1] = (runs[-1][0] + chunk, col)
+        is_bold = any(sp.kind == "bold" for sp in active)
+        is_italic = any(sp.kind == "italic" for sp in active)
+        is_spaced = any(sp.kind == "spaced" for sp in active)
+        if runs and runs[-1][1:] == (col, is_bold, is_italic, is_spaced):
+            runs[-1] = (runs[-1][0] + chunk, col, is_bold, is_italic, is_spaced)
         else:
-            runs.append((chunk, col))
+            runs.append((chunk, col, is_bold, is_italic, is_spaced))
 
     # Strip leading/trailing whitespace safely without shifting ColorSpan offsets earlier
     while runs and not runs[0][0].strip():
         runs.pop(0)
     if runs:
-        runs[0] = (runs[0][0].lstrip(), runs[0][1])
+        t0, c0, b0, i0, s0 = runs[0]
+        runs[0] = (t0.lstrip(), c0, b0, i0, s0)
     while runs and not runs[-1][0].strip():
         runs.pop()
     if runs:
-        runs[-1] = (runs[-1][0].rstrip(), runs[-1][1])
-    return [(txt, col) for txt, col in runs if txt]
+        tn, cn, bn, in_, sn = runs[-1]
+        runs[-1] = (tn.rstrip(), cn, bn, in_, sn)
+    return [(txt, col, bd, it, spc) for txt, col, bd, it, spc in runs if txt]
 
 
 def _clamp_fontsize(val: float) -> float:
@@ -479,22 +592,38 @@ def export_reprint_pdf(
         if line.text.strip()
     )
 
-    resolved_font = find_unicode_font(
+    font_paths = find_unicode_fonts(
         preferred=font_path,
         script_profile=project.manifest.script_profile,
     )
+    cmaps = [_load_font_cmap(fp) for fp in font_paths]
+    routed_chunks: list[list[str]] = [[] for _ in font_paths]
+    if font_paths:
+        for pg in pages:
+            for reg in pg.regions:
+                for line in reg.lines:
+                    for tok in _TOKEN_WS_RE.findall(line.text):
+                        if tok and not tok.isspace():
+                            idx = _pick_font_idx(tok, font_paths, cmaps)
+                            routed_chunks[idx].append(tok)
 
     with tempfile.TemporaryDirectory() as td:
         tmp_dir = Path(td)
-        active_font: Path | None = None
-        font_obj: pymupdf.Font | None = None
-        if resolved_font is not None:
-            active_font = subset_font_for_text(
-                resolved_font,
-                all_text or " ",
-                tmp_dir / f"subset_{resolved_font.name}",
+        slot_fonts: dict[int, tuple[str, Path, pymupdf.Font]] = {}
+        for idx, fp in enumerate(font_paths):
+            if idx > 0 and not routed_chunks[idx]:
+                continue
+            subset_txt = " ".join(routed_chunks[idx]) or (all_text or " ")
+            sub_p = subset_font_for_text(
+                fp,
+                subset_txt,
+                tmp_dir / f"subset_{idx}_{fp.name}",
             )
-            font_obj = pymupdf.Font(fontfile=str(active_font))
+            slot_fonts[idx] = (
+                f"F{len(slot_fonts)}",
+                sub_p,
+                pymupdf.Font(fontfile=str(sub_p)),
+            )
 
         doc = pymupdf.open()
         page_segments: list[list[str]] = []
@@ -515,11 +644,8 @@ def export_reprint_pdf(
                     width=0,
                 )
 
-            if active_font is not None:
-                pdf_page.insert_font(fontname="F0", fontfile=str(active_font))
-                font_name = "F0"
-            else:
-                font_name = "helv"
+            for f_name, f_path, _f_obj in slot_fonts.values():
+                pdf_page.insert_font(fontname=f_name, fontfile=str(f_path))
 
             img_path = project.page_image_path(pg.id)
             if include_ornaments and img_path.is_file():
@@ -547,6 +673,7 @@ def export_reprint_pdf(
                 last_non_empty_idx = non_empty_indices[-1]
                 median_h, region_fs = _region_base_fontsize(reg, pg.width, pg.height, scale)
                 factor = 0.76 if reg.region_type == "drop-capital" else 0.56
+                is_flexible = reg.region_type in {"heading", "drop-capital"}
                 default_color = _DEFAULT_RUBRIC_RGB if reg.region_type == "drop-capital" else _DEFAULT_INK_RGB
 
                 for idx, line in enumerate(reg.lines):
@@ -558,16 +685,38 @@ def export_reprint_pdf(
 
                     x0, y0, x1, y1 = _line_bbox(line, pg.width, pg.height)
                     box_h = max(8.0, float(y1 - y0))
-                    if box_h > median_h * 1.45 or box_h < median_h * 0.65:
+                    if is_flexible:
                         fs = _clamp_fontsize(box_h * factor * scale)
-                    else:
+                    elif median_h * 0.75 <= box_h <= median_h * 1.35:
                         fs = region_fs
+                    else:
+                        clamped_h = max(median_h * 0.88, min(median_h * 1.14, box_h))
+                        fs = _clamp_fontsize(clamped_h * factor * scale)
 
                     base_y = _baseline_y(line, y0, y1)
                     pdf_y = max(fs, base_y * scale)
                     target_w = max(8.0, float(x1 - x0) * scale)
-                    stripped_full = "".join(txt for txt, _ in runs)
-                    natural_w = _measure_text(stripped_full, font_obj, fs)
+
+                    tokenized_runs: list[
+                        tuple[str, tuple[float, float, float], bool, bool, bool, list[tuple[str, int]]]
+                    ] = []
+                    primary_fobj = slot_fonts[0][2] if slot_fonts else None
+                    natural_w = 0.0
+                    for run_txt, run_color, is_bold, is_italic, is_spaced in runs:
+                        tok_list: list[tuple[str, int]] = []
+                        for tok in _TOKEN_WS_RE.findall(run_txt):
+                            if tok.isspace() or not slot_fonts:
+                                slot_idx = 0
+                                fobj = primary_fobj
+                            else:
+                                chosen = _pick_font_idx(tok, font_paths, cmaps)
+                                slot_idx = chosen if chosen in slot_fonts else 0
+                                fobj = slot_fonts[slot_idx][2]
+                            natural_w += _measure_text(tok, fobj, fs)
+                            tok_list.append((tok, slot_idx))
+                        tokenized_runs.append(
+                            (run_txt, run_color, is_bold, is_italic, is_spaced, tok_list)
+                        )
 
                     sx = 1.0
                     active_fs = fs
@@ -577,7 +726,11 @@ def export_reprint_pdf(
                         if ratio < 0.65:
                             # Shrink font size first so horizontal glyph compression stays >= 0.72
                             active_fs = max(5.0, fs * (ratio / 0.72))
-                            new_w = _measure_text(stripped_full, font_obj, active_fs)
+                            new_w = 0.0
+                            for _rt, _rc, _bd, _it, _spc, tok_list in tokenized_runs:
+                                for tok, slot_idx in tok_list:
+                                    fobj = slot_fonts[slot_idx][2] if slot_fonts else None
+                                    new_w += _measure_text(tok, fobj, active_fs)
                             sx = min(1.0, target_w / max(1.0, new_w))
                         else:
                             sx = ratio
@@ -588,8 +741,8 @@ def export_reprint_pdf(
                     ):
                         gap_tokens = [
                             tok
-                            for txt, _ in runs
-                            for tok in _TOKEN_WS_RE.findall(txt)
+                            for _rt, _rc, _bd, _it, _spc, tok_list in tokenized_runs
+                            for tok, _si in tok_list
                             if tok.isspace()
                         ]
                         if len(gap_tokens) >= 2:
@@ -597,26 +750,42 @@ def export_reprint_pdf(
 
                     cursor_x = float(x0) * scale
                     exported_lines += 1
-                    for run_txt, run_color in runs:
-                        for tok in _TOKEN_WS_RE.findall(run_txt):
-                            tok_w = _measure_text(tok, font_obj, active_fs) * sx
+                    for _run_txt, run_color, is_bold, is_italic, _is_spaced, tok_list in tokenized_runs:
+                        for tok, slot_idx in tok_list:
+                            fobj = slot_fonts[slot_idx][2] if slot_fonts else None
+                            tok_w = _measure_text(tok, fobj, active_fs) * sx
                             if tok.isspace():
                                 cursor_x += tok_w + extra_gap
                                 continue
-                            draw_arg = tok if active_font is not None else "."
+                            if slot_fonts:
+                                font_name = slot_fonts[slot_idx][0]
+                                draw_arg = tok
+                            else:
+                                font_name = "helv"
+                                draw_arg = "."
+                            shear = -0.20 if is_italic else 0.0
+                            need_morph = sx < 0.999 or is_italic
                             morph = (
-                                (pymupdf.Point(cursor_x, pdf_y), pymupdf.Matrix(sx, 1.0))
-                                if sx < 0.999
+                                (
+                                    pymupdf.Point(cursor_x, pdf_y),
+                                    pymupdf.Matrix(sx, 0.0, shear, 1.0, 0.0, 0.0),
+                                )
+                                if need_morph
                                 else None
                             )
+                            insert_kwargs: dict[str, object] = {}
+                            if is_bold:
+                                insert_kwargs["border_width"] = max(0.02, active_fs * 0.03)
+                                insert_kwargs["fill"] = run_color
                             pdf_page.insert_text(
                                 pymupdf.Point(cursor_x, pdf_y),
                                 draw_arg,
                                 fontname=font_name,
                                 fontsize=active_fs,
                                 color=run_color,
-                                render_mode=0,
+                                render_mode=2 if is_bold else 0,
                                 morph=morph,
+                                **insert_kwargs,
                             )
                             segments_for_page.append(tok)
                             exported_runs += 1
@@ -635,6 +804,7 @@ def export_reprint_pdf(
         "runs": exported_runs,
         "ornaments": exported_ornaments,
         "paper": paper_key,
-        "subsetted_font": bool(active_font is not None),
+        "subsetted_font": bool(slot_fonts),
+        "fonts_embedded": len(slot_fonts),
         "out_path": str(out),
     }

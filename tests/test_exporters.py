@@ -17,6 +17,7 @@ from PIL import Image, ImageDraw
 from typolith.api.app import create_app
 from typolith.exporters import export_project
 from typolith.exporters.alto import ALTO_NS
+from typolith.exporters.pdf import find_unicode_font, find_unicode_fonts
 from typolith.exporters.tei import TEI_NS
 from typolith.ir.models import ColorSpan, TextLine, TextRegion
 from typolith.storage.project import TypolithProject
@@ -387,3 +388,89 @@ def test_tei_overlapping_dehyphen_lex0_and_html_reader(tmp_path: Path) -> None:
     assert r_html.status_code == 200
     assert "offline_reader.zip" in r_html.headers.get("content-disposition", "")
     assert len(r_html.content) > 200
+
+
+def test_multifont_pdf_docx_and_bundled_fonts_in_reader(tmp_path: Path) -> None:
+    bundled = find_unicode_font(script_profile="cu-synodal")
+    assert bundled is not None and bundled.is_file()
+    fonts_pre1918 = find_unicode_fonts(script_profile="pre-1918")
+    assert len(fonts_pre1918) >= 1 and all(p.is_file() for p in fonts_pre1918)
+
+    proj_dir = tmp_path / "mixed_book"
+    proj = TypolithProject.create_project(
+        proj_dir, name="Mixed Scripts", script_profile="pre-1918"
+    )
+    img_p = tmp_path / "m1.png"
+    Image.new("RGB", (1000, 420), (255, 255, 255)).save(img_p)
+    proj.import_source(img_p)
+
+    p1 = proj.get_page("p0001")
+    p1.regions = [
+        TextRegion(
+            id="p0001_r1",
+            reading_order=0,
+            region_type="paragraph",
+            polygon=[(40, 20), (940, 20), (940, 320), (40, 320)],
+            lines=[
+                TextLine(
+                    id="p0001_l1",
+                    reading_order=0,
+                    baseline=[(40, 72), (900, 72)],
+                    polygon=[(40, 40), (900, 40), (900, 80), (40, 80)],
+                    text="А҆покалѵѱі́съ Бг҃ъ Гⷢ҇ла ἀπόστολος Łucja",
+                    conf=0.95,
+                    status="verified",
+                    styles=[
+                        ColorSpan(offset=0, length=12, color="#A92626", kind="rubric"),
+                        ColorSpan(offset=13, length=5, color="#000000", kind="bold"),
+                        ColorSpan(offset=25, length=10, color="#000000", kind="italic"),
+                    ],
+                )
+            ],
+        )
+    ]
+    proj.save_page(p1)
+
+    pdf_search = tmp_path / "mixed_search.pdf"
+    res_s = export_project(proj, "pdf", pdf_search, dpi=300)
+    assert res_s["subsetted_font"] is True
+    doc_s = pymupdf.open(pdf_search)
+    txt_s = doc_s[0].get_text()
+    assert "А҆покалѵѱі́съ" in txt_s
+    assert "Бг҃ъ" in txt_s
+    assert "Гⷢ҇ла" in txt_s
+    assert "ἀπόστολος" in txt_s
+    assert "Łucja" in txt_s
+    doc_s.close()
+
+    pdf_reprint = tmp_path / "mixed_reprint.pdf"
+    res_r = export_project(proj, "reprint-pdf", pdf_reprint, dpi=300, paper="warm")
+    assert res_r["subsetted_font"] is True
+    if len(fonts_pre1918) >= 2:
+        assert res_r["fonts_embedded"] >= 2
+    doc_r = pymupdf.open(pdf_reprint)
+    txt_r = doc_r[0].get_text()
+    assert "А҆покалѵѱі́съ" in txt_r
+    assert "ἀπόστολος" in txt_r
+    assert "Łucja" in txt_r
+    doc_r.close()
+
+    # Offline HTML Reader embeds bundled WOFF2 fonts & @font-face cleanly
+    reader_zip = tmp_path / "mixed_reader.zip"
+    export_project(proj, "html-reader", reader_zip)
+    with zipfile.ZipFile(reader_zip) as zf:
+        names = set(zf.namelist())
+        assert "fonts/PonomarUnicode.woff2" in names
+        html_str = zf.read("index.html").decode("utf-8")
+        assert "@font-face" in html_str
+        assert "Ponomar Unicode" in html_str
+        assert "http://" not in html_str and "https://" not in html_str
+
+    # DOCX on pre-1918 assigns Ponomar Unicode for Church Slavonic words per-run
+    out_docx = tmp_path / "mixed.docx"
+    export_project(proj, "docx", out_docx)
+    d = Document(str(out_docx))
+    ponomar_runs = [
+        r for p in d.paragraphs for r in p.runs if r.font.name == "Ponomar Unicode"
+    ]
+    assert any("А҆покалѵѱі́съ" in r.text or "Бг҃ъ" in r.text or "Гⷢ҇ла" in r.text for r in ponomar_runs)

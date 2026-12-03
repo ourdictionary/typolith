@@ -111,10 +111,11 @@ def _encode_line_custom(line: TextLine) -> str:
         style_kv: dict[str, str] = {
             "offset": str(span.offset),
             "length": str(span.length),
-            "color": span.color,
             "kind": span.kind,
         }
-        if span.kind == "bold":
+        if span.kind == "rubric":
+            style_kv["color"] = span.color
+        elif span.kind == "bold":
             style_kv["bold"] = "true"
         elif span.kind == "italic":
             style_kv["italic"] = "true"

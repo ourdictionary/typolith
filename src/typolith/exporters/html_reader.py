@@ -18,6 +18,28 @@ if TYPE_CHECKING:
     from typolith.storage.project import TypolithProject
 
 
+def _collect_reader_fonts() -> list[tuple[str, bytes]]:
+    """Collect bundled web fonts for offline HTML Reader ZIP export."""
+    roots = [
+        Path(__file__).resolve().parents[1] / "static" / "fonts",
+        Path(__file__).resolve().parents[3] / "frontend" / "public" / "fonts",
+    ]
+    for root in roots:
+        if not root.is_dir():
+            continue
+        found: list[tuple[str, bytes]] = []
+        ponomar = root / "PonomarUnicode.woff2"
+        if ponomar.is_file():
+            found.append(("fonts/PonomarUnicode.woff2", ponomar.read_bytes()))
+        gentium_dir = root / "gentium-plus"
+        if gentium_dir.is_dir():
+            for wf in sorted(gentium_dir.glob("*.woff2")):
+                found.append((f"fonts/gentium-plus/{wf.name}", wf.read_bytes()))
+        if found:
+            return found
+    return []
+
+
 _READER_INDEX_HTML = """<!doctype html>
 <html lang="en">
 <head>
@@ -25,6 +47,69 @@ _READER_INDEX_HTML = """<!doctype html>
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Typolith Offline Reader</title>
 <style>
+  @font-face {
+    font-family: "Ponomar Unicode";
+    src: url("fonts/PonomarUnicode.woff2") format("woff2");
+    font-weight: 400 700;
+    font-style: normal;
+    font-display: swap;
+  }
+  @font-face {
+    font-family: "Ponomar Marks";
+    src: url("fonts/PonomarUnicode.woff2") format("woff2");
+    font-weight: 400 700;
+    font-style: normal;
+    font-display: swap;
+    unicode-range: U+0460-0461, U+0464-0471, U+0474-0489, U+1C80-1C8F, U+2DE0-2DFF, U+A640-A69F, U+FE2E-FE2F, U+1F540-1F544;
+  }
+  @font-face {
+    font-family: "Gentium Plus";
+    src: url("fonts/gentium-plus/gentium-plus-normal-400-greek.woff2") format("woff2");
+    font-weight: 400;
+    font-style: normal;
+    font-display: swap;
+    unicode-range: U+0370-0377, U+037A-037F, U+0384-038A, U+038C, U+038E-03A1, U+03A3-03FF;
+  }
+  @font-face {
+    font-family: "Gentium Plus";
+    src: url("fonts/gentium-plus/gentium-plus-normal-400-greek-ext.woff2") format("woff2");
+    font-weight: 400;
+    font-style: normal;
+    font-display: swap;
+    unicode-range: U+1F00-1FFF;
+  }
+  @font-face {
+    font-family: "Gentium Plus";
+    src: url("fonts/gentium-plus/gentium-plus-normal-700-greek.woff2") format("woff2");
+    font-weight: 700;
+    font-style: normal;
+    font-display: swap;
+    unicode-range: U+0370-0377, U+037A-037F, U+0384-038A, U+038C, U+038E-03A1, U+03A3-03FF;
+  }
+  @font-face {
+    font-family: "Gentium Plus";
+    src: url("fonts/gentium-plus/gentium-plus-normal-700-greek-ext.woff2") format("woff2");
+    font-weight: 700;
+    font-style: normal;
+    font-display: swap;
+    unicode-range: U+1F00-1FFF;
+  }
+  @font-face {
+    font-family: "Gentium Plus";
+    src: url("fonts/gentium-plus/gentium-plus-italic-400-greek.woff2") format("woff2");
+    font-weight: 400;
+    font-style: italic;
+    font-display: swap;
+    unicode-range: U+0370-0377, U+037A-037F, U+0384-038A, U+038C, U+038E-03A1, U+03A3-03FF;
+  }
+  @font-face {
+    font-family: "Gentium Plus";
+    src: url("fonts/gentium-plus/gentium-plus-italic-400-greek-ext.woff2") format("woff2");
+    font-weight: 400;
+    font-style: italic;
+    font-display: swap;
+    unicode-range: U+1F00-1FFF;
+  }
   :root {
     --bg: #f6f3ec;
     --panel: #fffdf8;
@@ -40,7 +125,7 @@ _READER_INDEX_HTML = """<!doctype html>
     margin: 0;
     background: var(--bg);
     color: var(--ink);
-    font-family: "Georgia", "Times New Roman", serif;
+    font-family: "Gentium Plus", "Ponomar Marks", "Georgia", "Times New Roman", "Lucida Grande", "Ponomar Unicode", serif;
     display: flex;
     flex-direction: column;
     height: 100vh;
@@ -145,6 +230,7 @@ _READER_INDEX_HTML = """<!doctype html>
   .sp-italic { font-style: italic; }
   .sp-spaced { letter-spacing: 0.12em; }
   .sp-cs { font-family: "Ponomar Unicode", "Monomakh Unicode", "Georgia", serif; }
+  .sp-greek { font-family: "Gentium Plus", "Georgia", serif; }
   .overview-grid {
     display: grid;
     grid-template-columns: repeat(auto-fill, minmax(180px, 1fr));
@@ -534,6 +620,7 @@ def export_html_reader(
         + ";\n"
     )
 
+    font_entries = _collect_reader_fonts()
     out = Path(out_path)
     out.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile(
@@ -546,6 +633,8 @@ def export_html_reader(
             zf.writestr("data.js", data_js.encode("utf-8"))
             for rel_name, raw_jpg in image_entries:
                 zf.writestr(rel_name, raw_jpg, compress_type=zipfile.ZIP_STORED)
+            for rel_name, raw_font in font_entries:
+                zf.writestr(rel_name, raw_font, compress_type=zipfile.ZIP_STORED)
         os.replace(tmp_path, out)
     except BaseException:
         if tmp_path.exists():

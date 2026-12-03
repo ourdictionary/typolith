@@ -1,6 +1,7 @@
 import { Component, type ErrorInfo, type ReactNode, StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 import App from "./App";
+import "./fonts.css";
 import "./styles.css";
 
 interface ErrorBoundaryState {
