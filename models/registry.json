@@ -27,6 +27,31 @@
       "notes_ru": "Рекомендуемый верхний запас полигона raise_top_px ≥ 52 px."
     },
     {
+      "id": "hsbm-v2",
+      "title": "Historical Belarusian & Archival Dictionaries (HSBM v2, 64px RGB)",
+      "title_ru": "Исторические словари и старобелорусский (ГСБМ v2, 64px RGB)",
+      "tagline": "Flagship 16.2 MB CPU ONNX model for HSBM dictionaries: 0.63% CER across all 6 test pages including Polish-Latin glosses and all-caps headings.",
+      "tagline_ru": "Флагманская лёгкая 64px RGB ONNX-модель для ГСБМ и исторических словарей: 0,63% ошибок (в т. ч. польская латиница и прописные заголовки).",
+      "description": "64px RGB hybrid ConvNeXt+SVTR+Conformer optical architecture (stride=2). Covers modern Belarusian, Old Belarusian / Church Slavonic with titlos and superscripts, Polish-Latin citations, letter-spaced words, and all-caps headings.",
+      "description_ru": "Цветная архитектура 64 px RGB: уверенно читает старобелорусскую и церковнославянскую кириллицу с титлами и выносными, современный белорусский текст, польско-латинские цитаты, разрядку и прописные заголовки.",
+      "script_profile": "belarusian-hist",
+      "format": "onnx",
+      "status": "available",
+      "recommended": true,
+      "raise_top_px": 36,
+      "size_mb": 16.2,
+      "license": "CC BY-NC-SA 4.0",
+      "local_filename": "hsbm_v2.onnx",
+      "metrics": {
+        "cer_label": "0.63% CER overall (0.52% base), 0.53% preface, 0.64% Polish-Latin page",
+        "cer_label_ru": "0,63% ошибок всего (0,52% без диакритики), 0,53% предисловие, 0,64% польск. латиница",
+        "speed_label": "Mac CPU ~113 ms/line (8.9 lines/s, ~5.3–5.9 s/page)",
+        "speed_label_ru": "Mac CPU ~113 мс/стр. (8,9 стр/с, ~5,3–5,9 с/страница)"
+      },
+      "notes": "Recommended raise_top_px >= 36 for 300 dpi dictionary scans with dense baselines.",
+      "notes_ru": "Для 300 dpi плотных словарей оптимальный запас полигона raise_top_px = 36 px."
+    },
+    {
       "id": "cu-synodal-v2",
       "title": "Church Slavonic Synodal Universal (v2)",
       "title_ru": "Церковнославянская синодальная (универсальная v2)",
