@@ -11,8 +11,9 @@ from pathlib import Path
 from typing import Literal
 
 from fastapi import FastAPI, File, Form, HTTPException, Query, Request, UploadFile
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, HTMLResponse, Response
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
@@ -286,9 +287,44 @@ def create_app(
             )
         return cand
 
+    def _exc_message(exc: Exception) -> str:
+        if isinstance(exc, KeyError) and exc.args:
+            return str(exc.args[0])
+        return str(exc)
+
     installer = model_installer or ModelInstaller()
 
     app = FastAPI(title="Typolith API", version=__version__)
+
+    @app.exception_handler(RequestValidationError)
+    async def validation_exception_handler(
+        request: Request, exc: RequestValidationError
+    ) -> JSONResponse:
+        fields: list[dict[str, str]] = []
+        parts: list[str] = []
+        for err in exc.errors():
+            loc_items = [str(item) for item in err.get("loc", ()) if item != "body"]
+            field_name = ".".join(loc_items)
+            msg = str(err.get("msg", "Invalid value"))
+            fields.append({"field": field_name, "message": msg})
+            parts.append(f"{field_name}: {msg}" if field_name else msg)
+        detail = "; ".join(parts) if parts else "Invalid request parameters"
+        return JSONResponse(
+            status_code=422,
+            content={"detail": detail, "code": "validation_error", "fields": fields},
+        )
+
+    @app.exception_handler(Exception)
+    async def unhandled_exception_handler(
+        request: Request, exc: Exception
+    ) -> JSONResponse:
+        return JSONResponse(
+            status_code=500,
+            content={
+                "detail": f"Unexpected server error: {_exc_message(exc)}",
+                "code": "internal_error",
+            },
+        )
 
     app.add_middleware(
         CORSMiddleware,
@@ -315,7 +351,7 @@ def create_app(
         try:
             return TypolithProject.open_project(resolved_dir)
         except FileNotFoundError as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
+            raise HTTPException(status_code=404, detail=_exc_message(exc)) from exc
 
     @app.get("/api/health")
     def health() -> dict[str, str]:
@@ -346,13 +382,13 @@ def create_app(
                 overwrite_verified=req.overwrite_verified,
             )
         except (KeyError, FileNotFoundError) as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
+            raise HTTPException(status_code=404, detail=_exc_message(exc)) from exc
         except ValueError as exc:
             msg = str(exc)
             code = 409 if "verified lines" in msg else 400
             raise HTTPException(status_code=code, detail=msg) from exc
         except RuntimeError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+            raise HTTPException(status_code=400, detail=_exc_message(exc)) from exc
         return {"page": page.model_dump(), "engine": engine_name, "stats": proj.index.get_stats()}
 
     @app.post("/api/pages/{page_id}/recognize")
@@ -375,9 +411,9 @@ def create_app(
                 auto_verify_min_conf=body.auto_verify_min_conf,
             )
         except (KeyError, FileNotFoundError) as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
+            raise HTTPException(status_code=404, detail=_exc_message(exc)) from exc
         except (ValueError, RuntimeError) as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+            raise HTTPException(status_code=400, detail=_exc_message(exc)) from exc
         payload: dict = {"page": page.model_dump(), "engine": engine_name, "stats": proj.index.get_stats()}
         if proj.last_arbitration_report is not None:
             payload["arbitration"] = proj.last_arbitration_report
@@ -399,9 +435,9 @@ def create_app(
                 force_all=body.force_all,
             )
         except (KeyError, FileNotFoundError) as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
+            raise HTTPException(status_code=404, detail=_exc_message(exc)) from exc
         except (ValueError, RuntimeError) as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+            raise HTTPException(status_code=400, detail=_exc_message(exc)) from exc
         return {"page": page.model_dump(), "report": report, "stats": proj.index.get_stats()}
 
     @app.post("/api/export")
@@ -440,9 +476,9 @@ def create_app(
                     dehyphenate=body.dehyphenate,
                 )
             except (KeyError, FileNotFoundError) as exc:
-                raise HTTPException(status_code=404, detail=str(exc)) from exc
+                raise HTTPException(status_code=404, detail=_exc_message(exc)) from exc
             except (ValueError, RuntimeError) as exc:
-                raise HTTPException(status_code=400, detail=str(exc)) from exc
+                raise HTTPException(status_code=400, detail=_exc_message(exc)) from exc
             return Response(
                 content=json.dumps(
                     {"format": fmt, "out_path": str(out_file), "summary": summary},
@@ -466,9 +502,9 @@ def create_app(
                     dehyphenate=body.dehyphenate,
                 )
             except (KeyError, FileNotFoundError) as exc:
-                raise HTTPException(status_code=404, detail=str(exc)) from exc
+                raise HTTPException(status_code=404, detail=_exc_message(exc)) from exc
             except (ValueError, RuntimeError) as exc:
-                raise HTTPException(status_code=400, detail=str(exc)) from exc
+                raise HTTPException(status_code=400, detail=_exc_message(exc)) from exc
             payload = out_file.read_bytes()
 
         return Response(
@@ -497,7 +533,7 @@ def create_app(
                 auto_raise_top=body.auto_raise_top,
             )
         except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+            raise HTTPException(status_code=400, detail=_exc_message(exc)) from exc
         return {
             "manifest": manifest.model_dump(),
             "stats": proj.index.get_stats(),
@@ -527,7 +563,7 @@ def create_app(
             except ValueError:
                 skipped += 1
             except RuntimeError as exc:
-                raise HTTPException(status_code=400, detail=str(exc)) from exc
+                raise HTTPException(status_code=400, detail=_exc_message(exc)) from exc
         return {
             "processed": processed,
             "skipped": skipped,
@@ -583,13 +619,13 @@ def create_app(
                     if agg_arb["secondary_model"] is None and rep.get("secondary_model"):
                         agg_arb["secondary_model"] = rep["secondary_model"]
             except FileNotFoundError as exc:
-                raise HTTPException(status_code=404, detail=str(exc)) from exc
+                raise HTTPException(status_code=404, detail=_exc_message(exc)) from exc
             except ValueError as exc:
                 if body.secondary_model_path and "Secondary optical model" in str(exc):
-                    raise HTTPException(status_code=400, detail=str(exc)) from exc
+                    raise HTTPException(status_code=400, detail=_exc_message(exc)) from exc
                 skipped += 1
             except RuntimeError as exc:
-                raise HTTPException(status_code=400, detail=str(exc)) from exc
+                raise HTTPException(status_code=400, detail=_exc_message(exc)) from exc
         payload: dict = {
             "processed": processed,
             "skipped": skipped,
@@ -625,7 +661,7 @@ def create_app(
                 max_occurrences=max_occurrences,
             )
         except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+            raise HTTPException(status_code=400, detail=_exc_message(exc)) from exc
 
     @app.post("/api/project/word-clusters/apply")
     def apply_word_clusters_endpoint(body: WordClusterApplyRequest) -> dict:
@@ -645,9 +681,9 @@ def create_app(
                 mark_verified=body.mark_verified,
             )
         except KeyError as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
+            raise HTTPException(status_code=404, detail=_exc_message(exc)) from exc
         except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+            raise HTTPException(status_code=400, detail=_exc_message(exc)) from exc
 
     @app.get("/api/project/dictionary-audit")
     def project_dictionary_audit_endpoint(
@@ -660,7 +696,7 @@ def create_app(
                 proj, alphabet_profile=alphabet, limit_entries=limit
             )
         except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+            raise HTTPException(status_code=400, detail=_exc_message(exc)) from exc
 
     @app.get("/api/pages/{page_id}/dehyphenated")
     def page_dehyphenated_endpoint(page_id: str) -> dict:
@@ -668,7 +704,7 @@ def create_app(
         try:
             page = proj.get_page(page_id)
         except (KeyError, FileNotFoundError) as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
+            raise HTTPException(status_code=404, detail=_exc_message(exc)) from exc
         return build_dehyphenated_page(page)
 
     @app.post("/api/pages/{page_id}/detect-styles")
@@ -685,9 +721,9 @@ def create_app(
                 apply=req.apply,
             )
         except (KeyError, FileNotFoundError) as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
+            raise HTTPException(status_code=404, detail=_exc_message(exc)) from exc
         except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+            raise HTTPException(status_code=400, detail=_exc_message(exc)) from exc
 
     @app.get("/api/project/book-lexicon")
     def project_book_lexicon_endpoint(
@@ -706,7 +742,7 @@ def create_app(
                 max_preview_matches=max_preview_matches,
             )
         except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+            raise HTTPException(status_code=400, detail=_exc_message(exc)) from exc
 
     @app.post("/api/project/book-lexicon/apply")
     def apply_book_lexicon_endpoint(body: BookLexiconApplyRequest) -> dict:
@@ -726,9 +762,9 @@ def create_app(
                 min_precision=body.min_precision,
             )
         except KeyError as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
+            raise HTTPException(status_code=404, detail=_exc_message(exc)) from exc
         except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+            raise HTTPException(status_code=400, detail=_exc_message(exc)) from exc
 
     @app.post("/api/eval/verified")
     def eval_verified_endpoint(body: EvalVerifiedRequest | None = None) -> dict:
@@ -751,9 +787,9 @@ def create_app(
                 restore_scan=req.restore_scan,
             )
         except (KeyError, FileNotFoundError) as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
+            raise HTTPException(status_code=404, detail=_exc_message(exc)) from exc
         except (ValueError, RuntimeError) as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+            raise HTTPException(status_code=400, detail=_exc_message(exc)) from exc
 
     @app.post("/api/eval/reference")
     def eval_reference_endpoint(body: EvalReferenceRequest) -> dict:
@@ -773,9 +809,9 @@ def create_app(
                 restore_scan=body.restore_scan,
             )
         except (KeyError, FileNotFoundError) as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
+            raise HTTPException(status_code=404, detail=_exc_message(exc)) from exc
         except (ValueError, RuntimeError) as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+            raise HTTPException(status_code=400, detail=_exc_message(exc)) from exc
 
     @app.post("/api/eval/compare-models")
     def eval_compare_models_endpoint(body: EvalCompareModelsRequest) -> dict:
@@ -795,9 +831,9 @@ def create_app(
                 restore_scan=body.restore_scan,
             )
         except (KeyError, FileNotFoundError) as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
+            raise HTTPException(status_code=404, detail=_exc_message(exc)) from exc
         except (ValueError, RuntimeError) as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+            raise HTTPException(status_code=400, detail=_exc_message(exc)) from exc
 
     @app.post("/api/import-hypotheses")
     def import_hypotheses_endpoint(body: ImportHypothesesRequest) -> dict:
@@ -823,9 +859,9 @@ def create_app(
         try:
             page = proj.restore_page_regions(page_id=page_id, regions=body.regions, status=body.status)
         except (KeyError, FileNotFoundError) as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
+            raise HTTPException(status_code=404, detail=_exc_message(exc)) from exc
         except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+            raise HTTPException(status_code=400, detail=_exc_message(exc)) from exc
         return {"page": page.model_dump(), "stats": proj.index.get_stats()}
 
     @app.get("/api/pages")
@@ -839,9 +875,9 @@ def create_app(
         try:
             page = proj.get_page(page_id)
         except KeyError as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
+            raise HTTPException(status_code=404, detail=_exc_message(exc)) from exc
         except FileNotFoundError as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
+            raise HTTPException(status_code=404, detail=_exc_message(exc)) from exc
         return page.model_dump()
 
     @app.put("/api/pages/{page_id}/lines/{line_id}")
@@ -856,7 +892,7 @@ def create_app(
                 styles=body.styles,
             )
         except KeyError as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
+            raise HTTPException(status_code=404, detail=_exc_message(exc)) from exc
         return {"line": line.model_dump(), "stats": proj.index.get_stats()}
 
     @app.put("/api/pages/{page_id}/lines/{line_id}/geometry")
@@ -871,9 +907,9 @@ def create_app(
                 raise_top_delta=body.raise_top_delta,
             )
         except KeyError as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
+            raise HTTPException(status_code=404, detail=_exc_message(exc)) from exc
         except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+            raise HTTPException(status_code=400, detail=_exc_message(exc)) from exc
         return {
             "page": proj.get_page(page_id).model_dump(),
             "line": line.model_dump(),
@@ -892,9 +928,9 @@ def create_app(
                 region_id=body.region_id,
             )
         except KeyError as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
+            raise HTTPException(status_code=404, detail=_exc_message(exc)) from exc
         except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+            raise HTTPException(status_code=400, detail=_exc_message(exc)) from exc
         return {
             "page": proj.get_page(page_id).model_dump(),
             "line": line.model_dump(),
@@ -907,7 +943,7 @@ def create_app(
         try:
             page = proj.delete_line(page_id=page_id, line_id=line_id)
         except KeyError as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
+            raise HTTPException(status_code=404, detail=_exc_message(exc)) from exc
         return {"page": page.model_dump(), "stats": proj.index.get_stats()}
 
     @app.post("/api/pages/{page_id}/lines/{line_id}/split")
@@ -926,9 +962,9 @@ def create_app(
                 split_pos=req.split_pos,
             )
         except KeyError as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
+            raise HTTPException(status_code=404, detail=_exc_message(exc)) from exc
         except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+            raise HTTPException(status_code=400, detail=_exc_message(exc)) from exc
         return {
             "page": page.model_dump(),
             "first_line": first_line.model_dump(),
@@ -951,9 +987,9 @@ def create_app(
                 target_line_id=req.target_line_id,
             )
         except KeyError as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
+            raise HTTPException(status_code=404, detail=_exc_message(exc)) from exc
         except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+            raise HTTPException(status_code=400, detail=_exc_message(exc)) from exc
         return {
             "page": page.model_dump(),
             "line": merged.model_dump(),
@@ -970,9 +1006,9 @@ def create_app(
                 direction=body.direction,
             )
         except KeyError as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
+            raise HTTPException(status_code=404, detail=_exc_message(exc)) from exc
         except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+            raise HTTPException(status_code=400, detail=_exc_message(exc)) from exc
         return {"page": page.model_dump(), "stats": proj.index.get_stats()}
 
     @app.post("/api/pages/{page_id}/verify-all")
@@ -985,7 +1021,7 @@ def create_app(
                 include_flagged=req.include_flagged,
             )
         except KeyError as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
+            raise HTTPException(status_code=404, detail=_exc_message(exc)) from exc
         return {
             "page": page.model_dump(),
             "updated": updated,
@@ -1007,9 +1043,9 @@ def create_app(
                 dry_run=body.dry_run,
             )
         except KeyError as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
+            raise HTTPException(status_code=404, detail=_exc_message(exc)) from exc
         except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+            raise HTTPException(status_code=400, detail=_exc_message(exc)) from exc
 
     @app.get("/api/pages/{page_id}/image")
     def get_page_image(page_id: str) -> FileResponse:
@@ -1017,7 +1053,7 @@ def create_app(
         try:
             img_path = proj.page_image_path(page_id)
         except (KeyError, FileNotFoundError) as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
+            raise HTTPException(status_code=404, detail=_exc_message(exc)) from exc
         if not img_path.is_file():
             raise HTTPException(status_code=404, detail=f"Image file missing: {img_path}")
         return FileResponse(img_path, media_type="image/png")
@@ -1028,7 +1064,7 @@ def create_app(
         try:
             png_bytes = proj.page_thumbnail_png(page_id=page_id, max_width=max_width)
         except (KeyError, FileNotFoundError) as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
+            raise HTTPException(status_code=404, detail=_exc_message(exc)) from exc
         return Response(
             content=png_bytes,
             media_type="image/png",
@@ -1041,7 +1077,7 @@ def create_app(
         try:
             png_bytes = proj.crop_line_png(page_id=page_id, line_id=line_id, pad=pad)
         except (KeyError, FileNotFoundError) as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
+            raise HTTPException(status_code=404, detail=_exc_message(exc)) from exc
         return Response(content=png_bytes, media_type="image/png")
 
     @app.get("/api/search")
@@ -1076,9 +1112,9 @@ def create_app(
         try:
             pages = proj.import_source(src, dpi=body.dpi)
         except FileNotFoundError as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
+            raise HTTPException(status_code=404, detail=_exc_message(exc)) from exc
         except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+            raise HTTPException(status_code=400, detail=_exc_message(exc)) from exc
         return {"imported": [p.id for p in pages], "stats": proj.index.get_stats()}
 
     @app.post("/api/upload")
@@ -1095,9 +1131,9 @@ def create_app(
         try:
             pages = proj.import_uploaded_files(payloads, dpi=dpi, mark_verified=mark_verified)
         except FileNotFoundError as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
+            raise HTTPException(status_code=404, detail=_exc_message(exc)) from exc
         except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+            raise HTTPException(status_code=400, detail=_exc_message(exc)) from exc
         return {"imported": [p.id for p in pages], "stats": proj.index.get_stats()}
 
     @app.post("/api/reindex")
@@ -1217,7 +1253,7 @@ def create_app(
         try:
             job = installer.start_install(entry, target_dir=target_dir, scope=body.scope)
         except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+            raise HTTPException(status_code=400, detail=_exc_message(exc)) from exc
         return {"job": job.model_dump()}
 
     @app.get("/api/models/install/{job_id}")

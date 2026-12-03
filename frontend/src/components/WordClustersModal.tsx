@@ -1,8 +1,10 @@
 import { Check, CheckSquare, Loader2, Search, Sparkles, Square } from "lucide-react";
 import { useCallback, useEffect, useMemo, useState } from "react";
+import { extractApiError, formatUserError } from "../errors";
 import type { Messages } from "../i18n";
 import { apiUrl } from "../platform";
 import type {
+  LangCode,
   WordClusterApplyResponse,
   WordClusterFilter,
   WordClusterItem,
@@ -14,6 +16,7 @@ import { ModalFrame } from "./Modals";
 
 interface WordClustersModalProps {
   t: Messages;
+  lang: LangCode;
   onJumpLine: (pageId: string, lineId: string) => void;
   onAfterApply: (res: WordClusterApplyResponse) => Promise<void>;
   onClose: () => void;
@@ -25,6 +28,7 @@ function occKey(occ: WordClusterOccurrence): string {
 
 export function WordClustersModal({
   t,
+  lang,
   onJumpLine,
   onAfterApply,
   onClose,
@@ -54,7 +58,7 @@ export function WordClustersModal({
         });
         const res = await fetch(apiUrl(`/api/project/word-clusters?${params.toString()}`));
         if (!res.ok) {
-          throw new Error(`HTTP ${res.status}`);
+          throw await extractApiError(res, lang, "clusters");
         }
         const payload = (await res.json()) as WordClustersResponse;
         setData(payload);
@@ -71,12 +75,12 @@ export function WordClustersModal({
           setReplacement("");
         }
       } catch (err) {
-        setError(err instanceof Error ? err.message : String(err));
+        setError(formatUserError(err, lang, "clusters"));
       } finally {
         setLoading(false);
       }
     },
-    []
+    [lang]
   );
 
   useEffect(() => {
@@ -177,15 +181,14 @@ export function WordClustersModal({
         }),
       });
       if (!res.ok) {
-        const txt = await res.text();
-        throw new Error(txt || `HTTP ${res.status}`);
+        throw await extractApiError(res, lang, "clusters");
       }
       const applied = (await res.json()) as WordClusterApplyResponse;
       setLastResult(applied);
       await onAfterApply(applied);
       await loadClusters(filterMode, query, null);
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      setError(formatUserError(err, lang, "clusters"));
     } finally {
       setApplying(false);
     }

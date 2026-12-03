@@ -1,5 +1,6 @@
 import { AlertTriangle, BookA, BookMarked, CheckCircle2, Sparkles, WrapText } from "lucide-react";
 import { useCallback, useEffect, useMemo, useState } from "react";
+import { extractApiError, formatUserError } from "../errors";
 import type { Messages } from "../i18n";
 import { apiUrl } from "../platform";
 import type {
@@ -9,6 +10,7 @@ import type {
   DetectStylesResponse,
   DictionaryAlphabetProfile,
   DictionaryAuditResponse,
+  LangCode,
 } from "../types";
 import { CustomSelect, type SelectOption } from "./CustomSelect";
 import { ModalFrame } from "./Modals";
@@ -17,6 +19,7 @@ type StructureTab = "alphabet" | "dehyphen" | "styles" | "lexicon";
 
 interface StructureModalProps {
   t: Messages;
+  lang: LangCode;
   activePageId: string | null;
   onJumpLine: (pageId: string, lineId: string) => void;
   onRefreshPage: () => Promise<void>;
@@ -25,6 +28,7 @@ interface StructureModalProps {
 
 export function StructureModal({
   t,
+  lang,
   activePageId,
   onJumpLine,
   onRefreshPage,
@@ -64,14 +68,14 @@ export function StructureModal({
       const res = await fetch(
         apiUrl(`/api/project/dictionary-audit?alphabet=${encodeURIComponent(profile)}&limit=300`)
       );
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      if (!res.ok) throw await extractApiError(res, lang, "structure");
       setAuditData((await res.json()) as DictionaryAuditResponse);
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      setError(formatUserError(err, lang, "structure"));
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [lang]);
 
   const loadDehyphen = useCallback(async (pageId: string) => {
     setLoading(true);
@@ -80,14 +84,14 @@ export function StructureModal({
       const res = await fetch(
         apiUrl(`/api/pages/${encodeURIComponent(pageId)}/dehyphenated`)
       );
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      if (!res.ok) throw await extractApiError(res, lang, "structure");
       setDehypData((await res.json()) as DehyphenatedPageResponse);
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      setError(formatUserError(err, lang, "structure"));
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [lang]);
 
   const runDetectStyles = useCallback(
     async (pageId: string, applyChanges: boolean) => {
@@ -105,19 +109,19 @@ export function StructureModal({
             }),
           }
         );
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        if (!res.ok) throw await extractApiError(res, lang, "structure");
         const payload = (await res.json()) as DetectStylesResponse;
         setStyleData(payload);
         if (applyChanges && payload.applied > 0) {
           await onRefreshPage();
         }
       } catch (err) {
-        setError(err instanceof Error ? err.message : String(err));
+        setError(formatUserError(err, lang, "structure"));
       } finally {
         setLoading(false);
       }
     },
-    [analyzeVisual, onRefreshPage]
+    [analyzeVisual, onRefreshPage, lang]
   );
 
   const loadLexicon = useCallback(async () => {
@@ -125,7 +129,7 @@ export function StructureModal({
     setError(null);
     try {
       const res = await fetch(apiUrl("/api/project/book-lexicon"));
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      if (!res.ok) throw await extractApiError(res, lang, "structure");
       const payload = (await res.json()) as BookLexiconResponse;
       setLexiconData(payload);
       const nextSelected: Record<string, boolean> = {};
@@ -134,11 +138,11 @@ export function StructureModal({
       }
       setSelectedRules(nextSelected);
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      setError(formatUserError(err, lang, "structure"));
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [lang]);
 
   const runApplyLexicon = useCallback(async () => {
     if (!lexiconData) return;
@@ -155,7 +159,7 @@ export function StructureModal({
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ rules: chosen }),
       });
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      if (!res.ok) throw await extractApiError(res, lang, "structure");
       const applied = (await res.json()) as BookLexiconApplyResponse;
       setLexiconApplyResult(applied);
       if (applied.lines_changed > 0) {
@@ -163,11 +167,11 @@ export function StructureModal({
       }
       await loadLexicon();
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      setError(formatUserError(err, lang, "structure"));
     } finally {
       setLoading(false);
     }
-  }, [lexiconData, selectedRules, onRefreshPage, loadLexicon]);
+  }, [lexiconData, selectedRules, onRefreshPage, loadLexicon, lang]);
 
   useEffect(() => {
     if (tab === "alphabet") {

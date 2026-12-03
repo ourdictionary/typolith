@@ -7,6 +7,7 @@ import {
   Target,
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useState } from "react";
+import { extractApiError, formatUserError } from "../errors";
 import type { Messages } from "../i18n";
 import { apiUrl } from "../platform";
 import type {
@@ -169,18 +170,18 @@ export function AccuracyModal({
             power_mode: powerMode,
           }),
         });
-        const body = (await res.json()) as EvalVerifiedResponse & { detail?: string };
         if (!res.ok) {
-          throw new Error(body.detail || `Error (${res.status})`);
+          throw await extractApiError(res, lang, "accuracy");
         }
+        const body = (await res.json()) as EvalVerifiedResponse;
         setVerifiedReport(body);
       } catch (err) {
-        setVerifiedErr(err instanceof Error ? err.message : String(err));
+        setVerifiedErr(formatUserError(err, lang, "accuracy"));
       } finally {
         setVerifiedLoading(false);
       }
     },
-    [activePageId, powerMode]
+    [activePageId, powerMode, lang]
   );
 
   useEffect(() => {
@@ -230,13 +231,13 @@ export function AccuracyModal({
           power_mode: powerMode,
         }),
       });
-      const body = (await res.json()) as EvalReferenceResponse & { detail?: string };
       if (!res.ok) {
-        throw new Error(body.detail || `Error (${res.status})`);
+        throw await extractApiError(res, lang, "accuracy");
       }
+      const body = (await res.json()) as EvalReferenceResponse;
       setRefReport(body);
     } catch (err) {
-      setRefErr(err instanceof Error ? err.message : String(err));
+      setRefErr(formatUserError(err, lang, "accuracy"));
     } finally {
       setRefLoading(false);
     }
@@ -276,13 +277,13 @@ export function AccuracyModal({
           power_mode: powerMode,
         }),
       });
-      const body = (await res.json()) as EvalCompareModelsResponse & { detail?: string };
       if (!res.ok) {
-        throw new Error(body.detail || `Error (${res.status})`);
+        throw await extractApiError(res, lang, "accuracy");
       }
+      const body = (await res.json()) as EvalCompareModelsResponse;
       setAbReport(body);
     } catch (err) {
-      setAbErr(err instanceof Error ? err.message : String(err));
+      setAbErr(formatUserError(err, lang, "accuracy"));
     } finally {
       setAbLoading(false);
     }

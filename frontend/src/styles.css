@@ -2543,14 +2543,15 @@ button:disabled {
 
 .toast {
   display: flex;
-  align-items: center;
+  align-items: flex-start;
   gap: 10px;
-  padding: 11px 14px;
+  padding: 12px 14px;
   border-radius: var(--radius-md);
   box-shadow: var(--shadow-lg);
   font-size: 13px;
   font-weight: 500;
-  max-width: 440px;
+  line-height: 1.45;
+  max-width: min(540px, calc(100vw - 32px));
   background: var(--surface-panel);
   border: 1px solid var(--border-strong);
   color: var(--ink-primary);
@@ -2559,6 +2560,7 @@ button:disabled {
 
 .toast-icon {
   flex-shrink: 0;
+  margin-top: 2px;
 }
 
 .toast-icon-ok {

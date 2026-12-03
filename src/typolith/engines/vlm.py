@@ -208,8 +208,19 @@ class OpenAIVLMVerifier:
                 }
             ],
         }
-        resp = client.post(url, headers=headers, json=body, timeout=self.config.timeout_s)
-        resp.raise_for_status()
+        try:
+            resp = client.post(url, headers=headers, json=body, timeout=self.config.timeout_s)
+            resp.raise_for_status()
+        except httpx.ConnectError as exc:
+            raise RuntimeError(f"VLM server unreachable at {url}: {exc}") from exc
+        except httpx.TimeoutException as exc:
+            raise RuntimeError(f"VLM request timed out at {url}") from exc
+        except httpx.HTTPStatusError as exc:
+            raise RuntimeError(
+                f"VLM server returned HTTP {exc.response.status_code} at {url}"
+            ) from exc
+        except httpx.HTTPError as exc:
+            raise RuntimeError(f"VLM connection error at {url}: {exc}") from exc
         return _extract_choice_text(resp.json())
 
     def verify_lines(

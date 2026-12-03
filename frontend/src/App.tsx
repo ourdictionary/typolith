@@ -22,6 +22,7 @@ import { TopBar } from "./components/TopBar";
 import { VirtualizedLineList } from "./components/VirtualizedLineList";
 import { WordClustersModal } from "./components/WordClustersModal";
 import { createUndoRedoStack, popRedo, popUndo, pushCommand } from "./history";
+import { extractApiError, formatUserError } from "./errors";
 import { getMessages } from "./i18n";
 import { apiUrl } from "./platform";
 import {
@@ -236,8 +237,11 @@ export default function App() {
         fetch(apiUrl("/api/engines")),
         fetch(apiUrl("/api/health")),
       ]);
-      if (!projRes.ok || !pagesRes.ok) {
-        throw new Error("Failed to load Typolith project");
+      if (!projRes.ok) {
+        throw await extractApiError(projRes, lang, "project");
+      }
+      if (!pagesRes.ok) {
+        throw await extractApiError(pagesRes, lang, "project");
       }
       const projData = (await projRes.json()) as ProjectInfo;
       const pagesData = (await pagesRes.json()) as PageSummary[];
@@ -258,9 +262,9 @@ export default function App() {
         }
       }
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      setError(formatUserError(err, lang, "project"));
     }
-  }, []);
+  }, [lang]);
 
   useEffect(() => {
     void loadOverview();
@@ -400,7 +404,7 @@ export default function App() {
         }
       );
       if (!res.ok) {
-        throw new Error(`Ошибка сохранения строки ${lineId}`);
+        throw await extractApiError(res, lang, "saveLine");
       }
       await loadOverview();
       const updatedPage = (await fetch(apiUrl(`/api/pages/${encodeURIComponent(pageId)}`)).then(
@@ -644,8 +648,7 @@ export default function App() {
               skipped += 1;
               continue;
             }
-            const body = (await res.json().catch(() => ({}))) as { detail?: string };
-            throw new Error(body.detail || `Ошибка сегментации (${res.status})`);
+            throw await extractApiError(res, lang, "segment");
           }
           const elapsedMs = performance.now() - t0;
           recordSegmentSample(layoutBackend, elapsedMs);
@@ -673,7 +676,7 @@ export default function App() {
         }
       } catch (err) {
         await loadOverview();
-        setError(err instanceof Error ? err.message : String(err));
+        setError(formatUserError(err, lang, "segment"));
       } finally {
         setBusyAction(null);
         setActivity(null);
@@ -681,7 +684,7 @@ export default function App() {
         cancelRunRef.current = false;
       }
     },
-    [layoutBackend, engines, activePageId, loadOverview, showNotice, t]
+    [layoutBackend, engines, activePageId, loadOverview, showNotice, t, lang]
   );
 
   const handleSegmentCurrent = useCallback(async () => {
@@ -787,8 +790,7 @@ export default function App() {
             }
           );
           if (!res.ok) {
-            const body = (await res.json().catch(() => ({}))) as { detail?: string };
-            throw new Error(body.detail || `OCR failed (${res.status})`);
+            throw await extractApiError(res, lang, "recognize");
           }
           const elapsedMs = performance.now() - t0;
           const data = (await res.json()) as RecognizeResponse;
@@ -832,7 +834,7 @@ export default function App() {
         }
       } catch (err) {
         await loadOverview();
-        setError(err instanceof Error ? err.message : String(err));
+        setError(formatUserError(err, lang, "recognize"));
       } finally {
         setBusyAction(null);
         setActivity(null);
@@ -853,6 +855,7 @@ export default function App() {
       loadOverview,
       showNotice,
       t,
+      lang,
     ]
   );
 
@@ -906,8 +909,7 @@ export default function App() {
           }
         );
         if (!res.ok) {
-          const body = (await res.json().catch(() => ({}))) as { detail?: string };
-          throw new Error(body.detail || `VLM verify failed (${res.status})`);
+          throw await extractApiError(res, lang, "vlm");
         }
         const data = (await res.json()) as VerifyResponse;
         setActivePage(data.page);
@@ -916,13 +918,13 @@ export default function App() {
           `VLM: routed ${data.report.routed}, agreed ${data.report.agreed}, disagree ${data.report.disagree}`
         );
       } catch (err) {
-        setError(err instanceof Error ? err.message : String(err));
+        setError(formatUserError(err, lang, "vlm"));
       } finally {
         setBusyAction(null);
         setActivity(null);
       }
     },
-    [activePageId, vlmBaseUrl, vlmModel, vlmThreshold, loadOverview, showNotice, t.activityVerifying]
+    [activePageId, vlmBaseUrl, vlmModel, vlmThreshold, loadOverview, showNotice, t.activityVerifying, lang]
   );
 
   const handleExportDownload = useCallback(
@@ -960,8 +962,7 @@ export default function App() {
           }),
         });
         if (!res.ok) {
-          const body = (await res.json().catch(() => ({}))) as { detail?: string };
-          throw new Error(body.detail || `Export failed (${res.status})`);
+          throw await extractApiError(res, lang, "export");
         }
         const blob = await res.blob();
         const disp = res.headers.get("Content-Disposition") ?? "";
@@ -977,13 +978,13 @@ export default function App() {
         URL.revokeObjectURL(url);
         showNotice(`Export (${fmt}): ${filename}`);
       } catch (err) {
-        setError(err instanceof Error ? err.message : String(err));
+        setError(formatUserError(err, lang, "export"));
       } finally {
         setBusyAction(null);
         setActivity(null);
       }
     },
-    [showNotice, t.activityExporting]
+    [showNotice, t.activityExporting, lang]
   );
 
   const handleUploadFiles = useCallback(
@@ -1009,8 +1010,7 @@ export default function App() {
         fd.append("mark_verified", String(markVerified));
         const res = await fetch(apiUrl("/api/upload"), { method: "POST", body: fd });
         if (!res.ok) {
-          const body = (await res.json().catch(() => ({}))) as { detail?: string };
-          throw new Error(body.detail || `Upload failed (${res.status})`);
+          throw await extractApiError(res, lang, "upload");
         }
         const data = (await res.json()) as { imported: string[] };
         await loadOverview();
@@ -1019,13 +1019,13 @@ export default function App() {
         }
         showNotice(`Imported: ${data.imported.length} pp.`);
       } catch (err) {
-        setError(err instanceof Error ? err.message : String(err));
+        setError(formatUserError(err, lang, "upload"));
       } finally {
         setBusyAction(null);
         setActivity(null);
       }
     },
-    [loadOverview, showNotice, t.activityImporting]
+    [loadOverview, showNotice, t.activityImporting, lang]
   );
 
   const handleUploadModel = useCallback(
@@ -1050,8 +1050,7 @@ export default function App() {
         fd.append("scope", scope);
         const res = await fetch(apiUrl("/api/models/upload"), { method: "POST", body: fd });
         if (!res.ok) {
-          const body = (await res.json().catch(() => ({}))) as { detail?: string };
-          throw new Error(body.detail || `Model upload failed (${res.status})`);
+          throw await extractApiError(res, lang, "uploadModel");
         }
         const data = (await res.json()) as {
           uploaded: string[];
@@ -1068,14 +1067,14 @@ export default function App() {
         }
         return true;
       } catch (err) {
-        setError(err instanceof Error ? err.message : String(err));
+        setError(formatUserError(err, lang, "uploadModel"));
         return false;
       } finally {
         setBusyAction(null);
         setActivity(null);
       }
     },
-    [loadOverview, showNotice, t.modelUploadedNotice, t.activityUploadingModel]
+    [loadOverview, showNotice, t.modelUploadedNotice, t.activityUploadingModel, lang]
   );
 
   const handleImportPath = useCallback(
@@ -1099,8 +1098,7 @@ export default function App() {
           body: JSON.stringify({ source_path: sourcePath, dpi }),
         });
         if (!res.ok) {
-          const body = (await res.json().catch(() => ({}))) as { detail?: string };
-          throw new Error(body.detail || `Import failed (${res.status})`);
+          throw await extractApiError(res, lang, "import");
         }
         const data = (await res.json()) as { imported: string[] };
         await loadOverview();
@@ -1109,13 +1107,13 @@ export default function App() {
         }
         showNotice(`Imported: ${data.imported.length} pp.`);
       } catch (err) {
-        setError(err instanceof Error ? err.message : String(err));
+        setError(formatUserError(err, lang, "import"));
       } finally {
         setBusyAction(null);
         setActivity(null);
       }
     },
-    [loadOverview, showNotice, t.activityImporting]
+    [loadOverview, showNotice, t.activityImporting, lang]
   );
 
   const pushPageUndo = useCallback(
@@ -1158,17 +1156,16 @@ export default function App() {
           }
         );
         if (!res.ok) {
-          const body = (await res.json().catch(() => ({}))) as { detail?: string };
-          throw new Error(body.detail || "Geometry update failed");
+          throw await extractApiError(res, lang, "geometry");
         }
         const data = (await res.json()) as { page: Page };
         setActivePage(data.page);
         pushPageUndo(lineId, beforePage, data.page, lineId);
       } catch (err) {
-        setError(err instanceof Error ? err.message : String(err));
+        setError(formatUserError(err, lang, "geometry"));
       }
     },
-    [activePageId, activePage, pushPageUndo]
+    [activePageId, activePage, pushPageUndo, lang]
   );
 
   const handleAddLine = useCallback(
@@ -1185,8 +1182,7 @@ export default function App() {
           }
         );
         if (!res.ok) {
-          const body = (await res.json().catch(() => ({}))) as { detail?: string };
-          throw new Error(body.detail || "Add line failed");
+          throw await extractApiError(res, lang, "addLine");
         }
         const data = (await res.json()) as { page: Page; line: TextLine };
         setActivePage(data.page);
@@ -1194,10 +1190,10 @@ export default function App() {
         pushPageUndo(`+ ${data.line.id}`, beforePage, data.page, data.line.id);
         await loadOverview();
       } catch (err) {
-        setError(err instanceof Error ? err.message : String(err));
+        setError(formatUserError(err, lang, "addLine"));
       }
     },
-    [activePageId, activePage, pushPageUndo, loadOverview]
+    [activePageId, activePage, pushPageUndo, loadOverview, lang]
   );
 
   const handleDeleteLine = useCallback(
@@ -1211,7 +1207,7 @@ export default function App() {
           ),
           { method: "DELETE" }
         );
-        if (!res.ok) throw new Error("Delete line failed");
+        if (!res.ok) throw await extractApiError(res, lang, "deleteLine");
         const data = (await res.json()) as { page: Page };
         setActivePage(data.page);
         const allLines = data.page.regions.flatMap((r) => r.lines);
@@ -1219,10 +1215,10 @@ export default function App() {
         pushPageUndo(`− ${lineId}`, beforePage, data.page, lineId);
         await loadOverview();
       } catch (err) {
-        setError(err instanceof Error ? err.message : String(err));
+        setError(formatUserError(err, lang, "deleteLine"));
       }
     },
-    [activePageId, activePage, pushPageUndo, loadOverview]
+    [activePageId, activePage, pushPageUndo, loadOverview, lang]
   );
 
   const handleSplitLine = useCallback(
@@ -1241,8 +1237,7 @@ export default function App() {
           }
         );
         if (!res.ok) {
-          const body = (await res.json().catch(() => ({}))) as { detail?: string };
-          throw new Error(body.detail || "Split line failed");
+          throw await extractApiError(res, lang, "splitLine");
         }
         const data = (await res.json()) as { page: Page; second_line: TextLine };
         setActivePage(data.page);
@@ -1250,10 +1245,10 @@ export default function App() {
         pushPageUndo(`split ${lineId}`, beforePage, data.page, lineId);
         await loadOverview();
       } catch (err) {
-        setError(err instanceof Error ? err.message : String(err));
+        setError(formatUserError(err, lang, "splitLine"));
       }
     },
-    [activePageId, activePage, pushPageUndo, loadOverview]
+    [activePageId, activePage, pushPageUndo, loadOverview, lang]
   );
 
   const handleMergeLine = useCallback(
@@ -1272,8 +1267,7 @@ export default function App() {
           }
         );
         if (!res.ok) {
-          const body = (await res.json().catch(() => ({}))) as { detail?: string };
-          throw new Error(body.detail || "Merge line failed");
+          throw await extractApiError(res, lang, "mergeLine");
         }
         const data = (await res.json()) as { page: Page; line: TextLine };
         setActivePage(data.page);
@@ -1281,10 +1275,10 @@ export default function App() {
         pushPageUndo(`merge ${lineId}`, beforePage, data.page, data.line.id);
         await loadOverview();
       } catch (err) {
-        setError(err instanceof Error ? err.message : String(err));
+        setError(formatUserError(err, lang, "mergeLine"));
       }
     },
-    [activePageId, activePage, pushPageUndo, loadOverview]
+    [activePageId, activePage, pushPageUndo, loadOverview, lang]
   );
 
   const handleReorderLine = useCallback(
@@ -1303,8 +1297,7 @@ export default function App() {
           }
         );
         if (!res.ok) {
-          const body = (await res.json().catch(() => ({}))) as { detail?: string };
-          throw new Error(body.detail || "Reorder line failed");
+          throw await extractApiError(res, lang, "reorderLine");
         }
         const data = (await res.json()) as { page: Page };
         setActivePage(data.page);
@@ -1312,10 +1305,10 @@ export default function App() {
         pushPageUndo(`order ${lineId}`, beforePage, data.page, lineId);
         await loadOverview();
       } catch (err) {
-        setError(err instanceof Error ? err.message : String(err));
+        setError(formatUserError(err, lang, "reorderLine"));
       }
     },
-    [activePageId, activePage, pushPageUndo, loadOverview]
+    [activePageId, activePage, pushPageUndo, loadOverview, lang]
   );
 
   const handleVerifyPageLines = useCallback(async () => {
@@ -1332,8 +1325,7 @@ export default function App() {
         }
       );
       if (!res.ok) {
-        const body = (await res.json().catch(() => ({}))) as { detail?: string };
-        throw new Error(body.detail || "Verify page failed");
+        throw await extractApiError(res, lang, "verifyPage");
       }
       const data = (await res.json()) as { page: Page; updated: number };
       setActivePage(data.page);
@@ -1341,11 +1333,11 @@ export default function App() {
       await loadOverview();
       showNotice(`${t.verifiedOf}: +${data.updated}`);
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      setError(formatUserError(err, lang, "verifyPage"));
     } finally {
       setBusyAction(null);
     }
-  }, [activePageId, activePage, selectedLineId, pushPageUndo, loadOverview, showNotice, t.verifiedOf]);
+  }, [activePageId, activePage, selectedLineId, pushPageUndo, loadOverview, showNotice, t.verifiedOf, lang]);
 
   const handleSaveProject = useCallback(
     async (payload: {
@@ -1361,16 +1353,16 @@ export default function App() {
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify(payload),
         });
-        if (!res.ok) throw new Error("Failed to save settings");
+        if (!res.ok) throw await extractApiError(res, lang, "settings");
         await loadOverview();
         showNotice(t.saveSettings);
       } catch (err) {
-        setError(err instanceof Error ? err.message : String(err));
+        setError(formatUserError(err, lang, "settings"));
       } finally {
         setBusyAction(null);
       }
     },
-    [loadOverview, showNotice, t.saveSettings]
+    [loadOverview, showNotice, t.saveSettings, lang]
   );
 
   const handleReindex = useCallback(async () => {
@@ -1387,16 +1379,16 @@ export default function App() {
     });
     try {
       const res = await fetch(apiUrl("/api/reindex"), { method: "POST" });
-      if (!res.ok) throw new Error("Reindex failed");
+      if (!res.ok) throw await extractApiError(res, lang, "reindex");
       await loadOverview();
       showNotice("SQLite reindexed");
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      setError(formatUserError(err, lang, "reindex"));
     } finally {
       setBusyAction(null);
       setActivity(null);
     }
-  }, [loadOverview, showNotice, t.activityReindexing]);
+  }, [loadOverview, showNotice, t.activityReindexing, lang]);
 
   // Global keyboard shortcuts
   useEffect(() => {
@@ -1875,6 +1867,7 @@ export default function App() {
       {activeModal === "replace" && (
         <ReplaceModal
           t={t}
+          lang={lang}
           activePageId={activePageId}
           onAfterApply={async (updated, res) => {
             await loadOverview();
@@ -1904,6 +1897,7 @@ export default function App() {
       {activeModal === "clusters" && (
         <WordClustersModal
           t={t}
+          lang={lang}
           onJumpLine={(pid, lid) => {
             setActivePageId(pid);
             setSelectedLineId(lid);
@@ -1925,6 +1919,7 @@ export default function App() {
       {activeModal === "structure" && (
         <StructureModal
           t={t}
+          lang={lang}
           activePageId={activePageId}
           onJumpLine={(pid, lid) => {
             setActivePageId(pid);

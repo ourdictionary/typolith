@@ -25,6 +25,7 @@ import {
   X,
 } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
+import { extractApiError, formatUserError } from "../errors";
 import type { Messages } from "../i18n";
 import { apiUrl } from "../platform";
 import type {
@@ -1129,6 +1130,7 @@ export function ShortcutsModal({ t, onClose }: { t: Messages; onClose: () => voi
 
 interface ReplaceModalProps {
   t: Messages;
+  lang: LangCode;
   activePageId: string | null;
   onAfterApply: (affectedPageUpdated: boolean, res: ReplaceResponse) => Promise<void>;
   onClose: () => void;
@@ -1136,6 +1138,7 @@ interface ReplaceModalProps {
 
 export function ReplaceModal({
   t,
+  lang,
   activePageId,
   onAfterApply,
   onClose,
@@ -1169,17 +1172,17 @@ export function ReplaceModal({
           dry_run: dryRun,
         }),
       });
-      const data = (await res.json()) as ReplaceResponse & { detail?: string };
       if (!res.ok) {
-        throw new Error(data.detail || `Replace failed (${res.status})`);
+        throw await extractApiError(res, lang, "replace");
       }
+      const data = (await res.json()) as ReplaceResponse;
       setPreview(data);
       if (!dryRun) {
         await onAfterApply(data.matched_lines > 0, data);
         onClose();
       }
     } catch (err) {
-      setErrMsg(err instanceof Error ? err.message : String(err));
+      setErrMsg(formatUserError(err, lang, "replace"));
     } finally {
       setRunning(false);
     }
@@ -1600,9 +1603,12 @@ export function ModelCatalogModal({
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ model_id: entry.id, scope: installScope }),
       });
-      const body = (await res.json()) as { job?: ModelInstallJob; detail?: string };
-      if (!res.ok || !body.job) {
-        throw new Error(body.detail || `Install failed (${res.status})`);
+      if (!res.ok) {
+        throw await extractApiError(res, lang, "installModel");
+      }
+      const body = (await res.json()) as { job?: ModelInstallJob };
+      if (!body.job) {
+        throw new Error(formatUserError("", lang, "installModel"));
       }
       const initialJob = body.job;
       setJobsByModel((prev) => ({ ...prev, [entry.id]: initialJob }));
@@ -1614,7 +1620,7 @@ export function ModelCatalogModal({
               apiUrl(`/api/models/install/${encodeURIComponent(initialJob.job_id)}`)
             );
             if (!pollRes.ok) {
-              throw new Error(`Status check failed (${pollRes.status})`);
+              throw await extractApiError(pollRes, lang, "installModel");
             }
             const pollData = (await pollRes.json()) as {
               job: ModelInstallJob;
@@ -1643,7 +1649,7 @@ export function ModelCatalogModal({
               [entry.id]: {
                 ...(prev[entry.id] ?? initialJob),
                 status: "error",
-                error: err instanceof Error ? err.message : String(err),
+                error: formatUserError(err, lang, "installModel"),
               },
             }));
           }
@@ -1668,7 +1674,7 @@ export function ModelCatalogModal({
           active_mirror: null,
           installed_path: null,
           saved_files: [],
-          error: err instanceof Error ? err.message : String(err),
+          error: formatUserError(err, lang, "installModel"),
         },
       }));
     }
