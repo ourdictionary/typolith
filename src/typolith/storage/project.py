@@ -120,6 +120,7 @@ class TypolithProject:
         self.db_path = self.root / "project.typolith.db"
         self._manifest: ProjectManifest | None = None
         self.index = ProjectIndex(self.db_path)
+        self.last_arbitration_report: dict[str, Any] | None = None
 
     @classmethod
     def create_project(
@@ -426,24 +427,71 @@ class TypolithProject:
         rubric_preprocess: Literal["auto", "off", "cinnabar"] = "auto",
         normalize_dark: bool = False,
         power_mode: Literal["quiet", "normal", "max"] = "normal",
+        secondary_model_path: Path | None = None,
+        secondary_backend: str = "auto",
+        auto_verify_agree: bool = False,
+        auto_verify_min_conf: float = 0.90,
     ) -> tuple[Page, str]:
-        """Run optical CTC recognition over segmented lines on a page."""
-        from typolith.engines.optical import load_optical_engine
+        """Run optical CTC recognition (optionally with 2-model arbitration) over segmented lines on a page."""
+        from typolith.engines.optical import arbitrate_optical_lines, load_optical_engine
 
         page = self.get_page(page_id)
         lines = [line for region in page.regions for line in region.lines]
         if not lines:
             raise ValueError(f"Page {page_id} has no segmented lines; run segment first")
 
-        engine = load_optical_engine(model_path=Path(model_path), backend=backend, power_mode=power_mode)
-        recognized = engine.recognize_lines(
-            image_path=self.pages_dir / page.image_filename,
-            lines=lines,
-            low_conf_threshold=low_conf_threshold,
-            detect_rubric=detect_rubric,
-            rubric_preprocess=rubric_preprocess,
-            normalize_dark=normalize_dark,
-        )
+        primary_path = Path(model_path)
+        image_path = self.pages_dir / page.image_filename
+
+        if secondary_model_path is None:
+            self.last_arbitration_report = None
+            engine = load_optical_engine(model_path=primary_path, backend=backend, power_mode=power_mode)
+            recognized = engine.recognize_lines(
+                image_path=image_path,
+                lines=lines,
+                low_conf_threshold=low_conf_threshold,
+                detect_rubric=detect_rubric,
+                rubric_preprocess=rubric_preprocess,
+                normalize_dark=normalize_dark,
+            )
+            engine_label = engine.name
+        else:
+            sec_path = Path(secondary_model_path)
+            if sec_path.resolve() == primary_path.resolve():
+                raise ValueError("Secondary optical model must differ from the primary model")
+            engine_a = load_optical_engine(model_path=primary_path, backend=backend, power_mode=power_mode)
+            engine_b = load_optical_engine(
+                model_path=sec_path,
+                backend=secondary_backend,
+                power_mode=power_mode,
+            )
+            primary_lines = engine_a.recognize_lines(
+                image_path=image_path,
+                lines=lines,
+                low_conf_threshold=low_conf_threshold,
+                detect_rubric=detect_rubric,
+                rubric_preprocess=rubric_preprocess,
+                normalize_dark=normalize_dark,
+            )
+            secondary_lines = engine_b.recognize_lines(
+                image_path=image_path,
+                lines=lines,
+                low_conf_threshold=low_conf_threshold,
+                detect_rubric=False,
+                rubric_preprocess=rubric_preprocess,
+                normalize_dark=normalize_dark,
+            )
+            recognized, report = arbitrate_optical_lines(
+                lines,
+                primary_lines,
+                secondary_lines,
+                low_conf_threshold=low_conf_threshold,
+                auto_verify_agree=auto_verify_agree,
+                auto_verify_min_conf=auto_verify_min_conf,
+            )
+            self.last_arbitration_report = report
+            engine_label = f"{engine_a.name}+{engine_b.name}"
+
         by_id = {line.id: line for line in recognized}
         for region in page.regions:
             region.lines = [by_id.get(line.id, line) for line in region.lines]
@@ -454,7 +502,7 @@ class TypolithProject:
             for line in region.lines
         )
         page.status = "verified" if all_verified else "ocr"
-        return self.save_page(page), engine.name
+        return self.save_page(page), engine_label
 
     def verify_page(
         self,

@@ -152,6 +152,33 @@ export default function App() {
 
   const [layoutBackend, setLayoutBackend] = useState<LayoutBackend>("auto");
   const [selectedModel, setSelectedModel] = useState<string>("");
+  const [dualModelEnabled, setDualModelEnabled] = useState<boolean>(
+    () => localStorage.getItem("typolith_dual_model_enabled") === "1"
+  );
+  const [secondaryModel, setSecondaryModel] = useState<string>("");
+  const [autoVerifyAgree, setAutoVerifyAgree] = useState<boolean>(
+    () => localStorage.getItem("typolith_auto_verify_agree") === "1"
+  );
+
+  useEffect(() => {
+    localStorage.setItem("typolith_dual_model_enabled", dualModelEnabled ? "1" : "0");
+  }, [dualModelEnabled]);
+
+  useEffect(() => {
+    localStorage.setItem("typolith_auto_verify_agree", autoVerifyAgree ? "1" : "0");
+  }, [autoVerifyAgree]);
+
+  useEffect(() => {
+    const locals = engines?.local_models ?? [];
+    const candidates = locals.filter((m) => m !== selectedModel);
+    if (candidates.length === 0) {
+      if (secondaryModel !== "") setSecondaryModel("");
+      return;
+    }
+    if (!secondaryModel || !candidates.includes(secondaryModel)) {
+      setSecondaryModel(candidates[0]);
+    }
+  }, [engines?.local_models, selectedModel, secondaryModel]);
   const [onlyFlagged, setOnlyFlagged] = useState(false);
   const [flaggedSort, setFlaggedSort] = useState<FlaggedSortMode>("order");
   const [busyAction, setBusyAction] = useState<string | null>(null);
@@ -683,8 +710,14 @@ export default function App() {
         return;
       }
 
-      const est = estimateOcrSeconds(eligibleSummaries, selectedModel, engines, powerMode);
-      const totalUnits = Math.max(1, est.totalLines || eligibleSummaries.length);
+      const dualActive =
+        dualModelEnabled && Boolean(secondaryModel) && secondaryModel !== selectedModel;
+      const baseEst = estimateOcrSeconds(eligibleSummaries, selectedModel, engines, powerMode);
+      const secEst = dualActive
+        ? estimateOcrSeconds(eligibleSummaries, secondaryModel, engines, powerMode)
+        : null;
+      const estSeconds = baseEst.seconds + (secEst ? secEst.seconds : 0);
+      const totalUnits = Math.max(1, baseEst.totalLines || eligibleSummaries.length);
       const startedAt = Date.now();
       cancelRunRef.current = false;
       setStopping(false);
@@ -695,6 +728,8 @@ export default function App() {
       let doneLines = 0;
       let usedEngine = "onnx";
       let stoppedEarly = false;
+      let arbSeen = false;
+      const arbTotals = { agreed: 0, disagreed: 0, auto_verified: 0 };
 
       try {
         for (let i = 0; i < eligibleSummaries.length; i += 1) {
@@ -715,19 +750,28 @@ export default function App() {
             current: i + 1,
             total: eligibleSummaries.length,
             startedAt,
-            estimatedTotalMs: est.seconds * 1000,
+            estimatedTotalMs: estSeconds * 1000,
             completedUnits: doneLines,
             totalUnits,
             cancellable: !isSingle,
           });
 
           const t0 = performance.now();
+          const reqBody: Record<string, unknown> = {
+            model_path: selectedModel,
+            backend: "auto",
+            power_mode: powerMode,
+          };
+          if (dualActive) {
+            reqBody.secondary_model_path = secondaryModel;
+            reqBody.auto_verify_agree = autoVerifyAgree;
+          }
           const res = await fetch(
             apiUrl(`/api/pages/${encodeURIComponent(pid)}/recognize`),
             {
               method: "POST",
               headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({ model_path: selectedModel, backend: "auto", power_mode: powerMode }),
+              body: JSON.stringify(reqBody),
             }
           );
           if (!res.ok) {
@@ -738,7 +782,15 @@ export default function App() {
           const data = (await res.json()) as RecognizeResponse;
           usedEngine = data.engine;
           const actualLines = data.page.regions.flatMap((r) => r.lines).length;
-          recordOcrSample(selectedModel, actualLines || expectedLines, elapsedMs, powerMode);
+          if (!dualActive) {
+            recordOcrSample(selectedModel, actualLines || expectedLines, elapsedMs, powerMode);
+          }
+          if (data.arbitration) {
+            arbSeen = true;
+            arbTotals.agreed += data.arbitration.agreed;
+            arbTotals.disagreed += data.arbitration.disagreed;
+            arbTotals.auto_verified += data.arbitration.auto_verified;
+          }
 
           processed += 1;
           doneLines += actualLines;
@@ -749,14 +801,22 @@ export default function App() {
         }
 
         await loadOverview();
+        const arbNote =
+          dualActive && arbSeen
+            ? ` · ${arbTotals.agreed} ${t.arbNoticeAgreed}, ${arbTotals.disagreed} ${t.arbNoticeDisagreed}${
+                arbTotals.auto_verified > 0
+                  ? `, ${arbTotals.auto_verified} ${t.arbNoticeAutoVerified}`
+                  : ""
+              }`
+            : "";
         if (stoppedEarly) {
-          showNotice(`${t.activityStoppedNotice} (${processed}/${eligibleSummaries.length})`);
+          showNotice(`${t.activityStoppedNotice} (${processed}/${eligibleSummaries.length})${arbNote}`);
         } else if (isSingle) {
-          showNotice(`${usedEngine}: ${doneLines} ${t.linesCount}`);
+          showNotice(`${usedEngine}: ${doneLines} ${t.linesCount}${arbNote}`);
         } else {
           const skipMsg =
             skippedUnsegmented > 0 ? ` (${t.skippedUnsegmentedNote} ${skippedUnsegmented})` : "";
-          showNotice(`${usedEngine}: ${processed} ${t.pagesCount}, ${doneLines} ${t.linesCount}${skipMsg}`);
+          showNotice(`${usedEngine}: ${processed} ${t.pagesCount}, ${doneLines} ${t.linesCount}${arbNote}${skipMsg}`);
         }
       } catch (err) {
         await loadOverview();
@@ -768,7 +828,19 @@ export default function App() {
         cancelRunRef.current = false;
       }
     },
-    [selectedModel, powerMode, pages, engines, activePageId, loadOverview, showNotice, t]
+    [
+      selectedModel,
+      dualModelEnabled,
+      secondaryModel,
+      autoVerifyAgree,
+      powerMode,
+      pages,
+      engines,
+      activePageId,
+      loadOverview,
+      showNotice,
+      t,
+    ]
   );
 
   const handleRecognizeCurrent = useCallback(async () => {
@@ -1522,6 +1594,9 @@ export default function App() {
         pageHasLines={pageLines.length > 0}
         layoutBackend={layoutBackend}
         selectedModel={selectedModel}
+        dualModelEnabled={dualModelEnabled}
+        secondaryModel={secondaryModel}
+        autoVerifyAgree={autoVerifyAgree}
         powerMode={powerMode}
         busyAction={busyAction}
         workspaceMode={workspaceMode}
@@ -1532,6 +1607,9 @@ export default function App() {
         t={t}
         onChangeLayoutBackend={setLayoutBackend}
         onChangeSelectedModel={setSelectedModel}
+        onChangeDualModelEnabled={setDualModelEnabled}
+        onChangeSecondaryModel={setSecondaryModel}
+        onChangeAutoVerifyAgree={setAutoVerifyAgree}
         onChangePowerMode={setPowerMode}
         onSegmentCurrent={() => void handleSegmentCurrent()}
         onSegmentSelected={() => void handleSegmentSelected()}

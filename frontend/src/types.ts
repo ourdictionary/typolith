@@ -19,7 +19,7 @@ export interface ColorSpan {
 }
 
 export interface Hypothesis {
-  source: "active" | "optical" | "vlm" | "manual";
+  source: "active" | "optical" | "optical_alt" | "vlm" | "manual";
   text: string;
   conf: number | null;
   model_id: string | null;
@@ -184,10 +184,21 @@ export interface SegmentResponse {
   stats: ProjectStats;
 }
 
+export interface ArbitrationReport {
+  total: number;
+  agreed: number;
+  disagreed: number;
+  auto_verified: number;
+  skipped_verified: number;
+  primary_model: string | null;
+  secondary_model: string | null;
+}
+
 export interface RecognizeResponse {
   page: Page;
   engine: string;
   stats: ProjectStats;
+  arbitration?: ArbitrationReport | null;
 }
 
 export interface BatchResponse {
@@ -196,6 +207,7 @@ export interface BatchResponse {
   total_lines: number;
   engine: string;
   stats: ProjectStats;
+  arbitration?: ArbitrationReport | null;
 }
 
 export interface VerifyReport {

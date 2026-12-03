@@ -100,8 +100,10 @@ def _cmd_ocr(args: argparse.Namespace) -> int:
     proj = TypolithProject.open_project(Path(args.project))
     targets = _resolve_target_pages(proj, args.pages)
     model_path = Path(args.model)
+    sec_path = Path(args.secondary_model) if args.secondary_model else None
     total_lines = 0
     used_engine = args.backend
+    agg_arb = {"agreed": 0, "disagreed": 0, "auto_verified": 0, "skipped_verified": 0}
     for pid in targets:
         page, engine_name = proj.recognize_page(
             page_id=pid,
@@ -112,13 +114,25 @@ def _cmd_ocr(args: argparse.Namespace) -> int:
             rubric_preprocess=args.rubric_preprocess,
             normalize_dark=args.normalize_dark,
             power_mode=args.power_mode,
+            secondary_model_path=sec_path,
+            auto_verify_agree=args.auto_verify_agree,
+            auto_verify_min_conf=args.auto_verify_min_conf,
         )
         used_engine = engine_name
         total_lines += sum(len(r.lines) for r in page.regions)
-    print(
+        if sec_path is not None and proj.last_arbitration_report is not None:
+            for k in agg_arb:
+                agg_arb[k] += int(proj.last_arbitration_report.get(k, 0))
+    summary = (
         f"Recognized {len(targets)} page(s) with engine={used_engine}: "
         f"{total_lines} line(s) processed."
     )
+    if sec_path is not None:
+        summary += (
+            f" Arbitration: agreed={agg_arb['agreed']} disagree={agg_arb['disagreed']} "
+            f"auto_verified={agg_arb['auto_verified']} skipped_verified={agg_arb['skipped_verified']}"
+        )
+    print(summary)
     return 0
 
 
@@ -606,6 +620,22 @@ def build_parser() -> argparse.ArgumentParser:
         choices=["quiet", "normal", "max"],
         default="normal",
         help="CPU thread budget for ONNX optical OCR (default: normal)",
+    )
+    p_ocr.add_argument(
+        "--secondary-model",
+        default=None,
+        help="Optional second optical model path for 2-model arbitration",
+    )
+    p_ocr.add_argument(
+        "--auto-verify-agree",
+        action="store_true",
+        help="Automatically mark lines as verified when both models agree with high confidence",
+    )
+    p_ocr.add_argument(
+        "--auto-verify-min-conf",
+        type=float,
+        default=0.90,
+        help="Minimum confidence per model for auto-verification in 2-model arbitration (default: 0.90)",
     )
     p_ocr.add_argument("--pages", default=None, help="Comma-separated page IDs (default: all)")
     p_ocr.set_defaults(func=_cmd_ocr)

@@ -54,6 +54,9 @@ interface TopBarProps {
   pageHasLines: boolean;
   layoutBackend: LayoutBackend;
   selectedModel: string;
+  dualModelEnabled: boolean;
+  secondaryModel: string;
+  autoVerifyAgree: boolean;
   powerMode: PowerMode;
   busyAction: string | null;
   workspaceMode: WorkspaceMode;
@@ -64,6 +67,9 @@ interface TopBarProps {
   t: Messages;
   onChangeLayoutBackend: (b: LayoutBackend) => void;
   onChangeSelectedModel: (m: string) => void;
+  onChangeDualModelEnabled: (enabled: boolean) => void;
+  onChangeSecondaryModel: (m: string) => void;
+  onChangeAutoVerifyAgree: (enabled: boolean) => void;
   onChangePowerMode: (mode: PowerMode) => void;
   onSegmentCurrent: () => void;
   onSegmentSelected: () => void;
@@ -97,6 +103,9 @@ export function TopBar({
   pageHasLines,
   layoutBackend,
   selectedModel,
+  dualModelEnabled,
+  secondaryModel,
+  autoVerifyAgree,
   powerMode,
   busyAction,
   workspaceMode,
@@ -107,6 +116,9 @@ export function TopBar({
   t,
   onChangeLayoutBackend,
   onChangeSelectedModel,
+  onChangeDualModelEnabled,
+  onChangeSecondaryModel,
+  onChangeAutoVerifyAgree,
   onChangePowerMode,
   onSegmentCurrent,
   onSegmentSelected,
@@ -196,9 +208,31 @@ export function TopBar({
   const segEstSelected = estimateSegmentSeconds(selectedPageSummaries.length, layoutBackend, engines);
   const segEstAll = estimateSegmentSeconds(pages.length, layoutBackend, engines);
 
-  const ocrEstPage = estimateOcrSeconds(activePageSummary, selectedModel, engines, powerMode);
-  const ocrEstSelected = estimateOcrSeconds(selectedPageSummaries, selectedModel, engines, powerMode);
-  const ocrEstAll = estimateOcrSeconds(pages, selectedModel, engines, powerMode);
+  const secondaryModelOptions = useMemo<Array<SelectOption<string>>>(
+    () => modelOptions.filter((opt) => opt.value !== selectedModel),
+    [modelOptions, selectedModel]
+  );
+
+  const dualActive =
+    dualModelEnabled &&
+    secondaryModelOptions.length > 0 &&
+    Boolean(secondaryModel) &&
+    secondaryModel !== selectedModel;
+
+  const combineOcrEst = (targetPages: PageSummary[]) => {
+    const base = estimateOcrSeconds(targetPages, selectedModel, engines, powerMode);
+    if (!dualActive) return base;
+    const sec = estimateOcrSeconds(targetPages, secondaryModel, engines, powerMode);
+    return {
+      ...base,
+      seconds: base.seconds + sec.seconds,
+      calibrated: base.calibrated && sec.calibrated,
+    };
+  };
+
+  const ocrEstPage = combineOcrEst(activePageSummary);
+  const ocrEstSelected = combineOcrEst(selectedPageSummaries);
+  const ocrEstAll = combineOcrEst(pages);
 
   return (
     <header className="studio-topbar" ref={menuHostRef}>
@@ -409,6 +443,39 @@ export function TopBar({
                       ))}
                     </div>
                   </div>
+                  {secondaryModelOptions.length > 0 && (
+                    <div className="popover-arbitration-box">
+                      <label className="popover-arb-check">
+                        <input
+                          type="checkbox"
+                          checked={dualModelEnabled}
+                          onChange={(e) => onChangeDualModelEnabled(e.target.checked)}
+                        />
+                        <span>{t.arbToggleLabel}</span>
+                      </label>
+                      {dualModelEnabled && (
+                        <div className="popover-arb-sub">
+                          <div className="popover-power-label">{t.arbSecondaryLabel}</div>
+                          <CustomSelect
+                            size="md"
+                            value={secondaryModel}
+                            options={secondaryModelOptions}
+                            onChange={onChangeSecondaryModel}
+                            ariaLabel={t.arbSecondaryLabel}
+                          />
+                          <label className="popover-arb-check">
+                            <input
+                              type="checkbox"
+                              checked={autoVerifyAgree}
+                              onChange={(e) => onChangeAutoVerifyAgree(e.target.checked)}
+                            />
+                            <span>{t.arbAutoVerifyLabel}</span>
+                          </label>
+                          <div className="popover-footnote">{t.arbHint}</div>
+                        </div>
+                      )}
+                    </div>
+                  )}
                   <button
                     type="button"
                     className="popover-item popover-item-with-eta"

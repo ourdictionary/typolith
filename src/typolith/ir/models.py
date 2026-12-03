@@ -10,7 +10,7 @@ from pydantic import BaseModel, Field, field_validator
 Point = tuple[int, int]
 LineStatus = Literal["ok", "low_conf", "disagree", "verified"]
 PageStatus = Literal["new", "segmented", "ocr", "verified"]
-HypothesisSource = Literal["active", "optical", "vlm", "manual"]
+HypothesisSource = Literal["active", "optical", "optical_alt", "vlm", "manual"]
 RegionType = Literal[
     "paragraph",
     "heading",

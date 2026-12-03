@@ -331,7 +331,7 @@ def read_page_xml(path: Path, page_id: str | None = None, index: int = 0) -> Pag
                     source = "active" if pos == 0 else "manual"
                 elif te_index == 0 and src_hint is None:
                     source = "active"
-                elif src_hint in {"active", "optical", "vlm", "manual"}:
+                elif src_hint in {"active", "optical", "optical_alt", "vlm", "manual"}:
                     source = src_hint
                 elif te_index == 1:
                     source = "optical"

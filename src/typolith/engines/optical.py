@@ -192,9 +192,125 @@ def _crop_masked_line(rgb_image: Image.Image, line: TextLine, pad_x: int = 4) ->
 
 
 def _upsert_optical_hypothesis(line: TextLine, text: str, conf: float, model_id: str) -> None:
-    preserved = [h for h in line.hypotheses if h.source != "optical"]
+    preserved = [h for h in line.hypotheses if h.source not in {"optical", "optical_alt"}]
     opt = Hypothesis(source="optical", text=text, conf=round(conf, 4), model_id=model_id)
     line.hypotheses = [opt, *preserved]
+
+
+def _extract_optical_hypothesis(line: TextLine) -> Hypothesis | None:
+    for hyp in line.hypotheses:
+        if hyp.source == "optical":
+            return hyp
+    return None
+
+
+def arbitrate_optical_lines(
+    original_lines: list[TextLine],
+    primary_lines: list[TextLine],
+    secondary_lines: list[TextLine],
+    *,
+    low_conf_threshold: float = 0.85,
+    auto_verify_agree: bool = False,
+    auto_verify_min_conf: float = 0.90,
+) -> tuple[list[TextLine], dict[str, Any]]:
+    """Combine primary and secondary optical predictions line-by-line via strict NFC equality."""
+    by_primary = {ln.id: ln for ln in primary_lines}
+    by_secondary = {ln.id: ln for ln in secondary_lines}
+
+    merged_lines: list[TextLine] = []
+    agreed = 0
+    disagreed = 0
+    auto_verified = 0
+    skipped_verified = 0
+    primary_model: str | None = None
+    secondary_model: str | None = None
+
+    for orig in original_lines:
+        if orig.status == "verified":
+            skipped_verified += 1
+            merged_lines.append(orig)
+            continue
+
+        la = by_primary.get(orig.id, orig)
+        lb = by_secondary.get(orig.id, orig)
+
+        hyp_a = _extract_optical_hypothesis(la)
+        hyp_b = _extract_optical_hypothesis(lb)
+        text_a = unicodedata.normalize("NFC", hyp_a.text if hyp_a is not None else la.text)
+        text_b = unicodedata.normalize("NFC", hyp_b.text if hyp_b is not None else lb.text)
+        conf_a = float(
+            hyp_a.conf if (hyp_a is not None and hyp_a.conf is not None) else (la.conf or 0.0)
+        )
+        conf_b = float(
+            hyp_b.conf if (hyp_b is not None and hyp_b.conf is not None) else (lb.conf or 0.0)
+        )
+        if primary_model is None and hyp_a is not None and hyp_a.model_id:
+            primary_model = hyp_a.model_id
+        if secondary_model is None and hyp_b is not None and hyp_b.model_id:
+            secondary_model = hyp_b.model_id
+
+        opt_a = Hypothesis(
+            source="optical",
+            text=text_a,
+            conf=round(conf_a, 4),
+            model_id=hyp_a.model_id if hyp_a is not None else None,
+        )
+        opt_b = Hypothesis(
+            source="optical_alt",
+            text=text_b,
+            conf=round(conf_b, 4),
+            model_id=hyp_b.model_id if hyp_b is not None else None,
+        )
+        preserved = [
+            h
+            for h in orig.hypotheses
+            if h.source not in {"active", "optical", "optical_alt"}
+        ]
+
+        merged = la.model_copy(deep=True)
+        merged.hypotheses = [opt_a, opt_b, *preserved]
+
+        norm_a = text_a.strip()
+        norm_b = text_b.strip()
+        if not norm_a and not norm_b:
+            merged.text = ""
+            merged.conf = 0.0
+            merged.status = "low_conf"
+        elif norm_a == norm_b:
+            agreed += 1
+            merged.text = text_a
+            merged.conf = round(max(conf_a, conf_b), 4)
+            if (
+                auto_verify_agree
+                and conf_a >= auto_verify_min_conf
+                and conf_b >= auto_verify_min_conf
+                and la.status != "low_conf"
+                and lb.status != "low_conf"
+            ):
+                merged.status = "verified"
+                auto_verified += 1
+            elif conf_a < low_conf_threshold and conf_b < low_conf_threshold:
+                merged.status = "low_conf"
+            else:
+                merged.status = "ok"
+        else:
+            disagreed += 1
+            merged.text = text_a
+            merged.conf = round(min(conf_a, conf_b), 4)
+            merged.status = "disagree"
+
+        merged_lines.append(merged)
+
+    report = {
+        "total": len(original_lines),
+        "agreed": agreed,
+        "disagreed": disagreed,
+        "auto_verified": auto_verified,
+        "skipped_verified": skipped_verified,
+        "primary_model": primary_model,
+        "secondary_model": secondary_model,
+    }
+    return merged_lines, report
 
 
 class OnnxCtcOpticalEngine:

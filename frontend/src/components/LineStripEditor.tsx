@@ -247,14 +247,16 @@ export function LineStripEditor({
   }, [modalOpen, line, draftStatus, commit, handleToggleRubric]);
 
   const optical = line?.hypotheses.find((h) => h.source === "optical");
+  const opticalAlt = line?.hypotheses.find((h) => h.source === "optical_alt");
   const vlm = line?.hypotheses.find((h) => h.source === "vlm");
+  const comparedSecondary = vlm ?? opticalAlt;
 
   const diffResult = useMemo(() => {
-    if (optical && vlm && optical.text !== vlm.text) {
-      return computeSideDiff(optical.text, vlm.text);
+    if (optical && comparedSecondary && optical.text !== comparedSecondary.text) {
+      return computeSideDiff(optical.text, comparedSecondary.text);
     }
     return null;
-  }, [optical?.text, vlm?.text]);
+  }, [optical?.text, comparedSecondary?.text]);
 
   const statusOptions = useMemo<Array<SelectOption<LineStatus>>>(
     () => [
@@ -442,7 +444,7 @@ export function LineStripEditor({
           if (optical) setDraft(optical.text);
         }}
         onPickVlm={() => {
-          if (vlm) setDraft(vlm.text);
+          if (comparedSecondary) setDraft(comparedSecondary.text);
         }}
         onNextFlagged={onNextFlagged}
         onPrevLine={onPrevLine}
@@ -457,10 +459,12 @@ export function LineStripEditor({
         />
       )}
 
-      {(optical || vlm) && (
+      {(optical || opticalAlt || vlm) && (
         <div className="hypotheses">
           {line.status === "disagree" && (
-            <div className="disagree-badge">{t.disagreeHeading}</div>
+            <div className="disagree-badge">
+              {vlm ? t.disagreeHeading : t.disagreeHeadingDual}
+            </div>
           )}
           {optical && (
             <button
@@ -481,6 +485,30 @@ export function LineStripEditor({
                       </span>
                     ))
                   : optical.text}
+              </span>
+            </button>
+          )}
+          {opticalAlt && (
+            <button
+              type="button"
+              className="hyp-pill hyp-pill-alt"
+              onClick={() => setDraft(opticalAlt.text)}
+              title={`${vlm ? "" : "Alt+2 · "}${opticalAlt.model_id ?? t.opticalAltLabel}${
+                opticalAlt.conf !== null ? ` · ${(opticalAlt.conf * 100).toFixed(1)}%` : ""
+              }`}
+            >
+              <span className="hyp-tag">
+                {t.opticalAltLabel}
+                {opticalAlt.model_id ? ` (${opticalAlt.model_id})` : ""}:
+              </span>{" "}
+              <span className="archival-text">
+                {diffResult && !vlm
+                  ? diffResult.right.map((seg, i) => (
+                      <span key={i} className={seg.changed ? "diff-hl-vlm" : undefined}>
+                        {seg.text}
+                      </span>
+                    ))
+                  : opticalAlt.text}
               </span>
             </button>
           )}

@@ -102,6 +102,10 @@ class RecognizeRequest(BaseModel):
     rubric_preprocess: Literal["auto", "off", "cinnabar"] = "auto"
     normalize_dark: bool = False
     power_mode: Literal["quiet", "normal", "max"] = "normal"
+    secondary_model_path: str | None = None
+    secondary_backend: str = "auto"
+    auto_verify_agree: bool = False
+    auto_verify_min_conf: float = 0.90
 
 
 class VerifyRequest(BaseModel):
@@ -321,12 +325,19 @@ def create_app(
                 rubric_preprocess=body.rubric_preprocess,
                 normalize_dark=body.normalize_dark,
                 power_mode=body.power_mode,
+                secondary_model_path=Path(body.secondary_model_path) if body.secondary_model_path else None,
+                secondary_backend=body.secondary_backend,
+                auto_verify_agree=body.auto_verify_agree,
+                auto_verify_min_conf=body.auto_verify_min_conf,
             )
         except (KeyError, FileNotFoundError) as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except (ValueError, RuntimeError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-        return {"page": page.model_dump(), "engine": engine_name, "stats": proj.index.get_stats()}
+        payload: dict = {"page": page.model_dump(), "engine": engine_name, "stats": proj.index.get_stats()}
+        if proj.last_arbitration_report is not None:
+            payload["arbitration"] = proj.last_arbitration_report
+        return payload
 
     @app.post("/api/pages/{page_id}/verify")
     def verify_page_endpoint(page_id: str, body: VerifyRequest) -> dict:
@@ -484,6 +495,17 @@ def create_app(
         skipped = 0
         total_lines = 0
         used_engine = body.backend
+        agg_arb: dict | None = None
+        if body.secondary_model_path:
+            agg_arb = {
+                "total": 0,
+                "agreed": 0,
+                "disagreed": 0,
+                "auto_verified": 0,
+                "skipped_verified": 0,
+                "primary_model": None,
+                "secondary_model": None,
+            }
         for pid in list(proj.manifest.pages):
             try:
                 page, engine_name = proj.recognize_page(
@@ -495,23 +517,40 @@ def create_app(
                     rubric_preprocess=body.rubric_preprocess,
                     normalize_dark=body.normalize_dark,
                     power_mode=body.power_mode,
+                    secondary_model_path=Path(body.secondary_model_path) if body.secondary_model_path else None,
+                    secondary_backend=body.secondary_backend,
+                    auto_verify_agree=body.auto_verify_agree,
+                    auto_verify_min_conf=body.auto_verify_min_conf,
                 )
                 used_engine = engine_name
                 processed += 1
                 total_lines += sum(len(r.lines) for r in page.regions)
+                if agg_arb is not None and proj.last_arbitration_report is not None:
+                    rep = proj.last_arbitration_report
+                    for key in ("total", "agreed", "disagreed", "auto_verified", "skipped_verified"):
+                        agg_arb[key] += int(rep.get(key, 0))
+                    if agg_arb["primary_model"] is None and rep.get("primary_model"):
+                        agg_arb["primary_model"] = rep["primary_model"]
+                    if agg_arb["secondary_model"] is None and rep.get("secondary_model"):
+                        agg_arb["secondary_model"] = rep["secondary_model"]
             except FileNotFoundError as exc:
                 raise HTTPException(status_code=404, detail=str(exc)) from exc
-            except ValueError:
+            except ValueError as exc:
+                if body.secondary_model_path and "Secondary optical model" in str(exc):
+                    raise HTTPException(status_code=400, detail=str(exc)) from exc
                 skipped += 1
             except RuntimeError as exc:
                 raise HTTPException(status_code=400, detail=str(exc)) from exc
-        return {
+        payload: dict = {
             "processed": processed,
             "skipped": skipped,
             "total_lines": total_lines,
             "engine": used_engine,
             "stats": proj.index.get_stats(),
         }
+        if agg_arb is not None:
+            payload["arbitration"] = agg_arb
+        return payload
 
     @app.get("/api/project/qa")
     def project_qa_endpoint(max_issues: int = Query(default=300, ge=1, le=2000)) -> dict:

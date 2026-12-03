@@ -2347,6 +2347,11 @@ button:disabled {
   background: var(--btn-rubric-soft-bg);
 }
 
+.hyp-pill-alt {
+  border-color: var(--btn-accent-soft-border);
+  background: var(--btn-accent-soft-bg);
+}
+
 .hyp-tag {
   font-family: var(--font-ui);
   font-size: 12px;
@@ -3635,6 +3640,38 @@ kbd {
   flex-direction: column;
   gap: 5px;
   margin: 8px 0 4px;
+}
+
+.popover-arbitration-box {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  margin: 6px 0 4px;
+  padding: 8px 10px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-subtle);
+  background: var(--surface-subtle);
+}
+
+.popover-arb-check {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--ink-primary);
+  cursor: pointer;
+}
+
+.popover-arb-check input {
+  accent-color: var(--accent);
+}
+
+.popover-arb-sub {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-top: 2px;
 }
 
 .popover-power-label {
