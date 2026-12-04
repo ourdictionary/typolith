@@ -2,7 +2,7 @@
 
 Copyright (c) 2026 Aleksandr Masenkov.
 
-This license governs pre-trained Typolith optical and layout model weights (`.onnx`, `.safetensors`, `.mlmodel`) and their accompanying metadata manifests (`.typolith-model.json`, `.meta.json`). For the Typolith application source code itself, see [`LICENSE`](LICENSE) (`AGPL-3.0` + commercial license).
+This license governs downloadable pre-trained Typolith optical OCR model weights (`.onnx`, `.safetensors`, `.mlmodel`) and their accompanying metadata manifests (`.typolith-model.json`, `.meta.json`). For the Typolith application source code itself — as well as the default bundled layout segmentation model (`Typolith-Layout v2` shipped inside `src/typolith/assets/models/`) — see [`LICENSE`](LICENSE) (`AGPL-3.0` + commercial license).
 
 ---
 

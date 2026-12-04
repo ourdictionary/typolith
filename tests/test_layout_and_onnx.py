@@ -544,6 +544,28 @@ def test_resolve_default_layout_model_prefers_v2_with_v1_fallback(tmp_path: Path
     assert layout_onnx.resolve_default_layout_model_path() == v1_path
 
 
+def test_resolve_default_layout_model_falls_back_to_bundled_asset(tmp_path: Path, monkeypatch) -> None:
+    from typolith.engines import layout_onnx
+
+    monkeypatch.delenv("TYPOLITH_LAYOUT_MODEL", raising=False)
+    real_assets = Path(__file__).resolve().parents[1] / "src" / "typolith" / "assets" / "models"
+    assert (real_assets / "typolith_layout_v2.onnx").is_file()
+    assert (real_assets / "typolith_layout_v2.meta.json").is_file()
+
+    fake_pkg_file = tmp_path / "pkg" / "src" / "typolith" / "engines" / "layout_onnx.py"
+    fake_pkg_file.parent.mkdir(parents=True, exist_ok=True)
+    fake_pkg_file.write_text("# stub\n", encoding="utf-8")
+    bundled_dir = tmp_path / "pkg" / "src" / "typolith" / "assets" / "models"
+    bundled_dir.mkdir(parents=True, exist_ok=True)
+    bundled_v2 = bundled_dir / "typolith_layout_v2.onnx"
+    bundled_v2.write_bytes(b"bundled_v2")
+
+    monkeypatch.setattr(layout_onnx, "__file__", str(fake_pkg_file))
+    monkeypatch.chdir(tmp_path)
+
+    assert layout_onnx.resolve_default_layout_model_path() == bundled_v2
+
+
 def test_deduplicate_overlapping_baselines() -> None:
     from typolith.engines.layout_onnx import _deduplicate_overlapping_baselines
 

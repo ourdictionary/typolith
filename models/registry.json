@@ -2,31 +2,6 @@
   "version": "2",
   "models": [
     {
-      "id": "cu-synodal-v3",
-      "title": "Church Slavonic Synodal Hybrid (v3, 64px RGB)",
-      "title_ru": "Церковнославянская синодальная (гибридная v3, 64px RGB)",
-      "tagline": "Fastest & most accurate 64px RGB ONNX model for Synodal editions and cinnabar headings.",
-      "tagline_ru": "Флагманская лёгкая 64px RGB ONNX-модель: цветная киноварь, сложная печать и скорость ~49 мс/стр.",
-      "description": "64px RGB hybrid ConvNeXt+SVTR+Conformer optical architecture (stride=2). Reads dense lines without truncation, preserves cinnabar rubrication cues in RGB, and cuts errors 3.3x overall (4x on Triodion 1915) vs v2.",
-      "description_ru": "Цветная архитектура 64 px RGB нового поколения: без обрезки длинных строк, уверенно видит киноварь и в 3,3 раза точнее прошлой версии (в 4 раза — на сложных изданиях вроде Триоди 1915).",
-      "script_profile": "cu-synodal",
-      "format": "onnx",
-      "status": "available",
-      "recommended": true,
-      "raise_top_px": 52,
-      "size_mb": 16.1,
-      "license": "CC BY-NC-SA 4.0",
-      "local_filename": "cu_synodal_v3.onnx",
-      "metrics": {
-        "cer_label": "0.13–0.18% CER (clean), 0.35% Std-4, 0.90% Macro-5",
-        "cer_label_ru": "0,13–0,18% (чистая печать), 0,35% Std-4, 0,90% Macro-5",
-        "speed_label": "CPU ~49 ms/line (20.6 lines/s)",
-        "speed_label_ru": "CPU ~49 мс/стр. (20,6 стр/с)"
-      },
-      "notes": "Requires raise_top_px >= 52 for upper diacritics and superscripts.",
-      "notes_ru": "Рекомендуемый верхний запас полигона raise_top_px ≥ 52 px."
-    },
-    {
       "id": "hsbm-v2",
       "title": "Historical Belarusian & Archival Dictionaries (HSBM v2.2, 64px RGB)",
       "title_ru": "Исторические словари и старобелорусский (ГСБМ v2.2, 64px RGB)",
@@ -50,95 +25,6 @@
       },
       "notes": "Recommended raise_top_px >= 36 for 300 dpi dictionary scans with dense baselines.",
       "notes_ru": "Для 300 dpi плотных словарей оптимальный запас полигона raise_top_px = 36 px."
-    },
-    {
-      "id": "cu-synodal-v2",
-      "title": "Church Slavonic Synodal Universal (v2)",
-      "title_ru": "Церковнославянская синодальная (универсальная v2)",
-      "tagline": "Primary lightweight CPU ONNX model for Synodal editions (17th–early 20th c.).",
-      "tagline_ru": "Основная лёгкая ONNX-модель для синодальных изданий XVII–XX вв. (без видеокарты).",
-      "description": "Trained on a balanced multi-edition Synodal corpus preserving all titlos, breathings, accents, and Church Slavonic glyphs without modern normalization.",
-      "description_ru": "Обучена на широком корпусе синодальной печати: уверенно читает титла, надстрочные знаки, придыхания, юсы и киноварные заголовки без осовременивания текста.",
-      "script_profile": "cu-synodal",
-      "format": "onnx",
-      "status": "coming_soon",
-      "recommended": false,
-      "raise_top_px": 52,
-      "size_mb": 61.2,
-      "license": "CC BY-NC-SA 4.0",
-      "local_filename": "cu_synodal_v2.onnx",
-      "metrics": {
-        "cer_label": "0.24%–0.31% CER (clean prints)",
-        "cer_label_ru": "0,24–0,31% ошибок (чистая печать)",
-        "speed_label": "CPU ~353 ms/line",
-        "speed_label_ru": "CPU ~353 мс/стр."
-      },
-      "notes": "Requires raise_top_px >= 52 for upper diacritics and superscripts.",
-      "notes_ru": "Рекомендуемый верхний запас полигона raise_top_px ≥ 52 px."
-    },
-    {
-      "id": "cu-prenikon-v1",
-      "title": "Pre-Nikonian Old Print (v1)",
-      "title_ru": "Дониконовская старопечатная (v1)",
-      "tagline": "Specialized CPU ONNX model for 16th–17th century Moscow & Ostrog old-print editions.",
-      "tagline_ru": "Специализированная ONNX-модель для старопечатных книг XVI–XVII вв. (Острог, Москва).",
-      "description": "Tuned for wider early-print typefaces, pre-reform orthography, archaic ligatures, and uneven worn paper.",
-      "description_ru": "Настроена на особенности дониконовской орфографии, крупный полууставной набор, архаичные начертания букв и неравномерный оттиск бумаги.",
-      "script_profile": "cu-synodal",
-      "format": "onnx",
-      "status": "coming_soon",
-      "recommended": false,
-      "raise_top_px": 52,
-      "size_mb": 61.2,
-      "license": "CC BY-NC-SA 4.0",
-      "local_filename": "cu_prenikon_v1.onnx",
-      "metrics": {
-        "speed_label": "CPU ~343 ms/line",
-        "speed_label_ru": "CPU ~343 мс/стр."
-      },
-      "notes": "Best suited for 16th–17th century pre-Nikonian prints.",
-      "notes_ru": "Оптимальна для старопечатных изданий XVI–XVII веков."
-    },
-    {
-      "id": "r4a-hsbm-v1",
-      "title": "Historical Belarusian & Archival Dictionaries (HSBM v1)",
-      "title_ru": "Исторические словари и смешанная кириллица (ГСБМ v1)",
-      "tagline": "Fast CPU ONNX model for archival dictionaries combining modern Cyrillic, historical quotes, and Latin glosses.",
-      "tagline_ru": "Быстрая ONNX-модель для академических исторических словарей со смешанным письмом.",
-      "description": "Designed for multi-alphabet dictionary entries mixing modern scholarly type, Old Belarusian / East Slavic headwords, Latin apparatus, and fine diacritics.",
-      "description_ru": "Рассчитана на словарные статьи со смешанной типографикой: современный набор, старобелорусские и восточнославянские цитаты, латинские пометы и диакритика.",
-      "script_profile": "belarusian-hist",
-      "format": "onnx",
-      "status": "coming_soon",
-      "recommended": false,
-      "raise_top_px": 52,
-      "size_mb": 61.2,
-      "license": "CC BY-NC-SA 4.0",
-      "local_filename": "r4a_hsbm_v1.onnx",
-      "metrics": {
-        "speed_label": "CPU ~45 ms/line",
-        "speed_label_ru": "CPU ~45 мс/стр."
-      }
-    },
-    {
-      "id": "cu-synodal-v1",
-      "title": "Church Slavonic Synodal CTC (Legacy Kraken v1)",
-      "title_ru": "Церковнославянская синодальная (Kraken v1)",
-      "tagline": "Legacy Kraken checkpoint (requires Kraken backend or export to ONNX).",
-      "tagline_ru": "Ранний чекпоинт в формате Kraken (.safetensors), требует движок Kraken или экспорт в ONNX.",
-      "description": "First-generation Synodal checkpoint preserved for backwards compatibility. Prefer ONNX v2 for fast local CPU execution without PyTorch.",
-      "description_ru": "Первое поколение модели для синодальной печати. Для быстрой работы без PyTorch рекомендуется модель в формате ONNX.",
-      "script_profile": "cu-synodal",
-      "format": "safetensors",
-      "status": "coming_soon",
-      "recommended": false,
-      "onnx_export_supported": true,
-      "raise_top_px": 52,
-      "license": "CC BY-NC-SA 4.0",
-      "local_filename": "cu_synodal_v1.safetensors",
-      "source_repo": "https://github.com/ourdictionary/church-slavonic-kraken",
-      "notes": "Requires raise_top_px >= 52 for diacritics, titlos, and superscripts.",
-      "notes_ru": "Требует установленного движка Kraken или конвертации командой typolith export-onnx."
     }
   ]
 }

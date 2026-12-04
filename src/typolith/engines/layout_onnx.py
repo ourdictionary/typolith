@@ -57,11 +57,14 @@ def resolve_default_layout_model_path(model_path: Path | None = None) -> Path | 
 
     models_dir = Path(__file__).resolve().parents[3] / "models"
     cwd_models_dir = Path.cwd() / "models"
+    bundled_models_dir = Path(__file__).resolve().parent.parent / "assets" / "models"
     candidates = [
         models_dir / "typolith_layout_v2.onnx",
         cwd_models_dir / "typolith_layout_v2.onnx",
+        bundled_models_dir / "typolith_layout_v2.onnx",
         models_dir / "typolith_layout_v1.onnx",
         cwd_models_dir / "typolith_layout_v1.onnx",
+        bundled_models_dir / "typolith_layout_v1.onnx",
     ]
     for cand in candidates:
         if cand.is_file():
