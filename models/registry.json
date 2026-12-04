@@ -16,7 +16,26 @@
       "raise_top_px": 36,
       "size_mb": 16.2,
       "license": "CC BY-NC-SA 4.0",
+      "source_url": "https://huggingface.co/Typolith/hsbm-v2",
       "local_filename": "hsbm_v2.onnx",
+      "files": [
+        {
+          "filename": "hsbm_v2.onnx",
+          "mirrors": [
+            "https://huggingface.co/Typolith/hsbm-v2/resolve/main/hsbm_v2.onnx"
+          ],
+          "sha256": "b08075fb5e12347e032f2380dbfc9877e55442b8f7f04688a5c9aa8200137b26",
+          "size_bytes": 16975641
+        },
+        {
+          "filename": "hsbm_v2.typolith-model.json",
+          "mirrors": [
+            "https://huggingface.co/Typolith/hsbm-v2/resolve/main/hsbm_v2.typolith-model.json"
+          ],
+          "sha256": "c46851f930488797edf7c30b518511d5ff8d8c16d22c5070c73a3af4b719b0c1",
+          "size_bytes": 2346
+        }
+      ],
       "metrics": {
         "cer_label": "0.55% CER overall (0.45% letters), 79.7% exact lines, 0.53% preface",
         "cer_label_ru": "0,55% ошибок всего (0,45% без диакритики), 79,7% точных строк, 0,53% предисловие",

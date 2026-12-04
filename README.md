@@ -7,7 +7,8 @@ Compact open-source (`AGPL-3.0`) local OCR/HTR studio and batch pipeline for his
 - **Pitch-adaptive layout & historical typography:** Automatic `auto_raise_top` polygon ceiling adaptation prevents overlapping neighboring lines on dense 300 dpi columns while preserving stacked titlos and superscripts. Supports inline cinnabar rubrication (`ColorSpan`) and script profiles (`cu-synodal`, `pre-1918`, `belarusian-hist`, `polytonic`).
 - **Two-model verification & QA:** Combines local optical CTC recognition (`ONNX Runtime` / Kraken) with selective OpenAI-compatible VLM verification or imported second-model TSV hypotheses (`typolith import-hypotheses`), worst-first flagged sorting, and 1-click book QA diagnostics (Latin-in-Cyrillic homoglyphs, dangling combining marks, empty/stub lines, unsegmented pages).
 - **Training readiness at a glance:** Built-in `page-disjoint` train/validation bundle export (`typolith-train-bundle.zip`) with per-character alphabet coverage diagnostics flagging rare (`< 10`) and missing profile glyphs before fine-tuning.
-- **Archival & reading exports:** Two-layer `Searchable PDF` (`/ActualText` + subsetted Unicode fonts), `ALTO 4.4`, `TEI P5 XML`, `DOCX`, `Markdown`, `PAGE XML 2019`, plus full Transkribus `PAGE XML 2013/2019` ZIP import.
+- **Bundled layout & 1-click model weights:** `Typolith-Layout v2` (5 MB ONNX) ships directly inside the package for out-of-the-box page segmentation, while pre-trained OCR weights (starting with **`HSBM v2.2`**, 16.2 MB) are hosted on [Hugging Face (`Typolith/hsbm-v2`)](https://huggingface.co/Typolith/hsbm-v2) and install in one click from the Model Catalog.
+- **10 archival, reading & training exports:** Two-layer `Searchable PDF` (`/ActualText` + subsetted Unicode fonts), `Reprint PDF 1:1`, `ALTO 4.4`, `TEI P5 XML`, `TEI Lex-0 XML`, `DOCX`, `Markdown`, `Offline HTML Reader`, `PAGE XML 2019`, plus `Train Bundle ZIP` and Transkribus `PAGE XML 2013/2019` ZIP import.
 
 ## 30-Second Quick Start (`v0.4.3`)
 
@@ -39,16 +40,19 @@ py -3 -m venv .venv
 
 ### Batch CLI Workflow (Optional)
 ```bash
-typolith init ./my-book --name "Example Volume" --profile cu-synodal
+typolith init ./my-book --name "HSBM Vol. 1" --profile belarusian-hist
 # Accepts image folder, PDF, DjVu, or Kraken/Transkribus PAGE XML folder/ZIP
 typolith import ./my-book ./scans/
-typolith segment ./my-book
+typolith segment ./my-book --raise-top-px 36
 ```
 
 ### Batch OCR, QA & Multi-Model Import
 ```bash
 # Run optical CTC recognition via ONNX Runtime (.onnx + .typolith-model.json) or Kraken weights
-typolith ocr ./my-book --model ./models/cu_synodal_v1.onnx
+typolith ocr ./my-book --model ./models/hsbm_v2.onnx
+
+# Optional: quantize FP32 ONNX weights to Static INT8 for ~2.5x faster pure-CPU execution
+typolith quantize-onnx ./models/hsbm_v2.onnx
 
 # Import readings from a second model (TSV: line_id<TAB>text[<TAB>conf]) and flag disagreements
 typolith import-hypotheses ./my-book ./second_model_preds.tsv --source vlm --model-id alt-model
@@ -59,16 +63,15 @@ typolith verify ./my-book --base-url http://127.0.0.1:8000/v1 --model Qwen/Qwen3
 # Run document-wide QA diagnostics (homoglyphs, dangling marks, empty/stub lines)
 typolith qa ./my-book
 
-# Export Searchable PDF, ALTO 4.4, TEI P5, DOCX, Markdown, PAGE XML, or training bundle
+# Export Searchable PDF, Reprint PDF 1:1, ALTO 4.4, TEI P5, TEI Lex-0, DOCX, Markdown, HTML Reader, or training bundle
 typolith export ./my-book --format pdf --out ./exports/book.pdf
 typolith export ./my-book --format alto --out ./exports/alto.zip
-typolith export ./my-book --format tei --out ./exports/book.tei.xml
+typolith export ./my-book --format tei-lex0 --out ./exports/book.lex0.tei.xml
 typolith export ./my-book --format train-bundle --out ./exports/typolith-train-bundle.zip
 
 # End-to-end headless pipeline & honest CER evaluation
-typolith batch ./my-book --source ./scans/ --model ./models/cu_synodal_v1.onnx --export-pdf ./book.pdf
+typolith batch ./my-book --source ./scans/ --model ./models/hsbm_v2.onnx --export-pdf ./book.pdf
 typolith eval ./refs.tsv ./preds.tsv
-typolith export-onnx ./cu_synodal_v1.safetensors ./models/cu_synodal_v1.onnx
 ```
 
 For frontend development:
