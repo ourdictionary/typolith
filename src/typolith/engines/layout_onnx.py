@@ -1022,13 +1022,22 @@ class OnnxLayoutEngine:
         page_id: str,
         raise_top_px: int = 52,
         auto_raise_top: bool = True,
+        *,
+        page_image: Image.Image | None = None,
     ) -> list[TextRegion]:
-        with Image.open(image_path) as im:
+        if page_image is not None:
             tensor, scale_x, scale_y, resized_w, resized_h, orig_w, orig_h = preprocess_page_for_layout(
-                im,
+                page_image,
                 max_side=self.max_side,
                 multiple=self.input_multiple,
             )
+        else:
+            with Image.open(image_path) as im:
+                tensor, scale_x, scale_y, resized_w, resized_h, orig_w, orig_h = preprocess_page_for_layout(
+                    im,
+                    max_side=self.max_side,
+                    multiple=self.input_multiple,
+                )
 
         raw_outputs = self.session.run(self.output_names, {self.input_name: tensor})
         line_logits = np.asarray(raw_outputs[0][0], dtype=np.float32)

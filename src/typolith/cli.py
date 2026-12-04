@@ -112,26 +112,64 @@ def _cmd_ocr(args: argparse.Namespace) -> int:
     total_lines = 0
     used_engine = args.backend
     agg_arb = {"agreed": 0, "disagreed": 0, "auto_verified": 0, "skipped_verified": 0}
-    for pid in targets:
-        page, engine_name = proj.recognize_page(
-            page_id=pid,
-            model_path=model_path,
-            backend=args.backend,
-            low_conf_threshold=args.low_conf,
-            detect_rubric=not args.no_rubric,
-            rubric_preprocess=args.rubric_preprocess,
-            normalize_dark=args.normalize_dark,
-            restore_scan=args.restore_scan,
-            power_mode=args.power_mode,
-            secondary_model_path=sec_path,
-            auto_verify_agree=args.auto_verify_agree,
-            auto_verify_min_conf=args.auto_verify_min_conf,
-        )
-        used_engine = engine_name
-        total_lines += sum(len(r.lines) for r in page.regions)
-        if sec_path is not None and proj.last_arbitration_report is not None:
-            for k in agg_arb:
-                agg_arb[k] += int(proj.last_arbitration_report.get(k, 0))
+    from concurrent.futures import ThreadPoolExecutor
+    from PIL import Image
+
+    def _preload_rgb(pid: str) -> Image.Image:
+        pg = proj.get_page(pid)
+        with Image.open(proj.pages_dir / pg.image_filename) as im:
+            rgb = im.convert("RGB")
+            rgb.load()
+            return rgb
+
+    if len(targets) > 1:
+        with ThreadPoolExecutor(max_workers=1) as img_pool:
+            next_img_fut = img_pool.submit(_preload_rgb, targets[0])
+            for idx, pid in enumerate(targets):
+                cur_img = next_img_fut.result()
+                if idx + 1 < len(targets):
+                    next_img_fut = img_pool.submit(_preload_rgb, targets[idx + 1])
+                page, engine_name = proj.recognize_page(
+                    page_id=pid,
+                    model_path=model_path,
+                    backend=args.backend,
+                    low_conf_threshold=args.low_conf,
+                    detect_rubric=not args.no_rubric,
+                    rubric_preprocess=args.rubric_preprocess,
+                    normalize_dark=args.normalize_dark,
+                    restore_scan=args.restore_scan,
+                    power_mode=args.power_mode,
+                    secondary_model_path=sec_path,
+                    auto_verify_agree=args.auto_verify_agree,
+                    auto_verify_min_conf=args.auto_verify_min_conf,
+                    page_image=cur_img,
+                )
+                used_engine = engine_name
+                total_lines += sum(len(r.lines) for r in page.regions)
+                if sec_path is not None and proj.last_arbitration_report is not None:
+                    for k in agg_arb:
+                        agg_arb[k] += int(proj.last_arbitration_report.get(k, 0))
+    else:
+        for pid in targets:
+            page, engine_name = proj.recognize_page(
+                page_id=pid,
+                model_path=model_path,
+                backend=args.backend,
+                low_conf_threshold=args.low_conf,
+                detect_rubric=not args.no_rubric,
+                rubric_preprocess=args.rubric_preprocess,
+                normalize_dark=args.normalize_dark,
+                restore_scan=args.restore_scan,
+                power_mode=args.power_mode,
+                secondary_model_path=sec_path,
+                auto_verify_agree=args.auto_verify_agree,
+                auto_verify_min_conf=args.auto_verify_min_conf,
+            )
+            used_engine = engine_name
+            total_lines += sum(len(r.lines) for r in page.regions)
+            if sec_path is not None and proj.last_arbitration_report is not None:
+                for k in agg_arb:
+                    agg_arb[k] += int(proj.last_arbitration_report.get(k, 0))
     summary = (
         f"Recognized {len(targets)} page(s) with engine={used_engine}: "
         f"{total_lines} line(s) processed."
@@ -306,13 +344,17 @@ def _cmd_batch(args: argparse.Namespace) -> int:
         proj.import_source(Path(args.source), dpi=args.dpi)
 
     targets = list(proj.manifest.pages)
-    for pid in targets:
-        proj.segment_page(pid, backend=args.backend)
-
     if args.model:
-        model_p = Path(args.model)
+        proj.segment_and_recognize_pages(
+            targets,
+            layout_backend=args.backend,
+            model_path=Path(args.model),
+            ocr_backend="auto",
+            restore_scan=args.restore_scan,
+        )
+    else:
         for pid in targets:
-            proj.recognize_page(pid, model_path=model_p, backend="auto", restore_scan=args.restore_scan)
+            proj.segment_page(pid, backend=args.backend)
 
     exports: dict[str, object] = {}
     if args.export_pdf:

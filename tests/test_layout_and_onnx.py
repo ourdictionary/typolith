@@ -1154,4 +1154,66 @@ def test_static_quantize_u8s8_exclude_output_head_and_cli(tmp_path: Path) -> Non
     assert [ln.text for ln in rec] == ["А", "А"]
 
 
+def test_coreml_batching_chunk_slicing_and_pipelined_pages(tmp_path: Path, monkeypatch) -> None:
+    clear_optical_session_cache()
+    onnx_path = _build_synthetic_ctc_onnx(
+        tmp_path / "batch_pipe.onnx",
+        alphabet=["", "А", "Б"],
+        sequence_indices=[1, 0, 2],
+    )
+
+    eng = OnnxCtcOpticalEngine(onnx_path, power_mode="normal")
+    t1 = np.zeros((1, 1, 48, 120), dtype=np.float32)
+    t2 = np.zeros((1, 1, 48, 200), dtype=np.float32)
+
+    class _FakeBatchSession:
+        def __init__(self, cpu_sess, in_name: str, out_name: str) -> None:
+            self.cpu_sess = cpu_sess
+            self.in_name = in_name
+            self.out_name = out_name
+
+        def run(self, outputs, feed):
+            x = feed[self.in_name]
+            assert x.shape[0] == 4
+            assert x.shape[-1] == 256
+            res = [self.cpu_sess.run([self.out_name], {self.in_name: x[i : i + 1]})[0] for i in range(4)]
+            return [np.concatenate(res, axis=0)]
+
+    monkeypatch.setattr(
+        eng,
+        "_get_coreml_bucket_session",
+        lambda bw, batch_size=1: (_FakeBatchSession(eng.session, eng.input_name, eng.output_name), 3, eng.input_name, eng.output_name),
+    )
+    out_logits = eng._run_logits_batch_coreml([t1, t2], bucket_w=256, batch_size=4)
+    assert len(out_logits) == 2
+    assert out_logits[0].shape == (1, max(1, int(round(120 * 3 / 256))), 3)
+    assert out_logits[1].shape == (1, max(1, int(round(200 * 3 / 256))), 3)
+
+    # Multi-page pipeline parity: segment_and_recognize_pages vs sequential segment_page + recognize_page
+    scans_dir = tmp_path / "scans"
+    scans_dir.mkdir()
+    _make_one_col_page(scans_dir / "p1.png")
+    _make_one_col_page(scans_dir / "p2.png")
+
+    proj_seq = TypolithProject.create_project(tmp_path / "proj_seq", name="Seq")
+    proj_seq.import_source(scans_dir)
+    seq_texts = []
+    for pid in proj_seq.manifest.pages:
+        proj_seq.segment_page(pid, backend="projection")
+        pg, _ = proj_seq.recognize_page(pid, model_path=onnx_path, backend="onnx")
+        seq_texts.append([ln.text for r in pg.regions for ln in r.lines])
+
+    proj_pipe = TypolithProject.create_project(tmp_path / "proj_pipe", name="Pipe")
+    proj_pipe.import_source(scans_dir)
+    pipe_res = proj_pipe.segment_and_recognize_pages(
+        list(proj_pipe.manifest.pages),
+        layout_backend="projection",
+        model_path=onnx_path,
+        ocr_backend="onnx",
+    )
+    pipe_texts = [[ln.text for r in pg.regions for ln in r.lines] for pg, _ in pipe_res]
+    assert pipe_texts == seq_texts
+
+
+
 

@@ -441,6 +441,7 @@ class TypolithProject:
         secondary_backend: str = "auto",
         auto_verify_agree: bool = False,
         auto_verify_min_conf: float = 0.90,
+        page_image: Image.Image | None = None,
     ) -> tuple[Page, str]:
         """Run optical CTC recognition (optionally with 2-model arbitration) over segmented lines on a page."""
         from typolith.engines.optical import arbitrate_optical_lines, load_optical_engine
@@ -459,6 +460,8 @@ class TypolithProject:
         if secondary_model_path is None:
             self.last_arbitration_report = None
             engine = load_optical_engine(model_path=primary_path, backend=backend, power_mode=power_mode)
+            if page_image is not None and _accepts_kwarg(engine.recognize_lines, "page_image"):
+                extra_kw["page_image"] = page_image
             recognized = engine.recognize_lines(
                 image_path=image_path,
                 lines=lines,
@@ -482,7 +485,9 @@ class TypolithProject:
             supports_page_a = _accepts_kwarg(engine_a.recognize_lines, "page_image")
             supports_page_b = _accepts_kwarg(engine_b.recognize_lines, "page_image")
             shared_page_image: Image.Image | None = None
-            if supports_page_a or supports_page_b:
+            if page_image is not None:
+                shared_page_image = page_image
+            elif supports_page_a or supports_page_b:
                 with Image.open(image_path) as im:
                     shared_page_image = im.convert("RGB")
                     shared_page_image.load()
@@ -528,6 +533,125 @@ class TypolithProject:
         )
         page.status = "verified" if all_verified else "ocr"
         return self.save_page(page), engine_label
+
+    def segment_and_recognize_pages(
+        self,
+        page_ids: list[str],
+        *,
+        layout_backend: str = "auto",
+        raise_top_px: int | None = None,
+        auto_raise_top: bool | None = None,
+        overwrite_verified: bool = False,
+        model_path: Path,
+        ocr_backend: str = "auto",
+        low_conf_threshold: float = 0.85,
+        detect_rubric: bool = True,
+        rubric_preprocess: Literal["auto", "off", "cinnabar"] = "auto",
+        normalize_dark: bool = False,
+        restore_scan: Literal["off", "auto", "restore"] | None = None,
+        power_mode: Literal["quiet", "normal", "max"] = "normal",
+    ) -> list[tuple[Page, str]]:
+        """Run layout segmentation and OCR across pages with 1-page lookahead CPU/OCR overlap."""
+        from concurrent.futures import ThreadPoolExecutor
+
+        from typolith.engines.layout import get_layout_engine
+        from typolith.engines.optical import load_optical_engine
+        from typolith.engines.preprocess import DEFAULT_RESTORE_MODE
+
+        if not page_ids:
+            return []
+
+        eff_raise = self.manifest.raise_top_px if raise_top_px is None else raise_top_px
+        eff_auto = self.manifest.auto_raise_top if auto_raise_top is None else auto_raise_top
+        eff_restore = DEFAULT_RESTORE_MODE if restore_scan is None else restore_scan
+
+        layout_engine = get_layout_engine(backend=layout_backend)
+        optical_engine = load_optical_engine(
+            model_path=Path(model_path),
+            backend=ocr_backend,
+            power_mode=power_mode,
+        )
+        layout_accepts_img = _accepts_kwarg(layout_engine.segment_page, "page_image")
+        optical_accepts_img = _accepts_kwarg(optical_engine.recognize_lines, "page_image")
+
+        pages = [self.get_page(pid) for pid in page_ids]
+        for page in pages:
+            has_verified = any(
+                line.status == "verified"
+                for region in page.regions
+                for line in region.lines
+            )
+            if has_verified and not overwrite_verified:
+                raise ValueError(
+                    f"Page {page.id} contains verified lines; pass overwrite_verified=True to re-segment"
+                )
+
+        def _prep_layout(page: Page) -> tuple[Page, Image.Image, list[TextRegion]]:
+            img_path = self.pages_dir / page.image_filename
+            with Image.open(img_path) as im:
+                rgb_img = im.convert("RGB")
+                rgb_img.load()
+            if layout_accepts_img:
+                regions = layout_engine.segment_page(
+                    image_path=img_path,
+                    page_id=page.id,
+                    raise_top_px=eff_raise,
+                    auto_raise_top=eff_auto,
+                    page_image=rgb_img,
+                )
+            else:
+                regions = layout_engine.segment_page(
+                    image_path=img_path,
+                    page_id=page.id,
+                    raise_top_px=eff_raise,
+                    auto_raise_top=eff_auto,
+                )
+            return page, rgb_img, regions
+
+        def _finish_page(page: Page, rgb_img: Image.Image, regions: list[TextRegion]) -> tuple[Page, str]:
+            page.regions = regions
+            lines = [line for region in page.regions for line in region.lines]
+            if not lines:
+                page.status = "segmented"
+                return self.save_page(page), f"{layout_engine.name}+{optical_engine.name}"
+
+            extra_kw: dict[str, Any] = {"restore_scan": eff_restore} if eff_restore != "off" else {}
+            if optical_accepts_img:
+                extra_kw["page_image"] = rgb_img
+            recognized = optical_engine.recognize_lines(
+                image_path=self.pages_dir / page.image_filename,
+                lines=lines,
+                low_conf_threshold=low_conf_threshold,
+                detect_rubric=detect_rubric,
+                rubric_preprocess=rubric_preprocess,
+                normalize_dark=normalize_dark,
+                **extra_kw,
+            )
+            by_id = {line.id: line for line in recognized}
+            for region in page.regions:
+                region.lines = [by_id.get(line.id, line) for line in region.lines]
+            all_verified = all(
+                line.status == "verified"
+                for region in page.regions
+                for line in region.lines
+            )
+            page.status = "verified" if all_verified else "ocr"
+            return self.save_page(page), f"{layout_engine.name}+{optical_engine.name}"
+
+        results: list[tuple[Page, str]] = []
+        if len(pages) == 1:
+            page, rgb_img, regions = _prep_layout(pages[0])
+            results.append(_finish_page(page, rgb_img, regions))
+            return results
+
+        with ThreadPoolExecutor(max_workers=1) as prep_pool:
+            next_fut = prep_pool.submit(_prep_layout, pages[0])
+            for idx in range(len(pages)):
+                page, rgb_img, regions = next_fut.result()
+                if idx + 1 < len(pages):
+                    next_fut = prep_pool.submit(_prep_layout, pages[idx + 1])
+                results.append(_finish_page(page, rgb_img, regions))
+        return results
 
     def verify_page(
         self,

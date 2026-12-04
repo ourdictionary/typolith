@@ -16,3 +16,4 @@ models/*.safetensors
 models/*.mlmodel
 models/*.typolith-model.json
 models/*.meta.json
+models/*.charlm.json.gz

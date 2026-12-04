@@ -22,6 +22,12 @@ from PIL import Image, ImageDraw
 from pydantic import BaseModel, Field
 
 from typolith.engines.base import OpticalEngine
+from typolith.engines.decoder import (
+    CharNgramLM,
+    DecoderMode,
+    ctc_greedy_decode,
+    selective_ctc_decode,
+)
 from typolith.engines.geometry import detect_rubric_spans
 from typolith.engines.preprocess import (
     DEFAULT_RESTORE_MODE,
@@ -58,63 +64,9 @@ class OnnxModelMeta(BaseModel):
     width_multiple: int = Field(default=1, ge=1)
 
 
-def _softmax(logits: np.ndarray) -> np.ndarray:
-    shifted = logits - np.max(logits, axis=-1, keepdims=True)
-    exps = np.exp(shifted)
-    return exps / np.maximum(np.sum(exps, axis=-1, keepdims=True), 1e-12)
-
-
-def ctc_greedy_decode(
-    logits: np.ndarray,
-    alphabet: list[str],
-    blank_index: int = 0,
-    normalize_unicode: str = "NFC",
-) -> tuple[str, float, float]:
-    """Decode CTC frame logits into (text, mean_conf, min_char_conf)."""
-    arr = np.asarray(logits, dtype=np.float32)
-    if arr.ndim == 3:
-        arr = arr[0]
-    if arr.ndim != 2 or arr.shape[0] == 0:
-        return ("", 0.0, 0.0)
-
-    row_sums = arr.sum(axis=-1)
-    is_probs = bool(
-        np.all(arr >= -1e-5)
-        and np.all(arr <= 1.0 + 1e-5)
-        and np.allclose(row_sums, 1.0, atol=1e-2)
-    )
-    probs = arr if is_probs else _softmax(arr)
-
-    best_idx = np.argmax(probs, axis=-1)
-    best_prob = np.max(probs, axis=-1)
-
-    chars: list[str] = []
-    confs: list[float] = []
-    prev_idx = -1
-    for t_idx in range(int(best_idx.shape[0])):
-        cls_idx = int(best_idx[t_idx])
-        if cls_idx == blank_index:
-            prev_idx = cls_idx
-            continue
-        if cls_idx == prev_idx:
-            continue
-        prev_idx = cls_idx
-        if 0 <= cls_idx < len(alphabet):
-            token = alphabet[cls_idx]
-            if token:
-                chars.append(token)
-                confs.append(float(best_prob[t_idx]))
-
-    text = unicodedata.normalize(normalize_unicode, "".join(chars))
-    if not text or not confs:
-        return ("", 0.0, 0.0)
-    mean_conf = float(sum(confs) / len(confs))
-    min_conf = float(min(confs))
-    return (text, max(0.0, min(1.0, mean_conf)), max(0.0, min(1.0, min_conf)))
-
-
 COREML_WIDTH_BUCKETS: tuple[int, ...] = (256, 384, 512, 640, 768, 1024, 1280, 1536, 1664, 1792, 2048)
 _COREML_MIN_AUTO_MODEL_BYTES = 1_000_000
+_DEFAULT_COREML_BATCH_SIZE = 4
 
 
 def _page_has_cinnabar_candidates(rgb_np: np.ndarray) -> bool:
@@ -151,6 +103,38 @@ def _resolve_coreml_mode() -> Literal["auto", "on", "off"]:
     if raw in {"1", "true", "on", "yes"}:
         return "on"
     return "auto"
+
+
+def _resolve_coreml_batch_size() -> int:
+    """Resolve CoreML bucket batch size from ``TYPOLITH_COREML_BATCH_SIZE`` (default 4)."""
+    raw = os.environ.get("TYPOLITH_COREML_BATCH_SIZE", "").strip()
+    if not raw:
+        return _DEFAULT_COREML_BATCH_SIZE
+    try:
+        return max(1, min(8, int(raw)))
+    except ValueError:
+        return _DEFAULT_COREML_BATCH_SIZE
+
+
+def _resolve_decoder_mode() -> DecoderMode:
+    """Resolve CTC decoding mode from ``TYPOLITH_CTC_DECODER`` (default ``auto``)."""
+    raw = os.environ.get("TYPOLITH_CTC_DECODER", "").strip().lower()
+    if raw in {"greedy", "off", "0"}:
+        return "greedy"
+    if raw in {"beam", "always"}:
+        return "beam"
+    return "auto"
+
+
+def resolve_char_lm_path(model_path: Path) -> Path | None:
+    """Locate optional companion character n-gram LM archive beside an ONNX model."""
+    for cand in (
+        model_path.with_name(f"{model_path.stem}.charlm.json.gz"),
+        model_path.with_suffix(model_path.suffix + ".charlm.json.gz"),
+    ):
+        if cand.is_file():
+            return cand
+    return None
 
 
 def _pick_coreml_bucket(width: int, buckets: tuple[int, ...] = COREML_WIDTH_BUCKETS) -> int | None:
@@ -273,16 +257,18 @@ def _build_coreml_static_model(
     input_layout: str,
     cpu_session: Any,
     out_path: Path,
+    batch_size: int = 1,
 ) -> tuple[Path, int]:
-    """Specialize a dynamic-width CTC ONNX graph to a static bucket width for single-partition CoreML."""
+    """Specialize a dynamic-width CTC ONNX graph to a static shape for single-partition CoreML."""
     import onnx
     import onnxruntime as ort
     from onnx import helper, numpy_helper, shape_inference
 
+    bs = max(1, int(batch_size))
     static_shape = (
-        (1, channels, input_height, bucket_w)
+        (bs, channels, input_height, bucket_w)
         if input_layout == "NCHW"
-        else (1, input_height, bucket_w, channels)
+        else (bs, input_height, bucket_w, channels)
     )
     input_name = cpu_session.get_inputs()[0].name
     output_name = cpu_session.get_outputs()[0].name
@@ -666,12 +652,26 @@ class OnnxCtcOpticalEngine:
         )
         self._model_sha16: str | None = None
         self._coreml_init_lock = threading.Lock()
+        self._coreml_batch_size = _resolve_coreml_batch_size()
+        self._decoder_mode: DecoderMode = _resolve_decoder_mode()
+        self.char_lm: CharNgramLM | None = None
+        lm_path = resolve_char_lm_path(resolved_model)
+        if lm_path is not None:
+            try:
+                self.char_lm = CharNgramLM.load(lm_path)
+            except Exception:
+                self.char_lm = None
 
-    def _get_coreml_bucket_session(self, bucket_w: int) -> tuple[Any, int, str, str]:
+    def _get_coreml_bucket_session(
+        self,
+        bucket_w: int,
+        batch_size: int = 1,
+    ) -> tuple[Any, int, str, str]:
         import onnxruntime as ort
 
+        bs = max(1, int(batch_size))
         model_str, mtime_ns, size_bytes = self._model_stat
-        cache_key = (model_str, mtime_ns, size_bytes, int(bucket_w))
+        cache_key = (model_str, mtime_ns, size_bytes, int(bucket_w), bs)
         with _COREML_BUCKET_CACHE_LOCK:
             cached = _COREML_BUCKET_CACHE.get(cache_key)
             if cached is not None:
@@ -688,7 +688,8 @@ class OnnxCtcOpticalEngine:
             if self._model_sha16 is None:
                 self._model_sha16 = _file_sha256_prefix(Path(model_str))
 
-            bucket_dir = _resolve_coreml_cache_root() / f"{self._model_sha16}_w{int(bucket_w)}"
+            suffix = "" if bs == 1 else f"_b{bs}"
+            bucket_dir = _resolve_coreml_cache_root() / f"{self._model_sha16}_w{int(bucket_w)}{suffix}"
             static_onnx = bucket_dir / "static.onnx"
             meta_file = bucket_dir / "bucket.json"
             ml_cache_dir = bucket_dir / "mlmodelc"
@@ -711,8 +712,9 @@ class OnnxCtcOpticalEngine:
                     input_layout=self.meta.input_layout,
                     cpu_session=self.session,
                     out_path=static_onnx,
+                    batch_size=bs,
                 )
-                meta_file.write_text(json.dumps({"out_t": out_t}) + "\n", encoding="utf-8")
+                meta_file.write_text(json.dumps({"out_t": out_t, "batch_size": bs}) + "\n", encoding="utf-8")
 
             so = ort.SessionOptions()
             so.intra_op_num_threads = 1
@@ -785,6 +787,75 @@ class OnnxCtcOpticalEngine:
         outputs = self.session.run([self.output_name], {self.input_name: tensor})
         return np.asarray(outputs[0], dtype=np.float32)
 
+    def _run_logits_batch_coreml(
+        self,
+        tensors: list[np.ndarray],
+        bucket_w: int,
+        batch_size: int,
+    ) -> list[np.ndarray]:
+        """Run a batch of tensors on a static ``(batch_size, ..., bucket_w)`` CoreML session."""
+        if not tensors:
+            return []
+        bs = max(1, int(batch_size))
+        if len(tensors) > bs:
+            raise ValueError(f"Chunk size {len(tensors)} exceeds static batch_size {bs}")
+
+        w_axis = 3 if self.meta.input_layout == "NCHW" else 2
+        pad_val = _compute_line_pad_value(self.meta)
+        sample_shape = list(tensors[0].shape[1:])
+        sample_shape[w_axis - 1] = int(bucket_w)
+
+        batch_arr = np.full((bs, *sample_shape), pad_val, dtype=np.float32)
+        orig_ws: list[int] = []
+        for idx, ten in enumerate(tensors):
+            ow = int(ten.shape[w_axis])
+            orig_ws.append(ow)
+            if self.meta.input_layout == "NCHW":
+                batch_arr[idx, :, :, :ow] = ten[0]
+            else:
+                batch_arr[idx, :, :ow, :] = ten[0]
+
+        cm_sess, out_t, cm_in, cm_out = self._get_coreml_bucket_session(int(bucket_w), batch_size=bs)
+        raw = np.asarray(cm_sess.run([cm_out], {cm_in: batch_arr})[0], dtype=np.float32)
+        if raw.ndim == 2:
+            raw = raw[np.newaxis, :, :]
+
+        sliced: list[np.ndarray] = []
+        for idx, ow in enumerate(orig_ws):
+            orig_t = max(1, min(out_t, int(round(ow * out_t / bucket_w))))
+            sliced.append(raw[idx : idx + 1, :orig_t, :])
+        return sliced
+
+    def _decode_logits_to_line(
+        self,
+        line: TextLine,
+        logits: np.ndarray,
+        *,
+        rgb_np: np.ndarray,
+        low_conf_threshold: float,
+        detect_rubric: bool,
+    ) -> TextLine:
+        text, mean_conf, min_char_conf = selective_ctc_decode(
+            logits,
+            alphabet=self.meta.alphabet,
+            blank_index=self.meta.blank_index,
+            normalize_unicode=self.meta.normalize_unicode,
+            mode=self._decoder_mode,
+            char_lm=self.char_lm,
+        )
+        updated = line.model_copy(deep=True)
+        _upsert_optical_hypothesis(updated, text=text, conf=mean_conf, model_id=self.meta.model_id)
+        updated.text = text
+        updated.conf = round(mean_conf, 4)
+        updated.status = (
+            "low_conf"
+            if (not text or mean_conf < low_conf_threshold or min_char_conf < 0.65)
+            else "ok"
+        )
+        if detect_rubric:
+            updated.styles = detect_rubric_spans(rgb_np, updated)
+        return updated
+
     def recognize_lines(
         self,
         image_path: Path,
@@ -805,12 +876,15 @@ class OnnxCtcOpticalEngine:
             effective_detect_rubric = False
 
         out: list[TextLine | None] = [None] * len(lines)
-        pending: list[tuple[int, TextLine, np.ndarray]] = []
+        pending_items: list[tuple[int, TextLine]] = []
         for idx, line in enumerate(lines):
             if line.status == "verified":
                 out[idx] = line
-                continue
+            else:
+                pending_items.append((idx, line))
 
+        def _prep_one(item: tuple[int, TextLine]) -> tuple[int, TextLine, np.ndarray]:
+            idx, line = item
             if restore_scan != "off":
                 crop, _ = dewarp_baseline_crop(rgb_img, line)
             else:
@@ -821,35 +895,110 @@ class OnnxCtcOpticalEngine:
                 normalize_dark=normalize_dark,
                 restore_scan=restore_scan,
             )
-            pending.append((idx, line, tensor))
+            return idx, line, tensor
+
+        prep_workers = min(4, self.line_workers) if (len(pending_items) >= 8 and self.line_workers > 1) else 1
+        if prep_workers > 1:
+            with ThreadPoolExecutor(max_workers=prep_workers) as executor:
+                pending = list(executor.map(_prep_one, pending_items))
+        else:
+            pending = [_prep_one(item) for item in pending_items]
+
+        if not pending:
+            return [ln for ln in out if ln is not None]
+
+        # CoreML bucket batching path (B=4 by default on dominant buckets, B=1 for remainders 1..2).
+        if self._coreml_enabled and self._coreml_batch_size > 1:
+            w_axis = 3 if self.meta.input_layout == "NCHW" else 2
+            by_bucket: dict[int, list[tuple[int, TextLine, np.ndarray]]] = {}
+            cpu_overflow: list[tuple[int, TextLine, np.ndarray]] = []
+            for item in pending:
+                bw = _pick_coreml_bucket(int(item[2].shape[w_axis]), self._coreml_buckets)
+                if bw is None:
+                    cpu_overflow.append(item)
+                else:
+                    by_bucket.setdefault(bw, []).append(item)
+
+            batch_plan: list[tuple[int, int, list[tuple[int, TextLine, np.ndarray]]]] = []
+            warmup_keys: set[tuple[int, int]] = set()
+            bs_target = self._coreml_batch_size
+            for bw in sorted(by_bucket):
+                group = by_bucket[bw]
+                pos = 0
+                n_grp = len(group)
+                while pos < n_grp:
+                    rem = n_grp - pos
+                    if rem >= bs_target:
+                        chunk = group[pos : pos + bs_target]
+                        chunk_bs = bs_target
+                        pos += bs_target
+                    elif rem >= 3:
+                        chunk = group[pos:]
+                        chunk_bs = bs_target
+                        pos = n_grp
+                    else:
+                        for sub in group[pos:]:
+                            batch_plan.append((bw, 1, [sub]))
+                            warmup_keys.add((bw, 1))
+                        pos = n_grp
+                        continue
+                    batch_plan.append((bw, chunk_bs, chunk))
+                    warmup_keys.add((bw, chunk_bs))
+
+            coreml_ok = True
+            for bw, bs in sorted(warmup_keys):
+                try:
+                    self._get_coreml_bucket_session(bw, batch_size=bs)
+                except Exception:
+                    self._coreml_enabled = False
+                    coreml_ok = False
+                    break
+
+            if coreml_ok:
+                raw_results: list[tuple[int, TextLine, np.ndarray]] = []
+                try:
+                    for bw, bs, chunk in batch_plan:
+                        logits_list = self._run_logits_batch_coreml(
+                            [c[2] for c in chunk],
+                            bucket_w=bw,
+                            batch_size=bs,
+                        )
+                        for (idx, line, _), lg in zip(chunk, logits_list):
+                            raw_results.append((idx, line, lg))
+                    for idx, line, ten in cpu_overflow:
+                        raw = np.asarray(
+                            self.session.run([self.output_name], {self.input_name: ten})[0],
+                            dtype=np.float32,
+                        )
+                        raw_results.append((idx, line, raw))
+                except Exception:
+                    self._coreml_enabled = False
+                    coreml_ok = False
+
+                if coreml_ok:
+                    for idx, line, lg in raw_results:
+                        out[idx] = self._decode_logits_to_line(
+                            line,
+                            lg,
+                            rgb_np=rgb_np,
+                            low_conf_threshold=low_conf_threshold,
+                            detect_rubric=effective_detect_rubric,
+                        )
+                    return [ln for ln in out if ln is not None]
 
         def _infer_one(item: tuple[int, TextLine, np.ndarray]) -> tuple[int, TextLine]:
             idx, line, tensor = item
             logits = self._run_logits(tensor)
-
-            text, mean_conf, min_char_conf = ctc_greedy_decode(
+            updated = self._decode_logits_to_line(
+                line,
                 logits,
-                alphabet=self.meta.alphabet,
-                blank_index=self.meta.blank_index,
-                normalize_unicode=self.meta.normalize_unicode,
+                rgb_np=rgb_np,
+                low_conf_threshold=low_conf_threshold,
+                detect_rubric=effective_detect_rubric,
             )
-
-            updated = line.model_copy(deep=True)
-            _upsert_optical_hypothesis(updated, text=text, conf=mean_conf, model_id=self.meta.model_id)
-            updated.text = text
-            updated.conf = round(mean_conf, 4)
-            updated.status = (
-                "low_conf"
-                if (not text or mean_conf < low_conf_threshold or min_char_conf < 0.65)
-                else "ok"
-            )
-            if effective_detect_rubric:
-                updated.styles = detect_rubric_spans(rgb_np, updated)
             return idx, updated
 
-        # If CoreML bucketed execution is enabled, pre-warm needed buckets once sequentially before concurrent dispatch,
-        # or run sequentially if max_workers=1. Note: CPU fallback still uses full LPT workers.
-        if self._coreml_enabled and pending:
+        if self._coreml_enabled:
             w_axis = 3 if self.meta.input_layout == "NCHW" else 2
             needed_buckets = sorted(
                 {
@@ -860,7 +1009,7 @@ class OnnxCtcOpticalEngine:
             )
             for bw in needed_buckets:
                 try:
-                    self._get_coreml_bucket_session(bw)
+                    self._get_coreml_bucket_session(bw, batch_size=1)
                 except Exception:
                     self._coreml_enabled = False
                     break
