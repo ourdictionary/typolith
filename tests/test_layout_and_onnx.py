@@ -17,8 +17,10 @@ from typolith.cli import main as cli_main
 from typolith.engines.export_onnx import _build_alphabet_from_codec, quantize_onnx_model
 from typolith.engines.layout import ProjectionLayoutEngine
 from typolith.engines.optical import (
+    COREML_WIDTH_BUCKETS,
     OnnxCtcOpticalEngine,
     _build_coreml_static_model,
+    _page_has_cinnabar_candidates,
     _pick_coreml_bucket,
     _resolve_coreml_mode,
     clear_optical_session_cache,
@@ -823,9 +825,14 @@ def test_coreml_bucket_static_rewrite_and_static_int8_cli(tmp_path: Path, monkey
     import onnxruntime as ort
 
     clear_optical_session_cache()
+    assert 1664 in COREML_WIDTH_BUCKETS
+    assert 1792 in COREML_WIDTH_BUCKETS
     assert _pick_coreml_bucket(10) == 256
     assert _pick_coreml_bucket(256) == 256
     assert _pick_coreml_bucket(257) == 384
+    assert _pick_coreml_bucket(1537) == 1664
+    assert _pick_coreml_bucket(1665) == 1792
+    assert _pick_coreml_bucket(1793) == 2048
     assert _pick_coreml_bucket(2048) == 2048
     assert _pick_coreml_bucket(2049) is None
 
@@ -912,6 +919,239 @@ def test_coreml_bucket_static_rewrite_and_static_int8_cli(tmp_path: Path, monkey
     lines = ProjectionLayoutEngine().segment_page(scan_path, page_id="p0001", raise_top_px=52)[0].lines
     rec_static = OnnxCtcOpticalEngine(cli_static_out).recognize_lines(scan_path, lines)
     assert [ln.text for ln in rec_static] == ["АБ", "АБ"]
+
+
+def test_page_cinnabar_screening_and_page_image_reuse(tmp_path: Path, monkeypatch) -> None:
+    from typolith.engines import optical as optical_mod
+
+    # 1. Yellowed/sepia paper with dark brown ink -> False; red cinnabar patch -> True
+    sepia_np = np.full((80, 160, 3), (234, 220, 180), dtype=np.uint8)
+    sepia_np[20:40, 20:140] = (42, 34, 28)
+    assert _page_has_cinnabar_candidates(sepia_np) is False
+
+    bw_np = np.full((80, 160, 3), 240, dtype=np.uint8)
+    bw_np[20:40, 20:140] = 20
+    assert _page_has_cinnabar_candidates(bw_np) is False
+
+    cinnabar_np = sepia_np.copy()
+    cinnabar_np[20:32, 20:40] = (190, 38, 32)
+    assert _page_has_cinnabar_candidates(cinnabar_np) is True
+
+    # 2. recognize_lines with rubric_preprocess="auto" skips detect_rubric_spans & passes "off" on yellowed page,
+    #    while rubric_preprocess="cinnabar" preserves unconditional behavior; page_image avoids Image.open.
+    sepia_img = Image.fromarray(sepia_np, mode="RGB")
+    sepia_path = tmp_path / "sepia.png"
+    sepia_img.save(sepia_path)
+    lines = ProjectionLayoutEngine().segment_page(sepia_path, page_id="p0001", raise_top_px=52)[0].lines
+
+    onnx_path = _build_synthetic_ctc_onnx(
+        tmp_path / "screen.onnx",
+        alphabet=["", "А", "Б"],
+        sequence_indices=[1, 2],
+        high_logit=8.0,
+    )
+    eng = OnnxCtcOpticalEngine(onnx_path)
+
+    seen_modes: list[str] = []
+    orig_prepare = eng._prepare_tensor
+
+    def _spy_prepare(crop, *, rubric_preprocess="auto", **kw):
+        seen_modes.append(rubric_preprocess)
+        return orig_prepare(crop, rubric_preprocess=rubric_preprocess, **kw)
+
+    rubric_calls = 0
+
+    def _spy_detect_rubric(rgb_arr, ln):
+        nonlocal rubric_calls
+        rubric_calls += 1
+        return []
+
+    monkeypatch.setattr(eng, "_prepare_tensor", _spy_prepare)
+    monkeypatch.setattr(optical_mod, "detect_rubric_spans", _spy_detect_rubric)
+
+    def _fail_open(*args, **kwargs):
+        raise AssertionError("Image.open should not be called when page_image is provided")
+
+    monkeypatch.setattr(optical_mod.Image, "open", _fail_open)
+
+    out_auto = eng.recognize_lines(
+        tmp_path / "does_not_exist.png",
+        lines,
+        detect_rubric=True,
+        rubric_preprocess="auto",
+        page_image=sepia_img,
+    )
+    assert [ln.text for ln in out_auto] == ["АБ"]
+    assert seen_modes == ["off"]
+    assert rubric_calls == 0
+
+    seen_modes.clear()
+    out_force = eng.recognize_lines(
+        tmp_path / "does_not_exist.png",
+        lines,
+        detect_rubric=True,
+        rubric_preprocess="cinnabar",
+        page_image=sepia_img,
+    )
+    assert [ln.text for ln in out_force] == ["АБ"]
+    assert seen_modes == ["cinnabar"]
+    assert rubric_calls == 1
+
+
+def _build_two_matmul_ctc_onnx(out_onnx: Path, alphabet: list[str]) -> Path:
+    """Create a dynamic-width ONNX CTC graph with hidden_mm -> Relu -> head_mm producing logits."""
+    num_classes = len(alphabet)
+    w_hidden = np.eye(48, 16, dtype=np.float32) * 0.01
+    w_head = np.zeros((16, num_classes), dtype=np.float32)
+    b_head = np.full((1, 1, num_classes), -2.0, dtype=np.float32)
+    b_head[0, 0, 1] = 8.0
+
+    # Pool (1, 1, 48, W) -> (1, 1, 48) via ReduceMean across H? Keep time=2 via Reshape(1, 2, 24)?
+    # Even simpler: ReduceMean(axes=[1, 3]) -> (1, 48) -> MatMul(hidden) -> Relu -> Unsqueeze/Tile -> head_mm -> logits
+    # Use MatMul directly producing `logits` (1, 1, C) so head_mm directly outputs graph output `logits`!
+    w1_init = helper.make_tensor("w_hidden", TensorProto.FLOAT, [48, 16], w_hidden.flatten().tolist())
+    w2_init = helper.make_tensor("w_head", TensorProto.FLOAT, [16, num_classes], w_head.flatten().tolist())
+    # Add constant bias into hidden via Add before Relu? No, if bias is in logits, head_mm wouldn't directly output logits!
+    # Instead, set last column of hidden bias so hidden[:, 0] > 0 and w_head[0, 1] = 8.0, others = -2.0!
+    b1 = np.zeros((1, 1, 16), dtype=np.float32)
+    b1[0, 0, 0] = 1.0
+    b1_init = helper.make_tensor("b_hidden", TensorProto.FLOAT, [1, 1, 16], b1.flatten().tolist())
+    w_head[0, :] = -2.0
+    w_head[0, 1] = 8.0
+    w2_init = helper.make_tensor("w_head", TensorProto.FLOAT, [16, num_classes], w_head.flatten().tolist())
+
+    n_pool = helper.make_node("ReduceMean", inputs=["input"], outputs=["pooled"], axes=[1, 3], keepdims=1)
+    # Reshape (1, 1, 48, 1) -> (1, 1, 48)
+    r_shape = helper.make_tensor("r_shape", TensorProto.INT64, [3], [1, 1, 48])
+    n_rsh = helper.make_node("Reshape", inputs=["pooled", "r_shape"], outputs=["feat"])
+    n_mm1 = helper.make_node("MatMul", inputs=["feat", "w_hidden"], outputs=["h1"], name="hidden_mm")
+    n_add = helper.make_node("Add", inputs=["h1", "b_hidden"], outputs=["h1b"])
+    n_relu = helper.make_node("Relu", inputs=["h1b"], outputs=["h1r"])
+    n_mm2 = helper.make_node("MatMul", inputs=["h1r", "w_head"], outputs=["logits"], name="head_mm")
+
+    graph = helper.make_graph(
+        [n_pool, n_rsh, n_mm1, n_add, n_relu, n_mm2],
+        "TwoMatMulCTC",
+        [helper.make_tensor_value_info("input", TensorProto.FLOAT, [1, 1, 48, "width"])],
+        [helper.make_tensor_value_info("logits", TensorProto.FLOAT, [1, 1, num_classes])],
+        initializer=[r_shape, w1_init, b1_init, w2_init],
+    )
+    model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 17)])
+    model.ir_version = 9
+    onnx.checker.check_model(model)
+    out_onnx.write_bytes(model.SerializeToString())
+    out_onnx.with_name(f"{out_onnx.stem}.typolith-model.json").write_text(
+        json.dumps(
+            {
+                "model_id": out_onnx.stem,
+                "alphabet": alphabet,
+                "blank_index": 0,
+                "input_height": 48,
+                "channels": 1,
+                "mean": 0.5,
+                "std": 0.5,
+                "input_layout": "NCHW",
+                "normalize_unicode": "NFC",
+                "max_width": 2048,
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    return out_onnx
+
+
+def test_static_quantize_u8s8_exclude_output_head_and_cli(tmp_path: Path) -> None:
+    clear_optical_session_cache()
+    src_onnx = _build_two_matmul_ctc_onnx(tmp_path / "two_mm.onnx", alphabet=["", "А", "Б"])
+    calib_dir = tmp_path / "calib"
+    calib_dir.mkdir()
+    for idx in range(4):
+        im = Image.new("L", (140, 48), 240)
+        dr = ImageDraw.Draw(im)
+        dr.rectangle((12 + idx * 4, 14, 100, 32), fill=25)
+        im.save(calib_dir / f"c{idx}.png")
+    calib_imgs = sorted(calib_dir.glob("*.png"))
+
+    q_excl, _ = quantize_onnx_model(
+        src_onnx,
+        tmp_path / "q_u8s8_excl.onnx",
+        mode="linear",
+        quant_type="static",
+        calib_images=calib_imgs,
+        calib_limit=4,
+        quant_format="qdq",
+        quant_dtype="u8s8",
+        exclude_output_head=True,
+    )
+    m_excl = onnx.load(str(q_excl))
+    # head_mm must stay unquantized (directly taking Relu output "h1r" and FP32 "w_head")
+    head_nodes = [n for n in m_excl.graph.node if n.name == "head_mm"]
+    assert len(head_nodes) == 1
+    assert "w_head" in head_nodes[0].input
+    assert not any("DequantizeLinear" in inp for inp in head_nodes[0].input)
+    # hidden_mm must be quantized: its weight input comes from DequantizeLinear with INT8 initializer,
+    # and activation QuantizeLinear uses UINT8 zero_point
+    hidden_nodes = [n for n in m_excl.graph.node if n.name == "hidden_mm"]
+    assert len(hidden_nodes) == 1
+    assert any("DequantizeLinear" in inp for inp in hidden_nodes[0].input)
+    inits = {i.name: i for i in m_excl.graph.initializer}
+    q_zps = [
+        inits[n.input[2]].data_type
+        for n in m_excl.graph.node
+        if n.op_type == "QuantizeLinear" and len(n.input) >= 3 and n.input[2] in inits
+    ]
+    dq_zps = [
+        inits[n.input[2]].data_type
+        for n in m_excl.graph.node
+        if n.op_type == "DequantizeLinear" and len(n.input) >= 3 and n.input[2] in inits
+    ]
+    assert TensorProto.UINT8 in q_zps
+    assert TensorProto.INT8 in dq_zps
+
+    # With exclude_output_head=False, head_mm IS quantized too
+    q_all, _ = quantize_onnx_model(
+        src_onnx,
+        tmp_path / "q_u8s8_all.onnx",
+        mode="linear",
+        quant_type="static",
+        calib_images=calib_imgs,
+        calib_limit=4,
+        quant_format="qdq",
+        quant_dtype="u8s8",
+        exclude_output_head=False,
+    )
+    m_all = onnx.load(str(q_all))
+    head_all = [n for n in m_all.graph.node if n.name == "head_mm"]
+    assert len(head_all) == 1
+    assert any("DequantizeLinear" in inp for inp in head_all[0].input)
+
+    # CLI --quant-dtype u8s8
+    cli_u8s8 = tmp_path / "cli_u8s8.onnx"
+    rc = cli_main(
+        [
+            "quantize-onnx",
+            str(src_onnx),
+            "--out",
+            str(cli_u8s8),
+            "--mode",
+            "linear",
+            "--quant-type",
+            "static",
+            "--quant-dtype",
+            "u8s8",
+            "--calib-dir",
+            str(calib_dir),
+            "--calib-limit",
+            "4",
+        ]
+    )
+    assert rc == 0 and cli_u8s8.is_file()
+    scan_path = tmp_path / "qpage_u8s8.png"
+    _make_one_col_page(scan_path)
+    lines = ProjectionLayoutEngine().segment_page(scan_path, page_id="p0001", raise_top_px=52)[0].lines
+    rec = OnnxCtcOpticalEngine(cli_u8s8).recognize_lines(scan_path, lines)
+    assert [ln.text for ln in rec] == ["А", "А"]
 
 
 

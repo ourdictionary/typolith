@@ -257,6 +257,43 @@ def export_kraken_to_onnx(weights_path: Path, out_onnx: Path, opset: int = 18) -
     return out_path, meta_path
 
 
+def _find_output_head_nodes(model_path: Path) -> list[str]:
+    """Find the last MatMul/Gemm node name directly producing a graph output."""
+    import onnx
+
+    model = onnx.load(str(model_path), load_external_data=False)
+    output_names = {out.name for out in model.graph.output if out.name}
+    if not output_names:
+        return []
+
+    direct_matches = [
+        node.name
+        for node in model.graph.node
+        if node.op_type in {"MatMul", "Gemm"}
+        and node.name
+        and any(out in output_names for out in node.output)
+    ]
+    if direct_matches:
+        return [direct_matches[-1]]
+
+    producer_by_tensor = {
+        out: node
+        for node in model.graph.node
+        for out in node.output
+        if out
+    }
+    init_names = {init.name for init in model.graph.initializer}
+    for out_name in output_names:
+        prod = producer_by_tensor.get(out_name)
+        if prod is not None and prod.op_type == "Add":
+            non_init_inputs = [inp for inp in prod.input if inp and inp not in init_names]
+            if len(non_init_inputs) == 1:
+                parent = producer_by_tensor.get(non_init_inputs[0])
+                if parent is not None and parent.op_type in {"MatMul", "Gemm"} and parent.name:
+                    return [parent.name]
+    return []
+
+
 def quantize_onnx_model(
     model_path: Path,
     out_onnx: Path,
@@ -270,6 +307,9 @@ def quantize_onnx_model(
     quant_format: Literal["qdq", "qop"] = "qdq",
     activation_type: Literal["quint8", "qint8"] = "quint8",
     calib_method: Literal["minmax", "percentile", "entropy"] = "minmax",
+    quant_dtype: Literal["u8s8", "s8s8"] = "u8s8",
+    exclude_output_head: bool = True,
+    nodes_to_exclude: list[str] | None = None,
 ) -> tuple[Path, Path]:
     """Quantize an exported ONNX CTC model (dynamic or static calibrated INT8/UINT8)."""
     from typolith.engines.optical import OnnxModelMeta, prepare_onnx_line_tensor, resolve_model_meta_path
@@ -293,6 +333,8 @@ def quantize_onnx_model(
         raise ValueError(f"Unknown activation_type: {activation_type!r}")
     if calib_method not in {"minmax", "percentile", "entropy"}:
         raise ValueError(f"Unknown calib_method: {calib_method!r}")
+    if quant_dtype not in {"u8s8", "s8s8"}:
+        raise ValueError(f"Unknown quant_dtype: {quant_dtype!r}")
 
     try:
         import onnxruntime as ort
@@ -329,11 +371,20 @@ def quantize_onnx_model(
             quant_pre_process(str(src_model), str(pre_path))
             quant_input = pre_path
 
+        excluded_nodes: list[str] = []
+        seen_excluded: set[str] = set()
+        for node_name in nodes_to_exclude or []:
+            if node_name and node_name not in seen_excluded:
+                seen_excluded.add(node_name)
+                excluded_nodes.append(node_name)
+
         if quant_type == "dynamic":
             op_types = ["MatMul", "Gemm"] if mode == "linear" else None
             quant_kwargs: dict[str, Any] = {"weight_type": q_weight}
             if op_types is not None:
                 quant_kwargs["op_types_to_quantize"] = op_types
+            if excluded_nodes:
+                quant_kwargs["nodes_to_exclude"] = excluded_nodes
             quantize_dynamic(str(quant_input), str(out_path), **quant_kwargs)
         else:
             img_paths = [Path(p) for p in (calib_images or []) if Path(p).is_file()]
@@ -378,16 +429,28 @@ def quantize_onnx_model(
                 "percentile": CalibrationMethod.Percentile,
                 "entropy": CalibrationMethod.Entropy,
             }
+            static_act = QuantType.QUInt8 if quant_dtype == "u8s8" else QuantType.QInt8
+            static_weight = QuantType.QInt8
+            if exclude_output_head:
+                for head_name in _find_output_head_nodes(quant_input):
+                    if head_name and head_name not in seen_excluded:
+                        seen_excluded.add(head_name)
+                        excluded_nodes.append(head_name)
             static_ops = ["MatMul", "Gemm"] if mode == "linear" else ["Conv", "MatMul", "Gemm"]
+            static_kwargs: dict[str, Any] = {
+                "quant_format": qfmt,
+                "activation_type": static_act,
+                "weight_type": static_weight,
+                "calibrate_method": cmethod_map[calib_method],
+                "op_types_to_quantize": static_ops,
+            }
+            if excluded_nodes:
+                static_kwargs["nodes_to_exclude"] = excluded_nodes
             quantize_static(
                 str(quant_input),
                 str(out_path),
                 _LineCalibReader(cal_samples),
-                quant_format=qfmt,
-                activation_type=q_act,
-                weight_type=q_weight,
-                calibrate_method=cmethod_map[calib_method],
-                op_types_to_quantize=static_ops,
+                **static_kwargs,
             )
 
     raw_meta["model_id"] = out_path.stem

@@ -113,8 +113,34 @@ def ctc_greedy_decode(
     return (text, max(0.0, min(1.0, mean_conf)), max(0.0, min(1.0, min_conf)))
 
 
-COREML_WIDTH_BUCKETS: tuple[int, ...] = (256, 384, 512, 640, 768, 1024, 1280, 1536, 2048)
+COREML_WIDTH_BUCKETS: tuple[int, ...] = (256, 384, 512, 640, 768, 1024, 1280, 1536, 1664, 1792, 2048)
 _COREML_MIN_AUTO_MODEL_BYTES = 1_000_000
+
+
+def _page_has_cinnabar_candidates(rgb_np: np.ndarray) -> bool:
+    """Quickly screen a page image on a 2x2 subsampled grid for red cinnabar candidates."""
+    if rgb_np.ndim < 3 or rgb_np.shape[2] < 3 or rgb_np.size == 0:
+        return False
+    sub = np.asarray(rgb_np[::2, ::2], dtype=np.int16)
+    r = sub[:, :, 0]
+    g = sub[:, :, 1]
+    b = sub[:, :, 2]
+    return int(((r - g >= 18) & (r - b >= 18)).sum()) >= 3
+
+
+def _load_page_rgb(
+    image_path: Path,
+    page_image: Image.Image | None = None,
+) -> tuple[Image.Image, np.ndarray]:
+    """Load an RGB PIL image and uint8 array, reusing ``page_image`` when provided."""
+    if page_image is not None:
+        rgb_img = page_image if page_image.mode == "RGB" else page_image.convert("RGB")
+        rgb_img.load()
+        return rgb_img, np.asarray(rgb_img, dtype=np.uint8)
+    with Image.open(image_path) as im:
+        rgb_img = im.convert("RGB")
+        rgb_img.load()
+        return rgb_img, np.asarray(rgb_img, dtype=np.uint8)
 
 
 def _resolve_coreml_mode() -> Literal["auto", "on", "off"]:
@@ -768,11 +794,15 @@ class OnnxCtcOpticalEngine:
         rubric_preprocess: Literal["auto", "off", "cinnabar"] = "auto",
         normalize_dark: bool = False,
         restore_scan: RestoreMode = DEFAULT_RESTORE_MODE,
+        page_image: Image.Image | None = None,
     ) -> list[TextLine]:
-        with Image.open(image_path) as im:
-            rgb_img = im.convert("RGB")
-            rgb_img.load()
-            rgb_np = np.asarray(rgb_img, dtype=np.uint8)
+        rgb_img, rgb_np = _load_page_rgb(image_path, page_image)
+
+        effective_rubric_preprocess = rubric_preprocess
+        effective_detect_rubric = detect_rubric
+        if rubric_preprocess == "auto" and not _page_has_cinnabar_candidates(rgb_np):
+            effective_rubric_preprocess = "off"
+            effective_detect_rubric = False
 
         out: list[TextLine | None] = [None] * len(lines)
         pending: list[tuple[int, TextLine, np.ndarray]] = []
@@ -787,7 +817,7 @@ class OnnxCtcOpticalEngine:
                 crop = _crop_masked_line(rgb_img, line)
             tensor = self._prepare_tensor(
                 crop,
-                rubric_preprocess=rubric_preprocess,
+                rubric_preprocess=effective_rubric_preprocess,
                 normalize_dark=normalize_dark,
                 restore_scan=restore_scan,
             )
@@ -813,7 +843,7 @@ class OnnxCtcOpticalEngine:
                 if (not text or mean_conf < low_conf_threshold or min_char_conf < 0.65)
                 else "ok"
             )
-            if detect_rubric:
+            if effective_detect_rubric:
                 updated.styles = detect_rubric_spans(rgb_np, updated)
             return idx, updated
 
@@ -873,6 +903,7 @@ class KrakenOpticalEngine:
         rubric_preprocess: Literal["auto", "off", "cinnabar"] = "auto",
         normalize_dark: bool = False,
         restore_scan: RestoreMode = DEFAULT_RESTORE_MODE,
+        page_image: Image.Image | None = None,
     ) -> list[TextLine]:
         exe = self.kraken_bin or shutil.which("kraken")
         if not exe:
@@ -880,9 +911,11 @@ class KrakenOpticalEngine:
                 "Kraken CLI ('kraken') is not installed. Install with `pip install 'typolith[kraken]'`."
             )
 
-        with Image.open(image_path) as im:
-            rgb_np = np.asarray(im.convert("RGB"), dtype=np.uint8)
-            h, w = rgb_np.shape[:2]
+        _, rgb_np = _load_page_rgb(image_path, page_image)
+        h, w = rgb_np.shape[:2]
+        effective_detect_rubric = detect_rubric and (
+            rubric_preprocess != "auto" or _page_has_cinnabar_candidates(rgb_np)
+        )
 
         with tempfile.TemporaryDirectory() as td:
             td_path = Path(td)
@@ -939,7 +972,7 @@ class KrakenOpticalEngine:
                 updated.text = text
                 updated.conf = round(conf, 4) if rec.conf is not None else None
                 updated.status = "low_conf" if (not text or conf < low_conf_threshold) else "ok"
-            if detect_rubric:
+            if effective_detect_rubric:
                 updated.styles = detect_rubric_spans(rgb_np, updated)
             out.append(updated)
         return out

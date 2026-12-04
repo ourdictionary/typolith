@@ -178,6 +178,7 @@ def _cmd_quantize_onnx(args: argparse.Namespace) -> int:
         calib_limit=args.calib_limit,
         quant_format=args.quant_format,
         calib_method=args.calib_method,
+        quant_dtype=args.quant_dtype,
     )
     size_mb = out_onnx.stat().st_size / (1024 * 1024)
     print(f"Quantized ONNX model ({size_mb:.2f} MB) to {out_onnx} and metadata to {meta_path}")
@@ -748,6 +749,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_q.add_argument("--calib-limit", type=int, default=64, help="Maximum calibration images for static quantization (default: 64)")
     p_q.add_argument("--quant-format", choices=["qdq", "qop"], default="qdq", help="Static quantization ONNX format (default: qdq)")
     p_q.add_argument("--calib-method", choices=["minmax", "percentile", "entropy"], default="minmax", help="Static calibration range method (default: minmax)")
+    p_q.add_argument("--quant-dtype", choices=["u8s8", "s8s8"], default="u8s8", help="Static quantization activation/weight types: u8s8 or s8s8 (default: u8s8)")
     p_q.set_defaults(func=_cmd_quantize_onnx)
 
     p_ver = sub.add_parser("verify", help="Verify flagged or anomalous lines with an OpenAI-compatible VLM")

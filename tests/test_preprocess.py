@@ -16,6 +16,7 @@ from typolith.cli import main as cli_main
 from typolith.engines.geometry import is_rubric_mask
 from typolith.engines.optical import OnnxCtcOpticalEngine
 from typolith.engines.preprocess import (
+    _estimate_mask_bg_rgb,
     detect_cinnabar_strength,
     dewarp_baseline_crop,
     enhance_cinnabar_crop,
@@ -378,3 +379,25 @@ def test_restore_scan_integration_api_and_cli(tmp_path: Path) -> None:
     eng = OnnxCtcOpticalEngine(onnx_path)
     out_lines = eng.recognize_lines(scan_path, [line.model_copy(deep=True, update={"status": "ok"})], restore_scan="restore")
     assert out_lines[0].text == "Слово"
+
+
+def test_estimate_mask_bg_rgb_subsamples_and_cinnabar_early_exit(monkeypatch) -> None:
+    from typolith.engines import preprocess as prep_mod
+
+    # Large crop (> 2048 pixels) with and without mask_np triggers subsampling and matches tone
+    big_crop = np.full((60, 120, 3), (235, 225, 200), dtype=np.uint8)
+    big_mask = np.ones((60, 120), dtype=bool)
+    assert _estimate_mask_bg_rgb(big_crop, big_mask) == (235, 225, 200)
+    assert _estimate_mask_bg_rgb(big_crop, None) == (235, 225, 200)
+
+    # Fewer than min_rubric_pixels red pixels returns (crop, False) without calling detect_cinnabar_strength
+    tiny_red = np.full((48, 120, 3), (235, 225, 200), dtype=np.uint8)
+    tiny_red[10:12, 10:12] = (195, 35, 30)  # 4 pixels < default 12
+    monkeypatch.setattr(
+        prep_mod,
+        "detect_cinnabar_strength",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(AssertionError("should exit early")),
+    )
+    out_img, applied = enhance_cinnabar_crop(Image.fromarray(tiny_red, mode="RGB"), mode="auto")
+    assert applied is False
+    assert np.array_equal(np.asarray(out_img), tiny_red)

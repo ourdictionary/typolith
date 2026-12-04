@@ -22,11 +22,14 @@ def _non_mask_pixels(rgb: np.ndarray) -> np.ndarray:
 def _estimate_mask_bg_rgb(crop_np: np.ndarray, mask_np: np.ndarray | None = None) -> tuple[int, int, int]:
     """Estimate natural paper RGB from inside a crop or polygon mask."""
     if mask_np is not None and np.any(mask_np):
-        vals = np.percentile(crop_np[mask_np], 80.0, axis=0)
+        sample = crop_np[mask_np]
     else:
         fg = _non_mask_pixels(crop_np)
         sample = crop_np[fg] if np.any(fg) else crop_np.reshape(-1, 3)
-        vals = np.percentile(sample, 80.0, axis=0)
+    if sample.shape[0] > 2048:
+        step = max(1, (sample.shape[0] + 2047) // 2048)
+        sample = sample[::step]
+    vals = np.percentile(sample, 80.0, axis=0)
     return (int(round(float(vals[0]))), int(round(float(vals[1]))), int(round(float(vals[2]))))
 
 
@@ -332,6 +335,8 @@ def enhance_cinnabar_crop(
 
     if mode == "auto":
         if int(np.max(np.abs(r_i - g_i))) + int(np.max(np.abs(r_i - b_i))) <= 15:
+            return crop, False
+        if int(((r_i - g_i >= 18) & (r_i - b_i >= 18)).sum()) < min_rubric_pixels:
             return crop, False
 
     alpha, _frac, rubric_px, bg_rgb = detect_cinnabar_strength(rgb_u8)

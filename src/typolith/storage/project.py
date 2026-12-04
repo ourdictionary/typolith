@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import io
 import os
 import random
@@ -54,6 +55,14 @@ _WS_COLLAPSE_RE = re.compile(r"\s+")
 def _is_cyrillic_char(ch: str) -> bool:
     code = ord(ch)
     return (0x0400 <= code <= 0x052F) or (0x2DE0 <= code <= 0x2DFF) or (0xA640 <= code <= 0xA69F)
+
+
+def _accepts_kwarg(fn: Any, kwarg: str) -> bool:
+    try:
+        params = inspect.signature(fn).parameters.values()
+    except (TypeError, ValueError):
+        return False
+    return any(p.name == kwarg or p.kind == inspect.Parameter.VAR_KEYWORD for p in params)
 
 
 def _extract_zip_safely(zip_path: Path, dst_dir: Path) -> None:
@@ -470,6 +479,15 @@ class TypolithProject:
                 backend=secondary_backend,
                 power_mode=power_mode,
             )
+            supports_page_a = _accepts_kwarg(engine_a.recognize_lines, "page_image")
+            supports_page_b = _accepts_kwarg(engine_b.recognize_lines, "page_image")
+            shared_page_image: Image.Image | None = None
+            if supports_page_a or supports_page_b:
+                with Image.open(image_path) as im:
+                    shared_page_image = im.convert("RGB")
+                    shared_page_image.load()
+            extra_a = {**extra_kw, **({"page_image": shared_page_image} if supports_page_a else {})}
+            extra_b = {**extra_kw, **({"page_image": shared_page_image} if supports_page_b else {})}
             primary_lines = engine_a.recognize_lines(
                 image_path=image_path,
                 lines=lines,
@@ -477,7 +495,7 @@ class TypolithProject:
                 detect_rubric=detect_rubric,
                 rubric_preprocess=rubric_preprocess,
                 normalize_dark=normalize_dark,
-                **extra_kw,
+                **extra_a,
             )
             secondary_lines = engine_b.recognize_lines(
                 image_path=image_path,
@@ -486,7 +504,7 @@ class TypolithProject:
                 detect_rubric=False,
                 rubric_preprocess=rubric_preprocess,
                 normalize_dark=normalize_dark,
-                **extra_kw,
+                **extra_b,
             )
             recognized, report = arbitrate_optical_lines(
                 lines,

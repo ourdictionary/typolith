@@ -6,6 +6,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol, runtime_checkable
 
+from PIL import Image
+
 from typolith.ir.models import Page, TextLine, TextRegion
 
 
@@ -43,7 +45,13 @@ class OpticalEngine(Protocol):
 
     name: str
 
-    def recognize_lines(self, image_path: Path, lines: list[TextLine]) -> list[TextLine]:
+    def recognize_lines(
+        self,
+        image_path: Path,
+        lines: list[TextLine],
+        *,
+        page_image: Image.Image | None = None,
+    ) -> list[TextLine]:
         ...
 
 
