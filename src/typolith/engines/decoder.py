@@ -408,7 +408,7 @@ def selective_ctc_decode(
     blank_index: int = 0,
     normalize_unicode: str = "NFC",
     mode: DecoderMode = "auto",
-    beam_trigger_conf: float = 0.92,
+    beam_trigger_conf: float = 0.55,
     beam_width: int = 12,
     top_k_per_step: int = 8,
     char_lm: CharNgramLM | None = None,

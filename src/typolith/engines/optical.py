@@ -66,7 +66,7 @@ class OnnxModelMeta(BaseModel):
 
 COREML_WIDTH_BUCKETS: tuple[int, ...] = (256, 384, 512, 640, 768, 1024, 1280, 1536, 1664, 1792, 2048)
 _COREML_MIN_AUTO_MODEL_BYTES = 1_000_000
-_DEFAULT_COREML_BATCH_SIZE = 4
+_DEFAULT_COREML_BATCH_SIZE = 1
 
 
 def _page_has_cinnabar_candidates(rgb_np: np.ndarray) -> bool:
@@ -106,7 +106,7 @@ def _resolve_coreml_mode() -> Literal["auto", "on", "off"]:
 
 
 def _resolve_coreml_batch_size() -> int:
-    """Resolve CoreML bucket batch size from ``TYPOLITH_COREML_BATCH_SIZE`` (default 4)."""
+    """Resolve CoreML bucket batch size from ``TYPOLITH_COREML_BATCH_SIZE`` (default 1)."""
     raw = os.environ.get("TYPOLITH_COREML_BATCH_SIZE", "").strip()
     if not raw:
         return _DEFAULT_COREML_BATCH_SIZE
@@ -116,14 +116,16 @@ def _resolve_coreml_batch_size() -> int:
         return _DEFAULT_COREML_BATCH_SIZE
 
 
-def _resolve_decoder_mode() -> DecoderMode:
-    """Resolve CTC decoding mode from ``TYPOLITH_CTC_DECODER`` (default ``auto``)."""
+def _resolve_decoder_mode(has_char_lm: bool = False) -> DecoderMode:
+    """Resolve CTC decoding mode from ``TYPOLITH_CTC_DECODER`` (greedy by default unless LM loaded)."""
     raw = os.environ.get("TYPOLITH_CTC_DECODER", "").strip().lower()
     if raw in {"greedy", "off", "0"}:
         return "greedy"
     if raw in {"beam", "always"}:
         return "beam"
-    return "auto"
+    if raw == "auto":
+        return "auto"
+    return "auto" if has_char_lm else "greedy"
 
 
 def resolve_char_lm_path(model_path: Path) -> Path | None:
@@ -401,7 +403,7 @@ _OPTICAL_SESSION_CACHE_MAX = 4
 
 _COREML_BUCKET_CACHE: OrderedDict[tuple[Any, ...], tuple[Any, int, str, str]] = OrderedDict()
 _COREML_BUCKET_CACHE_LOCK = threading.Lock()
-_COREML_BUCKET_CACHE_MAX = 24
+_COREML_BUCKET_CACHE_MAX = 32
 
 
 def clear_optical_session_cache() -> None:
@@ -653,7 +655,6 @@ class OnnxCtcOpticalEngine:
         self._model_sha16: str | None = None
         self._coreml_init_lock = threading.Lock()
         self._coreml_batch_size = _resolve_coreml_batch_size()
-        self._decoder_mode: DecoderMode = _resolve_decoder_mode()
         self.char_lm: CharNgramLM | None = None
         lm_path = resolve_char_lm_path(resolved_model)
         if lm_path is not None:
@@ -661,6 +662,7 @@ class OnnxCtcOpticalEngine:
                 self.char_lm = CharNgramLM.load(lm_path)
             except Exception:
                 self.char_lm = None
+        self._decoder_mode: DecoderMode = _resolve_decoder_mode(has_char_lm=self.char_lm is not None)
 
     def _get_coreml_bucket_session(
         self,
