@@ -82,5 +82,6 @@ npm run build   # or npm run dev
 Copyright 2026 Aleksandr Masenkov.
 
 Typolith is dual-licensed:
-- **Open-source license:** [GNU Affero General Public License v3.0 (AGPL-3.0)](LICENSE) — free for scholarly, archival, personal, and open-source use (all exported texts, XML, and PDFs belong unconditionally to the user).
-- **Commercial license:** available for proprietary integration or closed commercial services. Please open a GitHub issue or contact the author via the repository for commercial licensing inquiries.
+- **Application open-source license:** [GNU Affero General Public License v3.0 (AGPL-3.0)](LICENSE) — free for scholarly, archival, personal, and open-source use (all exported texts, XML, and PDFs belong unconditionally to the user).
+- **Pre-trained model weights:** dual-licensed under [`CC BY-NC-SA 4.0`](MODELS_LICENSE.md) (free for scholarly, library, archival, and personal use; all recognized texts belong unconditionally to the user) plus a commercial license — see [MODELS_LICENSE.md](MODELS_LICENSE.md).
+- **Commercial license:** available for proprietary integration, commercial digitization services, or closed commercial deployments. Please open a GitHub issue or contact the author via the repository for commercial licensing inquiries.

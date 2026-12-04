@@ -65,7 +65,7 @@
       "recommended": false,
       "raise_top_px": 52,
       "size_mb": 61.2,
-      "license": "Apache-2.0",
+      "license": "CC BY-NC-SA 4.0",
       "local_filename": "cu_synodal_v2.onnx",
       "metrics": {
         "cer_label": "0.24%–0.31% CER (clean prints)",
@@ -90,7 +90,7 @@
       "recommended": false,
       "raise_top_px": 52,
       "size_mb": 61.2,
-      "license": "Apache-2.0",
+      "license": "CC BY-NC-SA 4.0",
       "local_filename": "cu_prenikon_v1.onnx",
       "metrics": {
         "speed_label": "CPU ~343 ms/line",
@@ -113,7 +113,7 @@
       "recommended": false,
       "raise_top_px": 52,
       "size_mb": 61.2,
-      "license": "Apache-2.0",
+      "license": "CC BY-NC-SA 4.0",
       "local_filename": "r4a_hsbm_v1.onnx",
       "metrics": {
         "speed_label": "CPU ~45 ms/line",
@@ -134,6 +134,7 @@
       "recommended": false,
       "onnx_export_supported": true,
       "raise_top_px": 52,
+      "license": "CC BY-NC-SA 4.0",
       "local_filename": "cu_synodal_v1.safetensors",
       "source_repo": "https://github.com/ourdictionary/church-slavonic-kraken",
       "notes": "Requires raise_top_px >= 52 for diacritics, titlos, and superscripts.",
