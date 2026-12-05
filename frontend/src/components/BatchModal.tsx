@@ -1,0 +1,341 @@
+import { CheckCircle2, Layers, Loader2 } from "lucide-react";
+import { useMemo, useState } from "react";
+import { extractApiError, formatUserError } from "../errors";
+import type { Messages } from "../i18n";
+import { apiUrl } from "../platform";
+import type {
+  BatchProcessResult,
+  BatchScope,
+  BatchSteps,
+  EnginesInfo,
+  LangCode,
+  LayoutBackend,
+  PowerMode,
+  RestoreScanMode,
+} from "../types";
+import { CustomSelect, type SelectOption } from "./CustomSelect";
+import { ModalFrame } from "./Modals";
+
+interface BatchModalProps {
+  t: Messages;
+  lang: LangCode;
+  engines: EnginesInfo | null;
+  totalPages: number;
+  selectedPageIds: string[];
+  defaultLayoutBackend: LayoutBackend;
+  defaultModel: string;
+  defaultPowerMode: PowerMode;
+  defaultRestoreScan: RestoreScanMode;
+  onAfterRun: () => Promise<void>;
+  onClose: () => void;
+}
+
+export function BatchModal({
+  t,
+  lang,
+  engines,
+  totalPages,
+  selectedPageIds,
+  defaultLayoutBackend,
+  defaultModel,
+  defaultPowerMode,
+  defaultRestoreScan,
+  onAfterRun,
+  onClose,
+}: BatchModalProps) {
+  const [scope, setScope] = useState<BatchScope>(
+    selectedPageIds.length > 0 ? "selected" : "unverified"
+  );
+  const [pageRange, setPageRange] = useState("");
+  const [steps, setSteps] = useState<BatchSteps>(
+    defaultModel ? "segment_and_ocr" : "segment_only"
+  );
+  const [layoutBackend, setLayoutBackend] = useState<LayoutBackend>(defaultLayoutBackend);
+  const [modelPath, setModelPath] = useState<string>(defaultModel);
+  const [powerMode, setPowerMode] = useState<PowerMode>(defaultPowerMode);
+  const [restoreScan, setRestoreScan] = useState<RestoreScanMode>(defaultRestoreScan);
+  const [detectStyles, setDetectStyles] = useState(false);
+  const [overwriteVerified, setOverwriteVerified] = useState(false);
+
+  const [running, setRunning] = useState(false);
+  const [errMsg, setErrMsg] = useState<string | null>(null);
+  const [result, setResult] = useState<BatchProcessResult | null>(null);
+
+  const scopeOptions = useMemo<Array<SelectOption<BatchScope>>>(() => {
+    const opts: Array<SelectOption<BatchScope>> = [
+      { value: "unverified", label: t.batchScopeUnverified },
+      { value: "all", label: `${t.batchScopeAll} (${totalPages})` },
+    ];
+    if (selectedPageIds.length > 0) {
+      opts.push({
+        value: "selected",
+        label: `${t.batchScopeSelected} (${selectedPageIds.length})`,
+      });
+    }
+    opts.push({ value: "range", label: t.batchScopeRange });
+    return opts;
+  }, [t, totalPages, selectedPageIds.length]);
+
+  const stepOptions = useMemo<Array<SelectOption<BatchSteps>>>(
+    () => [
+      { value: "segment_and_ocr", label: t.batchStepsBoth },
+      { value: "segment_only", label: t.batchStepsSegOnly },
+      { value: "ocr_only", label: t.batchStepsOcrOnly },
+    ],
+    [t]
+  );
+
+  const layoutOptions = useMemo<Array<SelectOption<LayoutBackend>>>(
+    () => [
+      { value: "auto", label: t.engineAuto },
+      {
+        value: "onnx-layout",
+        label: t.engineOnnxLayout,
+        badge: engines?.layout["onnx-layout"] ? undefined : t.notInstalled,
+        disabled: !engines?.layout["onnx-layout"],
+      },
+      { value: "projection", label: t.engineProjection },
+      {
+        value: "blla",
+        label: t.engineBlla,
+        badge: engines?.layout.blla ? undefined : t.notInstalled,
+        disabled: !engines?.layout.blla,
+      },
+    ],
+    [t, engines?.layout]
+  );
+
+  const modelOptions = useMemo<Array<SelectOption<string>>>(() => {
+    const entries = engines?.registry.models ?? [];
+    return (engines?.local_models ?? []).map((m) => {
+      const fname = m.split("/").pop() ?? m;
+      const match = entries.find((e) => e.installed_path === m);
+      if (match) {
+        const title = lang === "ru" ? match.title_ru || match.title : match.title;
+        return { value: m, label: title, description: fname };
+      }
+      return { value: m, label: fname };
+    });
+  }, [engines?.local_models, engines?.registry.models, lang]);
+
+  const powerOptions = useMemo<Array<SelectOption<PowerMode>>>(
+    () => [
+      { value: "quiet", label: t.powerModeQuiet },
+      { value: "normal", label: t.powerModeNormal },
+      { value: "max", label: t.powerModeMax },
+    ],
+    [t]
+  );
+
+  const restoreOptions = useMemo<Array<SelectOption<RestoreScanMode>>>(
+    () => [
+      { value: "off", label: t.restoreScanOff },
+      { value: "auto", label: t.restoreScanAuto },
+      { value: "restore", label: t.restoreScanRestore },
+      {
+        value: "neural",
+        label: t.restoreScanNeural,
+        badge: engines && !engines.restore_model_available ? t.notInstalled : undefined,
+      },
+    ],
+    [t, engines]
+  );
+
+  const needsOcr = steps === "segment_and_ocr" || steps === "ocr_only";
+  const needsLayout = steps === "segment_and_ocr" || steps === "segment_only";
+
+  async function handleRun() {
+    setErrMsg(null);
+    if (needsOcr && !modelPath) {
+      setErrMsg(t.batchNeedModel);
+      return;
+    }
+    if (scope === "range" && !pageRange.trim()) {
+      setErrMsg(t.batchNeedRange);
+      return;
+    }
+    setRunning(true);
+    try {
+      const res = await fetch(apiUrl("/api/project/batch-process"), {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          scope,
+          page_ids: scope === "selected" ? selectedPageIds : undefined,
+          page_range: scope === "range" ? pageRange.trim() : undefined,
+          steps,
+          layout_backend: layoutBackend,
+          overwrite_verified: overwriteVerified,
+          model_path: needsOcr ? modelPath : null,
+          restore_scan: restoreScan,
+          power_mode: powerMode,
+          detect_styles: detectStyles,
+        }),
+      });
+      if (!res.ok) {
+        throw await extractApiError(res, lang, "recognize");
+      }
+      const data = (await res.json()) as BatchProcessResult;
+      setResult(data);
+      await onAfterRun();
+    } catch (err) {
+      setErrMsg(formatUserError(err, lang, "recognize"));
+    } finally {
+      setRunning(false);
+    }
+  }
+
+  return (
+    <ModalFrame title={t.batchTitle} subtitle={t.batchSubtitle} onClose={onClose} wide>
+      <div className="form-grid-2">
+        <label className="field">
+          <span>{t.batchScopeLabel}</span>
+          <CustomSelect
+            size="md"
+            value={scope}
+            options={scopeOptions}
+            onChange={setScope}
+            ariaLabel={t.batchScopeLabel}
+          />
+        </label>
+
+        <label className="field">
+          <span>{t.batchStepsLabel}</span>
+          <CustomSelect
+            size="md"
+            value={steps}
+            options={stepOptions}
+            onChange={setSteps}
+            ariaLabel={t.batchStepsLabel}
+          />
+        </label>
+      </div>
+
+      {scope === "range" && (
+        <label className="field">
+          <span>{t.batchScopeRange}</span>
+          <input
+            type="text"
+            value={pageRange}
+            placeholder={t.batchRangePlaceholder}
+            onChange={(e) => setPageRange(e.target.value)}
+          />
+        </label>
+      )}
+
+      {needsLayout && (
+        <label className="field">
+          <span>{t.segmentEngineLabel}</span>
+          <CustomSelect
+            size="md"
+            value={layoutBackend}
+            options={layoutOptions}
+            onChange={setLayoutBackend}
+            ariaLabel={t.segmentEngineLabel}
+          />
+        </label>
+      )}
+
+      {needsOcr && (
+        <>
+          <label className="field">
+            <span>{t.batchModelLabel}</span>
+            {modelOptions.length > 0 ? (
+              <CustomSelect
+                size="md"
+                value={modelPath}
+                options={modelOptions}
+                onChange={setModelPath}
+                ariaLabel={t.batchModelLabel}
+              />
+            ) : (
+              <div className="selected-files-note">{t.noLocalModels}</div>
+            )}
+          </label>
+
+          <div className="form-grid-2">
+            <label className="field">
+              <span>{t.powerModeShortLabel}</span>
+              <CustomSelect
+                size="md"
+                value={powerMode}
+                options={powerOptions}
+                onChange={setPowerMode}
+                ariaLabel={t.powerModeShortLabel}
+              />
+            </label>
+
+            <label className="field">
+              <span>{t.restoreScanLabel}</span>
+              <CustomSelect
+                size="md"
+                value={restoreScan}
+                options={restoreOptions}
+                onChange={setRestoreScan}
+                ariaLabel={t.restoreScanLabel}
+              />
+            </label>
+          </div>
+        </>
+      )}
+
+      <div className="form-grid-2">
+        <label className="checkbox-field">
+          <input
+            type="checkbox"
+            checked={detectStyles}
+            onChange={(e) => setDetectStyles(e.target.checked)}
+          />
+          <span>{t.batchDetectStyles}</span>
+        </label>
+
+        {needsLayout && (
+          <label className="checkbox-field">
+            <input
+              type="checkbox"
+              checked={overwriteVerified}
+              onChange={(e) => setOverwriteVerified(e.target.checked)}
+            />
+            <span>{t.batchOverwriteVerified}</span>
+          </label>
+        )}
+      </div>
+
+      {errMsg && <div className="selected-files-note" style={{ color: "var(--color-danger, #c62828)" }}>{errMsg}</div>}
+
+      {result && (
+        <div className="selected-files-note mono-num" style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+          <CheckCircle2 size={16} />
+          <span>
+            {t.batchDoneSummary} {result.processed} ({result.total_lines} {t.batchLinesLabel})
+          </span>
+          {result.skipped_verified.length > 0 && (
+            <span>· {t.batchSkippedVerified} {result.skipped_verified.length}</span>
+          )}
+          {result.skipped_empty.length > 0 && (
+            <span>· {t.batchSkippedEmpty} {result.skipped_empty.length}</span>
+          )}
+          {result.styles_updated_lines > 0 && (
+            <span>· {t.batchStylesUpdated} {result.styles_updated_lines}</span>
+          )}
+          <span>· {result.elapsed_sec} {t.batchElapsedSec}</span>
+        </div>
+      )}
+
+      <div className="modal-actions-row">
+        <button type="button" className="tb-btn" onClick={onClose} disabled={running}>
+          {t.modalClose}
+        </button>
+        <button
+          type="button"
+          className="btn-primary"
+          disabled={running || totalPages === 0 || (needsOcr && !modelPath)}
+          onClick={() => void handleRun()}
+        >
+          {running ? <Loader2 size={16} className="spin" /> : <Layers size={16} />}
+          <span>{running ? t.batchRunningBtn : t.batchRunBtn}</span>
+        </button>
+      </div>
+    </ModalFrame>
+  );
+}

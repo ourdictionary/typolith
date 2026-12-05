@@ -79,6 +79,46 @@ def _accepts_kwarg(fn: Any, kwarg: str) -> bool:
     return any(p.name == kwarg or p.kind == inspect.Parameter.VAR_KEYWORD for p in params)
 
 
+def parse_page_range(spec: str, total_pages: int) -> list[int]:
+    """Parse 1-based page range spec like '1-5, 8, 12-15' into sorted unique 0-based indices."""
+    if total_pages <= 0:
+        raise ValueError("Project has no pages")
+    raw = str(spec or "").strip()
+    if not raw:
+        raise ValueError("Page range cannot be empty")
+    indices: set[int] = set()
+    for part in raw.split(","):
+        token = part.strip()
+        if not token:
+            raise ValueError(f"Empty token in page range: {spec!r}")
+        if "-" in token:
+            bounds = token.split("-")
+            if len(bounds) != 2 or not bounds[0].strip() or not bounds[1].strip():
+                raise ValueError(f"Invalid range token: {token!r}")
+            try:
+                start_i = int(bounds[0].strip())
+                end_i = int(bounds[1].strip())
+            except ValueError as exc:
+                raise ValueError(f"Invalid page numbers in range token: {token!r}") from exc
+            if start_i <= 0 or end_i <= 0 or start_i > end_i or end_i > total_pages:
+                raise ValueError(
+                    f"Range {token!r} is out of valid page bounds (1..{total_pages})"
+                )
+            for idx in range(start_i - 1, end_i):
+                indices.add(idx)
+        else:
+            try:
+                num = int(token)
+            except ValueError as exc:
+                raise ValueError(f"Invalid page number: {token!r}") from exc
+            if num <= 0 or num > total_pages:
+                raise ValueError(
+                    f"Page number {num} is out of valid bounds (1..{total_pages})"
+                )
+            indices.add(num - 1)
+    return sorted(indices)
+
+
 def _extract_zip_safely(zip_path: Path, dst_dir: Path) -> None:
     """Extract a ZIP archive into dst_dir after verifying against zip-slip path traversal."""
     dst_resolved = dst_dir.resolve()

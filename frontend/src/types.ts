@@ -227,6 +227,24 @@ export interface BatchResponse {
   arbitration?: ArbitrationReport | null;
 }
 
+export type BatchScope = "all" | "unverified" | "selected" | "range";
+export type BatchSteps = "segment_and_ocr" | "segment_only" | "ocr_only";
+
+export interface BatchProcessResult {
+  scope: BatchScope;
+  steps: BatchSteps;
+  processed: number;
+  processed_pages: string[];
+  skipped_verified: string[];
+  skipped_empty: string[];
+  total_lines: number;
+  styles_updated_lines: number;
+  style_engine: string | null;
+  engine: string;
+  elapsed_sec: number;
+  stats: ProjectStats;
+}
+
 export interface VerifyReport {
   total: number;
   routed: number;

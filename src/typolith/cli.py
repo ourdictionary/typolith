@@ -31,7 +31,7 @@ from typolith.proofread import (
     detect_page_styles,
     learn_book_lexicon,
 )
-from typolith.storage.project import TypolithProject
+from typolith.storage.project import TypolithProject, parse_page_range
 from typolith.train.metrics import compute_cer
 
 
@@ -343,18 +343,84 @@ def _cmd_batch(args: argparse.Namespace) -> int:
     if args.source:
         proj.import_source(Path(args.source), dpi=args.dpi)
 
-    targets = list(proj.manifest.pages)
-    if args.model:
-        proj.segment_and_recognize_pages(
-            targets,
-            layout_backend=args.backend,
-            model_path=Path(args.model),
-            ocr_backend="auto",
-            restore_scan=args.restore_scan,
-        )
+    all_pages = list(proj.manifest.pages)
+    if args.scope == "unverified":
+        summaries = proj.index.list_pages()
+        status_by_id = {str(s["id"]): str(s["status"]) for s in summaries}
+        targets = [pid for pid in all_pages if status_by_id.get(pid) != "verified"]
+    elif args.scope == "range":
+        if not args.range:
+            raise ValueError("--range is required when --scope=range")
+        idxs = parse_page_range(args.range, len(all_pages))
+        targets = [all_pages[i] for i in idxs]
     else:
+        targets = list(all_pages)
+
+    steps = args.steps
+    if steps == "auto":
+        steps = "segment_and_ocr" if args.model else "segment_only"
+    if steps in ("segment_and_ocr", "ocr_only") and not args.model:
+        raise ValueError(f"--model is required when --steps={steps}")
+
+    skipped_verified: list[str] = []
+    skipped_empty: list[str] = []
+    if steps in ("segment_and_ocr", "segment_only") and not args.overwrite_verified:
+        run_ids: list[str] = []
         for pid in targets:
-            proj.segment_page(pid, backend=args.backend)
+            page = proj.get_page(pid)
+            has_verified = any(
+                ln.status == "verified" for reg in page.regions for ln in reg.lines
+            )
+            if has_verified:
+                skipped_verified.append(pid)
+            else:
+                run_ids.append(pid)
+    else:
+        run_ids = list(targets)
+
+    processed_pages: list[str] = []
+    if run_ids:
+        if steps == "segment_and_ocr":
+            results = proj.segment_and_recognize_pages(
+                run_ids,
+                layout_backend=args.backend,
+                overwrite_verified=args.overwrite_verified,
+                model_path=Path(args.model),
+                ocr_backend="auto",
+                restore_scan=args.restore_scan,
+                power_mode=args.power_mode,
+            )
+            processed_pages = [pg.id for pg, _ in results]
+        elif steps == "segment_only":
+            for pid in run_ids:
+                pg, _ = proj.segment_page(
+                    pid,
+                    backend=args.backend,
+                    overwrite_verified=args.overwrite_verified,
+                )
+                processed_pages.append(pg.id)
+        elif steps == "ocr_only":
+            for pid in run_ids:
+                try:
+                    pg, _ = proj.recognize_page(
+                        page_id=pid,
+                        model_path=Path(args.model),
+                        backend="auto",
+                        restore_scan=args.restore_scan,
+                        power_mode=args.power_mode,
+                    )
+                    processed_pages.append(pg.id)
+                except ValueError:
+                    skipped_empty.append(pid)
+
+    styles_updated_lines = 0
+    if args.detect_styles and processed_pages:
+        for pid in processed_pages:
+            pg = proj.get_page(pid)
+            if not any(r.lines for r in pg.regions):
+                continue
+            rep = detect_page_styles(proj, page_id=pid, analyze_visual=True, apply=True)
+            styles_updated_lines += int(rep.get("applied", 0))
 
     exports: dict[str, object] = {}
     if args.export_pdf:
@@ -370,7 +436,15 @@ def _cmd_batch(args: argparse.Namespace) -> int:
 
     print(
         json.dumps(
-            {"pages": len(targets), "stats": proj.index.get_stats(), "exports": exports},
+            {
+                "pages": len(targets),
+                "processed": len(processed_pages),
+                "skipped_verified": skipped_verified,
+                "skipped_empty": skipped_empty,
+                "styles_updated_lines": styles_updated_lines,
+                "stats": proj.index.get_stats(),
+                "exports": exports,
+            },
             ensure_ascii=False,
             indent=2,
         )
@@ -849,6 +923,19 @@ def build_parser() -> argparse.ArgumentParser:
     p_bat.add_argument("project", help="Project directory (created if missing)")
     p_bat.add_argument("--source", default=None, help="Optional image folder, PDF, or DjVu to import")
     p_bat.add_argument("--dpi", type=int, default=300, help="DPI for PDF import and export")
+    p_bat.add_argument(
+        "--scope",
+        choices=["all", "unverified", "range"],
+        default="all",
+        help="Target page scope (default: all)",
+    )
+    p_bat.add_argument("--range", default=None, help="1-based page range spec (e.g. '1-5,8') when --scope=range")
+    p_bat.add_argument(
+        "--steps",
+        choices=["auto", "segment_and_ocr", "segment_only", "ocr_only"],
+        default="auto",
+        help="Processing steps (default: segment_and_ocr if --model given, else segment_only)",
+    )
     p_bat.add_argument("--backend", default="auto", choices=["auto", "onnx-layout", "projection", "blla"], help="Layout backend")
     p_bat.add_argument("--model", default=None, help="Optional optical model path (.onnx / .safetensors)")
     p_bat.add_argument(
@@ -856,6 +943,22 @@ def build_parser() -> argparse.ArgumentParser:
         choices=["off", "auto", "restore", "neural"],
         default=DEFAULT_RESTORE_MODE,
         help="Scan restoration mode before optical OCR (default: off)",
+    )
+    p_bat.add_argument(
+        "--power-mode",
+        choices=["quiet", "normal", "max"],
+        default="normal",
+        help="CPU thread budget for ONNX optical OCR (default: normal)",
+    )
+    p_bat.add_argument(
+        "--detect-styles",
+        action="store_true",
+        help="Detect inline typographic styles and script switches after processing",
+    )
+    p_bat.add_argument(
+        "--overwrite-verified",
+        action="store_true",
+        help="Allow re-segmenting pages that contain verified lines",
     )
     p_bat.add_argument("--export-pdf", default=None, help="Optional Searchable PDF output path")
     p_bat.add_argument("--export-reprint-pdf", default=None, help="Optional 1:1 Digital Reprint PDF output path")

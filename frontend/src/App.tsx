@@ -2,6 +2,7 @@ import { AlertCircle, CheckCircle2, UploadCloud, X } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ActivityBar, type ActivityState } from "./components/ActivityBar";
 import { AccuracyModal } from "./components/AccuracyModal";
+import { BatchModal } from "./components/BatchModal";
 import { LineStripEditor } from "./components/LineStripEditor";
 import {
   ExportModal,
@@ -69,7 +70,7 @@ function isEditableFocus(target: EventTarget | null): boolean {
   return target.isContentEditable;
 }
 
-type ModalKind = "import" | "export" | "vlm" | "train" | "replace" | "qa" | "clusters" | "structure" | "settings" | "shortcuts" | "models" | "accuracy" | null;
+type ModalKind = "import" | "batch" | "export" | "vlm" | "train" | "replace" | "qa" | "clusters" | "structure" | "settings" | "shortcuts" | "models" | "accuracy" | null;
 
 export default function App() {
   const [theme, setTheme] = useState<ThemeMode>(() => {
@@ -1671,6 +1672,7 @@ export default function App() {
         onRecognizeSelected={() => void handleRecognizeSelected()}
         onRecognizeAll={() => void handleRecognizeAll()}
         onOpenImport={() => setActiveModal("import")}
+        onOpenBatch={() => setActiveModal("batch")}
         onOpenVlm={() => setActiveModal("vlm")}
         onOpenExport={() => setActiveModal("export")}
         onOpenTrain={() => setActiveModal("train")}
@@ -1872,6 +1874,30 @@ export default function App() {
           onClose={() => setActiveModal(null)}
           onUploadFiles={handleUploadFiles}
           onImportPath={handleImportPath}
+        />
+      )}
+
+      {activeModal === "batch" && (
+        <BatchModal
+          t={t}
+          lang={lang}
+          engines={engines}
+          totalPages={pages.length}
+          selectedPageIds={selectedPageIds}
+          defaultLayoutBackend={layoutBackend}
+          defaultModel={selectedModel}
+          defaultPowerMode={powerMode}
+          defaultRestoreScan={restoreScan}
+          onAfterRun={async () => {
+            await loadOverview();
+            if (activePageId) {
+              const refreshed = (await fetch(
+                apiUrl(`/api/pages/${encodeURIComponent(activePageId)}`)
+              ).then((r) => r.json())) as Page;
+              setActivePage(refreshed);
+            }
+          }}
+          onClose={() => setActiveModal(null)}
         />
       )}
 

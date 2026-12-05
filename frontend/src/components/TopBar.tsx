@@ -13,6 +13,7 @@ import {
   FolderPlus,
   GraduationCap,
   HelpCircle,
+  Layers,
   Loader2,
   Maximize2,
   Moon,
@@ -81,6 +82,7 @@ interface TopBarProps {
   onRecognizeSelected: () => void;
   onRecognizeAll: () => void;
   onOpenImport: () => void;
+  onOpenBatch: () => void;
   onOpenVlm: () => void;
   onOpenExport: () => void;
   onOpenTrain: () => void;
@@ -132,6 +134,7 @@ export function TopBar({
   onRecognizeSelected,
   onRecognizeAll,
   onOpenImport,
+  onOpenBatch,
   onOpenVlm,
   onOpenExport,
   onOpenTrain,
@@ -640,6 +643,17 @@ export function TopBar({
             </div>
           )}
         </div>
+
+        <button
+          type="button"
+          className="tb-btn"
+          disabled={(project?.stats.pages ?? 0) === 0 || busyAction !== null}
+          onClick={onOpenBatch}
+          title={t.batchTitle}
+        >
+          <Layers size={17} />
+          <span>{t.batchBtn}</span>
+        </button>
 
         <button
           type="button"

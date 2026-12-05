@@ -6,6 +6,7 @@ import io
 import json
 import os
 import tempfile
+import time
 import zipfile
 from pathlib import Path
 from typing import Literal
@@ -37,7 +38,7 @@ from typolith.proofread import (
     detect_page_styles,
     learn_book_lexicon,
 )
-from typolith.storage.project import TypolithProject
+from typolith.storage.project import TypolithProject, parse_page_range
 
 
 class ProjectUpdateRequest(BaseModel):
@@ -249,6 +250,27 @@ class BookLexiconApplyRequest(BaseModel):
     min_verified_pages: int = 3
     min_count: int = 2
     min_precision: float = 0.85
+
+
+class BatchProcessRequest(BaseModel):
+    scope: Literal["all", "unverified", "selected", "range"] = "unverified"
+    page_ids: list[str] | None = None
+    page_range: str | None = None
+    steps: Literal["segment_and_ocr", "segment_only", "ocr_only"] = "segment_and_ocr"
+    layout_backend: str = "auto"
+    raise_top_px: int | None = None
+    auto_raise_top: bool | None = None
+    overwrite_verified: bool = False
+    model_path: str | None = None
+    ocr_backend: str = "auto"
+    low_conf_threshold: float = 0.85
+    detect_rubric: bool = True
+    rubric_preprocess: Literal["auto", "off", "cinnabar"] = "auto"
+    normalize_dark: bool = False
+    restore_scan: RestoreMode = DEFAULT_RESTORE_MODE
+    power_mode: Literal["quiet", "normal", "max"] = "normal"
+    detect_styles: bool = False
+    use_neural_styles: bool | None = None
 
 
 def create_app(
@@ -670,6 +692,173 @@ def create_app(
         if agg_arb is not None:
             payload["arbitration"] = agg_arb
         return payload
+
+    @app.post("/api/project/batch-process")
+    def batch_process_endpoint(body: BatchProcessRequest) -> dict:
+        t0 = time.monotonic()
+        proj = _project()
+        all_pages = list(proj.manifest.pages)
+        known_pages = set(all_pages)
+
+        if body.scope == "all":
+            target_ids = list(all_pages)
+        elif body.scope == "unverified":
+            summaries = proj.index.list_pages()
+            status_by_id = {str(s["id"]): str(s["status"]) for s in summaries}
+            target_ids = [pid for pid in all_pages if status_by_id.get(pid) != "verified"]
+        elif body.scope == "selected":
+            req_ids = body.page_ids or []
+            seen: set[str] = set()
+            target_ids = []
+            for pid in req_ids:
+                if pid not in known_pages:
+                    raise HTTPException(status_code=404, detail=f"Unknown page id: {pid}")
+                if pid not in seen:
+                    seen.add(pid)
+                    target_ids.append(pid)
+        elif body.scope == "range":
+            if not body.page_range:
+                raise HTTPException(status_code=400, detail="page_range is required when scope='range'")
+            try:
+                idxs = parse_page_range(body.page_range, len(all_pages))
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=_exc_message(exc)) from exc
+            target_ids = [all_pages[i] for i in idxs]
+        else:
+            raise HTTPException(status_code=400, detail=f"Unsupported scope: {body.scope}")
+
+        if body.steps in ("segment_and_ocr", "ocr_only"):
+            if not body.model_path or not str(body.model_path).strip():
+                raise HTTPException(
+                    status_code=400,
+                    detail="model_path is required when steps include OCR",
+                )
+
+        skipped_verified: list[str] = []
+        skipped_empty: list[str] = []
+        run_ids: list[str] = []
+
+        if body.steps in ("segment_and_ocr", "segment_only") and not body.overwrite_verified:
+            for pid in target_ids:
+                page = proj.get_page(pid)
+                has_verified = any(
+                    ln.status == "verified"
+                    for reg in page.regions
+                    for ln in reg.lines
+                )
+                if has_verified:
+                    skipped_verified.append(pid)
+                else:
+                    run_ids.append(pid)
+        else:
+            run_ids = list(target_ids)
+
+        processed_pages: list[str] = []
+        total_lines = 0
+        used_engine = (
+            body.layout_backend if body.steps == "segment_only" else body.ocr_backend
+        )
+
+        if run_ids:
+            if body.steps == "segment_and_ocr":
+                try:
+                    results = proj.segment_and_recognize_pages(
+                        run_ids,
+                        layout_backend=body.layout_backend,
+                        raise_top_px=body.raise_top_px,
+                        auto_raise_top=body.auto_raise_top,
+                        overwrite_verified=body.overwrite_verified,
+                        model_path=Path(str(body.model_path)),
+                        ocr_backend=body.ocr_backend,
+                        low_conf_threshold=body.low_conf_threshold,
+                        detect_rubric=body.detect_rubric,
+                        rubric_preprocess=body.rubric_preprocess,
+                        normalize_dark=body.normalize_dark,
+                        restore_scan=body.restore_scan,
+                        power_mode=body.power_mode,
+                    )
+                except (KeyError, FileNotFoundError) as exc:
+                    raise HTTPException(status_code=404, detail=_exc_message(exc)) from exc
+                except (ValueError, RuntimeError) as exc:
+                    raise HTTPException(status_code=400, detail=_exc_message(exc)) from exc
+                for page, eng_name in results:
+                    used_engine = eng_name
+                    processed_pages.append(page.id)
+                    total_lines += sum(len(r.lines) for r in page.regions)
+            elif body.steps == "segment_only":
+                for pid in run_ids:
+                    try:
+                        page, eng_name = proj.segment_page(
+                            page_id=pid,
+                            backend=body.layout_backend,
+                            raise_top_px=body.raise_top_px,
+                            auto_raise_top=body.auto_raise_top,
+                            overwrite_verified=body.overwrite_verified,
+                        )
+                    except (KeyError, FileNotFoundError) as exc:
+                        raise HTTPException(status_code=404, detail=_exc_message(exc)) from exc
+                    except (ValueError, RuntimeError) as exc:
+                        raise HTTPException(status_code=400, detail=_exc_message(exc)) from exc
+                    used_engine = eng_name
+                    processed_pages.append(page.id)
+                    total_lines += sum(len(r.lines) for r in page.regions)
+            elif body.steps == "ocr_only":
+                for pid in run_ids:
+                    try:
+                        page, eng_name = proj.recognize_page(
+                            page_id=pid,
+                            model_path=Path(str(body.model_path)),
+                            backend=body.ocr_backend,
+                            low_conf_threshold=body.low_conf_threshold,
+                            detect_rubric=body.detect_rubric,
+                            rubric_preprocess=body.rubric_preprocess,
+                            normalize_dark=body.normalize_dark,
+                            restore_scan=body.restore_scan,
+                            power_mode=body.power_mode,
+                        )
+                    except FileNotFoundError as exc:
+                        raise HTTPException(status_code=404, detail=_exc_message(exc)) from exc
+                    except ValueError:
+                        skipped_empty.append(pid)
+                        continue
+                    except RuntimeError as exc:
+                        raise HTTPException(status_code=400, detail=_exc_message(exc)) from exc
+                    used_engine = eng_name
+                    processed_pages.append(page.id)
+                    total_lines += sum(len(r.lines) for r in page.regions)
+
+        styles_updated_lines = 0
+        style_engine: str | None = None
+        if body.detect_styles and processed_pages:
+            for pid in processed_pages:
+                pg = proj.get_page(pid)
+                if not any(r.lines for r in pg.regions):
+                    continue
+                st_rep = detect_page_styles(
+                    proj,
+                    page_id=pid,
+                    analyze_visual=True,
+                    apply=True,
+                    use_neural=body.use_neural_styles,
+                )
+                styles_updated_lines += int(st_rep.get("applied", 0))
+                if st_rep.get("style_engine"):
+                    style_engine = str(st_rep["style_engine"])
+
+        return {
+            "scope": body.scope,
+            "steps": body.steps,
+            "processed": len(processed_pages),
+            "processed_pages": processed_pages,
+            "skipped_verified": skipped_verified,
+            "skipped_empty": skipped_empty,
+            "total_lines": total_lines,
+            "styles_updated_lines": styles_updated_lines,
+            "style_engine": style_engine,
+            "engine": used_engine,
+            "elapsed_sec": round(time.monotonic() - t0, 2),
+            "stats": proj.index.get_stats(),
+        }
 
     @app.get("/api/project/qa")
     def project_qa_endpoint(max_issues: int = Query(default=300, ge=1, le=2000)) -> dict:
