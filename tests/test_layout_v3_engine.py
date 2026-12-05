@@ -149,3 +149,86 @@ def test_vectorize_layout_horizontal_gutter_split() -> None:
     xs = sorted((ln["x0"], ln["x1"]) for ln in out["lines"])
     assert xs[0][1] <= 168  # left column ends near gutter x=40*4=160
     assert xs[1][0] >= 156  # right column starts near gutter
+
+
+def test_vectorize_layout_single_sided_endpoint_noise_does_not_split() -> None:
+    gh, gw = 30, 80
+    line_probs = np.zeros((4, gh, gw), dtype=np.float32)
+    geom = _dummy_geom(gh, gw)
+    reg_11 = np.zeros((PAGE_FRAME_CHANNEL_IDX, gh, gw), dtype=np.float32)
+    reg_11[0, :, :] = 0.90  # paragraph
+
+    # Continuous wide line x=8..71 with mild word-gap dip at x=38..41 and one-sided start noise
+    line_probs[0, 14, 8:72] = 0.90
+    line_probs[0, 14, 38:42] = 0.52
+    line_probs[1, 14, 38:42] = 0.70  # one-sided line_start
+    line_probs[2, 14, 38:42] = 0.05  # weak line_end
+
+    out = vectorize_layout(
+        line_probs=line_probs,
+        geom_pred=geom,
+        region_probs=reg_11,
+        orig_w=gw * 4,
+        orig_h=gh * 4,
+        scale_x=1.0,
+        scale_y=1.0,
+    )
+    assert len(out["lines"]) == 1
+
+
+def test_vectorize_layout_splits_left_and_right_marginalia_regions() -> None:
+    gh, gw = 40, 80
+    line_probs = np.zeros((4, gh, gw), dtype=np.float32)
+    geom = _dummy_geom(gh, gw)
+    reg_11 = np.zeros((PAGE_FRAME_CHANNEL_IDX, gh, gw), dtype=np.float32)
+
+    # Central paragraph (x=22..58)
+    reg_11[0, 8:32, 20:60] = 0.92
+    line_probs[0, 12, 24:56] = 0.92
+    line_probs[0, 20, 24:56] = 0.92
+
+    # Left-margin marginalia (x=4..12) and right-margin marginalia (x=68..76)
+    reg_11[4, 10:25, 2:16] = 0.92
+    reg_11[4, 10:25, 64:78] = 0.92
+    line_probs[0, 15, 4:12] = 0.90
+    line_probs[0, 16, 68:76] = 0.90
+
+    out = vectorize_layout(
+        line_probs=line_probs,
+        geom_pred=geom,
+        region_probs=reg_11,
+        orig_w=gw * 4,
+        orig_h=gh * 4,
+        scale_x=1.0,
+        scale_y=1.0,
+    )
+    marg_regs = [rg for rg in out["regions"] if rg["region_type"] == "marginalia"]
+    assert len(marg_regs) == 2
+    for rg in marg_regs:
+        xs = [p[0] for p in rg["polygon"]]
+        assert (max(xs) - min(xs)) < 0.30 * (gw * 4)
+
+
+def test_vectorize_layout_filters_weak_tiny_dust_speck() -> None:
+    gh, gw = 30, 60
+    line_probs = np.zeros((4, gh, gw), dtype=np.float32)
+    geom = _dummy_geom(gh, gw)
+    reg_11 = np.zeros((PAGE_FRAME_CHANNEL_IDX, gh, gw), dtype=np.float32)
+    reg_11[0, :, :] = 0.90
+
+    # Normal line
+    line_probs[0, 18, 10:40] = 0.90
+    # Isolated 3-cell weak dust speck
+    line_probs[0, 4, 48:51] = 0.48
+
+    out = vectorize_layout(
+        line_probs=line_probs,
+        geom_pred=geom,
+        region_probs=reg_11,
+        orig_w=gw * 4,
+        orig_h=gh * 4,
+        scale_x=1.0,
+        scale_y=1.0,
+    )
+    assert len(out["lines"]) == 1
+    assert out["lines"][0]["y_med"] > 40

@@ -329,7 +329,7 @@ def _split_wide_or_multi_row_component(
     y_min, y_max = int(ys.min()), int(ys.max())
 
     # 1. Horizontal endpoint-pair / gutter split for cross-column merged baselines
-    if p_base is not None and p_start is not None and p_end is not None and (x_max - x_min + 1) >= 24:
+    if p_base is not None and p_start is not None and p_end is not None and (x_max - x_min + 1) >= 20:
         gh, gw = p_base.shape
         cut_xs: list[int] = []
         y_lo = max(0, y_min - 1)
@@ -342,7 +342,7 @@ def _split_wide_or_multi_row_component(
             b_val = float(p_base[col_ys, x].max())
             e_near = float(p_end[y_lo:y_hi, max(0, x - 2) : x + 1].max())
             s_near = float(p_start[y_lo:y_hi, x : min(gw, x + 3)].max())
-            if e_near >= 0.48 and s_near >= 0.48 and b_val < 0.72:
+            if e_near >= 0.55 and s_near >= 0.55 and b_val < 0.65:
                 if not cut_xs or (x - cut_xs[-1]) >= 8:
                     cut_xs.append(x)
         if cut_xs:
@@ -434,7 +434,9 @@ def _stitch_collinear_baselines(
                     continue
                 cand_lx, cand_ly = cand["grid_pts"][0]
                 dx = cand_lx - c_rx
-                if 0.0 < dx <= 3.5 and abs(cand_ly - c_ry) <= 1.8:
+                max_dx = 2.0 if cur["region_type"] in ("table", "page-number") else 5.0
+                max_dy = 1.8 if cur["region_type"] in ("table", "page-number") else 2.0
+                if 0.0 < dx <= max_dx and abs(cand_ly - c_ry) <= max_dy:
                     gx0 = max(0, min(gw - 1, int(round(c_rx))))
                     gx1 = max(0, min(gw - 1, int(round(cand_lx))))
                     gy = max(0, min(gh - 1, int(round(0.5 * (c_ry + cand_ly)))))
@@ -446,7 +448,7 @@ def _stitch_collinear_baselines(
                     start_peak = float(
                         p_start[max(0, gy - 1) : min(gh, gy + 2), max(0, gx1 - 1) : min(gw, gx1 + 2)].max()
                     )
-                    if end_peak >= 0.65 and start_peak >= 0.65:
+                    if end_peak >= 0.60 and start_peak >= 0.60:
                         continue
                     cur = {
                         **cur,
@@ -714,7 +716,12 @@ def _assign_lines_reading_order(
             _push_group(_sort_bucket(bucket))
         _push_group(spanning_bot)
         _push_group(footnotes, default_type="footnote")
-        _push_group(marginalia, default_type="marginalia")
+        left_marg = [ln for ln in marginalia if ln["x_mid"] < hx0 + 0.35 * hw]
+        mid_marg = [ln for ln in marginalia if hx0 + 0.35 * hw <= ln["x_mid"] <= hx0 + 0.65 * hw]
+        right_marg = [ln for ln in marginalia if ln["x_mid"] > hx0 + 0.65 * hw]
+        _push_group(left_marg, default_type="marginalia")
+        _push_group(mid_marg, default_type="marginalia")
+        _push_group(right_marg, default_type="marginalia")
         _push_group(bot_meta)
 
     return is_spread, ordered_all, regions_out
@@ -819,8 +826,8 @@ def vectorize_layout(
         if float(cand_gate.mean()) >= 0.10:
             frame_gate = cand_gate
 
-    strong_ends = (p_start >= 0.55) | (p_end >= 0.55)
-    base_mask = (p_base >= baseline_thresh) & (~barrier) & frame_gate & ~((p_base < 0.62) & strong_ends)
+    paired_ends = (p_start >= 0.58) & (p_end >= 0.58)
+    base_mask = (p_base >= baseline_thresh) & (~barrier) & frame_gate & ~((p_base < 0.58) & paired_ends)
     labels, n_cc = connected_components_2d(base_mask)
 
     rubric_probs = region_probs[RUBRIC_CHANNEL_IDX]
@@ -842,7 +849,10 @@ def vectorize_layout(
             rtype = REGION_CLASSES[line_zone_channels[best_pos]]
             if zone_scores[best_pos] < 0.15:
                 rtype = "paragraph"
+            base_score = float(p_base[sys_, sxs_].mean())
             if gw_cc < 3 and rtype not in ("page-number", "drop-capital", "table"):
+                continue
+            if gw_cc < 4 and base_score < 0.50 and rtype not in ("page-number", "drop-capital", "table"):
                 continue
 
             rub_vals = rubric_probs[sys_, sxs_]
@@ -855,7 +865,7 @@ def vectorize_layout(
                     "y_med": float(np.median(sys_)),
                     "rubric_votes": float(rub_vals.sum()),
                     "rubric_count": int(len(rub_vals)),
-                    "base_score": float(p_base[sys_, sxs_].mean()),
+                    "base_score": base_score,
                 }
             )
 
