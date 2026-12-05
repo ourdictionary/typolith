@@ -1,0 +1,548 @@
+"""Local neural inline typography & script detection via ONNX Runtime (Typolith-Style)."""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import math
+import os
+import unicodedata
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+from PIL import Image
+
+from typolith.engines.optical import PowerMode, resolve_onnx_threads, select_onnx_providers
+from typolith.engines.preprocess import crop_masked_line
+from typolith.ir.models import Page, TextLine
+
+IMG_H = 48
+WIDTH_MULTIPLE = 8
+OUT_STRIDE = 4
+
+STYLE_CLASSES: tuple[str, ...] = (
+    "bold",
+    "italic",
+    "spaced",
+    "rubric",
+    "superscript",
+)
+
+SCRIPT_CLASSES: tuple[str, ...] = (
+    "other",
+    "cu",
+    "ru",
+    "el",
+    "la",
+)
+
+SCRIPT_TO_TYPOLITH_KIND: dict[str, str] = {
+    "cu": "cs",
+    "el": "greek",
+    "la": "latin",
+}
+
+_SESSION_CACHE: dict[tuple[str, PowerMode], tuple[Any, dict[str, Any]]] = {}
+
+
+def clear_style_session_cache() -> None:
+    """Clear cached ONNX Runtime sessions for Typolith-Style."""
+    _SESSION_CACHE.clear()
+
+
+def _sigmoid(arr: np.ndarray) -> np.ndarray:
+    clipped = np.clip(arr.astype(np.float32, copy=False), -40.0, 40.0)
+    return 1.0 / (1.0 + np.exp(-clipped))
+
+
+def _softmax(arr: np.ndarray, axis: int = 0) -> np.ndarray:
+    shifted = arr.astype(np.float32, copy=False) - np.max(arr, axis=axis, keepdims=True)
+    ex = np.exp(np.clip(shifted, -40.0, 40.0))
+    return ex / np.maximum(np.sum(ex, axis=axis, keepdims=True), 1e-8)
+
+
+def resolve_default_style_model_path(model_path: Path | None = None) -> Path | None:
+    """Resolve typolith_style_v1.onnx from explicit argument, env, models/, or assets/models/."""
+    if model_path is not None:
+        cand = Path(model_path)
+        return cand if cand.is_file() else None
+
+    env_val = os.environ.get("TYPOLITH_STYLE_MODEL", "").strip()
+    if env_val:
+        env_p = Path(env_val)
+        if env_p.is_file():
+            return env_p
+
+    models_dir = Path(__file__).resolve().parents[3] / "models"
+    cwd_models_dir = Path.cwd() / "models"
+    bundled_models_dir = Path(__file__).resolve().parent.parent / "assets" / "models"
+    for cand in (
+        models_dir / "typolith_style_v1.onnx",
+        cwd_models_dir / "typolith_style_v1.onnx",
+        bundled_models_dir / "typolith_style_v1.onnx",
+    ):
+        if cand.is_file():
+            return cand
+    return None
+
+
+def _load_style_meta(model_path: Path) -> dict[str, Any]:
+    for cand in (
+        model_path.with_suffix(".meta.json"),
+        model_path.with_name(f"{model_path.stem}.meta.json"),
+    ):
+        if cand.is_file():
+            try:
+                data = json.loads(cand.read_text(encoding="utf-8"))
+                if isinstance(data, dict):
+                    return data
+            except Exception:
+                pass
+    return {}
+
+
+def preprocess_line_strip(
+    crop: Image.Image,
+    *,
+    target_height: int = IMG_H,
+    width_multiple: int = WIDTH_MULTIPLE,
+    norm_mean: tuple[float, float, float] = (0.5, 0.5, 0.5),
+    norm_std: tuple[float, float, float] = (0.5, 0.5, 0.5),
+) -> tuple[np.ndarray, int, int, int, int]:
+    """Resize a line crop proportionally to height=48, pad right to multiple of 8, and find ink span.
+
+    Returns ``(tensor_nchw, new_w, padded_w, ink_left, ink_right)``.
+    """
+    rgb_img = crop.convert("RGB")
+    orig_w, orig_h = rgb_img.size
+    if orig_w <= 0 or orig_h <= 0:
+        raise ValueError(f"Invalid line crop dimensions: {orig_w}x{orig_h}")
+
+    scale = float(target_height) / float(orig_h)
+    new_w = max(8, int(round(orig_w * scale)))
+    resized = rgb_img.resize((new_w, target_height), Image.Resampling.BILINEAR)
+    arr = np.asarray(resized, dtype=np.uint8)
+
+    bg_rgb = np.percentile(arr.reshape(-1, 3), 82.0, axis=0)
+    bg_u8 = np.clip(np.rint(bg_rgb), 0, 255).astype(np.uint8)
+
+    padded_w = max(32, ((new_w + width_multiple - 1) // width_multiple) * width_multiple)
+    canvas = np.empty((target_height, padded_w, 3), dtype=np.uint8)
+    canvas[:, :, :] = bg_u8[None, None, :]
+    canvas[:, :new_w, :] = arr
+
+    arr_i = arr.astype(np.int16)
+    r, g, b = arr_i[:, :, 0], arr_i[:, :, 1], arr_i[:, :, 2]
+    lum = 0.299 * r + 0.587 * g + 0.114 * b
+    bg_lum = float(0.299 * bg_rgb[0] + 0.587 * bg_rgb[1] + 0.114 * bg_rgb[2])
+    red_ink = (r - np.maximum(g, b) > 28) & (r > 90)
+    dark_ink = lum < (bg_lum - 30.0)
+    col_ink = np.any(red_ink | dark_ink, axis=0)
+    ink_cols = np.flatnonzero(col_ink)
+    if ink_cols.size >= 2:
+        ink_left = int(ink_cols[0])
+        ink_right = int(ink_cols[-1]) + 1
+    else:
+        ink_left = 0
+        ink_right = new_w
+
+    mean_arr = np.asarray(norm_mean, dtype=np.float32).reshape(1, 1, 3)
+    std_arr = np.asarray(norm_std, dtype=np.float32).reshape(1, 1, 3)
+    norm = (canvas.astype(np.float32) / 255.0 - mean_arr) / np.maximum(std_arr, 1e-6)
+    tensor = np.transpose(norm, (2, 0, 1))[None, :, :, :].copy()
+    return tensor, new_w, padded_w, ink_left, ink_right
+
+
+def _extract_frame_runs(
+    mask: np.ndarray,
+    probs: np.ndarray,
+    *,
+    max_gap: int = 1,
+    min_frames: int = 2,
+) -> list[tuple[int, int, float]]:
+    """Extract contiguous [t0, t1) frame intervals from boolean mask, bridging tiny gaps."""
+    n = int(mask.shape[0])
+    if n == 0 or not np.any(mask):
+        return []
+    padded = np.empty(n + 2, dtype=np.int8)
+    padded[0] = 0
+    padded[1 : n + 1] = mask.astype(np.int8)
+    padded[n + 1] = 0
+    diffs = np.diff(padded)
+    starts = np.flatnonzero(diffs == 1)
+    ends = np.flatnonzero(diffs == -1)
+
+    runs: list[tuple[int, int]] = [(int(s), int(e)) for s, e in zip(starts.tolist(), ends.tolist())]
+    merged: list[tuple[int, int]] = [runs[0]]
+    for s, e in runs[1:]:
+        ps, pe = merged[-1]
+        if s - pe <= max_gap:
+            merged[-1] = (ps, e)
+        else:
+            merged.append((s, e))
+
+    out: list[tuple[int, int, float]] = []
+    for s, e in merged:
+        if (e - s) < min_frames:
+            continue
+        active = probs[s:e]
+        score = float(np.mean(active)) if active.size > 0 else 0.0
+        out.append((s, e, score))
+    return out
+
+
+def _is_letter_char(ch: str) -> bool:
+    return unicodedata.category(ch).startswith("L")
+
+
+def _decode_runs_to_char_spans(
+    runs: list[tuple[int, int, float]],
+    text: str,
+    *,
+    t_out: int,
+    new_w: int,
+    padded_w: int,
+    out_stride: int,
+    ink_left: int,
+    ink_right: int,
+) -> list[tuple[int, int, float]]:
+    """Map frame runs [t0, t1) to trimmed NFC character intervals [(offset, end, score)]."""
+    if not runs or not text.strip():
+        return []
+
+    lstrip_len = len(text) - len(text.lstrip())
+    rstrip_len = len(text.rstrip())
+    trimmed_len = max(1, rstrip_len - lstrip_len)
+    ink_span = float(max(1, ink_right - ink_left))
+    expected_t = max(1, padded_w // max(1, out_stride))
+    use_pixel_grid = t_out == expected_t
+
+    char_intervals: list[tuple[int, int, float]] = []
+    for t0, t1, score in runs:
+        if use_pixel_grid:
+            x0 = float(t0 * out_stride)
+            x1 = float(min(new_w, t1 * out_stride))
+            frac0 = max(0.0, min(1.0, (x0 - float(ink_left)) / ink_span))
+            frac1 = max(0.0, min(1.0, (x1 - float(ink_left)) / ink_span))
+        else:
+            frac0 = max(0.0, min(1.0, float(t0) / float(max(1, t_out))))
+            frac1 = max(0.0, min(1.0, float(t1) / float(max(1, t_out))))
+
+        c0 = lstrip_len + int(round(frac0 * trimmed_len))
+        c1 = lstrip_len + int(round(frac1 * trimmed_len))
+        c0 = max(lstrip_len, min(rstrip_len - 1, c0))
+        c1 = max(c0 + 1, min(rstrip_len, c1))
+
+        while c0 < c1 and text[c0].isspace():
+            c0 += 1
+        while c1 > c0 and text[c1 - 1].isspace():
+            c1 -= 1
+        if c1 > c0:
+            char_intervals.append((c0, c1, score))
+
+    if not char_intervals:
+        return []
+
+    char_intervals.sort(key=lambda it: (it[0], it[1]))
+    merged: list[tuple[int, int, float]] = [char_intervals[0]]
+    for s_off, e_off, score in char_intervals[1:]:
+        ps, pe, pscore = merged[-1]
+        if s_off <= pe:
+            merged[-1] = (ps, max(pe, e_off), max(pscore, score))
+        else:
+            gap = text[pe:s_off]
+            if len(gap) <= 2 and not any(_is_letter_char(c) for c in gap):
+                merged[-1] = (ps, e_off, max(pscore, score))
+            else:
+                merged.append((s_off, e_off, score))
+    return merged
+
+
+def decode_frame_predictions(
+    style_logits: np.ndarray,
+    script_logits: np.ndarray,
+    line: TextLine,
+    *,
+    new_w: int,
+    padded_w: int,
+    ink_left: int,
+    ink_right: int,
+    out_stride: int = OUT_STRIDE,
+    style_classes: tuple[str, ...] = STYLE_CLASSES,
+    script_classes: tuple[str, ...] = SCRIPT_CLASSES,
+    style_threshold: float = 0.50,
+    script_threshold: float = 0.55,
+    min_frames: int = 2,
+) -> list[dict[str, Any]]:
+    """Decode (5, T) style_logits and (5, T) script_logits into detect_page_styles() suggestion dicts."""
+    text = unicodedata.normalize("NFC", line.text)
+    if not text.strip():
+        return []
+
+    t_out = int(style_logits.shape[1]) if style_logits.ndim == 2 else 0
+    if t_out <= 0:
+        return []
+
+    valid_t = min(t_out, max(1, int(math.ceil(new_w / float(max(1, out_stride)))))) if t_out == (padded_w // max(1, out_stride)) else t_out
+    eff_min_frames = 1 if valid_t <= 8 else max(1, int(min_frames))
+
+    st_probs = _sigmoid(style_logits[:, :valid_t])
+    sc_probs = _softmax(script_logits[:, :valid_t], axis=0)
+
+    suggestions: list[dict[str, Any]] = []
+
+    for c_idx, kind in enumerate(style_classes):
+        if c_idx >= st_probs.shape[0]:
+            break
+        probs = st_probs[c_idx]
+        runs = _extract_frame_runs(probs >= style_threshold, probs, max_gap=1, min_frames=eff_min_frames)
+        spans = _decode_runs_to_char_spans(
+            runs,
+            text,
+            t_out=t_out,
+            new_w=new_w,
+            padded_w=padded_w,
+            out_stride=out_stride,
+            ink_left=ink_left,
+            ink_right=ink_right,
+        )
+        for s_off, e_off, score in spans:
+            suggestions.append(
+                {
+                    "line_id": line.id,
+                    "offset": s_off,
+                    "length": e_off - s_off,
+                    "kind": kind,
+                    "snippet": text[s_off:e_off],
+                    "method": "neural_style",
+                    "score": round(score, 3),
+                }
+            )
+
+    sc_pred = np.argmax(sc_probs, axis=0)
+    sc_max = np.max(sc_probs, axis=0)
+    for k_idx, sc_name in enumerate(script_classes):
+        mapped_kind = SCRIPT_TO_TYPOLITH_KIND.get(sc_name)
+        if mapped_kind is None or k_idx >= sc_probs.shape[0]:
+            continue
+        mask = (sc_pred == k_idx) & (sc_max >= script_threshold)
+        runs = _extract_frame_runs(mask, sc_probs[k_idx], max_gap=1, min_frames=eff_min_frames)
+        spans = _decode_runs_to_char_spans(
+            runs,
+            text,
+            t_out=t_out,
+            new_w=new_w,
+            padded_w=padded_w,
+            out_stride=out_stride,
+            ink_left=ink_left,
+            ink_right=ink_right,
+        )
+        for s_off, e_off, score in spans:
+            suggestions.append(
+                {
+                    "line_id": line.id,
+                    "offset": s_off,
+                    "length": e_off - s_off,
+                    "kind": mapped_kind,
+                    "snippet": text[s_off:e_off],
+                    "method": "neural_style",
+                    "score": round(score, 3),
+                }
+            )
+
+    suggestions.sort(key=lambda item: (int(item["offset"]), str(item["kind"])))
+    return suggestions
+
+
+class OnnxStyleEngine:
+    """Standalone ONNX Runtime engine for line-level inline style and script detection."""
+
+    name = "onnx-style"
+
+    def __init__(
+        self,
+        model_path: Path | None = None,
+        *,
+        power_mode: PowerMode = "normal",
+        style_threshold: float = 0.50,
+        script_threshold: float = 0.55,
+        min_frames: int = 2,
+        allow_missing: bool = True,
+    ) -> None:
+        self.power_mode: PowerMode = power_mode
+        self.style_threshold = float(style_threshold)
+        self.script_threshold = float(script_threshold)
+        self.min_frames = int(min_frames)
+        self.session: Any = None
+        self.meta: dict[str, Any] = {}
+        self.model_path: Path | None = None
+        self.input_name = "strip"
+        self.output_names: list[str] = ["style_logits", "script_logits"]
+        self.target_height = IMG_H
+        self.width_multiple = WIDTH_MULTIPLE
+        self.out_stride = OUT_STRIDE
+        self.style_classes = STYLE_CLASSES
+        self.script_classes = SCRIPT_CLASSES
+        self.norm_mean = (0.5, 0.5, 0.5)
+        self.norm_std = (0.5, 0.5, 0.5)
+
+        if importlib.util.find_spec("onnxruntime") is None:
+            if not allow_missing:
+                raise RuntimeError("onnxruntime is not installed.")
+            return
+
+        resolved = resolve_default_style_model_path(model_path)
+        if resolved is None or not resolved.is_file():
+            if not allow_missing:
+                raise FileNotFoundError(
+                    "Typolith-Style ONNX model not found (expected typolith_style_v1.onnx or TYPOLITH_STYLE_MODEL)."
+                )
+            return
+
+        self.model_path = resolved.resolve()
+        cache_key = (str(self.model_path), power_mode)
+        cached = _SESSION_CACHE.get(cache_key)
+        if cached is not None:
+            self.session, self.meta = cached
+        else:
+            import onnxruntime as ort
+
+            intra_threads, inter_threads = resolve_onnx_threads(power_mode)
+            sess_options = ort.SessionOptions()
+            sess_options.intra_op_num_threads = intra_threads
+            sess_options.inter_op_num_threads = inter_threads
+            providers = select_onnx_providers(ort.get_available_providers())
+            session = ort.InferenceSession(
+                str(self.model_path),
+                sess_options=sess_options,
+                providers=providers,
+            )
+            meta = _load_style_meta(self.model_path)
+            _SESSION_CACHE[cache_key] = (session, meta)
+            self.session, self.meta = session, meta
+
+        self.input_name = self.session.get_inputs()[0].name
+        self.output_names = [o.name for o in self.session.get_outputs()]
+        self.target_height = int(self.meta.get("input_height", IMG_H))
+        self.width_multiple = int(self.meta.get("width_multiple", WIDTH_MULTIPLE))
+        self.out_stride = int(self.meta.get("out_stride", OUT_STRIDE))
+        if isinstance(self.meta.get("style_classes"), list) and len(self.meta["style_classes"]) > 0:
+            self.style_classes = tuple(str(x) for x in self.meta["style_classes"])
+        if isinstance(self.meta.get("script_classes"), list) and len(self.meta["script_classes"]) > 0:
+            self.script_classes = tuple(str(x) for x in self.meta["script_classes"])
+        if isinstance(self.meta.get("norm_mean"), list) and len(self.meta["norm_mean"]) == 3:
+            self.norm_mean = tuple(float(v) for v in self.meta["norm_mean"])  # type: ignore[assignment]
+        if isinstance(self.meta.get("norm_std"), list) and len(self.meta["norm_std"]) == 3:
+            self.norm_std = tuple(float(v) for v in self.meta["norm_std"])  # type: ignore[assignment]
+
+    @property
+    def available(self) -> bool:
+        return self.session is not None
+
+    @classmethod
+    def is_available(cls, model_path: Path | None = None) -> bool:
+        if importlib.util.find_spec("onnxruntime") is None:
+            return False
+        resolved = resolve_default_style_model_path(model_path)
+        return resolved is not None and resolved.is_file()
+
+    def predict_line(
+        self,
+        line: TextLine,
+        crop: Image.Image,
+    ) -> list[dict[str, Any]]:
+        """Run neural style & script prediction on a cropped RGB line image."""
+        if self.session is None or not line.text.strip():
+            return []
+
+        tensor, new_w, padded_w, ink_left, ink_right = preprocess_line_strip(
+            crop,
+            target_height=self.target_height,
+            width_multiple=self.width_multiple,
+            norm_mean=self.norm_mean,
+            norm_std=self.norm_std,
+        )
+        raw_outputs = self.session.run(self.output_names, {self.input_name: tensor})
+        style_logits = np.asarray(raw_outputs[0][0], dtype=np.float32)
+        script_logits = np.asarray(raw_outputs[1][0], dtype=np.float32)
+
+        return decode_frame_predictions(
+            style_logits,
+            script_logits,
+            line,
+            new_w=new_w,
+            padded_w=padded_w,
+            ink_left=ink_left,
+            ink_right=ink_right,
+            out_stride=self.out_stride,
+            style_classes=self.style_classes,
+            script_classes=self.script_classes,
+            style_threshold=self.style_threshold,
+            script_threshold=self.script_threshold,
+            min_frames=self.min_frames,
+        )
+
+    def predict_page(
+        self,
+        page: Page,
+        page_image: Image.Image | Path,
+    ) -> list[dict[str, Any]]:
+        """Detect inline styles and script switches across all geometric lines on a page."""
+        if self.session is None:
+            return []
+
+        if isinstance(page_image, (str, Path)):
+            img_path = Path(page_image)
+            if not img_path.is_file():
+                return []
+            with Image.open(img_path) as im:
+                rgb = im.convert("RGB")
+                rgb.load()
+        else:
+            rgb = page_image if page_image.mode == "RGB" else page_image.convert("RGB")
+
+        suggestions: list[dict[str, Any]] = []
+        for reg in sorted(page.regions, key=lambda r: r.reading_order):
+            for ln in sorted(reg.lines, key=lambda item: item.reading_order):
+                if not ln.text.strip() or not (ln.polygon or ln.baseline):
+                    continue
+                crop = crop_masked_line(rgb, ln, pad_x=4)
+                suggestions.extend(self.predict_line(ln, crop))
+        return suggestions
+
+
+def detect_line_styles_onnx(
+    line: TextLine,
+    crop: Image.Image,
+    *,
+    model_path: Path | None = None,
+    style_threshold: float = 0.50,
+    script_threshold: float = 0.55,
+) -> list[dict[str, Any]]:
+    """Detect inline styles/scripts for a single line, returning [] if the ONNX model is missing."""
+    engine = OnnxStyleEngine(
+        model_path=model_path,
+        style_threshold=style_threshold,
+        script_threshold=script_threshold,
+        allow_missing=True,
+    )
+    return engine.predict_line(line, crop)
+
+
+def detect_page_styles_onnx(
+    page: Page,
+    page_image: Image.Image | Path,
+    *,
+    model_path: Path | None = None,
+    style_threshold: float = 0.50,
+    script_threshold: float = 0.55,
+) -> list[dict[str, Any]]:
+    """Detect inline styles/scripts for a page, returning [] if the ONNX model is missing."""
+    engine = OnnxStyleEngine(
+        model_path=model_path,
+        style_threshold=style_threshold,
+        script_threshold=script_threshold,
+        allow_missing=True,
+    )
+    return engine.predict_page(page, page_image)
