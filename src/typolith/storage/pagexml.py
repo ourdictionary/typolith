@@ -107,6 +107,12 @@ def _encode_line_custom(line: TextLine) -> str:
     ]
     if line.raw_polygon:
         blocks.append(("typolith_raw_coords", {"points": _encode_points(line.raw_polygon)}))
+    norm_len = len(unicodedata.normalize("NFC", line.text))
+    if line.char_positions and norm_len > 0 and len(line.char_positions) == norm_len:
+        encoded_pos = ",".join(
+            f"{max(0.0, min(1.0, float(v))):.3f}" for v in line.char_positions
+        )
+        blocks.append(("typolith_char_pos", {"x": encoded_pos}))
     for span in line.styles:
         style_kv: dict[str, str] = {
             "offset": str(span.offset),
@@ -276,6 +282,7 @@ def read_page_xml(path: Path, page_id: str | None = None, index: int = 0) -> Pag
             line_order = l_idx
             line_status: LineStatus = "ok"
             raw_poly: list[Point] | None = None
+            parsed_char_pos: list[float] | None = None
             styles: list[ColorSpan] = []
 
             for name, kv in _parse_custom_attr(tl_el.get("custom")):
@@ -285,6 +292,20 @@ def read_page_xml(path: Path, page_id: str | None = None, index: int = 0) -> Pag
                     line_status = kv["state"]  # type: ignore[assignment]
                 elif name == "typolith_raw_coords" and "points" in kv:
                     raw_poly = _decode_points(kv["points"])
+                elif name == "typolith_char_pos" and kv.get("x"):
+                    vals: list[float] = []
+                    valid_vals = True
+                    for tok in kv["x"].split(","):
+                        tok = tok.strip()
+                        if not tok:
+                            continue
+                        try:
+                            vals.append(max(0.0, min(1.0, float(tok))))
+                        except ValueError:
+                            valid_vals = False
+                            break
+                    if valid_vals and vals:
+                        parsed_char_pos = vals
                 elif name == "textStyle":
                     offset = int(kv.get("offset", "0"))
                     length = int(kv.get("length", "0"))
@@ -357,6 +378,11 @@ def read_page_xml(path: Path, page_id: str | None = None, index: int = 0) -> Pag
                         active_text = txt
                         active_conf = conf
 
+            valid_char_pos = (
+                parsed_char_pos
+                if parsed_char_pos is not None and active_text and len(parsed_char_pos) == len(active_text)
+                else None
+            )
             lines.append(
                 TextLine(
                     id=line_id,
@@ -369,6 +395,7 @@ def read_page_xml(path: Path, page_id: str | None = None, index: int = 0) -> Pag
                     status=line_status,
                     hypotheses=hyps,
                     styles=styles,
+                    char_positions=valid_char_pos,
                 )
             )
 

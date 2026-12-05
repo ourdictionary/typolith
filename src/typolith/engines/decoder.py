@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import difflib
 import gzip
 import json
 import math
@@ -69,6 +70,166 @@ def ctc_greedy_decode(
     mean_conf = float(sum(confs) / len(confs))
     min_conf = float(min(confs))
     return (text, max(0.0, min(1.0, mean_conf)), max(0.0, min(1.0, min_conf)))
+
+def _map_positions_across_unicode_norm(
+    raw_str: str,
+    raw_pos: list[float],
+    normalize_unicode: str,
+) -> tuple[str, list[float]]:
+    """Map raw character positions through Unicode normalization (e.g. NFD -> NFC)."""
+    norm_str = unicodedata.normalize(normalize_unicode, raw_str)
+    if norm_str == raw_str and len(raw_pos) == len(norm_str):
+        return norm_str, list(raw_pos)
+    if not norm_str:
+        return "", []
+    if not raw_str or not raw_pos:
+        return norm_str, [0.5] * len(norm_str)
+
+    # Group by base character + trailing combining marks so normalization happens per cluster.
+    clusters: list[tuple[int, int]] = []
+    cur_start = 0
+    for idx, ch in enumerate(raw_str):
+        if idx > 0 and unicodedata.category(ch) != "Mn":
+            clusters.append((cur_start, idx))
+            cur_start = idx
+    clusters.append((cur_start, len(raw_str)))
+
+    built_parts: list[str] = []
+    mapped_pos: list[float] = []
+    for s, e in clusters:
+        seg_norm = unicodedata.normalize(normalize_unicode, raw_str[s:e])
+        if not seg_norm:
+            continue
+        built_parts.append(seg_norm)
+        seg_vals = raw_pos[s:e]
+        if len(seg_norm) == len(seg_vals):
+            mapped_pos.extend(seg_vals)
+        elif len(seg_norm) == 1:
+            mapped_pos.append(float(sum(seg_vals) / len(seg_vals)))
+        else:
+            p_lo, p_hi = seg_vals[0], seg_vals[-1]
+            for k in range(len(seg_norm)):
+                alpha = float(k) / float(max(1, len(seg_norm) - 1))
+                mapped_pos.append(p_lo + alpha * (p_hi - p_lo))
+
+    if "".join(built_parts) == norm_str and len(mapped_pos) == len(norm_str):
+        return norm_str, mapped_pos
+
+    # Fallback: linear resampling if canonical reordering merged across clusters.
+    n_raw = len(raw_pos)
+    n_norm = len(norm_str)
+    out: list[float] = []
+    for i in range(n_norm):
+        src_idx = min(n_raw - 1, int(round((i + 0.5) * n_raw / max(1, n_norm) - 0.5)))
+        out.append(raw_pos[max(0, src_idx)])
+    return norm_str, out
+
+
+def ctc_align_char_positions(
+    logits: np.ndarray,
+    text: str,
+    alphabet: list[str],
+    *,
+    blank_index: int = 0,
+    normalize_unicode: str = "NFC",
+    content_x_start: float = 0.0,
+    content_x_end: float = 1.0,
+) -> list[float]:
+    """Align each character in normalized ``text`` to an approximate x-fraction in [0.0, 1.0] via CTC timestamps."""
+    target = unicodedata.normalize(normalize_unicode, str(text))
+    if not target:
+        return []
+
+    arr = np.asarray(logits, dtype=np.float32)
+    if arr.ndim == 3:
+        arr = arr[0]
+    if arr.ndim != 2 or arr.shape[0] == 0:
+        return [round((i + 0.5) / float(len(target)), 4) for i in range(len(target))]
+
+    t_steps = int(arr.shape[0])
+    best_idx = np.argmax(arr, axis=-1)
+    denom = max(1e-6, float(content_x_end) - float(content_x_start))
+
+    raw_chars: list[str] = []
+    raw_pos: list[float] = []
+
+    def _emit_run(cls_idx: int, t0: int, t1: int) -> None:
+        if cls_idx == blank_index or not (0 <= cls_idx < len(alphabet)):
+            return
+        tok = alphabet[cls_idx]
+        if not tok:
+            return
+        n_ch = len(tok)
+        for k, ch in enumerate(tok):
+            sub_center = float(t0) + (float(t1 - t0) * (k + 0.5) / float(n_ch))
+            f_tensor = sub_center / float(t_steps)
+            x_crop = max(0.0, min(1.0, (f_tensor - float(content_x_start)) / denom))
+            raw_chars.append(ch)
+            raw_pos.append(x_crop)
+
+    run_cls = -1
+    run_start = 0
+    for t_idx in range(t_steps):
+        cls_idx = int(best_idx[t_idx])
+        if cls_idx == run_cls:
+            continue
+        if run_cls != -1 and run_cls != blank_index:
+            _emit_run(run_cls, run_start, t_idx)
+        run_cls = cls_idx
+        run_start = t_idx
+    if run_cls != -1 and run_cls != blank_index:
+        _emit_run(run_cls, run_start, t_steps)
+
+    greedy_norm, greedy_pos = _map_positions_across_unicode_norm(
+        "".join(raw_chars), raw_pos, normalize_unicode
+    )
+    if not greedy_norm:
+        return [round((i + 0.5) / float(len(target)), 4) for i in range(len(target))]
+
+    if greedy_norm == target and len(greedy_pos) == len(target):
+        return [round(max(0.0, min(1.0, float(p))), 4) for p in greedy_pos]
+
+    n_target = len(target)
+    out = [0.0] * n_target
+    known = [False] * n_target
+    sm = difflib.SequenceMatcher(a=greedy_norm, b=target, autojunk=False)
+    for tag, i1, i2, j1, j2 in sm.get_opcodes():
+        if tag == "equal":
+            for k in range(i2 - i1):
+                out[j1 + k] = greedy_pos[i1 + k]
+                known[j1 + k] = True
+        elif tag == "replace" and (i2 > i1) and (j2 > j1):
+            p_lo = greedy_pos[i1]
+            p_hi = greedy_pos[i2 - 1]
+            span_len = j2 - j1
+            if span_len == 1:
+                out[j1] = 0.5 * (p_lo + p_hi)
+                known[j1] = True
+            else:
+                for k in range(span_len):
+                    out[j1 + k] = p_lo + (float(k) / float(span_len - 1)) * (p_hi - p_lo)
+                    known[j1 + k] = True
+
+    idx = 0
+    while idx < n_target:
+        if known[idx]:
+            idx += 1
+            continue
+        gap_start = idx
+        while idx < n_target and not known[idx]:
+            idx += 1
+        gap_end = idx
+        left_p = out[gap_start - 1] if gap_start > 0 else 0.0
+        right_p = out[gap_end] if gap_end < n_target else 1.0
+        if right_p < left_p:
+            right_p = left_p
+        gap_len = gap_end - gap_start
+        for k in range(gap_len):
+            frac = float(k + 1) / float(gap_len + 1)
+            out[gap_start + k] = left_p + frac * (right_p - left_p)
+
+    return [round(max(0.0, min(1.0, float(v))), 4) for v in out]
+
 
 _WORD_RE = re.compile(r"[^\W\d_]+", flags=re.UNICODE)
 _NEG_INF = -1e30

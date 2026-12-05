@@ -162,3 +162,48 @@ def test_pagexml_text_style_standard_flags_roundtrip(tmp_path: Path) -> None:
     parsed = read_page_xml(stripped_path, page_id="p_flags")
     kinds = [(sp.offset, sp.length, sp.kind) for sp in parsed.regions[0].lines[0].styles]
     assert kinds == [(0, 6, "bold"), (13, 6, "italic"), (20, 8, "spaced")]
+
+
+def test_pagexml_char_positions_roundtrip_and_mismatch_guard(tmp_path: Path) -> None:
+    pos = [0.05, 0.21, 0.44, 0.68, 0.91]
+    page = Page(
+        id="p_pos",
+        index=0,
+        image_filename="p_pos.png",
+        width=400,
+        height=200,
+        status="ocr",
+        regions=[
+            TextRegion(
+                id="r1",
+                reading_order=0,
+                lines=[
+                    TextLine(
+                        id="l1",
+                        reading_order=0,
+                        text="Слово",
+                        char_positions=pos,
+                    ),
+                    TextLine(
+                        id="l2",
+                        reading_order=1,
+                        text="Мир",
+                        char_positions=[0.1, 0.9],  # intentional mismatch length != 3
+                    ),
+                ],
+            )
+        ],
+    )
+    xml_path = tmp_path / "p_pos.xml"
+    write_page_xml(page, xml_path)
+    raw = xml_path.read_text(encoding="utf-8")
+    assert "typolith_char_pos" in raw
+
+    parsed = read_page_xml(xml_path, page_id="p_pos")
+    assert parsed.regions[0].lines[0].char_positions == [round(v, 3) for v in pos]
+    assert parsed.regions[0].lines[1].char_positions is None
+
+    # Corrupt custom string length directly in XML -> ignored safely
+    xml_path.write_text(raw.replace("0.050,0.210,0.440,0.680,0.910", "0.100,0.900"), encoding="utf-8")
+    parsed_bad = read_page_xml(xml_path, page_id="p_pos")
+    assert parsed_bad.regions[0].lines[0].char_positions is None

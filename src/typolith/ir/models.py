@@ -63,6 +63,7 @@ class TextLine(BaseModel):
     status: LineStatus = "ok"
     hypotheses: list[Hypothesis] = Field(default_factory=list)
     styles: list[ColorSpan] = Field(default_factory=list)
+    char_positions: list[float] | None = None
 
     @field_validator("text")
     @classmethod

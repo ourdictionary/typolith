@@ -21,6 +21,10 @@ from typolith.proofread.structure import (
     join_region_lines_dehyphenated,
     resolve_alphabet_profile,
 )
+from typolith.proofread.style_grammar import (
+    apply_book_style_grammar,
+    learn_book_style_grammar,
+)
 
 __all__ = [
     "VALID_ALPHABET_PROFILES",
@@ -28,6 +32,7 @@ __all__ = [
     "alphabet_sort_key",
     "analyze_word_clusters",
     "apply_book_lexicon",
+    "apply_book_style_grammar",
     "apply_word_cluster_fix",
     "audit_dictionary_order",
     "build_dehyphenated_page",
@@ -35,6 +40,7 @@ __all__ = [
     "detect_page_styles",
     "join_region_lines_dehyphenated",
     "learn_book_lexicon",
+    "learn_book_style_grammar",
     "resolve_alphabet_profile",
     "tokenize_words",
     "word_skeleton",

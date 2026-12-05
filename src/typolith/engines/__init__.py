@@ -10,6 +10,7 @@ from .layout import (
     get_layout_engine,
 )
 from .layout_onnx import OnnxLayoutEngine, resolve_default_layout_model_path
+from .decoder import ctc_align_char_positions
 from .optical import (
     KrakenOpticalEngine,
     OnnxCtcOpticalEngine,
@@ -39,6 +40,7 @@ __all__ = [
     "available_layout_backends",
     "available_optical_backends",
     "clear_optical_session_cache",
+    "ctc_align_char_positions",
     "ctc_greedy_decode",
     "detect_cinnabar_strength",
     "detect_rubric_spans",

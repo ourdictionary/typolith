@@ -381,3 +381,51 @@ def test_page_relative_stroke_filters_uniform_bold_fp(tmp_path: Path) -> None:
     )
     sugs = detect_page_styles_onnx(page, img_path, model_path=onnx_p, script_profile="cu-synodal")
     assert all(s["kind"] != "bold" for s in sugs)
+
+
+def test_resolve_default_style_model_prefers_v2_over_v1(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("TYPOLITH_STYLE_MODEL", raising=False)
+    monkeypatch.chdir(tmp_path)
+    models_dir = tmp_path / "models"
+    models_dir.mkdir(parents=True, exist_ok=True)
+    v1 = models_dir / "typolith_style_v1.onnx"
+    v2 = models_dir / "typolith_style_v2.onnx"
+    v1.write_bytes(b"v1")
+    assert resolve_default_style_model_path() == v1
+    v2.write_bytes(b"v2")
+    assert resolve_default_style_model_path() == v2
+
+
+def test_decode_frame_predictions_uses_ctc_char_positions_for_skewed_words() -> None:
+    # Wide first word "Широчайшее" occupies 0.05..0.72, short second word "иго" occupies 0.78..0.95.
+    # Linear char splitting would put offset 0.72..0.95 partially inside word 1; CTC char_positions pins word 2!
+    text = "Широчайшее иго"
+    # chars 0..9 ("Широчайшее"): spaced across 0.05..0.72; space at 0.75; chars 11..13 ("иго") at 0.80..0.94
+    char_pos = [
+        0.05, 0.12, 0.19, 0.27, 0.34, 0.42, 0.49, 0.57, 0.64, 0.72,
+        0.75,
+        0.80, 0.87, 0.94,
+    ]
+    t_out = 100
+    st = np.full((5, t_out), -6.0, dtype=np.float32)
+    # Italic active on frames 79..95 (fraction 0.79..0.95 -> strictly over "иго")
+    st[1, 79:95] = 4.5
+    sc = np.full((5, t_out), -4.0, dtype=np.float32)
+    sc[2, :] = 4.0
+
+    line_ctc = TextLine(id="l_ctc", text=text, char_positions=char_pos)
+    sugs_ctc = decode_frame_predictions(
+        st,
+        sc,
+        line_ctc,
+        new_w=400,
+        padded_w=400,
+        ink_left=0,
+        ink_right=400,
+        out_stride=4,
+    )
+    italics = [s for s in sugs_ctc if s["kind"] == "italic"]
+    assert len(italics) == 1
+    assert italics[0]["snippet"] == "иго"

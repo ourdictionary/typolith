@@ -14,6 +14,7 @@ from PIL import Image
 
 from typolith.engines.preprocess import crop_masked_line
 from typolith.ir.models import ColorSpan, Page, SpanKind, TextLine
+from typolith.proofread.style_grammar import apply_book_style_grammar, learn_book_style_grammar
 
 if TYPE_CHECKING:
     from typolith.storage.project import TypolithProject
@@ -1257,6 +1258,7 @@ def detect_page_styles(
     analyze_visual: bool = True,
     apply: bool = False,
     use_neural: bool | None = None,
+    use_book_grammar: bool = True,
 ) -> dict[str, Any]:
     """Detect script switches and typographic styles on a page (non-destructive unless ``apply=True``)."""
     page = project.get_page(page_id)
@@ -1380,6 +1382,20 @@ def detect_page_styles(
                         )
                     )
 
+    book_grammar_applied = False
+    book_grammar_suppressed = 0
+    book_grammar_promoted = 0
+    ambiguous_suggestions: list[dict[str, Any]] = []
+    if use_book_grammar:
+        grammar = learn_book_style_grammar(project, exclude_page_ids={page.id})
+        if grammar.get("ready"):
+            gram_res = apply_book_style_grammar(suggestions, grammar, lines_by_id=lines_by_id)
+            suggestions = list(gram_res["suggestions"])
+            book_grammar_applied = bool(gram_res["applied"])
+            book_grammar_suppressed = len(gram_res["suppressed"])
+            book_grammar_promoted = len(gram_res["promoted"])
+            ambiguous_suggestions = list(gram_res["ambiguous"])
+
     applied_count = 0
     if apply and suggestions:
         color_for_kind: dict[str, str] = {
@@ -1428,4 +1444,8 @@ def detect_page_styles(
         "total_suggestions": len(suggestions),
         "by_kind": by_kind,
         "suggestions": suggestions,
+        "book_grammar_applied": book_grammar_applied,
+        "book_grammar_suppressed": book_grammar_suppressed,
+        "book_grammar_promoted": book_grammar_promoted,
+        "ambiguous_suggestions": ambiguous_suggestions,
     }

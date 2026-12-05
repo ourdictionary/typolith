@@ -64,7 +64,7 @@ def _softmax(arr: np.ndarray, axis: int = 0) -> np.ndarray:
 
 
 def resolve_default_style_model_path(model_path: Path | None = None) -> Path | None:
-    """Resolve typolith_style_v1.onnx from explicit argument, env, models/, or assets/models/."""
+    """Resolve typolith_style_v2.onnx or v1 from explicit argument, env, models/, or assets/models/."""
     if model_path is not None:
         cand = Path(model_path)
         return cand if cand.is_file() else None
@@ -78,8 +78,11 @@ def resolve_default_style_model_path(model_path: Path | None = None) -> Path | N
     cwd_models_dir = Path.cwd() / "models"
     bundled_models_dir = Path(__file__).resolve().parent.parent / "assets" / "models"
     for cand in (
+        cwd_models_dir / "typolith_style_v2.onnx",
         cwd_models_dir / "typolith_style_v1.onnx",
+        models_dir / "typolith_style_v2.onnx",
         models_dir / "typolith_style_v1.onnx",
+        bundled_models_dir / "typolith_style_v2.onnx",
         bundled_models_dir / "typolith_style_v1.onnx",
     ):
         if cand.is_file():
@@ -302,6 +305,7 @@ def _decode_runs_to_char_spans(
     out_stride: int,
     ink_left: int,
     ink_right: int,
+    char_positions: list[float] | None = None,
 ) -> list[tuple[int, int, float]]:
     """Map frame runs [t0, t1) to trimmed NFC character intervals [(offset, end, score)]."""
     if not runs or not text.strip():
@@ -313,22 +317,50 @@ def _decode_runs_to_char_spans(
     ink_span = float(max(1, ink_right - ink_left))
     expected_t = max(1, padded_w // max(1, out_stride))
     use_pixel_grid = t_out == expected_t
+    use_char_pos = char_positions is not None and len(char_positions) == len(text)
 
     char_intervals: list[tuple[int, int, float]] = []
     for t0, t1, score in runs:
-        if use_pixel_grid:
-            x0 = float(t0 * out_stride)
-            x1 = float(min(new_w, t1 * out_stride))
-            frac0 = max(0.0, min(1.0, (x0 - float(ink_left)) / ink_span))
-            frac1 = max(0.0, min(1.0, (x1 - float(ink_left)) / ink_span))
-        else:
-            frac0 = max(0.0, min(1.0, float(t0) / float(max(1, t_out))))
-            frac1 = max(0.0, min(1.0, float(t1) / float(max(1, t_out))))
+        if use_char_pos and char_positions is not None:
+            if use_pixel_grid:
+                frac0 = max(0.0, min(1.0, float(t0 * out_stride) / float(max(1, new_w))))
+                frac1 = max(0.0, min(1.0, float(min(new_w, t1 * out_stride)) / float(max(1, new_w))))
+            else:
+                frac0 = max(0.0, min(1.0, float(t0) / float(max(1, t_out))))
+                frac1 = max(0.0, min(1.0, float(t1) / float(max(1, t_out))))
 
-        c0 = lstrip_len + int(round(frac0 * trimmed_len))
-        c1 = lstrip_len + int(round(frac1 * trimmed_len))
-        c0 = max(lstrip_len, min(rstrip_len - 1, c0))
-        c1 = max(c0 + 1, min(rstrip_len, c1))
+            tol = min(0.03, 0.45 / float(max(1, trimmed_len)))
+            hit_idx = [
+                i
+                for i in range(lstrip_len, rstrip_len)
+                if (frac0 - tol) <= float(char_positions[i]) <= (frac1 + tol)
+            ]
+            if hit_idx:
+                c0 = hit_idx[0]
+                c1 = hit_idx[-1] + 1
+            else:
+                mid = 0.5 * (frac0 + frac1)
+                non_space = [i for i in range(lstrip_len, rstrip_len) if not text[i].isspace()]
+                if not non_space:
+                    continue
+                nearest = min(non_space, key=lambda idx: abs(float(char_positions[idx]) - mid))
+                if abs(float(char_positions[nearest]) - mid) > 0.08:
+                    continue
+                c0, c1 = nearest, nearest + 1
+        else:
+            if use_pixel_grid:
+                x0 = float(t0 * out_stride)
+                x1 = float(min(new_w, t1 * out_stride))
+                frac0 = max(0.0, min(1.0, (x0 - float(ink_left)) / ink_span))
+                frac1 = max(0.0, min(1.0, (x1 - float(ink_left)) / ink_span))
+            else:
+                frac0 = max(0.0, min(1.0, float(t0) / float(max(1, t_out))))
+                frac1 = max(0.0, min(1.0, float(t1) / float(max(1, t_out))))
+
+            c0 = lstrip_len + int(round(frac0 * trimmed_len))
+            c1 = lstrip_len + int(round(frac1 * trimmed_len))
+            c0 = max(lstrip_len, min(rstrip_len - 1, c0))
+            c1 = max(c0 + 1, min(rstrip_len, c1))
 
         while c0 < c1 and text[c0].isspace():
             c0 += 1
@@ -421,6 +453,7 @@ def decode_frame_predictions(
             out_stride=out_stride,
             ink_left=ink_left,
             ink_right=ink_right,
+            char_positions=line.char_positions,
         )
         for s_off, e_off, score in spans:
             if kind in ("bold", "italic", "spaced"):
@@ -476,6 +509,7 @@ def decode_frame_predictions(
             out_stride=out_stride,
             ink_left=ink_left,
             ink_right=ink_right,
+            char_positions=line.char_positions,
         )
         for s_off, e_off, score in spans:
             if mapped_kind == "cs":
@@ -701,12 +735,19 @@ class OnnxStyleEngine:
                 continue
 
             nfc_len = max(1, len(unicodedata.normalize("NFC", ln.text)))
+            has_pos = ln.char_positions is not None and len(ln.char_positions) == nfc_len
             for item in line_sugs:
                 if item.get("kind") == "bold":
                     s0 = int(item.get("offset", 0))
                     ln_chars = int(item.get("length", 1))
-                    x0 = max(0, int(round((float(s0) / float(nfc_len)) * float(crop.width))) - 4)
-                    x1 = min(crop.width, int(round((float(s0 + ln_chars) / float(nfc_len)) * float(crop.width))) + 4)
+                    if has_pos and ln.char_positions is not None:
+                        p0 = float(ln.char_positions[max(0, min(nfc_len - 1, s0))])
+                        p1 = float(ln.char_positions[max(0, min(nfc_len - 1, s0 + ln_chars - 1))])
+                        x0 = max(0, int(round(min(p0, p1) * float(crop.width))) - 6)
+                        x1 = min(crop.width, int(round(max(p0, p1) * float(crop.width))) + 6)
+                    else:
+                        x0 = max(0, int(round((float(s0) / float(nfc_len)) * float(crop.width))) - 4)
+                        x1 = min(crop.width, int(round((float(s0 + ln_chars) / float(nfc_len)) * float(crop.width))) + 4)
                     if x1 - x0 < 8:
                         mid = (x0 + x1) // 2
                         x0 = max(0, mid - 4)

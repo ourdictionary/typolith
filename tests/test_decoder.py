@@ -9,6 +9,7 @@ import numpy as np
 from typolith.engines.decoder import (
     CharNgramLM,
     compute_structural_penalty,
+    ctc_align_char_positions,
     ctc_greedy_decode,
     ctc_prefix_beam_decode,
     selective_ctc_decode,
@@ -81,3 +82,45 @@ def test_beam_search_and_selective_decode_fixes_homoglyph_and_lm(tmp_path: Path)
     lm_path = lm.save(tmp_path / "test.charlm.json.gz")
     loaded = CharNgramLM.load(lm_path)
     assert loaded.score_text("podniał") > loaded.score_text("рodniał")
+
+
+def test_ctc_align_char_positions_unpads_combines_and_interpolates() -> None:
+    # Alphabet: 0='', 1='а', 2='б', 3=' ', 4='\u0301' (combining acute), 5='и', 6='\u0306' (combining breve -> NFC й)
+    alphabet = ["", "а", "б", " ", "\u0301", "и", "\u0306"]
+    # T=20 padded frames; content spans [0.1, 0.9] -> frames [2..17].
+    # First token "а" + "\u0301" sits late around t=4..6, space around t=8, "и"+"\u0306"+"б" toward t=14..16.
+    seq = [0, 0, 0, 1, 1, 4, 0, 3, 0, 0, 5, 5, 6, 0, 2, 2, 0, 0, 0, 0]
+    probs = _make_probs([{c: 0.96} for c in seq], len(alphabet))
+
+    greedy_text, _, _ = ctc_greedy_decode(probs, alphabet, normalize_unicode="NFC")
+    # "а́ йб" normalized NFC keeps а+acute (2 chars) + space + й (1 char) + б (1 char) = 5 chars
+    assert len(greedy_text) == 5
+
+    pos = ctc_align_char_positions(
+        probs,
+        greedy_text,
+        alphabet,
+        content_x_start=0.1,
+        content_x_end=0.9,
+    )
+    assert len(pos) == len(greedy_text)
+    assert all(0.0 <= p <= 1.0 for p in pos)
+    assert pos == sorted(pos)
+    # "а́" at t=3..5 (center ~4/20=0.20) -> unpadded (0.20-0.1)/0.8 = 0.125; "б" at t=14..16 (~0.75) -> ~0.81
+    assert pos[0] < 0.25
+    assert pos[-1] > 0.70
+
+    # Substitution + insertion target (e.g. LM fixed 'а' -> 'о' and inserted 'в'): monotonic and matched length
+    edited_target = "о\u0301 йвб"
+    pos_edited = ctc_align_char_positions(
+        probs,
+        edited_target,
+        alphabet,
+        content_x_start=0.1,
+        content_x_end=0.9,
+    )
+    assert len(pos_edited) == len(edited_target)
+    assert pos_edited == sorted(pos_edited)
+    assert pos_edited[0] == pos[0]
+    assert pos_edited[-1] == pos[-1]
+    assert pos_edited[3] < pos_edited[4] < pos_edited[5]
