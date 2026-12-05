@@ -16,6 +16,7 @@ from typolith.proofread import (
     alphabet_sort_key,
     audit_dictionary_order,
     build_dehyphenated_page,
+    detect_dictionary_headwords,
     detect_page_styles,
     join_region_lines_dehyphenated,
 )
@@ -399,3 +400,70 @@ def test_detect_inline_visual_styles_mixed_line(tmp_path: Path) -> None:
     inline_hits = [s for s in report["suggestions"] if str(s["method"]).startswith("visual_inline_")]
     assert any(s["line_id"] == "l2" and s["kind"] == "italic" and s["offset"] == 0 for s in inline_hits)
     assert any(s["line_id"] == "l3" and s["kind"] == "bold" and s["offset"] == 0 for s in inline_hits)
+
+
+def test_hsbm_belarusian_headword_detection_and_tei_lex0(tmp_path: Path) -> None:
+    proj = TypolithProject.create_project(tmp_path / "hsbm_lex0", name="HSBM", script_profile="belarusian-hist")
+    _make_blank_image(proj.pages_dir / "p001.png", w=1200, h=1600)
+    page = Page(
+        id="p001",
+        index=0,
+        image_filename="p001.png",
+        width=1200,
+        height=1600,
+        regions=[
+            TextRegion(
+                id="r1",
+                reading_order=0,
+                lines=[
+                    TextLine(
+                        id="l1",
+                        reading_order=0,
+                        polygon=[(200, 100), (900, 100), (900, 130), (200, 130)],
+                        text="    Безодня наз. Тое, што і бездна (Каліст, I, 52б).",
+                    ),
+                    TextLine(
+                        id="l2",
+                        reading_order=1,
+                        polygon=[(150, 140), (900, 140), (900, 170), (150, 170)],
+                        text="Неадкладны прыклад у тэксце (АЗР, IV, 500, 1615).",
+                    ),
+                    TextLine(
+                        id="l3",
+                        reading_order=2,
+                        polygon=[(200, 180), (900, 180), (900, 210), (200, 210)],
+                        text="Безотволочный, безодволочный прым. Неадкладны.",
+                    ),
+                    TextLine(
+                        id="l4",
+                        reading_order=3,
+                        polygon=[(150, 220), (900, 220), (900, 250), (150, 250)],
+                        text="    Безпаметне гл. безпамятне",
+                    ),
+                    TextLine(
+                        id="l5",
+                        reading_order=4,
+                        polygon=[(200, 260), (900, 260), (900, 290), (200, 290)],
+                        text="Безпамятне, безпаметне прысл. Несвядома.",
+                    ),
+                ],
+            )
+        ],
+        status="ocr",
+    )
+    proj.manifest.pages.append("p001")
+    proj._write_manifest(proj.manifest)
+    proj.save_page(page)
+
+    headwords = detect_dictionary_headwords([proj.get_page("p001")], alphabet_profile="belarusian-hist")
+    found = [h["headword"] for h in headwords]
+    assert found == ["Безодня", "Безотволочный", "Безпаметне", "Безпамятне"]
+
+    audit = audit_dictionary_order(proj, alphabet_profile="belarusian-hist")
+    assert audit["total_headwords"] == 4
+    assert audit["anomaly_count"] == 0
+
+    out_lex0 = tmp_path / "hsbm_lex0.xml"
+    summary = export_project(proj, "tei-lex0", out_lex0)
+    assert summary["entries"] == 4
+

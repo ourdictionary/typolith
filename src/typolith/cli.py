@@ -790,7 +790,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_seg = sub.add_parser("segment", help="Segment project pages into regions, baselines, and raised polygons")
     p_seg.add_argument("project", help="Existing Typolith project directory")
     p_seg.add_argument("--backend", default="auto", choices=["auto", "onnx-layout", "projection", "blla"], help="Layout engine")
-    p_seg.add_argument("--raise-top", type=int, default=None, help="Override raise_top px above baseline")
+    p_seg.add_argument(
+        "--raise-top",
+        "--raise-top-px",
+        dest="raise_top",
+        type=int,
+        default=None,
+        help="Override raise_top px above baseline",
+    )
     p_seg.add_argument(
         "--auto-raise-top",
         action=argparse.BooleanOptionalAction,

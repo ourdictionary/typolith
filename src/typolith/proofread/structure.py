@@ -104,8 +104,9 @@ _ROMAN_NUMERALS = frozenset(
 )
 
 _GRAMMAR_ABBREV_RE = re.compile(
-    r"^(?:м|ж|ср|гл|прил|нар|с|см|мн|ед|несов|сов|безл|межд|предл|союз|част)\."
+    r"^(?:м|ж|ср|гл|прил|нар|с|см|мн|ед|несов|сов|безл|межд|предл|союз|част|наз|прым|прысл|дзеясл|займ|ліч|прыназ|злуч|часц|выкл|пабочн|параўн)\."
 )
+_VARIANT_HEADWORDS_RE = re.compile(r"^(?:,\s*[^\W\d_]+(?:[-–][^\W\d_]+)?){1,4}\s+")
 _ENTRY_PUNCT = {",", ".", "—", "–", "-", "(", "="}
 
 # Historical collation ranks (groups sharing primary rank sit at the same index).
@@ -712,8 +713,9 @@ def detect_dictionary_headwords(
                 if plain_tok in _ROMAN_NUMERALS:
                     continue
 
-                rest = trimmed[tok_end:].lstrip()
-                first_after = trimmed[tok_end : tok_end + 1]
+                after_tok = trimmed[tok_end:]
+                rest = after_tok.lstrip()
+                first_after = after_tok[:1]
                 rest_char = rest[:1]
 
                 # Skip multi-word all-caps chapter headings (>4 all-caps words)
@@ -730,7 +732,11 @@ def detect_dictionary_headwords(
                     for sp in ln.styles
                 )
                 has_entry_punct = (first_after in _ENTRY_PUNCT) or (rest_char in _ENTRY_PUNCT)
-                has_grammar = bool(_GRAMMAR_ABBREV_RE.match(rest))
+                has_grammar = bool(first_after in {"", ",", " ", "\t"} and _GRAMMAR_ABBREV_RE.match(rest))
+                if not has_grammar:
+                    m_var = _VARIANT_HEADWORDS_RE.match(after_tok)
+                    if m_var:
+                        has_grammar = bool(_GRAMMAR_ABBREV_RE.match(after_tok[m_var.end() :].lstrip()))
 
                 line_x0 = _line_x0(ln)
                 is_hanging = (
@@ -740,6 +746,13 @@ def detect_dictionary_headwords(
                     and (tok[0].isupper() if tok else False)
                     and (has_entry_punct or has_grammar)
                 )
+                is_first_line_indent = (
+                    median_x0 is not None
+                    and line_x0 is not None
+                    and (line_x0 - median_x0) >= 12.0
+                    and (tok[0].isupper() if tok else False)
+                    and (has_grammar or has_styled_lead)
+                )
 
                 method: str | None = None
                 if _is_upper_token(tok):
@@ -748,9 +761,10 @@ def detect_dictionary_headwords(
                     method = "styled_lead"
                 elif is_hanging:
                     method = "hanging_indent"
+                elif is_first_line_indent:
+                    method = "first_line_indent"
                 elif tok[0].isupper() and (
-                    re.match(r"^,\s*(?:м|ж|ср|гл|прил|нар|с|см|мн)\.", trimmed[tok_end:])
-                    or re.match(r"^\s+[—–-]\s+", trimmed[tok_end:])
+                    has_grammar or re.match(r"^\s+[—–-]\s+", after_tok)
                 ):
                     method = "entry_pattern"
 

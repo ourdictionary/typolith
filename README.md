@@ -43,7 +43,7 @@ py -3 -m venv .venv
 typolith init ./my-book --name "HSBM Vol. 1" --profile belarusian-hist
 # Accepts image folder, PDF, DjVu, or Kraken/Transkribus PAGE XML folder/ZIP
 typolith import ./my-book ./scans/
-typolith segment ./my-book --raise-top-px 36
+typolith segment ./my-book --raise-top 36
 ```
 
 ### Batch OCR, QA & Multi-Model Import
