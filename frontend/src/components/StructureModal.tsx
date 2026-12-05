@@ -17,6 +17,7 @@ import type {
   AmbiguousStyleSuggestion,
   BookLexiconApplyResponse,
   BookLexiconResponse,
+  BookLmStatus,
   BookNoteLinksResponse,
   DehyphenatedPageResponse,
   DetectStylesResponse,
@@ -64,6 +65,8 @@ export function StructureModal({
   const [lexiconApplyResult, setLexiconApplyResult] = useState<BookLexiconApplyResponse | null>(
     null
   );
+  const [bookLmData, setBookLmData] = useState<BookLmStatus | null>(null);
+  const [bookLmBusy, setBookLmBusy] = useState(false);
   const [spreadData, setSpreadData] = useState<SplitSpreadsResponse | null>(null);
   const [selectedSpreads, setSelectedSpreads] = useState<Record<string, boolean>>({});
   const [spreadApplyResult, setSpreadApplyResult] = useState<SplitSpreadsResponse | null>(null);
@@ -155,7 +158,10 @@ export function StructureModal({
     setLoading(true);
     setError(null);
     try {
-      const res = await fetch(apiUrl("/api/project/book-lexicon"));
+      const [res, lmRes] = await Promise.all([
+        fetch(apiUrl("/api/project/book-lexicon")),
+        fetch(apiUrl("/api/project/book-lm")),
+      ]);
       if (!res.ok) throw await extractApiError(res, lang, "structure");
       const payload = (await res.json()) as BookLexiconResponse;
       setLexiconData(payload);
@@ -164,10 +170,71 @@ export function StructureModal({
         nextSelected[`${r.src}->${r.dst}`] = true;
       }
       setSelectedRules(nextSelected);
+      if (lmRes.ok) {
+        setBookLmData((await lmRes.json()) as BookLmStatus);
+      }
     } catch (err) {
       setError(formatUserError(err, lang, "structure"));
     } finally {
       setLoading(false);
+    }
+  }, [lang]);
+
+  const runTrainBookLm = useCallback(
+    async (force: boolean) => {
+      setBookLmBusy(true);
+      setError(null);
+      try {
+        const res = await fetch(apiUrl("/api/project/book-lm/train"), {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ force }),
+        });
+        if (!res.ok) throw await extractApiError(res, lang, "structure");
+        setBookLmData((await res.json()) as BookLmStatus);
+      } catch (err) {
+        setError(formatUserError(err, lang, "structure"));
+      } finally {
+        setBookLmBusy(false);
+      }
+    },
+    [lang]
+  );
+
+  const runToggleBookLm = useCallback(
+    async (enabled: boolean) => {
+      setBookLmBusy(true);
+      setError(null);
+      try {
+        const res = await fetch(apiUrl("/api/project/book-lm/toggle"), {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ enabled }),
+        });
+        if (!res.ok) throw await extractApiError(res, lang, "structure");
+        setBookLmData((await res.json()) as BookLmStatus);
+      } catch (err) {
+        setError(formatUserError(err, lang, "structure"));
+      } finally {
+        setBookLmBusy(false);
+      }
+    },
+    [lang]
+  );
+
+  const runDeleteBookLm = useCallback(async () => {
+    setBookLmBusy(true);
+    setError(null);
+    try {
+      const res = await fetch(apiUrl("/api/project/book-lm"), {
+        method: "DELETE",
+      });
+      if (!res.ok) throw await extractApiError(res, lang, "structure");
+      setBookLmData((await res.json()) as BookLmStatus);
+    } catch (err) {
+      setError(formatUserError(err, lang, "structure"));
+    } finally {
+      setBookLmBusy(false);
     }
   }, [lang]);
 
@@ -679,6 +746,69 @@ export function StructureModal({
 
       {tab === "lexicon" && (
         <div className="struct-panel">
+          {bookLmData && (
+            <div className="struct-row">
+              <div className="struct-row-main">
+                <div className="struct-row-title">
+                  <strong>{t.structBookLmTitle}</strong>
+                  <span className="muted mono-num">
+                    {bookLmData.exists
+                      ? `${t.structBookLmTrainedSummary} ${bookLmData.trained_pages} ${t.structBookLmPagesUnit} · ${bookLmData.trained_lines} ${t.structBookLmLinesUnit}`
+                      : `${bookLmData.verified_pages}/${bookLmData.min_verified_pages} ${t.structBookLmPagesUnit}`}
+                  </span>
+                </div>
+                <div className="muted">{t.structBookLmDesc}</div>
+                {!bookLmData.exists && !bookLmData.ready_to_train && (
+                  <div className="muted">
+                    {t.structBookLmNeedMore} {bookLmData.min_verified_pages}{" "}
+                    {t.structBookLmNeedMoreTail}
+                  </div>
+                )}
+                <div className="struct-toolbar">
+                  <div className="struct-actions">
+                    <button
+                      type="button"
+                      className="btn-primary"
+                      disabled={
+                        bookLmBusy ||
+                        loading ||
+                        (!bookLmData.ready_to_train && bookLmData.verified_lines < 10)
+                      }
+                      onClick={() => void runTrainBookLm(!bookLmData.ready_to_train)}
+                    >
+                      {bookLmData.exists
+                        ? t.structBookLmRebuildBtn
+                        : bookLmData.ready_to_train
+                          ? t.structBookLmBuildBtn
+                          : t.structBookLmForceBtn}
+                    </button>
+                    {bookLmData.exists && (
+                      <>
+                        <label className="struct-row-title">
+                          <input
+                            type="checkbox"
+                            checked={bookLmData.enabled}
+                            disabled={bookLmBusy || loading}
+                            onChange={(e) => void runToggleBookLm(e.target.checked)}
+                          />
+                          <span>{t.structBookLmEnabledLabel}</span>
+                        </label>
+                        <button
+                          type="button"
+                          className="tb-btn"
+                          disabled={bookLmBusy || loading}
+                          onClick={() => void runDeleteBookLm()}
+                        >
+                          {t.structBookLmDeleteBtn}
+                        </button>
+                      </>
+                    )}
+                  </div>
+                </div>
+              </div>
+            </div>
+          )}
+
           {lexiconData && (
             <>
               <div className="struct-kpis">

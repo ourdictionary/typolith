@@ -816,6 +816,24 @@ export interface BookLexiconApplyResponse {
   stats: ProjectStats;
 }
 
+export interface BookLmStatus {
+  exists: boolean;
+  enabled: boolean;
+  ready_to_train: boolean;
+  min_verified_pages: number;
+  verified_pages: number;
+  verified_lines: number;
+  trained_at: string | null;
+  trained_pages: number;
+  trained_lines: number;
+  order: number;
+  min_count: number;
+  vocab_size: number;
+  book_weight: number;
+  size_bytes: number;
+  path: string | null;
+}
+
 export interface FootnoteLink {
   marker: string;
   raw_marker: string;
