@@ -5556,3 +5556,26 @@ kbd {
     display: none;
   }
 }
+
+.clusters-stats-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.clusters-batch-btn {
+  padding: 3px 9px;
+  font-size: 12px;
+}
+
+.struct-crosspage-banner {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 8px;
+}
+
+.struct-spread-meta {
+  font-size: 12px;
+  margin-top: 2px;
+}

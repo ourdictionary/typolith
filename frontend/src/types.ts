@@ -344,7 +344,7 @@ export interface QaReport {
   truncated: number;
 }
 
-export type WordClusterFilter = "suspect" | "variants" | "low_conf" | "rare" | "all";
+export type WordClusterFilter = "typos" | "suspect" | "variants" | "low_conf" | "rare" | "all";
 
 export type WordClusterReason =
   | "mixed_script"
@@ -375,6 +375,11 @@ export interface WordClusterItem {
   reasons: WordClusterReason[];
   suspect_score: number;
   suggested_fix: string | null;
+  suggested_count?: number | null;
+  suggested_verified_count?: number | null;
+  suggestion_distance?: number | null;
+  suggestion_kind?: "diacritic_ortho" | "ocr_confusion" | "edit_1" | "edit_2" | null;
+  suggestion_confidence?: number | null;
   total_occurrences: number;
   occurrences: WordClusterOccurrence[];
 }
@@ -383,6 +388,7 @@ export interface WordClustersResponse {
   total_tokens: number;
   unique_words: number;
   suspect_words: number;
+  typo_words: number;
   variant_words: number;
   low_conf_words: number;
   rare_words: number;
@@ -396,6 +402,15 @@ export interface WordClustersResponse {
 export interface WordClusterApplyResponse {
   word: string;
   replacement: string;
+  pages_changed: number;
+  lines_changed: number;
+  occurrences_replaced: number;
+  skipped_verified: number;
+  stats: ProjectStats;
+}
+
+export interface WordClusterBatchApplyResponse {
+  fixes_applied: number;
   pages_changed: number;
   lines_changed: number;
   occurrences_replaced: number;
@@ -675,6 +690,10 @@ export interface DehyphenationJoin {
   right_part: string;
   merged_word: string;
   kept_hyphen: boolean;
+  decision_source?: string;
+  cross_page?: boolean;
+  from_page_id?: string;
+  to_page_id?: string;
 }
 
 export interface DehyphenatedRegion {
@@ -690,6 +709,31 @@ export interface DehyphenatedPageResponse {
   total_joins: number;
   regions: DehyphenatedRegion[];
   joins: DehyphenationJoin[];
+  cross_page_joins?: DehyphenationJoin[];
+}
+
+export interface SpreadCandidate {
+  page_id: string;
+  is_spread: boolean;
+  split_x: number;
+  confidence: number;
+  gutter_kind: "bright_margin" | "spine_shadow" | "none";
+  aspect_ratio: number;
+  width: number;
+  height: number;
+  left_width: number;
+  right_width: number;
+  has_verified: boolean;
+}
+
+export interface SplitSpreadsResponse {
+  dry_run: boolean;
+  candidates: SpreadCandidate[];
+  detected_count: number;
+  split_pages: string[];
+  created_pages: string[];
+  skipped_pages: Array<{ page_id: string; reason: string }>;
+  stats: ProjectStats;
 }
 
 export interface DetectedStyleSuggestion {

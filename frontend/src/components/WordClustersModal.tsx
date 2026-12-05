@@ -6,6 +6,7 @@ import { apiUrl } from "../platform";
 import type {
   LangCode,
   WordClusterApplyResponse,
+  WordClusterBatchApplyResponse,
   WordClusterFilter,
   WordClusterItem,
   WordClusterOccurrence,
@@ -18,7 +19,7 @@ interface WordClustersModalProps {
   t: Messages;
   lang: LangCode;
   onJumpLine: (pageId: string, lineId: string) => void;
-  onAfterApply: (res: WordClusterApplyResponse) => Promise<void>;
+  onAfterApply: (res: WordClusterApplyResponse | WordClusterBatchApplyResponse) => Promise<void>;
   onClose: () => void;
 }
 
@@ -43,7 +44,9 @@ export function WordClustersModal({
   const [replacement, setReplacement] = useState("");
   const [includeVerified, setIncludeVerified] = useState(false);
   const [selectedOccKeys, setSelectedOccKeys] = useState<Set<string>>(() => new Set());
-  const [lastResult, setLastResult] = useState<WordClusterApplyResponse | null>(null);
+  const [lastResult, setLastResult] = useState<
+    WordClusterApplyResponse | WordClusterBatchApplyResponse | null
+  >(null);
 
   const loadClusters = useCallback(
     async (mode: WordClusterFilter, search: string, keepWord?: string | null) => {
@@ -194,7 +197,65 @@ export function WordClustersModal({
     }
   };
 
+  const confidentFixes = useMemo(() => {
+    if (!data) return [];
+    return data.clusters.filter(
+      (c) =>
+        Boolean(c.suggested_fix) &&
+        c.suggested_fix !== c.word &&
+        (c.unverified_count > 0 || includeVerified) &&
+        (c.suggestion_confidence ?? 0) >= 0.8
+    );
+  }, [data, includeVerified]);
+
+  const handleApplyBatch = async () => {
+    if (applying || confidentFixes.length === 0) return;
+    setApplying(true);
+    setError(null);
+    try {
+      const res = await fetch(apiUrl("/api/project/word-clusters/apply-batch"), {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          fixes: confidentFixes.map((c) => ({
+            word: c.word,
+            replacement: c.suggested_fix ?? c.word,
+          })),
+          include_verified: includeVerified,
+          mark_verified: false,
+        }),
+      });
+      if (!res.ok) {
+        throw await extractApiError(res, lang, "clusters");
+      }
+      const applied = (await res.json()) as WordClusterBatchApplyResponse;
+      setLastResult(applied);
+      await onAfterApply(applied);
+      await loadClusters(filterMode, query, null);
+    } catch (err) {
+      setError(formatUserError(err, lang, "clusters"));
+    } finally {
+      setApplying(false);
+    }
+  };
+
+  const suggestionKindLabel = (kind: WordClusterItem["suggestion_kind"]): string => {
+    switch (kind) {
+      case "diacritic_ortho":
+        return t.clustersKindDiacritic;
+      case "ocr_confusion":
+        return t.clustersKindOcr;
+      case "edit_1":
+        return t.clustersKindEdit1;
+      case "edit_2":
+        return t.clustersKindEdit2;
+      default:
+        return "";
+    }
+  };
+
   const filters: Array<{ id: WordClusterFilter; label: string; count?: number }> = [
+    { id: "typos", label: t.clustersFilterTypos, count: data?.typo_words },
     { id: "suspect", label: t.clustersFilterSuspect, count: data?.suspect_words },
     { id: "variants", label: t.clustersFilterVariants, count: data?.variant_words },
     { id: "low_conf", label: t.clustersFilterLowConf, count: data?.low_conf_words },
@@ -242,9 +303,24 @@ export function WordClustersModal({
               {t.clustersTotalWords}: {data.unique_words} · {t.clustersTotalTokens}:{" "}
               {data.total_tokens}
             </span>
-            <span>
-              {t.clustersShown}: {data.returned} / {data.total_matched}
-            </span>
+            <div className="clusters-stats-actions">
+              {confidentFixes.length > 0 && (
+                <button
+                  type="button"
+                  className="btn-soft-accent clusters-batch-btn"
+                  disabled={applying}
+                  onClick={() => void handleApplyBatch()}
+                >
+                  <Sparkles size={13} />
+                  <span>
+                    {t.clustersApplyConfident} ({confidentFixes.length})
+                  </span>
+                </button>
+              )}
+              <span>
+                {t.clustersShown}: {data.returned} / {data.total_matched}
+              </span>
+            </div>
           </div>
         )}
 
@@ -253,8 +329,9 @@ export function WordClustersModal({
           <div className="clusters-success-banner">
             <Check size={15} />
             <span>
-              {t.clustersAppliedMsg}: {lastResult.occurrences_replaced} ({lastResult.lines_changed}{" "}
-              {t.linesCount}, {lastResult.pages_changed} {t.pagesCount})
+              {"fixes_applied" in lastResult ? t.clustersBatchAppliedMsg : t.clustersAppliedMsg}:{" "}
+              {lastResult.occurrences_replaced} ({lastResult.lines_changed} {t.linesCount},{" "}
+              {lastResult.pages_changed} {t.pagesCount})
             </span>
           </div>
         )}
@@ -292,6 +369,7 @@ export function WordClustersModal({
                       {item.suggested_fix && (
                         <span className="cluster-suggestion-chip">
                           → {item.suggested_fix}
+                          {item.suggested_count ? ` (×${item.suggested_count})` : ""}
                         </span>
                       )}
                     </div>
@@ -325,6 +403,13 @@ export function WordClustersModal({
                         <Sparkles size={14} />
                         <span>
                           {t.clustersUseSuggestion}: {activeCluster.suggested_fix}
+                          {activeCluster.suggested_count ? ` (×${activeCluster.suggested_count})` : ""}
+                          {activeCluster.suggestion_kind
+                            ? ` · ${suggestionKindLabel(activeCluster.suggestion_kind)}`
+                            : ""}
+                          {activeCluster.suggestion_confidence != null
+                            ? ` ${Math.round(activeCluster.suggestion_confidence * 100)}%`
+                            : ""}
                         </span>
                       </button>
                     )}

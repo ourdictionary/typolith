@@ -95,8 +95,13 @@ interface ImportModalProps {
   t: Messages;
   busy: boolean;
   onClose: () => void;
-  onUploadFiles: (files: FileList, dpi: number, markVerified: boolean) => Promise<void>;
-  onImportPath: (path: string, dpi: number) => Promise<void>;
+  onUploadFiles: (
+    files: FileList,
+    dpi: number,
+    markVerified: boolean,
+    splitSpreads?: boolean
+  ) => Promise<void>;
+  onImportPath: (path: string, dpi: number, splitSpreads?: boolean) => Promise<void>;
 }
 
 export function ImportModal({
@@ -109,6 +114,7 @@ export function ImportModal({
   const [selectedFiles, setSelectedFiles] = useState<FileList | null>(null);
   const [dpi, setDpi] = useState(300);
   const [markVerified, setMarkVerified] = useState(false);
+  const [splitSpreads, setSplitSpreads] = useState(false);
   const [localPath, setLocalPath] = useState("");
 
   return (
@@ -154,6 +160,15 @@ export function ImportModal({
         </label>
       </div>
 
+      <label className="checkbox-field">
+        <input
+          type="checkbox"
+          checked={splitSpreads}
+          onChange={(e) => setSplitSpreads(e.target.checked)}
+        />
+        <span>{t.importSplitSpreads}</span>
+      </label>
+
       <div className="modal-actions-row">
         <button
           type="button"
@@ -161,7 +176,7 @@ export function ImportModal({
           disabled={busy || !selectedFiles || selectedFiles.length === 0}
           onClick={async () => {
             if (selectedFiles) {
-              await onUploadFiles(selectedFiles, dpi, markVerified);
+              await onUploadFiles(selectedFiles, dpi, markVerified, splitSpreads);
               onClose();
             }
           }}
@@ -187,7 +202,7 @@ export function ImportModal({
             className="tb-btn"
             disabled={busy || !localPath.trim()}
             onClick={async () => {
-              await onImportPath(localPath.trim(), dpi);
+              await onImportPath(localPath.trim(), dpi, splitSpreads);
               onClose();
             }}
           >

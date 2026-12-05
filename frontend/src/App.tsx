@@ -1361,7 +1361,7 @@ export default function App() {
   );
 
   const handleUploadFiles = useCallback(
-    async (files: FileList, dpi = 300, markVerified = false) => {
+    async (files: FileList, dpi = 300, markVerified = false, splitSpreads = false) => {
       setBusyAction("import");
       setActivity({
         kind: "import",
@@ -1381,6 +1381,7 @@ export default function App() {
         }
         fd.append("dpi", String(dpi));
         fd.append("mark_verified", String(markVerified));
+        fd.append("split_spreads", String(splitSpreads));
         const res = await fetch(apiUrl("/api/upload"), { method: "POST", body: fd });
         if (!res.ok) {
           throw await extractApiError(res, lang, "upload");
@@ -1451,7 +1452,7 @@ export default function App() {
   );
 
   const handleImportPath = useCallback(
-    async (sourcePath: string, dpi = 300) => {
+    async (sourcePath: string, dpi = 300, splitSpreads = false) => {
       setBusyAction("import");
       setActivity({
         kind: "import",
@@ -1468,7 +1469,7 @@ export default function App() {
         const res = await fetch(apiUrl("/api/import"), {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ source_path: sourcePath, dpi }),
+          body: JSON.stringify({ source_path: sourcePath, dpi, split_spreads: splitSpreads }),
         });
         if (!res.ok) {
           throw await extractApiError(res, lang, "import");
@@ -2360,7 +2361,8 @@ export default function App() {
               ).then((r) => r.json())) as Page;
               setActivePage(refreshed);
             }
-            showNotice(`${t.clustersAppliedMsg}: ${res.occurrences_replaced} (${res.lines_changed})`);
+            const prefix = "fixes_applied" in res ? t.clustersBatchAppliedMsg : t.clustersAppliedMsg;
+            showNotice(`${prefix}: ${res.occurrences_replaced} (${res.lines_changed})`);
           }}
           onClose={() => setActiveModal(null)}
         />
@@ -2383,6 +2385,18 @@ export default function App() {
               ).then((r) => r.json())) as Page;
               setActivePage(refreshed);
             }
+          }}
+          onSpreadsSplit={async (res) => {
+            await loadOverview();
+            if (res.created_pages.length > 0 && activePageId && res.split_pages.includes(activePageId)) {
+              setActivePageId(res.created_pages[0]);
+            } else if (activePageId) {
+              const resp = await fetch(apiUrl(`/api/pages/${encodeURIComponent(activePageId)}`));
+              if (resp.ok) {
+                setActivePage((await resp.json()) as Page);
+              }
+            }
+            showNotice(`${t.structSpreadsSplitDone}: ${res.split_pages.length} → ${res.created_pages.length}`);
           }}
           onClose={() => setActiveModal(null)}
         />

@@ -6,6 +6,7 @@ import argparse
 import errno
 import json
 import os
+import re
 import socket
 import sys
 import threading
@@ -26,7 +27,10 @@ from typolith.eval import (
 from typolith.exporters import export_project
 from typolith.proofread import (
     VALID_ALPHABET_PROFILES,
+    VALID_CLUSTER_FILTERS,
+    analyze_word_clusters,
     apply_book_lexicon,
+    apply_word_cluster_batch,
     audit_dictionary_order,
     detect_page_styles,
     learn_book_lexicon,
@@ -53,8 +57,113 @@ def _cmd_import(args: argparse.Namespace) -> int:
     if args.pagexml:
         pages = proj.import_pagexml_bundle(src_path, mark_verified=args.mark_verified)
     else:
-        pages = proj.import_source(src_path, dpi=args.dpi, mark_verified=args.mark_verified)
+        pages = proj.import_source(
+            src_path,
+            dpi=args.dpi,
+            mark_verified=args.mark_verified,
+            split_spreads=args.split_spreads,
+            reading_direction="rtl" if args.rtl else "ltr",
+        )
     print(f"Imported {len(pages)} page(s) into {proj.root}: {[p.id for p in pages]}")
+    return 0
+
+
+def _resolve_pages_or_range(proj: TypolithProject, pages_arg: str | None) -> list[str] | None:
+    if not pages_arg:
+        return None
+    raw = pages_arg.strip()
+    if re.fullmatch(r"[\d,\s-]+", raw):
+        all_pages = list(proj.manifest.pages)
+        idxs = parse_page_range(raw, len(all_pages))
+        return [all_pages[i] for i in idxs]
+    return _resolve_target_pages(proj, pages_arg)
+
+
+def _cmd_split_spreads(args: argparse.Namespace) -> int:
+    proj = TypolithProject.open_project(Path(args.project))
+    page_ids = _resolve_pages_or_range(proj, args.pages)
+    res = proj.split_spreads(
+        page_ids=page_ids,
+        dry_run=args.dry_run,
+        force=args.force,
+        min_aspect=args.min_aspect,
+        reading_direction="rtl" if args.rtl else "ltr",
+        overlap_px=args.overlap_px,
+        overwrite_verified=args.overwrite_verified,
+    )
+    if args.json:
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return 0
+    if res["dry_run"]:
+        cands = [c["page_id"] for c in res["candidates"] if c.get("is_spread")]
+        print(f"Detected {res['detected_count']} spread(s): {cands}")
+    else:
+        print(
+            f"Split {len(res['split_pages'])} spread(s) -> {len(res['created_pages'])} page(s): "
+            f"{res['created_pages']} (skipped={len(res['skipped_pages'])})"
+        )
+    return 0
+
+
+def _cmd_typos(args: argparse.Namespace) -> int:
+    proj = TypolithProject.open_project(Path(args.project))
+    report = analyze_word_clusters(
+        proj,
+        filter_mode=args.filter,
+        query=args.q,
+        limit=args.limit,
+    )
+    applied_report: dict | None = None
+    if args.apply_min_conf is not None:
+        all_candidates = analyze_word_clusters(
+            proj,
+            filter_mode=args.filter,
+            query=args.q,
+            limit=500,
+        )
+        fixes = [
+            (str(c["word"]), str(c["suggested_fix"]))
+            for c in all_candidates["clusters"]
+            if c.get("suggested_fix")
+            and str(c["suggested_fix"]) != str(c["word"])
+            and float(c.get("suggestion_confidence") or 0.0) >= float(args.apply_min_conf)
+        ]
+        applied_report = apply_word_cluster_batch(
+            proj,
+            fixes=fixes,
+            include_verified=args.include_verified,
+            mark_verified=False,
+        )
+        report["applied"] = applied_report
+
+    if args.json:
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+        return 0
+
+    print(
+        f"Clusters ({args.filter}): {report['returned']}/{report['total_matched']} matched "
+        f"(typos={report.get('typo_words', 0)}, unique={report['unique_words']})"
+    )
+    for item in report["clusters"]:
+        sug = item.get("suggested_fix")
+        if sug:
+            scnt = item.get("suggested_count")
+            sconf = item.get("suggestion_confidence")
+            skind = item.get("suggestion_kind") or ""
+            conf_str = f"{float(sconf) * 100:.0f}%" if sconf is not None else "-"
+            print(
+                f"  {item['word']} (x{item['count']}) -> {sug} "
+                f"(x{scnt if scnt is not None else '?'}) [{skind}, {conf_str}]"
+            )
+        else:
+            print(f"  {item['word']} (x{item['count']}) [{'/'.join(item.get('reasons', []))}]")
+    if applied_report is not None:
+        print(
+            f"Applied batch fixes={applied_report['fixes_applied']} "
+            f"occurrences={applied_report['occurrences_replaced']} "
+            f"lines={applied_report['lines_changed']} "
+            f"skipped_verified={applied_report['skipped_verified']}"
+        )
     return 0
 
 
@@ -823,7 +932,32 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Mark imported non-empty PAGE XML lines as verified",
     )
+    p_imp.add_argument(
+        "--split-spreads",
+        action="store_true",
+        help="Automatically split detected 2-page spread images into separate pages",
+    )
+    p_imp.add_argument(
+        "--rtl",
+        action="store_true",
+        help="Use right-to-left page ordering when splitting 2-page spreads",
+    )
     p_imp.set_defaults(func=_cmd_import)
+
+    p_sp = sub.add_parser(
+        "split-spreads",
+        help="Detect and split 2-page spread scans into individual pages (backing up originals)",
+    )
+    p_sp.add_argument("project", help="Existing Typolith project directory")
+    p_sp.add_argument("--pages", default=None, help="Comma-separated page IDs or 1-based range (default: all)")
+    p_sp.add_argument("--dry-run", action="store_true", help="Detect spreads without modifying project files")
+    p_sp.add_argument("--force", action="store_true", help="Force splitting all selected pages even below detection threshold")
+    p_sp.add_argument("--rtl", action="store_true", help="Right-to-left page order (right half first)")
+    p_sp.add_argument("--min-aspect", type=float, default=1.25, help="Minimum width/height ratio to consider a spread (default: 1.25)")
+    p_sp.add_argument("--overlap-px", type=int, default=0, help="Horizontal overlap margin in px (default: 0)")
+    p_sp.add_argument("--overwrite-verified", action="store_true", help="Allow splitting pages containing Verified lines")
+    p_sp.add_argument("--json", action="store_true", help="Print full machine-readable JSON output")
+    p_sp.set_defaults(func=_cmd_split_spreads)
 
     p_st = sub.add_parser("stats", help="Print project index statistics as JSON")
     p_st.add_argument("project", help="Existing Typolith project directory")
@@ -1142,6 +1276,33 @@ def build_parser() -> argparse.ArgumentParser:
         help="Apply learned rules to unverified lines (preserving Verified lines)",
     )
     p_bl.set_defaults(func=_cmd_book_lexicon)
+
+    p_ty = sub.add_parser(
+        "typos",
+        help="Detect and optionally fix book-wide OCR typos via frequency dictionary",
+    )
+    p_ty.add_argument("project", help="Existing Typolith project directory")
+    p_ty.add_argument(
+        "--filter",
+        choices=list(VALID_CLUSTER_FILTERS),
+        default="typos",
+        help="Cluster filter mode (default: typos)",
+    )
+    p_ty.add_argument("--q", default="", help="Optional diacritic-insensitive word filter")
+    p_ty.add_argument("--limit", type=int, default=50, help="Maximum clusters to show (default: 50)")
+    p_ty.add_argument(
+        "--apply-min-conf",
+        type=float,
+        default=None,
+        help="Apply suggestions with confidence >= threshold in batch",
+    )
+    p_ty.add_argument(
+        "--include-verified",
+        action="store_true",
+        help="Also update Verified lines when using --apply-min-conf",
+    )
+    p_ty.add_argument("--json", action="store_true", help="Print full machine-readable JSON output")
+    p_ty.set_defaults(func=_cmd_typos)
 
     p_ih = sub.add_parser("import-hypotheses", help="Import secondary model readings from TSV and flag disagreements")
     p_ih.add_argument("project", help="Existing Typolith project directory")

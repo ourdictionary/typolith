@@ -17,7 +17,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from typolith import __version__
 from typolith.engines.base import OpenAIVLMConfig
@@ -33,8 +33,10 @@ from typolith.ir.models import ColorSpan, LineStatus, PageStatus, Point, TextReg
 from typolith.proofread import (
     analyze_word_clusters,
     apply_book_lexicon,
+    apply_word_cluster_batch,
     apply_word_cluster_fix,
     audit_dictionary_order,
+    build_book_vocabulary,
     build_dehyphenated_page,
     detect_page_styles,
     learn_book_lexicon,
@@ -117,6 +119,19 @@ class ReplaceRequest(BaseModel):
 class ImportRequest(BaseModel):
     source_path: str
     dpi: int = 300
+    split_spreads: bool = False
+    reading_direction: Literal["ltr", "rtl"] = "ltr"
+
+
+class SplitSpreadsRequest(BaseModel):
+    page_ids: list[str] | None = None
+    dry_run: bool = False
+    force: bool = False
+    split_x: int | None = Field(default=None, ge=1)
+    min_aspect: float = Field(default=1.25, ge=1.0, le=5.0)
+    reading_direction: Literal["ltr", "rtl"] = "ltr"
+    overlap_px: int = Field(default=0, ge=0, le=200)
+    overwrite_verified: bool = False
 
 
 class SegmentRequest(BaseModel):
@@ -240,6 +255,17 @@ class WordClusterApplyRequest(BaseModel):
     word: str
     replacement: str
     targets: list[WordClusterTarget] | None = None
+    include_verified: bool = False
+    mark_verified: bool = False
+
+
+class WordClusterBatchFixItem(BaseModel):
+    word: str
+    replacement: str
+
+
+class WordClusterBatchApplyRequest(BaseModel):
+    fixes: list[WordClusterBatchFixItem]
     include_verified: bool = False
     mark_verified: bool = False
 
@@ -1068,6 +1094,22 @@ def create_app(
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=_exc_message(exc)) from exc
 
+    @app.post("/api/project/word-clusters/apply-batch")
+    def apply_word_clusters_batch_endpoint(body: WordClusterBatchApplyRequest) -> dict:
+        proj = _project()
+        fixes = [(item.word, item.replacement) for item in body.fixes]
+        try:
+            return apply_word_cluster_batch(
+                proj,
+                fixes=fixes,
+                include_verified=body.include_verified,
+                mark_verified=body.mark_verified,
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=_exc_message(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=_exc_message(exc)) from exc
+
     @app.get("/api/project/dictionary-audit")
     def project_dictionary_audit_endpoint(
         alphabet: str = Query(default="auto"),
@@ -1082,13 +1124,31 @@ def create_app(
             raise HTTPException(status_code=400, detail=_exc_message(exc)) from exc
 
     @app.get("/api/pages/{page_id}/dehyphenated")
-    def page_dehyphenated_endpoint(page_id: str) -> dict:
+    def page_dehyphenated_endpoint(
+        page_id: str,
+        cross_page: bool = Query(default=True),
+    ) -> dict:
         proj = _project()
         try:
             page = proj.get_page(page_id)
         except (KeyError, FileNotFoundError) as exc:
             raise HTTPException(status_code=404, detail=_exc_message(exc)) from exc
-        return build_dehyphenated_page(page)
+        prev_page = None
+        next_page = None
+        if cross_page and page_id in proj.manifest.pages:
+            idx = proj.manifest.pages.index(page_id)
+            if idx > 0:
+                prev_page = proj.get_page(proj.manifest.pages[idx - 1])
+            if idx + 1 < len(proj.manifest.pages):
+                next_page = proj.get_page(proj.manifest.pages[idx + 1])
+        bw, bh = build_book_vocabulary(proj)
+        return build_dehyphenated_page(
+            page,
+            prev_page=prev_page,
+            next_page=next_page,
+            book_words=bw,
+            book_hyphenated=bh,
+        )
 
     @app.get("/api/pages/{page_id}/preview")
     def page_preview_endpoint(
@@ -1584,7 +1644,12 @@ def create_app(
         proj = _project()
         src = Path(body.source_path)
         try:
-            pages = proj.import_source(src, dpi=body.dpi)
+            pages = proj.import_source(
+                src,
+                dpi=body.dpi,
+                split_spreads=body.split_spreads,
+                reading_direction=body.reading_direction,
+            )
         except FileNotFoundError as exc:
             raise HTTPException(status_code=404, detail=_exc_message(exc)) from exc
         except ValueError as exc:
@@ -1596,6 +1661,8 @@ def create_app(
         files: list[UploadFile] = File(...),
         dpi: int = Form(default=300),
         mark_verified: bool = Form(default=False),
+        split_spreads: bool = Form(default=False),
+        reading_direction: Literal["ltr", "rtl"] = Form(default="ltr"),
     ) -> dict:
         proj = _project()
         payloads: list[tuple[str, bytes]] = []
@@ -1603,12 +1670,38 @@ def create_app(
             data = await f.read()
             payloads.append((f.filename or "upload.bin", data))
         try:
-            pages = proj.import_uploaded_files(payloads, dpi=dpi, mark_verified=mark_verified)
+            pages = proj.import_uploaded_files(
+                payloads,
+                dpi=dpi,
+                mark_verified=mark_verified,
+                split_spreads=split_spreads,
+                reading_direction=reading_direction,
+            )
         except FileNotFoundError as exc:
             raise HTTPException(status_code=404, detail=_exc_message(exc)) from exc
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=_exc_message(exc)) from exc
         return {"imported": [p.id for p in pages], "stats": proj.index.get_stats()}
+
+    @app.post("/api/project/split-spreads")
+    def project_split_spreads_endpoint(body: SplitSpreadsRequest | None = None) -> dict:
+        proj = _project()
+        req = body or SplitSpreadsRequest()
+        try:
+            return proj.split_spreads(
+                page_ids=req.page_ids,
+                dry_run=req.dry_run,
+                force=req.force,
+                split_x=req.split_x,
+                min_aspect=req.min_aspect,
+                reading_direction=req.reading_direction,
+                overlap_px=req.overlap_px,
+                overwrite_verified=req.overwrite_verified,
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=_exc_message(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=_exc_message(exc)) from exc
 
     @app.post("/api/reindex")
     def reindex_project() -> dict:

@@ -1,4 +1,13 @@
-import { AlertTriangle, BookA, BookMarked, CheckCircle2, Sparkles, WrapText } from "lucide-react";
+import {
+  AlertTriangle,
+  BookA,
+  BookMarked,
+  CheckCircle2,
+  Columns2,
+  RefreshCw,
+  Sparkles,
+  WrapText,
+} from "lucide-react";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { extractApiError, formatUserError } from "../errors";
 import type { Messages } from "../i18n";
@@ -12,11 +21,12 @@ import type {
   DictionaryAlphabetProfile,
   DictionaryAuditResponse,
   LangCode,
+  SplitSpreadsResponse,
 } from "../types";
 import { CustomSelect, type SelectOption } from "./CustomSelect";
 import { ModalFrame } from "./Modals";
 
-type StructureTab = "alphabet" | "dehyphen" | "styles" | "lexicon";
+type StructureTab = "alphabet" | "dehyphen" | "styles" | "lexicon" | "spreads";
 
 interface StructureModalProps {
   t: Messages;
@@ -24,6 +34,7 @@ interface StructureModalProps {
   activePageId: string | null;
   onJumpLine: (pageId: string, lineId: string) => void;
   onRefreshPage: () => Promise<void>;
+  onSpreadsSplit?: (res: SplitSpreadsResponse) => Promise<void>;
   onClose: () => void;
 }
 
@@ -33,6 +44,7 @@ export function StructureModal({
   activePageId,
   onJumpLine,
   onRefreshPage,
+  onSpreadsSplit,
   onClose,
 }: StructureModalProps) {
   const [tab, setTab] = useState<StructureTab>("alphabet");
@@ -49,6 +61,9 @@ export function StructureModal({
   const [lexiconApplyResult, setLexiconApplyResult] = useState<BookLexiconApplyResponse | null>(
     null
   );
+  const [spreadData, setSpreadData] = useState<SplitSpreadsResponse | null>(null);
+  const [selectedSpreads, setSelectedSpreads] = useState<Record<string, boolean>>({});
+  const [spreadApplyResult, setSpreadApplyResult] = useState<SplitSpreadsResponse | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -85,7 +100,7 @@ export function StructureModal({
     setError(null);
     try {
       const res = await fetch(
-        apiUrl(`/api/pages/${encodeURIComponent(pageId)}/dehyphenated`)
+        apiUrl(`/api/pages/${encodeURIComponent(pageId)}/dehyphenated?cross_page=true`)
       );
       if (!res.ok) throw await extractApiError(res, lang, "structure");
       setDehypData((await res.json()) as DehyphenatedPageResponse);
@@ -180,6 +195,65 @@ export function StructureModal({
     }
   }, [lexiconData, selectedRules, onRefreshPage, loadLexicon, lang]);
 
+  const loadSpreads = useCallback(async () => {
+    setLoading(true);
+    setError(null);
+    try {
+      const res = await fetch(apiUrl("/api/project/split-spreads"), {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ dry_run: true }),
+      });
+      if (!res.ok) throw await extractApiError(res, lang, "structure");
+      const payload = (await res.json()) as SplitSpreadsResponse;
+      setSpreadData(payload);
+      const nextSelected: Record<string, boolean> = {};
+      for (const c of payload.candidates) {
+        if (c.is_spread && !c.has_verified) {
+          nextSelected[c.page_id] = true;
+        }
+      }
+      setSelectedSpreads(nextSelected);
+    } catch (err) {
+      setError(formatUserError(err, lang, "structure"));
+    } finally {
+      setLoading(false);
+    }
+  }, [lang]);
+
+  const runSplitSpreads = useCallback(async () => {
+    if (!spreadData) return;
+    const chosen = spreadData.candidates
+      .filter((c) => c.is_spread && selectedSpreads[c.page_id])
+      .map((c) => c.page_id);
+    if (chosen.length === 0) return;
+
+    setLoading(true);
+    setError(null);
+    try {
+      const res = await fetch(apiUrl("/api/project/split-spreads"), {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ page_ids: chosen, dry_run: false }),
+      });
+      if (!res.ok) throw await extractApiError(res, lang, "structure");
+      const applied = (await res.json()) as SplitSpreadsResponse;
+      setSpreadApplyResult(applied);
+      if (applied.split_pages.length > 0) {
+        if (onSpreadsSplit) {
+          await onSpreadsSplit(applied);
+        } else {
+          await onRefreshPage();
+        }
+      }
+      await loadSpreads();
+    } catch (err) {
+      setError(formatUserError(err, lang, "structure"));
+    } finally {
+      setLoading(false);
+    }
+  }, [spreadData, selectedSpreads, onSpreadsSplit, onRefreshPage, loadSpreads, lang]);
+
   useEffect(() => {
     setOnlyAmbiguous(false);
   }, [activePageId]);
@@ -191,8 +265,10 @@ export function StructureModal({
       void loadDehyphen(activePageId);
     } else if (tab === "lexicon") {
       void loadLexicon();
+    } else if (tab === "spreads") {
+      void loadSpreads();
     }
-  }, [tab, alphabet, activePageId, loadAudit, loadDehyphen, loadLexicon]);
+  }, [tab, alphabet, activePageId, loadAudit, loadDehyphen, loadLexicon, loadSpreads]);
 
   return (
     <ModalFrame title={t.structureTitle} subtitle={t.structureSub} onClose={onClose} wide>
@@ -236,6 +312,16 @@ export function StructureModal({
         >
           <BookMarked size={14} />
           <span>{t.structTabLexicon}</span>
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={tab === "spreads"}
+          className={tab === "spreads" ? "filter-pill active" : "filter-pill"}
+          onClick={() => setTab("spreads")}
+        >
+          <Columns2 size={14} />
+          <span>{t.structTabSpreads}</span>
         </button>
       </div>
 
@@ -361,8 +447,23 @@ export function StructureModal({
                 <span className="struct-kpi">
                   <strong>{dehyphData.total_joins}</strong> {t.structJoinsCount}
                 </span>
+                {(dehyphData.cross_page_joins?.length ?? 0) > 0 && (
+                  <span className="struct-kpi ok">
+                    <strong>{dehyphData.cross_page_joins?.length}</strong> {t.structCrossPageJoins}
+                  </span>
+                )}
                 <span className="muted">{t.structOriginalPreservedNote}</span>
               </div>
+              {dehyphData.cross_page_joins && dehyphData.cross_page_joins.length > 0 && (
+                <div className="struct-crosspage-banner">
+                  {dehyphData.cross_page_joins.map((j, idx) => (
+                    <span key={`cp-${idx}`} className="cluster-suggestion-chip archival-text">
+                      {j.from_page_id ?? "?"} → {j.to_page_id ?? "?"}: {j.left_part}- + {j.right_part} →{" "}
+                      <strong>{j.merged_word}</strong>
+                    </span>
+                  ))}
+                </div>
+              )}
               {dehyphData.joins.length > 0 && (
                 <div className="struct-joins-list">
                   {dehyphData.joins.map((j, idx) => (
@@ -371,6 +472,9 @@ export function StructureModal({
                         {j.left_part}- + {j.right_part} → <strong>{j.merged_word}</strong>
                         {j.kept_hyphen && (
                           <span className="cluster-reason-tag">{t.structKeptHyphen}</span>
+                        )}
+                        {j.decision_source === "book_lexicon" && (
+                          <span className="cluster-reason-tag">{t.structDecisionBookLexicon}</span>
                         )}
                       </div>
                       <button
@@ -672,6 +776,103 @@ export function StructureModal({
                     </>
                   )}
                 </>
+              )}
+            </>
+          )}
+        </div>
+      )}
+
+      {tab === "spreads" && (
+        <div className="struct-panel">
+          {spreadData && (
+            <>
+              <div className="struct-toolbar">
+                <div className="struct-kpis">
+                  <span className={spreadData.detected_count > 0 ? "struct-kpi warn" : "struct-kpi ok"}>
+                    <strong>{spreadData.detected_count}</strong> {t.structSpreadsDetected}
+                  </span>
+                  <span className="muted">{t.structSpreadsBackupNote}</span>
+                </div>
+                <div className="struct-actions">
+                  <button
+                    type="button"
+                    className="tb-btn"
+                    disabled={loading}
+                    onClick={() => void loadSpreads()}
+                  >
+                    <RefreshCw size={13} />
+                    <span>{t.structSpreadsRescan}</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="btn-primary"
+                    disabled={
+                      loading ||
+                      !spreadData.candidates.some((c) => c.is_spread && selectedSpreads[c.page_id])
+                    }
+                    onClick={() => void runSplitSpreads()}
+                  >
+                    <Columns2 size={14} />
+                    <span>{t.structSpreadsSplitSelected}</span>
+                  </button>
+                </div>
+              </div>
+
+              {spreadApplyResult && (
+                <div className="struct-ok-box">
+                  <CheckCircle2 size={16} />
+                  <span>
+                    {t.structSpreadsSplitDone}: <strong>{spreadApplyResult.split_pages.length}</strong>{" "}
+                    · {t.structSpreadsPagesCreated}:{" "}
+                    <strong>{spreadApplyResult.created_pages.length}</strong>
+                  </span>
+                </div>
+              )}
+
+              {spreadData.candidates.filter((c) => c.is_spread).length === 0 ? (
+                <div className="struct-ok-box">
+                  <CheckCircle2 size={18} />
+                  <span>{t.structSpreadsNone}</span>
+                </div>
+              ) : (
+                <div className="struct-list">
+                  {spreadData.candidates
+                    .filter((c) => c.is_spread)
+                    .map((c) => {
+                      const gutterLabel =
+                        c.gutter_kind === "spine_shadow"
+                          ? t.structSpreadsGutterShadow
+                          : t.structSpreadsGutterBright;
+                      return (
+                        <label key={c.page_id} className="struct-row">
+                          <div className="struct-row-main">
+                            <div className="struct-row-title">
+                              <input
+                                type="checkbox"
+                                checked={Boolean(selectedSpreads[c.page_id])}
+                                disabled={c.has_verified}
+                                onChange={(e) =>
+                                  setSelectedSpreads((prev) => ({
+                                    ...prev,
+                                    [c.page_id]: e.target.checked,
+                                  }))
+                                }
+                              />
+                              <strong className="mono-num">{c.page_id}</strong>
+                              <span className="cluster-reason-tag">{gutterLabel}</span>
+                              <span className="muted mono-num">
+                                {c.width}×{c.height} px ({Math.round(c.confidence * 100)}%)
+                              </span>
+                            </div>
+                            <div className="struct-spread-meta muted mono-num">
+                              L: {c.left_width}px | R: {c.right_width}px (x={c.split_x})
+                              {c.has_verified ? ` · ${t.structSpreadsVerifiedSkip}` : ""}
+                            </div>
+                          </div>
+                        </label>
+                      );
+                    })}
+                </div>
               )}
             </>
           )}
