@@ -455,7 +455,12 @@ def analyze_page_scan_quality(image: Image.Image) -> dict[str, Any]:
 
     if ink_p98 >= 75.0:
         high_thr = min(64.0, 0.34 * ink_p98)
-        faint_mask = (ink_depth > 14.0) & (ink_depth < high_thr) & (alpha_red < 0.2)
+        strong_pil = Image.fromarray(
+            np.where(ink_depth >= high_thr, 255, 0).astype(np.uint8),
+            mode="L",
+        )
+        near_strong = np.asarray(strong_pil.filter(ImageFilter.MaxFilter(size=5)), dtype=np.uint8) > 0
+        faint_mask = (ink_depth > 14.0) & (ink_depth < high_thr) & (~near_strong) & (alpha_red < 0.2)
         bleed_fraction = float(np.mean(faint_mask))
     else:
         bleed_fraction = 0.0
@@ -485,6 +490,44 @@ def analyze_page_scan_quality(image: Image.Image) -> dict[str, Any]:
     }
 
 
+def _ink_retention_ok(src_rgb: Image.Image, out_rgb: Image.Image) -> tuple[bool, float]:
+    """Verify deep scan restoration preserved genuine dark-stroke ink contrast."""
+    w, h = src_rgb.size
+    scale = min(1.0, 512.0 / float(max(1, w, h)))
+    if scale < 1.0:
+        sw = max(32, int(round(w * scale)))
+        sh = max(32, int(round(h * scale)))
+        src_s = src_rgb.resize((sw, sh), Image.Resampling.BILINEAR)
+        out_s = out_rgb.resize((sw, sh), Image.Resampling.BILINEAR)
+    else:
+        src_s = src_rgb
+        out_s = out_rgb
+
+    bg_src = _estimate_page_background_2d(src_s)
+    bg_out = _estimate_page_background_2d(out_s)
+    bg_src_lum = 0.299 * bg_src[:, :, 0] + 0.587 * bg_src[:, :, 1] + 0.114 * bg_src[:, :, 2]
+    bg_out_lum = 0.299 * bg_out[:, :, 0] + 0.587 * bg_out[:, :, 1] + 0.114 * bg_out[:, :, 2]
+
+    src_f = np.asarray(src_s, dtype=np.float32)
+    out_f = np.asarray(out_s, dtype=np.float32)
+    src_lum = 0.299 * src_f[:, :, 0] + 0.587 * src_f[:, :, 1] + 0.114 * src_f[:, :, 2]
+    out_lum = 0.299 * out_f[:, :, 0] + 0.587 * out_f[:, :, 1] + 0.114 * out_f[:, :, 2]
+
+    ink_src = np.maximum(0.0, bg_src_lum - src_lum)
+    ink_out = np.maximum(0.0, bg_out_lum - out_lum)
+    p98_src = float(np.percentile(ink_src, 98.0))
+    p98_out = float(np.percentile(ink_out, 98.0))
+    if p98_src < 28.0:
+        return True, 1.0
+
+    strong = ink_src >= max(24.0, 0.45 * p98_src)
+    if np.any(strong):
+        ratio = float(np.mean(ink_out[strong])) / max(1.0, float(np.mean(ink_src[strong])))
+    else:
+        ratio = 1.0
+    return (p98_out >= 0.55 * p98_src and ratio >= 0.50), ratio
+
+
 def enhance_page_image(
     image: Image.Image,
     *,
@@ -502,6 +545,7 @@ def enhance_page_image(
     bg_before = float(np.percentile(luma_before, 90.0))
 
     used_neural = False
+    ink_guard_triggered = False
     out_img: Image.Image
 
     if mode == "light":
@@ -515,13 +559,19 @@ def enhance_page_image(
         from typolith.engines.restore_onnx import restore_image_neural
 
         restored_img, applied = restore_image_neural(rgb_img, power_mode=power_mode)
+        cand_ok = False
         if applied:
-            out_img = restored_img if restored_img.mode == "RGB" else restored_img.convert("RGB")
-            used_neural = True
-        else:
+            cand_img = restored_img if restored_img.mode == "RGB" else restored_img.convert("RGB")
+            cand_ok, _ = _ink_retention_ok(rgb_img, cand_img)
+            if cand_ok:
+                out_img = cand_img
+                used_neural = True
+            else:
+                ink_guard_triggered = True
+        if not cand_ok:
             bg_map = _estimate_page_background_2d(rgb_img)
             bg_lum = 0.299 * bg_map[:, :, 0] + 0.587 * bg_map[:, :, 1] + 0.114 * bg_map[:, :, 2]
-            gain = np.clip(236.0 / np.maximum(bg_lum, 38.0), 0.90, 2.15)
+            gain = np.clip(240.0 / np.maximum(bg_lum, 38.0), 0.90, 2.15)
             light_u8 = np.clip(np.rint(rgb_f * gain[:, :, np.newaxis]), 0, 255).astype(np.uint8)
             light_img = Image.fromarray(light_u8, mode="RGB")
             bg2 = _estimate_page_background_2d(light_img)
@@ -530,7 +580,14 @@ def enhance_page_image(
             lum2 = 0.299 * light_f[:, :, 0] + 0.587 * light_f[:, :, 1] + 0.114 * light_f[:, :, 2]
             ink_depth = np.maximum(0.0, bg2_lum - lum2)
             ink_p98 = float(np.percentile(ink_depth, 98.0))
-            if ink_p98 >= 65.0:
+            if ink_guard_triggered or ink_p98 < 145.0:
+                boost = float(np.clip(175.0 / max(ink_p98, 45.0), 1.15, 1.85))
+                delta = np.maximum(0.0, bg2 - light_f)
+                w = np.clip((ink_depth - 14.0) / 26.0, 0.0, 1.0)
+                w = w * w * (3.0 - 2.0 * w)
+                out_f = np.clip(bg2 - delta * (1.0 + (boost - 1.0) * w[:, :, np.newaxis]), 0.0, 255.0)
+                out_img = Image.fromarray(np.clip(np.rint(out_f), 0, 255).astype(np.uint8), mode="RGB")
+            elif ink_p98 >= 110.0:
                 alpha_red, _, _, _ = detect_cinnabar_strength(light_u8)
                 low_thr = float(np.clip(0.14 * ink_p98, 12.0, 32.0))
                 high_thr = float(np.clip(0.32 * ink_p98, 30.0, 64.0))
@@ -550,6 +607,7 @@ def enhance_page_image(
     return out_img, {
         "mode": mode,
         "used_neural": used_neural,
+        "ink_guard_triggered": ink_guard_triggered,
         "bg_luma_before": round(bg_before, 1),
         "bg_luma_after": round(bg_after, 1),
     }

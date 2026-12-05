@@ -291,3 +291,69 @@ def test_api_scan_status_enhance_views_and_detect_styles(tmp_path: Path) -> None
     assert off_res.json()["enhanced"] is False
     assert client.get(f"/api/pages/{pid}/image?view=auto").content == orig_bytes
     assert client.get("/api/pages").json()[0]["enhanced_mode"] is None
+
+
+def test_analyze_page_scan_quality_ignores_antialiased_text_edges() -> None:
+    """Crisp dense text strokes with anti-aliased edges must not trigger false bleedthrough."""
+    img = Image.new("RGB", (1024, 1400), (249, 245, 224))
+    draw = ImageDraw.Draw(img)
+    for y in range(60, 1340, 26):
+        for x in range(60, 940, 14):
+            draw.rectangle((x, y, x + 8, y + 12), fill=(26, 24, 20))
+    quality = analyze_page_scan_quality(img)
+    assert "bleedthrough" not in quality["issues"]
+    assert quality["recommended_mode"] == "none"
+
+
+def test_enhance_deep_ink_retention_guard_protects_faint_print(monkeypatch) -> None:
+    """Deep cleanup must never wipe out faint low-contrast printed ink."""
+    arr = np.full((240, 360, 3), 232.0, dtype=np.float32)
+    for y in range(28, 210, 28):
+        for x in range(24, 336, 12):
+            arr[y : y + 10, x : x + 6] = 148.0
+    faint_src = Image.fromarray(arr.astype(np.uint8), mode="RGB")
+
+    from typolith.engines import restore_onnx as restore_mod
+    from typolith.engines.preprocess import _estimate_page_background_2d
+
+    def _measure_p98(im: Image.Image) -> float:
+        a = np.asarray(im, dtype=np.float32)
+        lum = 0.299 * a[:, :, 0] + 0.587 * a[:, :, 1] + 0.114 * a[:, :, 2]
+        bg = _estimate_page_background_2d(im)
+        bg_lum = 0.299 * bg[:, :, 0] + 0.587 * bg[:, :, 1] + 0.114 * bg[:, :, 2]
+        return float(np.percentile(np.maximum(0.0, bg_lum - lum), 98.0))
+
+    p98_before = _measure_p98(faint_src)
+
+    # First check with real neural/fallback engine
+    real_out, _ = enhance_page_image(faint_src, mode="deep")
+    assert _measure_p98(real_out) >= 60.0
+
+    # Simulate an over-aggressive neural pass returning near-blank white
+    blank_white = Image.new("RGB", faint_src.size, (240, 240, 240))
+    monkeypatch.setattr(restore_mod, "restore_image_neural", lambda *a, **kw: (blank_white, True))
+    guarded_out, meta = enhance_page_image(faint_src, mode="deep")
+    assert meta["ink_guard_triggered"] is True
+    assert meta["used_neural"] is False
+    assert _measure_p98(guarded_out) >= p98_before
+
+
+def test_api_engines_deduplicates_identical_model_filenames(tmp_path: Path) -> None:
+    proj_dir = tmp_path / "proj"
+    shared_models = tmp_path / "shared_models"
+    proj = TypolithProject.create_project(proj_dir, name="DedupModels", script_profile="cu-synodal")
+    proj_models = proj.root / "models"
+    proj_models.mkdir(parents=True, exist_ok=True)
+    shared_models.mkdir(parents=True, exist_ok=True)
+
+    for folder in (proj_models, shared_models):
+        (folder / "cu_synodal_v3.onnx").write_bytes(b"dummy")
+        (folder / "cu_synodal_v3.typolith-model.json").write_text('{"model_id": "cu_synodal_v3"}', encoding="utf-8")
+
+    client = TestClient(create_app(project_dir=proj_dir, shared_models_dir=shared_models))
+    res = client.get("/api/engines")
+    assert res.status_code == 200
+    local_models = res.json()["local_models"]
+    matching = [m for m in local_models if Path(m).name == "cu_synodal_v3.onnx"]
+    assert len(matching) == 1
+    assert Path(matching[0]).resolve() == (proj_models / "cu_synodal_v3.onnx").resolve()

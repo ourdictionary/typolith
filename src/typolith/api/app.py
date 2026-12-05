@@ -379,8 +379,8 @@ def create_app(
                 pass
         return False
 
-    def _discover_local_models() -> list[str]:
-        local_models: list[str] = []
+    def _iter_installed_model_files() -> list[Path]:
+        files: list[Path] = []
         seen_paths: set[str] = set()
         for mdir in (proj_models_dir, repo_models_dir):
             if not mdir.is_dir():
@@ -389,14 +389,26 @@ def create_app(
                 if item.is_file() and item.suffix.lower() in {".onnx", ".safetensors", ".mlmodel"}:
                     if _is_auxiliary_onnx(item):
                         continue
-                    s = str(item.resolve())
+                    resolved_item = item.resolve()
+                    s = str(resolved_item)
                     if s not in seen_paths:
                         seen_paths.add(s)
-                        local_models.append(s)
+                        files.append(resolved_item)
+        return files
+
+    def _discover_local_models() -> list[str]:
+        local_models: list[str] = []
+        seen_names: set[str] = set()
+        for item in _iter_installed_model_files():
+            name_key = item.name.lower()
+            if name_key in seen_names:
+                continue
+            seen_names.add(name_key)
+            local_models.append(str(item))
         return local_models
 
     def _resolve_installed_model(raw_path: str) -> Path:
-        allowed = {Path(p).resolve() for p in _discover_local_models()}
+        allowed = set(_iter_installed_model_files())
         cand = Path(raw_path).resolve()
         if cand not in allowed:
             raise HTTPException(

@@ -295,6 +295,10 @@ export function LineStripEditor({
     .join(" ");
 
   const isDirty = draft !== line.text;
+  const rubricCount = draftStyles.filter((s) => s.kind === "rubric").length;
+  const hasRubric = rubricCount > 0;
+  const onlyRubric = hasRubric && rubricCount === draftStyles.length;
+  const styleKindsSummary = Array.from(new Set(draftStyles.map((s) => s.kind))).join(", ");
 
   return (
     <div className="strip-pane" style={{ minHeight: `${heightPx}px` }}>
@@ -344,11 +348,16 @@ export function LineStripEditor({
               {t.confLabel} {(line.conf * 100).toFixed(1)}%
             </span>
           )}
-          {draftStyles.length > 0 && (
-            <span className="rubric-pill mono-num">
-              {t.rubricCount}: {draftStyles.length}
-            </span>
-          )}
+          {draftStyles.length > 0 &&
+            (onlyRubric ? (
+              <span className="rubric-pill mono-num">
+                {t.rubricCount}: {rubricCount}
+              </span>
+            ) : (
+              <span className="style-pill mono-num" title={styleKindsSummary}>
+                {t.stylesCount}: {draftStyles.length}
+              </span>
+            ))}
         </div>
 
         <div className="strip-tools">
@@ -399,7 +408,7 @@ export function LineStripEditor({
           </button>
           <button
             type="button"
-            className={draftStyles.length > 0 ? "mini-action-btn rubric-active" : "mini-action-btn"}
+            className={hasRubric ? "mini-action-btn rubric-active" : "mini-action-btn"}
             onMouseDown={(e) => e.preventDefault()}
             onClick={handleToggleRubric}
             title={t.rubricToggle}

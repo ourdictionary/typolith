@@ -69,6 +69,9 @@ export function ModalFrame({ title, subtitle, onClose, children, wide }: ModalFr
     <div className="modal-backdrop" onMouseDown={onClose}>
       <div
         className={wide ? "modal-card modal-wide" : "modal-card"}
+        role="dialog"
+        aria-modal="true"
+        aria-label={title}
         onMouseDown={(e) => e.stopPropagation()}
       >
         <div className="modal-head">
