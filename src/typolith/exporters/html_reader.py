@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING, Any
 
 from PIL import Image
 
-from typolith.proofread.structure import build_dehyphenated_page
+from typolith.proofread.structure import build_book_vocabulary, build_dehyphenated_book
 
 if TYPE_CHECKING:
     from typolith.storage.project import TypolithProject
@@ -565,9 +565,19 @@ def export_html_reader(
     image_entries: list[tuple[str, bytes]] = []
     total_lines = 0
 
-    for pid in targets:
-        page = project.get_page(pid)
-        img_path = project.page_image_path(pid)
+    pages = [project.get_page(pid) for pid in targets]
+    bw, bh = build_book_vocabulary(project)
+    dehyph_book = build_dehyphenated_book(
+        pages,
+        book_words=bw,
+        book_hyphenated=bh,
+        join_across_pages=True,
+        join_across_columns=True,
+    )
+    dehyph_by_page = {p["page_id"]: p for p in dehyph_book["pages"]}
+
+    for page in pages:
+        img_path = project.page_image_path(page.id)
         with Image.open(img_path) as im:
             rgb = im.convert("RGB")
             if rgb.width > max_image_width:
@@ -596,7 +606,17 @@ def export_html_reader(
                     }
                 )
 
-        dehyph = build_dehyphenated_page(page)
+        dehyph_entry = dehyph_by_page.get(page.id, {"regions": []})
+        dehyph_regions = [
+            {
+                "region_id": r["region_id"],
+                "region_type": r["region_type"],
+                "text": r["text"],
+                "styles": r["styles"],
+                "joins": r["joins"],
+            }
+            for r in dehyph_entry["regions"]
+        ]
         pages_payload.append(
             {
                 "id": page.id,
@@ -606,7 +626,7 @@ def export_html_reader(
                 "height": page.height,
                 "status": page.status,
                 "lines": lines_payload,
-                "dehyphenated": dehyph["regions"],
+                "dehyphenated": dehyph_regions,
             }
         )
 

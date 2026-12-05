@@ -69,7 +69,7 @@ def export_markdown(
     dehyphenate: bool = False,
 ) -> dict[str, int | str]:
     """Export project pages to a structured Markdown document."""
-    from typolith.proofread.structure import join_region_lines_dehyphenated
+    from typolith.proofread.structure import build_book_vocabulary, build_dehyphenated_book
 
     targets = list(page_ids) if page_ids is not None else list(project.manifest.pages)
     out = Path(out_md)
@@ -78,41 +78,60 @@ def export_markdown(
     sections: list[str] = [f"# {project.manifest.name}", ""]
     exported_lines = 0
     joins_merged = 0
-    for pid in targets:
-        page = project.get_page(pid)
-        sections.append(f"## {page.id}")
-        sections.append("")
-        for region in sorted(page.regions, key=lambda r: r.reading_order):
-            sorted_lines = sorted(region.lines, key=lambda ln: ln.reading_order)
-            if dehyphenate:
-                joined = join_region_lines_dehyphenated(
-                    sorted_lines, region_id=region.id, region_type=region.region_type
-                )
-                merged_line = joined["merged_line"]
-                joins_merged += len(joined["joins"])
+    cross_page_joins = 0
+    pages = [project.get_page(pid) for pid in targets]
+
+    if dehyphenate:
+        bw, bh = build_book_vocabulary(project)
+        dehyph_book = build_dehyphenated_book(
+            pages,
+            book_words=bw,
+            book_hyphenated=bh,
+            join_across_pages=True,
+            join_across_columns=True,
+        )
+        joins_merged = int(dehyph_book["total_joins"])
+        cross_page_joins = len(dehyph_book["cross_page_joins"])
+        dehyph_by_page = {p["page_id"]: p for p in dehyph_book["pages"]}
+
+        for page in pages:
+            sections.append(f"## {page.id}")
+            sections.append("")
+            p_entry = dehyph_by_page.get(page.id, {"regions": []})
+            for reg_entry in p_entry["regions"]:
+                merged_line = reg_entry["merged_line"]
                 if merged_line.text.strip():
                     rendered = format_line_markdown(
                         merged_line, include_rubric_html=include_rubric_html
                     )
-                    if region.region_type == "heading":
+                    if reg_entry["region_type"] == "heading":
                         sections.append(f"### {rendered}")
                     else:
                         sections.append(rendered)
                     sections.append("")
-                    exported_lines += sum(1 for ln in sorted_lines if ln.text.strip())
-                continue
-            lines_out = []
-            for line in sorted_lines:
-                rendered = format_line_markdown(line, include_rubric_html=include_rubric_html)
-                if rendered.strip():
-                    lines_out.append(rendered)
-                    exported_lines += 1
-            if lines_out:
-                if region.region_type == "heading":
-                    sections.append(f"### {' '.join(lines_out)}")
-                else:
-                    sections.append("\n".join(lines_out))
-                sections.append("")
+            exported_lines += sum(
+                1 for reg in page.regions for ln in reg.lines if ln.text.strip()
+            )
+    else:
+        for page in pages:
+            sections.append(f"## {page.id}")
+            sections.append("")
+            for region in sorted(page.regions, key=lambda r: r.reading_order):
+                sorted_lines = sorted(region.lines, key=lambda ln: ln.reading_order)
+                lines_out = []
+                for line in sorted_lines:
+                    rendered = format_line_markdown(
+                        line, include_rubric_html=include_rubric_html
+                    )
+                    if rendered.strip():
+                        lines_out.append(rendered)
+                        exported_lines += 1
+                if lines_out:
+                    if region.region_type == "heading":
+                        sections.append(f"### {' '.join(lines_out)}")
+                    else:
+                        sections.append("\n".join(lines_out))
+                    sections.append("")
 
     tmp = out.with_name(f".{out.name}.tmp")
     tmp.write_text("\n".join(sections).rstrip() + "\n", encoding="utf-8")
@@ -120,4 +139,5 @@ def export_markdown(
     res: dict[str, int | str] = {"pages": len(targets), "lines": exported_lines, "out_path": str(out)}
     if dehyphenate:
         res["joins_merged"] = joins_merged
+        res["cross_page_joins"] = cross_page_joins
     return res

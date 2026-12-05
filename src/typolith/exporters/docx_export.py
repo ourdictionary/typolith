@@ -180,7 +180,7 @@ def export_docx(
             "python-docx is not installed. Install with `pip install 'typolith[docx]'`."
         ) from exc
 
-    from typolith.proofread.structure import join_region_lines_dehyphenated
+    from typolith.proofread.structure import build_book_vocabulary, build_dehyphenated_book
 
     targets = list(page_ids) if page_ids is not None else list(project.manifest.pages)
     out = Path(out_docx)
@@ -192,31 +192,54 @@ def export_docx(
 
     exported_lines = 0
     joins_merged = 0
-    for pid in targets:
-        page = project.get_page(pid)
-        doc.add_heading(page.id, level=1)
-        for region in sorted(page.regions, key=lambda r: r.reading_order):
-            sorted_lines = sorted(region.lines, key=lambda ln: ln.reading_order)
-            non_empty = [ln for ln in sorted_lines if ln.text.strip()]
-            if not non_empty:
-                continue
-            if region.region_type == "heading":
-                para = doc.add_heading("", level=2)
-            else:
-                para = doc.add_paragraph()
-            if dehyphenate:
-                joined = join_region_lines_dehyphenated(
-                    sorted_lines, region_id=region.id, region_type=region.region_type
-                )
-                joins_merged += len(joined["joins"])
-                _append_styled_line(para, joined["merged_line"], font_name=font_name)
-                exported_lines += len(non_empty)
-                continue
-            for idx, ln in enumerate(non_empty):
-                if idx > 0:
-                    para.add_run("\n" if region.region_type != "heading" else " ")
-                _append_styled_line(para, ln, font_name=font_name)
-                exported_lines += 1
+    cross_page_joins = 0
+    pages = [project.get_page(pid) for pid in targets]
+
+    if dehyphenate:
+        bw, bh = build_book_vocabulary(project)
+        dehyph_book = build_dehyphenated_book(
+            pages,
+            book_words=bw,
+            book_hyphenated=bh,
+            join_across_pages=True,
+            join_across_columns=True,
+        )
+        joins_merged = int(dehyph_book["total_joins"])
+        cross_page_joins = len(dehyph_book["cross_page_joins"])
+        dehyph_by_page = {p["page_id"]: p for p in dehyph_book["pages"]}
+
+        for page in pages:
+            doc.add_heading(page.id, level=1)
+            p_entry = dehyph_by_page.get(page.id, {"regions": []})
+            for reg_entry in p_entry["regions"]:
+                merged_line = reg_entry["merged_line"]
+                if not merged_line.text.strip():
+                    continue
+                if reg_entry["region_type"] == "heading":
+                    para = doc.add_heading("", level=2)
+                else:
+                    para = doc.add_paragraph()
+                _append_styled_line(para, merged_line, font_name=font_name)
+            exported_lines += sum(
+                1 for reg in page.regions for ln in reg.lines if ln.text.strip()
+            )
+    else:
+        for page in pages:
+            doc.add_heading(page.id, level=1)
+            for region in sorted(page.regions, key=lambda r: r.reading_order):
+                sorted_lines = sorted(region.lines, key=lambda ln: ln.reading_order)
+                non_empty = [ln for ln in sorted_lines if ln.text.strip()]
+                if not non_empty:
+                    continue
+                if region.region_type == "heading":
+                    para = doc.add_heading("", level=2)
+                else:
+                    para = doc.add_paragraph()
+                for idx, ln in enumerate(non_empty):
+                    if idx > 0:
+                        para.add_run("\n" if region.region_type != "heading" else " ")
+                    _append_styled_line(para, ln, font_name=font_name)
+                    exported_lines += 1
 
     tmp = out.with_name(f".{out.name}.tmp")
     doc.save(str(tmp))
@@ -224,4 +247,5 @@ def export_docx(
     res: dict[str, int | str] = {"pages": len(targets), "lines": exported_lines, "out_path": str(out)}
     if dehyphenate:
         res["joins_merged"] = joins_merged
+        res["cross_page_joins"] = cross_page_joins
     return res

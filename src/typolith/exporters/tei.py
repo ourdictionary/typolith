@@ -12,6 +12,8 @@ from lxml import etree
 
 from typolith.ir.models import ColorSpan, TextLine
 from typolith.proofread.structure import (
+    build_book_vocabulary,
+    build_dehyphenated_book,
     detect_dictionary_headwords,
     join_region_lines_dehyphenated,
 )
@@ -213,9 +215,23 @@ def export_tei_xml(
 
     root, facsimile, body = _build_tei_root(project, len(targets))
 
+    pages = [project.get_page(pid) for pid in targets]
+    dehyph_by_page_reg: dict[tuple[str, str], dict[str, Any]] = {}
+    if dehyphenate:
+        bw, bh = build_book_vocabulary(project)
+        dehyph_book = build_dehyphenated_book(
+            pages,
+            book_words=bw,
+            book_hyphenated=bh,
+            join_across_pages=True,
+            join_across_columns=True,
+        )
+        for p_entry in dehyph_book["pages"]:
+            for reg_entry in p_entry["regions"]:
+                dehyph_by_page_reg[(p_entry["page_id"], reg_entry["region_id"])] = reg_entry
+
     total_lines = 0
-    for pid in targets:
-        page = project.get_page(pid)
+    for page in pages:
         facs_page_id = _add_page_surface_zones(facsimile, page)
 
         div = etree.SubElement(body, _tei("div"), type="page", n=page.id)
@@ -226,12 +242,8 @@ def export_tei_xml(
             total_lines += len(sorted_lines)
             ab = etree.SubElement(div, _tei("ab"), type=region.region_type, n=region.id)
             if dehyphenate:
-                joined = join_region_lines_dehyphenated(
-                    sorted_lines,
-                    region_id=region.id,
-                    region_type=region.region_type,
-                )
-                if joined["text"]:
+                joined = dehyph_by_page_reg.get((page.id, region.id))
+                if joined and joined["text"]:
                     _append_styled_segments(
                         ab,
                         joined["text"],

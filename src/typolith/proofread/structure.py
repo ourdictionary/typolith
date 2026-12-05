@@ -6,6 +6,8 @@ import bisect
 import importlib.util
 import re
 import unicodedata
+from collections import Counter
+from collections.abc import Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -34,6 +36,7 @@ _BREAK_HYPHENS = frozenset(
         "\u2010",  # hyphen
         "\u2011",  # non-breaking hyphen
         "\u00ad",  # soft hyphen
+        "\u00ac",  # not sign (used as line-break hyphen in historical editions)
         "\u2012",  # figure dash
         "\u2013",  # en dash
         "\u2014",  # em dash (joined only when directly attached without preceding space)
@@ -44,12 +47,8 @@ _BREAK_HYPHENS = frozenset(
 
 _COMPOUND_PREFIXES = frozenset(
     {
-        "пол",
-        "по",
         "кое",
         "кой",
-        "из",
-        "под",
         "обер",
         "оберъ",
         "унтер",
@@ -61,6 +60,7 @@ _COMPOUND_PREFIXES = frozenset(
         "контр",
         "юго",
         "северо",
+        "сѣверо",
         "восточно",
         "западно",
         "древне",
@@ -71,6 +71,8 @@ _COMPOUND_PREFIXES = frozenset(
 )
 
 _COMPOUND_SUFFIXES = frozenset({"то", "либо", "нибудь", "таки", "ка", "де"})
+_FLOW_REGION_TYPES = frozenset({"paragraph"})
+_HYPHEN_CHARS_NORM = re.compile(r"[\u2010\u2011]")
 
 _ROMAN_NUMERALS = frozenset(
     {
@@ -371,35 +373,144 @@ def _trailing_word(text: str) -> str:
     return "".join(chars)
 
 
-def _should_join_hyphen(left_trimmed: str, right_trimmed: str) -> tuple[bool, bool, str, str]:
-    """Return ``(should_join, keep_hyphen, left_part, right_part)``."""
+def _is_morphological_hyphen_compound(
+    left_plain: str,
+    right_plain: str,
+    right_raw: str,
+) -> bool:
+    if left_plain in _COMPOUND_PREFIXES or right_plain in _COMPOUND_SUFFIXES:
+        return True
+    if left_plain in {"из", "изъ"} and right_plain in {"за", "под", "подъ"}:
+        return True
+    if left_plain in {"во", "въ", "в"} and right_plain in {
+        "первых",
+        "первыхъ",
+        "вторых",
+        "вторыхъ",
+        "третьих",
+        "третьихъ",
+    }:
+        return True
+    if left_plain == "по" and (
+        right_plain.endswith(("ски", "цки", "ьи", "ому", "ему"))
+        or right_plain
+        in {
+            "первых",
+            "первыхъ",
+            "вторых",
+            "вторыхъ",
+            "третьих",
+            "третьихъ",
+            "прежнему",
+            "старому",
+            "новому",
+            "видимому",
+            "моему",
+            "твоему",
+            "своему",
+            "нашему",
+            "вашему",
+        }
+    ):
+        return True
+    if left_plain == "пол" and (
+        right_plain[:1] in {"л", "а", "е", "ё", "и", "і", "о", "у", "ы", "э", "ю", "я", "ѣ"}
+        or (bool(right_raw) and right_raw[:1].isupper())
+    ):
+        return True
+    return False
+
+
+def build_book_vocabulary(
+    source: TypolithProject | list[Page],
+) -> tuple[Counter[str], Counter[str]]:
+    """Build project-wide counters of plain and internal-hyphenated word forms."""
+    plain_words: Counter[str] = Counter()
+    hyphen_words: Counter[str] = Counter()
+
+    if isinstance(source, list):
+        texts = [
+            ln.text
+            for page in source
+            for reg in page.regions
+            for ln in reg.lines
+            if ln.text
+        ]
+    else:
+        with source.index._connect() as conn:
+            rows = conn.execute("SELECT text FROM lines WHERE text != ''").fetchall()
+        texts = [str(r["text"]) for r in rows if r["text"]]
+
+    for raw_text in texts:
+        # Ignore trailing line-break hyphens at line end when collecting whole forms.
+        clean = unicodedata.normalize("NFC", raw_text).strip()
+        if clean and clean[-1] in _BREAK_HYPHENS:
+            clean = clean[:-1]
+        for chunk in clean.split():
+            norm = _HYPHEN_CHARS_NORM.sub("-", chunk)
+            stripped = _strip_combining(norm).lower()
+            parts = [
+                "".join(ch for ch in seg if _is_letter(ch))
+                for seg in stripped.split("-")
+            ]
+            parts = [p for p in parts if p]
+            if not parts:
+                continue
+            if len(parts) == 1:
+                w = parts[0]
+                if len(w) >= 3:
+                    plain_words[w] += 1
+            elif len(parts) == 2 and all(len(p) >= 2 for p in parts):
+                hyphen_words[f"{parts[0]}-{parts[1]}"] += 1
+
+    return plain_words, hyphen_words
+
+
+def _should_join_hyphen(
+    left_trimmed: str,
+    right_trimmed: str,
+    *,
+    book_words: Mapping[str, int] | None = None,
+    book_hyphenated: Mapping[str, int] | None = None,
+) -> tuple[bool, bool, str, str, str]:
+    """Return ``(should_join, keep_hyphen, left_part, right_part, decision_source)``."""
     if not left_trimmed or not right_trimmed:
-        return False, False, "", ""
+        return False, False, "", "", ""
     last_ch = left_trimmed[-1]
     if last_ch not in _BREAK_HYPHENS:
-        return False, False, "", ""
+        return False, False, "", "", ""
     if len(left_trimmed) < 2 or not _is_letter_or_mark(left_trimmed[-2]):
-        return False, False, "", ""
+        return False, False, "", "", ""
 
     left_stem = left_trimmed[:-1]
     left_word = _trailing_word(left_stem)
     if not left_word:
-        return False, False, "", ""
+        return False, False, "", "", ""
 
     first_right_ch = _first_letter(right_trimmed)
     if first_right_ch is None:
-        return False, False, "", ""
+        return False, False, "", "", ""
     right_word = _leading_word(right_trimmed)
     if not right_word:
-        return False, False, "", ""
+        return False, False, "", "", ""
 
     if not (first_right_ch.islower() or (first_right_ch.isupper() and _is_upper_token(left_word))):
-        return False, False, "", ""
+        return False, False, "", "", ""
 
     left_plain = _strip_combining(left_word).lower()
     right_plain = _strip_combining(right_word).lower()
-    keep_hyphen = (left_plain in _COMPOUND_PREFIXES) or (right_plain in _COMPOUND_SUFFIXES)
-    return True, keep_hyphen, left_word, right_word
+    joined_plain = f"{left_plain}{right_plain}"
+    hyph_plain = f"{left_plain}-{right_plain}"
+
+    w_cnt = int((book_words or {}).get(joined_plain, 0))
+    h_cnt = int((book_hyphenated or {}).get(hyph_plain, 0))
+    if h_cnt > 0 and h_cnt >= w_cnt:
+        return True, True, left_word, right_word, "book_lexicon"
+    if w_cnt > 0 and w_cnt > h_cnt:
+        return True, False, left_word, right_word, "book_lexicon"
+
+    is_morph = _is_morphological_hyphen_compound(left_plain, right_plain, right_word)
+    return True, is_morph, left_word, right_word, ("compound_rule" if is_morph else "default_merge")
 
 
 def _slice_line_spans(
@@ -457,6 +568,8 @@ def join_region_lines_dehyphenated(
     *,
     region_id: str = "",
     region_type: str = "paragraph",
+    book_words: Mapping[str, int] | None = None,
+    book_hyphenated: Mapping[str, int] | None = None,
 ) -> dict[str, Any]:
     """Join lines within a region cleanly without mutating the source IR."""
     non_empty = [ln for ln in lines if ln.text.strip()]
@@ -464,6 +577,8 @@ def join_region_lines_dehyphenated(
         return {
             "region_id": region_id,
             "region_type": region_type,
+            "first_line_id": None,
+            "last_line_id": None,
             "text": "",
             "styles": [],
             "joins": [],
@@ -493,7 +608,12 @@ def join_region_lines_dehyphenated(
             prev_trimmed = trimmed
             continue
 
-        should_join, keep_hyphen, left_w, right_w = _should_join_hyphen(prev_trimmed, trimmed)
+        should_join, keep_hyphen, left_w, right_w, decision_source = _should_join_hyphen(
+            prev_trimmed,
+            trimmed,
+            book_words=book_words,
+            book_hyphenated=book_hyphenated,
+        )
         if should_join:
             # Strip trailing break hyphen from previous segment & adjust spans ending on it.
             last_part = parts.pop()
@@ -535,6 +655,7 @@ def join_region_lines_dehyphenated(
                     "right_part": right_w,
                     "merged_word": merged_word,
                     "kept_hyphen": keep_hyphen,
+                    "decision_source": decision_source,
                 }
             )
             parts.append(trimmed)
@@ -567,6 +688,8 @@ def join_region_lines_dehyphenated(
     return {
         "region_id": region_id,
         "region_type": region_type,
+        "first_line_id": non_empty[0].id,
+        "last_line_id": non_empty[-1].id,
         "text": joined_text,
         "styles": [sp.model_dump() for sp in clean_spans],
         "joins": joins,
@@ -574,34 +697,253 @@ def join_region_lines_dehyphenated(
     }
 
 
-def build_dehyphenated_page(page: Page) -> dict[str, Any]:
-    """Return a non-destructive dehyphenated view of all regions on a page."""
-    regions_out: list[dict[str, Any]] = []
-    all_joins: list[dict[str, Any]] = []
-    for reg in sorted(page.regions, key=lambda r: r.reading_order):
-        joined = join_region_lines_dehyphenated(
-            sorted(reg.lines, key=lambda ln: ln.reading_order),
-            region_id=reg.id,
-            region_type=reg.region_type,
+def _merge_boundary_regions(
+    left_reg: dict[str, Any],
+    right_reg: dict[str, Any],
+    *,
+    left_page_id: str,
+    right_page_id: str,
+    book_words: Mapping[str, int] | None,
+    book_hyphenated: Mapping[str, int] | None,
+) -> dict[str, Any] | None:
+    """Rejoin a hyphenated word across consecutive flow regions (columns or page break)."""
+    left_raw = str(left_reg["text"])
+    right_raw = str(right_reg["text"])
+    left_trimmed = left_raw.rstrip()
+    right_lstrip_len = len(right_raw) - len(right_raw.lstrip())
+    right_trimmed = right_raw.lstrip()
+    if not left_trimmed or not right_trimmed:
+        return None
+
+    should_join, keep_hyphen, left_w, right_w, decision_source = _should_join_hyphen(
+        left_trimmed,
+        right_trimmed,
+        book_words=book_words,
+        book_hyphenated=book_hyphenated,
+    )
+    if not should_join:
+        return None
+
+    ws_pos = len(right_trimmed)
+    for idx, ch in enumerate(right_trimmed):
+        if ch.isspace():
+            ws_pos = idx
+            break
+    moved_chunk = right_trimmed[:ws_pos]
+    after_ws = right_trimmed[ws_pos:]
+    after_lstrip = len(after_ws) - len(after_ws.lstrip())
+    drop_right_end = right_lstrip_len + ws_pos + after_lstrip
+
+    left_stem_len = len(left_trimmed) - 1
+    left_line_src: TextLine = left_reg["merged_line"]
+    right_line_src: TextLine = right_reg["merged_line"]
+
+    join_sep = "-" if keep_hyphen else ""
+    moved_dest_offset = left_stem_len + len(join_sep)
+    new_left_text = unicodedata.normalize(
+        "NFC", left_trimmed[:left_stem_len] + join_sep + moved_chunk
+    )
+    left_spans = _coalesce_spans(
+        _slice_line_spans(left_line_src, 0, left_stem_len, 0)
+        + _slice_line_spans(
+            right_line_src,
+            right_lstrip_len,
+            right_lstrip_len + len(moved_chunk),
+            moved_dest_offset,
         )
-        if not joined["text"]:
-            continue
-        regions_out.append(
+    )
+    left_spans = [
+        sp
+        for sp in left_spans
+        if sp.offset < len(new_left_text) and min(len(new_left_text), sp.offset + sp.length) > sp.offset
+    ]
+
+    new_right_text = unicodedata.normalize("NFC", right_raw[drop_right_end:])
+    right_spans = _coalesce_spans(
+        _slice_line_spans(right_line_src, drop_right_end, len(right_raw), 0)
+    )
+    right_spans = [
+        sp
+        for sp in right_spans
+        if sp.offset < len(new_right_text) and min(len(new_right_text), sp.offset + sp.length) > sp.offset
+    ]
+
+    left_reg["text"] = new_left_text
+    left_reg["styles"] = [sp.model_dump() for sp in left_spans]
+    left_reg["merged_line"] = TextLine(
+        id=left_line_src.id,
+        reading_order=left_line_src.reading_order,
+        text=new_left_text,
+        styles=left_spans,
+    )
+
+    right_reg["text"] = new_right_text
+    right_reg["styles"] = [sp.model_dump() for sp in right_spans]
+    right_reg["merged_line"] = TextLine(
+        id=right_line_src.id,
+        reading_order=right_line_src.reading_order,
+        text=new_right_text,
+        styles=right_spans,
+    )
+
+    merged_word = (
+        f"{left_w}-{right_w}"
+        if keep_hyphen
+        else unicodedata.normalize("NFC", f"{left_w}{right_w}")
+    )
+    join_rec = {
+        "from_page_id": left_page_id,
+        "to_page_id": right_page_id,
+        "from_region_id": str(left_reg["region_id"]),
+        "to_region_id": str(right_reg["region_id"]),
+        "left_line_id": str(left_reg.get("last_line_id") or ""),
+        "right_line_id": str(right_reg.get("first_line_id") or ""),
+        "left_part": left_w,
+        "right_part": right_w,
+        "merged_word": merged_word,
+        "kept_hyphen": keep_hyphen,
+        "decision_source": decision_source,
+        "cross_page": left_page_id != right_page_id,
+    }
+    left_reg["joins"].append(join_rec)
+    return join_rec
+
+
+def build_dehyphenated_book(
+    pages: list[Page],
+    *,
+    book_words: Mapping[str, int] | None = None,
+    book_hyphenated: Mapping[str, int] | None = None,
+    join_across_pages: bool = True,
+    join_across_columns: bool = True,
+) -> dict[str, Any]:
+    """Build non-destructive dehyphenated text across regions, columns, and page breaks."""
+    ordered_pages = sorted(pages, key=lambda p: p.index)
+    if book_words is None and book_hyphenated is None:
+        bw, bh = build_book_vocabulary(ordered_pages)
+    else:
+        bw, bh = book_words, book_hyphenated
+
+    page_entries: list[dict[str, Any]] = []
+    for page in ordered_pages:
+        regions_out: list[dict[str, Any]] = []
+        for reg in sorted(page.regions, key=lambda r: r.reading_order):
+            joined = join_region_lines_dehyphenated(
+                sorted(reg.lines, key=lambda ln: ln.reading_order),
+                region_id=reg.id,
+                region_type=reg.region_type,
+                book_words=bw,
+                book_hyphenated=bh,
+            )
+            if not joined["text"]:
+                continue
+            regions_out.append(joined)
+        page_entries.append(
             {
-                "region_id": reg.id,
-                "region_type": reg.region_type,
-                "text": joined["text"],
-                "styles": joined["styles"],
-                "joins": joined["joins"],
+                "page_id": page.id,
+                "regions": regions_out,
+                "joins": [j for r in regions_out for j in r["joins"]],
+                "cross_page_joins": [],
             }
         )
-        all_joins.extend(joined["joins"])
+
+    if join_across_columns:
+        for p_entry in page_entries:
+            flow_regs = [r for r in p_entry["regions"] if r["region_type"] in _FLOW_REGION_TYPES]
+            for left_r, right_r in zip(flow_regs, flow_regs[1:]):
+                if not left_r["text"] or not right_r["text"]:
+                    continue
+                _merge_boundary_regions(
+                    left_r,
+                    right_r,
+                    left_page_id=p_entry["page_id"],
+                    right_page_id=p_entry["page_id"],
+                    book_words=bw,
+                    book_hyphenated=bh,
+                )
+
+    cross_page_joins: list[dict[str, Any]] = []
+    if join_across_pages and len(page_entries) > 1:
+        for left_p, right_p in zip(page_entries, page_entries[1:]):
+            left_flows = [
+                r
+                for r in left_p["regions"]
+                if r["region_type"] in _FLOW_REGION_TYPES and r["text"].strip()
+            ]
+            right_flows = [
+                r
+                for r in right_p["regions"]
+                if r["region_type"] in _FLOW_REGION_TYPES and r["text"].strip()
+            ]
+            if not left_flows or not right_flows:
+                continue
+            rec = _merge_boundary_regions(
+                left_flows[-1],
+                right_flows[0],
+                left_page_id=left_p["page_id"],
+                right_page_id=right_p["page_id"],
+                book_words=bw,
+                book_hyphenated=bh,
+            )
+            if rec is not None:
+                cross_page_joins.append(rec)
+                left_p["cross_page_joins"].append(rec)
+                right_p["cross_page_joins"].append(rec)
+
+    total_joins = 0
+    for p_entry in page_entries:
+        p_entry["regions"] = [r for r in p_entry["regions"] if r["text"].strip()]
+        all_joins: list[dict[str, Any]] = []
+        for r in p_entry["regions"]:
+            all_joins.extend(r["joins"])
+        p_entry["joins"] = all_joins
+        p_entry["total_joins"] = len(all_joins)
+        total_joins += len(all_joins)
 
     return {
+        "pages": page_entries,
+        "cross_page_joins": cross_page_joins,
+        "total_joins": total_joins,
+    }
+
+
+def build_dehyphenated_page(
+    page: Page,
+    *,
+    prev_page: Page | None = None,
+    next_page: Page | None = None,
+    book_words: Mapping[str, int] | None = None,
+    book_hyphenated: Mapping[str, int] | None = None,
+) -> dict[str, Any]:
+    """Return a non-destructive dehyphenated view of all regions on a page."""
+    context_pages = [p for p in (prev_page, page, next_page) if p is not None]
+    book_res = build_dehyphenated_book(
+        context_pages,
+        book_words=book_words,
+        book_hyphenated=book_hyphenated,
+        join_across_pages=(prev_page is not None or next_page is not None),
+        join_across_columns=True,
+    )
+    target_entry = next(
+        (p for p in book_res["pages"] if p["page_id"] == page.id),
+        book_res["pages"][0],
+    )
+    regions_out = [
+        {
+            "region_id": r["region_id"],
+            "region_type": r["region_type"],
+            "text": r["text"],
+            "styles": r["styles"],
+            "joins": r["joins"],
+        }
+        for r in target_entry["regions"]
+    ]
+    return {
         "page_id": page.id,
-        "total_joins": len(all_joins),
+        "total_joins": target_entry["total_joins"],
         "regions": regions_out,
-        "joins": all_joins,
+        "joins": target_entry["joins"],
+        "cross_page_joins": target_entry["cross_page_joins"],
     }
 
 

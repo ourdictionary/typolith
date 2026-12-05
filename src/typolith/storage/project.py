@@ -243,23 +243,25 @@ class TypolithProject:
         existing = self.manifest.pages
         nums = []
         for pid in existing:
-            if pid.startswith("p") and pid[1:].isdigit():
-                nums.append(int(pid[1:]))
+            m = re.match(r"^p(\d+)", pid)
+            if m:
+                nums.append(int(m.group(1)))
         return (max(nums) + 1) if nums else 1
 
-    def _register_image(self, img_path: Path) -> Page:
+    def _register_pil_image(self, rgb: Image.Image, page_id: str | None = None) -> Page:
         manifest = self.manifest
-        num = self._next_page_number()
-        page_id = f"p{num:04d}"
+        if page_id is None:
+            num = self._next_page_number()
+            page_id = f"p{num:04d}"
         image_filename = f"{page_id}.png"
         dst_img = self.pages_dir / image_filename
         self.pages_dir.mkdir(parents=True, exist_ok=True)
         self.page_xml_dir.mkdir(parents=True, exist_ok=True)
 
-        with Image.open(img_path) as im:
-            rgb = im.convert("RGB")
-            width, height = rgb.size
-            rgb.save(dst_img, format="PNG", optimize=True)
+        width, height = rgb.size
+        tmp_img = dst_img.with_name(f".{dst_img.name}.tmp")
+        rgb.save(tmp_img, format="PNG", optimize=True)
+        os.replace(tmp_img, dst_img)
 
         page_idx = len(manifest.pages)
         page = Page(
@@ -278,7 +280,48 @@ class TypolithProject:
         self.index.upsert_page(page, xml_mtime=xml_path.stat().st_mtime)
         return page
 
-    def import_source(self, source: Path, dpi: int = 300, mark_verified: bool = False) -> list[Page]:
+    def _register_image(self, img_path: Path) -> Page:
+        with Image.open(img_path) as im:
+            rgb = im.convert("RGB")
+            rgb.load()
+        return self._register_pil_image(rgb)
+
+    def _register_image_maybe_split(
+        self,
+        img_path: Path,
+        *,
+        split_spreads: bool = False,
+        reading_direction: Literal["ltr", "rtl"] = "ltr",
+        min_aspect: float = 1.25,
+    ) -> list[Page]:
+        with Image.open(img_path) as im:
+            rgb = im.convert("RGB")
+            rgb.load()
+        if split_spreads:
+            from typolith.engines.spread import detect_spread_gutter, split_spread_image
+
+            det = detect_spread_gutter(rgb, min_aspect=min_aspect)
+            if det.is_spread:
+                first_img, second_img, _ = split_spread_image(
+                    rgb,
+                    split_x=det.split_x,
+                    reading_direction=reading_direction,
+                    min_aspect=min_aspect,
+                )
+                return [
+                    self._register_pil_image(first_img),
+                    self._register_pil_image(second_img),
+                ]
+        return [self._register_pil_image(rgb)]
+
+    def import_source(
+        self,
+        source: Path,
+        dpi: int = 300,
+        mark_verified: bool = False,
+        split_spreads: bool = False,
+        reading_direction: Literal["ltr", "rtl"] = "ltr",
+    ) -> list[Page]:
         """Import image file(s), PAGE XML folder/ZIP, PDF, or DjVu volume into canonical PNG + PAGE XML pages."""
         src = source.resolve()
         if not src.exists():
@@ -300,12 +343,24 @@ class TypolithProject:
                     pass
             for child in sorted(src.iterdir()):
                 if child.is_file() and child.suffix.lower() in _IMAGE_EXTS:
-                    imported.append(self._register_image(child))
+                    imported.extend(
+                        self._register_image_maybe_split(
+                            child,
+                            split_spreads=split_spreads,
+                            reading_direction=reading_direction,
+                        )
+                    )
             return imported
 
         suffix = src.suffix.lower()
         if suffix in _IMAGE_EXTS:
-            imported.append(self._register_image(src))
+            imported.extend(
+                self._register_image_maybe_split(
+                    src,
+                    split_spreads=split_spreads,
+                    reading_direction=reading_direction,
+                )
+            )
             return imported
 
         if suffix == ".zip":
@@ -322,7 +377,13 @@ class TypolithProject:
                             and "__MACOSX" not in img_p.parts
                             and img_p.suffix.lower() in _IMAGE_EXTS
                         ):
-                            imported.append(self._register_image(img_p))
+                            imported.extend(
+                                self._register_image_maybe_split(
+                                    img_p,
+                                    split_spreads=split_spreads,
+                                    reading_direction=reading_direction,
+                                )
+                            )
                 if not imported:
                     raise ValueError(f"No images or PAGE XML pairs found in ZIP archive: {src}")
                 return imported
@@ -336,7 +397,13 @@ class TypolithProject:
                     capture_output=True,
                 )
                 for png_path in sorted(Path(td).glob("page-*.png")):
-                    imported.append(self._register_image(png_path))
+                    imported.extend(
+                        self._register_image_maybe_split(
+                            png_path,
+                            split_spreads=split_spreads,
+                            reading_direction=reading_direction,
+                        )
+                    )
             return imported
 
         if suffix == ".djvu":
@@ -357,7 +424,13 @@ class TypolithProject:
                     tmp_png = Path(td) / f"p{p_num:04d}.png"
                     with Image.open(io.BytesIO(ppm)) as im:
                         im.convert("RGB").save(tmp_png, format="PNG")
-                    imported.append(self._register_image(tmp_png))
+                    imported.extend(
+                        self._register_image_maybe_split(
+                            tmp_png,
+                            split_spreads=split_spreads,
+                            reading_direction=reading_direction,
+                        )
+                    )
             return imported
 
         raise ValueError(f"Unsupported import format: {src.suffix}")
@@ -503,6 +576,169 @@ class TypolithProject:
         quality = analyze_page_scan_quality(rgb)
         info = self.page_enhance_info(page_id)
         return {**info, **quality}
+
+    def split_spreads(
+        self,
+        page_ids: list[str] | None = None,
+        *,
+        dry_run: bool = False,
+        force: bool = False,
+        split_x: int | None = None,
+        min_aspect: float = 1.25,
+        reading_direction: Literal["ltr", "rtl"] = "ltr",
+        overlap_px: int = 0,
+        overwrite_verified: bool = False,
+    ) -> dict[str, Any]:
+        """Detect and split 2-page spread scans into separate logical pages while backing up originals."""
+        from typolith.engines.spread import detect_spread_gutter, split_spread_image
+
+        known = set(self.manifest.pages)
+        if page_ids is not None:
+            for pid in page_ids:
+                if pid not in known:
+                    raise KeyError(f"Unknown page_id: {pid}")
+            targets = list(page_ids)
+        else:
+            targets = list(self.manifest.pages)
+
+        candidates: list[dict[str, Any]] = []
+        detected_count = 0
+        for pid in targets:
+            img_path = self.page_image_path(pid)
+            with Image.open(img_path) as im:
+                det = detect_spread_gutter(im, min_aspect=min_aspect)
+            page_obj = self.get_page(pid)
+            has_verified = any(
+                ln.status == "verified"
+                for reg in page_obj.regions
+                for ln in reg.lines
+            )
+            if det.is_spread:
+                detected_count += 1
+            entry = {
+                "page_id": pid,
+                **det.to_dict(),
+                "has_verified": has_verified,
+            }
+            candidates.append(entry)
+
+        if dry_run:
+            return {
+                "dry_run": True,
+                "candidates": candidates,
+                "detected_count": detected_count,
+                "split_pages": [],
+                "created_pages": [],
+                "skipped_pages": [],
+                "stats": self.index.get_stats(),
+            }
+
+        split_pages: list[str] = []
+        created_pages: list[str] = []
+        skipped_pages: list[dict[str, str]] = []
+        manifest_pages = list(self.manifest.pages)
+        used_ids = set(manifest_pages)
+        backup_dir = self.root / ".spread_originals"
+        explicit_split_x = split_x if (split_x is not None and len(targets) == 1) else None
+
+        def _alloc_child_ids(parent_id: str) -> tuple[str, str]:
+            id_a = f"{parent_id}a"
+            id_b = f"{parent_id}b"
+            if id_a not in used_ids and id_b not in used_ids:
+                used_ids.add(id_a)
+                used_ids.add(id_b)
+                return id_a, id_b
+            # Fallback to unique sequential pNNNN ids if suffix already exists
+            nums = []
+            for pid_item in used_ids:
+                m = re.match(r"^p(\d+)", pid_item)
+                if m:
+                    nums.append(int(m.group(1)))
+            nxt = (max(nums) + 1) if nums else 1
+            while f"p{nxt:04d}" in used_ids:
+                nxt += 1
+            first_id = f"p{nxt:04d}"
+            used_ids.add(first_id)
+            while f"p{nxt:04d}" in used_ids:
+                nxt += 1
+            second_id = f"p{nxt:04d}"
+            used_ids.add(second_id)
+            return first_id, second_id
+
+        for cand in candidates:
+            pid = str(cand["page_id"])
+            if not (bool(cand["is_spread"]) or force):
+                continue
+            if bool(cand["has_verified"]) and not overwrite_verified:
+                skipped_pages.append({"page_id": pid, "reason": "verified"})
+                continue
+
+            orig_path = self.page_image_path(pid)
+            backup_dir.mkdir(parents=True, exist_ok=True)
+            backup_path = backup_dir / f"{pid}.png"
+            if not backup_path.is_file():
+                backup_path.write_bytes(orig_path.read_bytes())
+
+            with Image.open(orig_path) as im:
+                rgb = im.convert("RGB")
+                rgb.load()
+
+            use_x = explicit_split_x if explicit_split_x is not None else int(cand["split_x"])
+            first_img, second_img, _ = split_spread_image(
+                rgb,
+                split_x=use_x,
+                overlap_px=overlap_px,
+                reading_direction=reading_direction,
+                min_aspect=min_aspect,
+            )
+
+            id_a, id_b = _alloc_child_ids(pid)
+            pos = manifest_pages.index(pid)
+            manifest_pages[pos : pos + 1] = [id_a, id_b]
+
+            for child_id, child_img in ((id_a, first_img), (id_b, second_img)):
+                child_png = self.pages_dir / f"{child_id}.png"
+                tmp_png = child_png.with_name(f".{child_png.name}.tmp")
+                child_img.save(tmp_png, format="PNG", optimize=True)
+                os.replace(tmp_png, child_png)
+
+                child_page = Page(
+                    id=child_id,
+                    index=0,
+                    image_filename=f"{child_id}.png",
+                    width=child_img.width,
+                    height=child_img.height,
+                    regions=[],
+                    status="new",
+                )
+                write_page_xml(child_page, self.page_xml_dir / f"{child_id}.xml")
+
+            self.clear_page_enhancement(pid)
+            old_xml = self.page_xml_dir / f"{pid}.xml"
+            for obsolete in (orig_path, old_xml):
+                if obsolete.is_file():
+                    try:
+                        obsolete.unlink()
+                    except OSError:
+                        pass
+            split_pages.append(pid)
+            created_pages.extend([id_a, id_b])
+
+        if split_pages:
+            new_manifest = self.manifest.model_copy(deep=True)
+            new_manifest.pages = manifest_pages
+            self._write_manifest(new_manifest)
+            self.reindex()
+
+        return {
+            "dry_run": False,
+            "candidates": candidates,
+            "detected_count": detected_count,
+            "split_pages": split_pages,
+            "created_pages": created_pages,
+            "skipped_pages": skipped_pages,
+            "stats": self.index.get_stats(),
+        }
 
     def get_page(self, page_id: str) -> Page:
         manifest = self.manifest
@@ -1709,6 +1945,8 @@ class TypolithProject:
         files: list[tuple[str, bytes]],
         dpi: int = 300,
         mark_verified: bool = False,
+        split_spreads: bool = False,
+        reading_direction: Literal["ltr", "rtl"] = "ltr",
     ) -> list[Page]:
         """Import uploaded files (images, PDFs, DjVu, or PAGE XML + images / ZIP)."""
         if not files:
@@ -1732,12 +1970,28 @@ class TypolithProject:
 
             imported: list[Page] = []
             for zf_path in zip_files:
-                imported.extend(self.import_source(zf_path, dpi=dpi, mark_verified=mark_verified))
+                imported.extend(
+                    self.import_source(
+                        zf_path,
+                        dpi=dpi,
+                        mark_verified=mark_verified,
+                        split_spreads=split_spreads,
+                        reading_direction=reading_direction,
+                    )
+                )
 
             for p in saved:
                 if p.suffix.lower() == ".zip":
                     continue
-                imported.extend(self.import_source(p, dpi=dpi))
+                imported.extend(
+                    self.import_source(
+                        p,
+                        dpi=dpi,
+                        mark_verified=mark_verified,
+                        split_spreads=split_spreads,
+                        reading_direction=reading_direction,
+                    )
+                )
             return imported
 
     def train_split_preview(

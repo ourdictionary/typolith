@@ -3,13 +3,51 @@
 from __future__ import annotations
 
 import unicodedata
-from collections import defaultdict
+from collections import Counter, defaultdict
 from typing import TYPE_CHECKING, Any
+
+from typolith.ir.models import ColorSpan, Hypothesis
+from typolith.proofread.structure import _should_join_hyphen
 
 if TYPE_CHECKING:
     from typolith.storage.project import TypolithProject
 
-VALID_CLUSTER_FILTERS = ("suspect", "variants", "low_conf", "rare", "all")
+VALID_CLUSTER_FILTERS = ("suspect", "typos", "variants", "low_conf", "rare", "all")
+
+_OCR_CONFUSION_PAIRS: tuple[tuple[str, str], ...] = (
+    ("б", "в"),
+    ("в", "ь"),
+    ("г", "т"),
+    ("п", "н"),
+    ("п", "и"),
+    ("н", "и"),
+    ("и", "ш"),
+    ("ш", "щ"),
+    ("ш", "м"),
+    ("о", "с"),
+    ("о", "е"),
+    ("о", "а"),
+    ("с", "е"),
+    ("ъ", "ь"),
+    ("е", "ь"),
+    ("л", "д"),
+    ("л", "а"),
+    ("д", "а"),
+    ("ж", "к"),
+    ("ч", "у"),
+    ("р", "в"),
+    ("з", "э"),
+    ("х", "ж"),
+    ("ц", "щ"),
+    ("т", "п"),
+    ("м", "н"),
+    ("а", "я"),
+)
+_OCR_CONFUSION_SET: frozenset[tuple[str, str]] = frozenset(
+    pair
+    for a, b in _OCR_CONFUSION_PAIRS
+    for pair in ((a, b), (b, a))
+)
 
 _HISTORICAL_EQUIV: dict[str, str] = {
     "і": "и",
@@ -134,70 +172,135 @@ def _has_broken_diacritic(word: str) -> bool:
     return False
 
 
-def _levenshtein_1_or_less(a: str, b: str) -> bool:
-    la, lb = len(a), len(b)
-    if abs(la - lb) > 1:
-        return False
+def _weighted_ocr_distance(a: str, b: str, max_cost: float = 1.6) -> float:
+    """Compute weighted edit distance where historical OCR confusion pairs cost 0.5."""
     if a == b:
-        return True
-    if la == lb:
-        return sum(1 for x, y in zip(a, b) if x != y) <= 1
+        return 0.0
+    la, lb = len(a), len(b)
+    if abs(la - lb) > 2:
+        return max_cost + 1.0
     if la > lb:
         a, b = b, a
         la, lb = lb, la
-    i = j = diffs = 0
-    while i < la and j < lb:
-        if a[i] == b[j]:
-            i += 1
-            j += 1
-        else:
-            diffs += 1
-            if diffs > 1:
-                return False
-            j += 1
-    return True
+
+    prev = [float(i) for i in range(la + 1)]
+    for j in range(1, lb + 1):
+        ch_b = b[j - 1]
+        cur = [float(j)]
+        row_min = float(j)
+        for i in range(1, la + 1):
+            ch_a = a[i - 1]
+            if ch_a == ch_b:
+                sub = 0.0
+            elif (ch_a, ch_b) in _OCR_CONFUSION_SET:
+                sub = 0.5
+            else:
+                sub = 1.0
+            val = min(cur[i - 1] + 1.0, prev[i] + 1.0, prev[i - 1] + sub)
+            cur.append(val)
+            if val < row_min:
+                row_min = val
+        if row_min > max_cost + 1e-6:
+            return max_cost + 1.0
+        prev = cur
+    return float(prev[la])
 
 
-def _find_variant_suggestions(clusters: dict[str, dict[str, Any]]) -> None:
-    """Populate ``variant_conflict`` reason and ``suggested_fix`` across clusters."""
-    by_skel: dict[str, list[str]] = defaultdict(list)
-    by_del1: dict[str, set[str]] = defaultdict(set)
+def _del2_keys(skel: str) -> set[str]:
+    keys: set[str] = {skel}
+    n = len(skel)
+    for i in range(n):
+        s1 = skel[:i] + skel[i + 1 :]
+        keys.add(s1)
+        for j in range(i, len(s1)):
+            keys.add(s1[:j] + s1[j + 1 :])
+    return keys
 
+
+def _find_variant_suggestions(
+    clusters: dict[str, dict[str, Any]],
+    rejoined_counts: Counter[str] | None = None,
+) -> None:
+    """Populate ``variant_conflict`` reason and weighted typo metadata across clusters."""
+    # Canonical pool combines direct line tokens and hyphen-rejoined words from the book.
+    canonical: dict[str, dict[str, Any]] = {}
     for w, info in clusters.items():
         skel = info["skeleton"]
         if not skel:
             continue
+        bonus = int(rejoined_counts.get(w, 0)) if rejoined_counts else 0
+        canonical[w] = {
+            "skeleton": skel,
+            "count": info["count"] + bonus,
+            "verified_count": info["verified_count"],
+        }
+    if rejoined_counts:
+        for rw, rcnt in rejoined_counts.items():
+            if rw not in canonical and rcnt > 0:
+                rskel = word_skeleton(rw)
+                if rskel:
+                    canonical[rw] = {
+                        "skeleton": rskel,
+                        "count": int(rcnt),
+                        "verified_count": 0,
+                    }
+
+    by_skel: dict[str, list[str]] = defaultdict(list)
+    by_del1: dict[str, set[str]] = defaultdict(set)
+    by_del2: dict[str, set[str]] = defaultdict(set)
+
+    for w, cinfo in canonical.items():
+        skel = cinfo["skeleton"]
+        if not skel or skel.isdigit():
+            continue
         by_skel[skel].append(w)
-        if len(skel) >= 4:
+        if len(skel) >= 3:
             by_del1[skel].add(w)
             for idx in range(len(skel)):
-                key = skel[:idx] + skel[idx + 1 :]
-                by_del1[key].add(w)
+                by_del1[skel[:idx] + skel[idx + 1 :]].add(w)
+        if len(skel) >= 6 and (cinfo["count"] >= 4 or cinfo["verified_count"] >= 1):
+            for k2 in _del2_keys(skel):
+                by_del2[k2].add(w)
 
     for w, info in clusters.items():
         skel = info["skeleton"]
         cnt = info["count"]
-        if not skel:
+        if not skel or len(skel) < 2 or skel.isdigit():
             continue
 
         best_word: str | None = None
-        best_score: tuple[int, int] = (0, 0)
+        best_meta: dict[str, Any] | None = None
+        best_rank: tuple[int, float, int, int] = (0, -99.0, 0, 0)
 
-        # 1. Exact same orthographic skeleton (diacritic / i-vs-и / ять differences)
-        min_same_skel = max(3, cnt * 3)
+        def _consider(other: str, tier: int, dist: float, kind: str, conf: float) -> None:
+            nonlocal best_word, best_meta, best_rank
+            oc = canonical[other]
+            ocnt = int(oc["count"])
+            over = int(oc["verified_count"])
+            rank = (tier, -dist, ocnt + over, ocnt, over)
+            if rank > best_rank:
+                best_rank = rank
+                best_word = other
+                best_meta = {
+                    "suggested_count": ocnt,
+                    "suggested_verified_count": over,
+                    "suggestion_distance": round(dist, 2),
+                    "suggestion_kind": kind,
+                    "suggestion_confidence": round(conf, 3),
+                }
+
+        # Tier 4: Exact same orthographic skeleton (diacritic / i-vs-и / ять / homoglyph differences)
         for other in by_skel.get(skel, ()):
             if other == w:
                 continue
-            ocnt = clusters[other]["count"]
-            if ocnt >= min_same_skel:
-                cand_score = (2, ocnt)
-                if cand_score > best_score:
-                    best_score = cand_score
-                    best_word = other
+            oc = canonical[other]
+            ocnt, over = int(oc["count"]), int(oc["verified_count"])
+            if ocnt >= max(3, cnt * 3) or (over >= 1 and ocnt >= max(2, cnt * 2)):
+                conf = min(0.98, 0.90 + 0.01 * min(8, ocnt))
+                _consider(other, 4, 0.0, "diacritic_ortho", conf)
 
-        # 2. Rare word (len >= 4, count <= 2) differing by 1 char from a frequent word sharing first char
-        if best_word is None and cnt <= 2 and len(skel) >= 4:
-            min_near = max(4, cnt * 4)
+        # Tier 3 & 2: Rare candidate (cnt <= 2, len >= 3) at <= 1 edit (supports first-letter confusion!)
+        if cnt <= 2 and len(skel) >= 3:
             seen_cands: set[str] = set()
             keys = [skel] + [skel[:idx] + skel[idx + 1 :] for idx in range(len(skel))]
             for k in keys:
@@ -205,19 +308,45 @@ def _find_variant_suggestions(clusters: dict[str, dict[str, Any]]) -> None:
                     if other == w or other in seen_cands:
                         continue
                     seen_cands.add(other)
-                    oskel = clusters[other]["skeleton"]
-                    if not oskel or oskel[0] != skel[0]:
+                    oskel = canonical[other]["skeleton"]
+                    if oskel == skel:
                         continue
-                    ocnt = clusters[other]["count"]
-                    if ocnt >= min_near and _levenshtein_1_or_less(skel, oskel):
-                        cand_score = (1, ocnt)
-                        if cand_score > best_score:
-                            best_score = cand_score
-                            best_word = other
+                    ocnt = int(canonical[other]["count"])
+                    over = int(canonical[other]["verified_count"])
+                    dist = _weighted_ocr_distance(skel, oskel, max_cost=1.05)
+                    if dist <= 0.55:
+                        if ocnt >= max(3, cnt * 3) or (over >= 1 and ocnt >= 2):
+                            conf = min(0.95, 0.84 + 0.015 * min(7, ocnt))
+                            _consider(other, 3, dist, "ocr_confusion", conf)
+                    elif dist <= 1.0 and len(skel) >= 4:
+                        if ocnt >= max(4, cnt * 4) or (over >= 1 and ocnt >= 3):
+                            conf = min(0.88, 0.72 + 0.02 * min(8, ocnt))
+                            _consider(other, 2, dist, "edit_1", conf)
 
-        if best_word is not None:
+        # Tier 1: Longer rare words (len >= 6, cnt <= 2) at weighted cost <= 1.55 (2-edit / confusion+edit)
+        if best_word is None and cnt <= 2 and len(skel) >= 6:
+            seen2: set[str] = set()
+            for k2 in _del2_keys(skel):
+                for other in by_del2.get(k2, ()):
+                    if other == w or other in seen2:
+                        continue
+                    seen2.add(other)
+                    oskel = canonical[other]["skeleton"]
+                    if oskel == skel or abs(len(oskel) - len(skel)) > 2:
+                        continue
+                    ocnt = int(canonical[other]["count"])
+                    over = int(canonical[other]["verified_count"])
+                    if not (ocnt >= max(5, cnt * 5) or (over >= 2 and ocnt >= 3)):
+                        continue
+                    dist = _weighted_ocr_distance(skel, oskel, max_cost=1.55)
+                    if dist <= 1.55:
+                        conf = min(0.78, 0.62 + 0.015 * min(10, ocnt))
+                        _consider(other, 1, dist, "edit_2", conf)
+
+        if best_word is not None and best_meta is not None:
             info["reasons"].append("variant_conflict")
             info["suggested_fix"] = best_word
+            info.update(best_meta)
 
 
 def analyze_word_clusters(
@@ -238,7 +367,7 @@ def analyze_word_clusters(
     with project.index._connect() as conn:
         rows = conn.execute(
             """
-            SELECT page_id, line_id, page_index, reading_order, text, conf, status
+            SELECT page_id, line_id, page_index, reading_order, region_id, text, conf, status
             FROM lines
             WHERE text != ''
             ORDER BY page_index ASC, reading_order ASC
@@ -246,7 +375,9 @@ def analyze_word_clusters(
         ).fetchall()
 
     clusters: dict[str, dict[str, Any]] = {}
+    rejoined_book_counts: Counter[str] = Counter()
     total_tokens = 0
+    prev_ctx: tuple[str, str, str, str] | None = None
 
     for row in rows:
         text = str(row["text"] or "")
@@ -254,11 +385,35 @@ def analyze_word_clusters(
             continue
         pid = str(row["page_id"])
         lid = str(row["line_id"])
+        reg_id = str(row["region_id"])
         pidx = int(row["page_index"])
         conf_val = float(row["conf"]) if row["conf"] is not None else None
         status = str(row["status"])
 
-        for tok, start, end in tokenize_words(text):
+        toks = tokenize_words(text)
+        trimmed = unicodedata.normalize("NFC", text).strip()
+        left_frag_tok: str | None = None
+        right_frag_tok: str | None = None
+
+        if prev_ctx is not None:
+            p_pid, p_reg, p_trimmed, p_last_tok = prev_ctx
+            if p_pid == pid and p_reg == reg_id and p_last_tok and toks:
+                should_j, keep_h, lw, rw, _ = _should_join_hyphen(p_trimmed, trimmed)
+                if should_j:
+                    left_frag_tok = p_last_tok
+                    right_frag_tok = toks[0][0]
+                    merged_w = (
+                        f"{lw}-{rw}"
+                        if keep_h
+                        else unicodedata.normalize("NFC", f"{lw}{rw}")
+                    )
+                    rejoined_book_counts[merged_w] += 1
+                    # Mark last recorded occurrence of p_last_tok as a hyphen fragment
+                    prev_entry = clusters.get(left_frag_tok)
+                    if prev_entry is not None:
+                        prev_entry["fragment_count"] += 1
+
+        for idx_tok, (tok, start, end) in enumerate(toks):
             total_tokens += 1
             entry = clusters.get(tok)
             if entry is None:
@@ -268,16 +423,24 @@ def analyze_word_clusters(
                     "count": 0,
                     "unverified_count": 0,
                     "verified_count": 0,
+                    "fragment_count": 0,
                     "conf_sum": 0.0,
                     "conf_n": 0,
                     "min_conf": None,
                     "reasons": [],
                     "suggested_fix": None,
+                    "suggested_count": None,
+                    "suggested_verified_count": 0,
+                    "suggestion_distance": None,
+                    "suggestion_kind": None,
+                    "suggestion_confidence": None,
                     "occurrences": [],
                 }
                 clusters[tok] = entry
 
             entry["count"] += 1
+            if idx_tok == 0 and right_frag_tok == tok:
+                entry["fragment_count"] += 1
             if status == "verified":
                 entry["verified_count"] += 1
             else:
@@ -302,9 +465,13 @@ def analyze_word_clusters(
                 }
             )
 
-    _find_variant_suggestions(clusters)
+        last_tok_str = toks[-1][0] if toks else ""
+        prev_ctx = (pid, reg_id, trimmed, last_tok_str)
+
+    _find_variant_suggestions(clusters, rejoined_counts=rejoined_book_counts)
 
     suspect_words = 0
+    typo_words = 0
     variant_words = 0
     low_conf_words = 0
     rare_words = 0
@@ -322,7 +489,13 @@ def analyze_word_clusters(
         if min_c is not None and min_c < 0.85:
             reasons.append("low_conf")
 
-        is_rare = entry["count"] == 1 and entry["unverified_count"] > 0 and total_tokens >= 20
+        fragment_only = entry["fragment_count"] >= entry["count"]
+        is_rare = (
+            entry["count"] == 1
+            and entry["unverified_count"] > 0
+            and total_tokens >= 20
+            and not fragment_only
+        )
         if is_rare:
             reasons.append("rare")
 
@@ -332,8 +505,10 @@ def analyze_word_clusters(
         if "broken_diacritic" in reasons:
             score += 45.0
         if "variant_conflict" in reasons:
-            score += 40.0
+            score += 40.0 + 10.0 * float(entry.get("suggestion_confidence") or 0.0)
             variant_words += 1
+        if entry["suggested_fix"] is not None and entry["unverified_count"] > 0:
+            typo_words += 1
         if "low_conf" in reasons and min_c is not None:
             score += 30.0 * max(0.05, 1.0 - min_c)
             low_conf_words += 1
@@ -360,6 +535,11 @@ def analyze_word_clusters(
                 "reasons": reasons,
                 "suspect_score": round(score, 2),
                 "suggested_fix": entry["suggested_fix"],
+                "suggested_count": entry["suggested_count"],
+                "suggested_verified_count": entry["suggested_verified_count"],
+                "suggestion_distance": entry["suggestion_distance"],
+                "suggestion_kind": entry["suggestion_kind"],
+                "suggestion_confidence": entry["suggestion_confidence"],
                 "total_occurrences": len(occs),
                 "occurrences": occs[:max_occurrences],
             }
@@ -369,6 +549,8 @@ def analyze_word_clusters(
         r = item["reasons"]
         if filter_mode == "suspect":
             return len(r) > 0
+        if filter_mode == "typos":
+            return item["suggested_fix"] is not None and item["unverified_count"] > 0
         if filter_mode == "variants":
             return "variant_conflict" in r
         if filter_mode == "low_conf":
@@ -391,6 +573,15 @@ def analyze_word_clusters(
 
     if filter_mode == "all":
         filtered.sort(key=lambda x: (-x["count"], -x["suspect_score"], x["word"]))
+    elif filter_mode == "typos":
+        filtered.sort(
+            key=lambda x: (
+                -(float(x.get("suggestion_confidence") or 0.0)),
+                -(int(x.get("suggested_count") or 0)),
+                -x["unverified_count"],
+                x["word"],
+            )
+        )
     else:
         filtered.sort(key=lambda x: (-x["suspect_score"], -x["unverified_count"], x["word"]))
 
@@ -399,6 +590,7 @@ def analyze_word_clusters(
         "total_tokens": total_tokens,
         "unique_words": len(clusters),
         "suspect_words": suspect_words,
+        "typo_words": typo_words,
         "variant_words": variant_words,
         "low_conf_words": low_conf_words,
         "rare_words": rare_words,
@@ -410,15 +602,27 @@ def analyze_word_clusters(
     }
 
 
-def _replace_whole_word(text: str, word: str, replacement: str) -> tuple[str, int]:
-    """Replace exact whole-word token matches in ``text`` preserving surrounding marks."""
+def _replace_whole_word(
+    text: str,
+    word: str,
+    replacement: str,
+    styles: list[ColorSpan] | None = None,
+) -> tuple[str, int, list[ColorSpan]]:
+    """Replace exact whole-word token matches in ``text`` while keeping ``ColorSpan`` offsets aligned."""
     spans = [(start, end) for tok, start, end in tokenize_words(text) if tok == word]
+    cur_styles = list(styles) if styles else []
     if not spans:
-        return text, 0
+        return text, 0, cur_styles
+    from typolith.proofread.book_adapt import _adjust_styles_for_replacement
+
     buf = text
     for start, end in reversed(spans):
         buf = buf[:start] + replacement + buf[end:]
-    return unicodedata.normalize("NFC", buf), len(spans)
+        if cur_styles:
+            cur_styles = _adjust_styles_for_replacement(
+                cur_styles, start, end, len(replacement), len(buf)
+            )
+    return unicodedata.normalize("NFC", buf), len(spans), cur_styles
 
 
 def apply_word_cluster_fix(
@@ -480,7 +684,9 @@ def apply_word_cluster_fix(
             for ln in reg.lines:
                 if line_ids is not None and ln.id not in line_ids:
                     continue
-                new_text, cnt = _replace_whole_word(ln.text, word, norm_replacement)
+                new_text, cnt, new_styles = _replace_whole_word(
+                    ln.text, word, norm_replacement, ln.styles
+                )
                 if cnt == 0:
                     continue
                 if ln.status == "verified" and not include_verified:
@@ -488,6 +694,7 @@ def apply_word_cluster_fix(
                     continue
                 if new_text != ln.text or (mark_verified and ln.status != "verified"):
                     ln.text = new_text
+                    ln.styles = new_styles
                     if mark_verified:
                         ln.status = "verified"
                     page_dirty = True
@@ -500,6 +707,107 @@ def apply_word_cluster_fix(
     return {
         "word": word,
         "replacement": norm_replacement,
+        "pages_changed": pages_changed,
+        "lines_changed": lines_changed,
+        "occurrences_replaced": occurrences_replaced,
+        "skipped_verified": skipped_verified,
+        "stats": project.index.get_stats(),
+    }
+
+
+def apply_word_cluster_batch(
+    project: TypolithProject,
+    *,
+    fixes: list[tuple[str, str]],
+    include_verified: bool = False,
+    mark_verified: bool = False,
+) -> dict[str, Any]:
+    """Apply multiple whole-word replacements across the project in one safe pass."""
+    fix_map: dict[str, str] = {}
+    for src, dst in fixes:
+        s_clean = unicodedata.normalize("NFC", src)
+        d_clean = unicodedata.normalize("NFC", dst)
+        if s_clean and d_clean and s_clean != d_clean:
+            fix_map[s_clean] = d_clean
+
+    if not fix_map:
+        return {
+            "fixes_applied": 0,
+            "pages_changed": 0,
+            "lines_changed": 0,
+            "occurrences_replaced": 0,
+            "skipped_verified": 0,
+            "stats": project.index.get_stats(),
+        }
+
+    with project.index._connect() as conn:
+        rows = conn.execute(
+            "SELECT page_id, line_id, text FROM lines WHERE text != '' ORDER BY page_index, reading_order"
+        ).fetchall()
+
+    page_line_filter: dict[str, set[str]] = {}
+    for row in rows:
+        txt = str(row["text"] or "")
+        if any(tok in fix_map for tok, _s, _e in tokenize_words(txt)):
+            page_line_filter.setdefault(str(row["page_id"]), set()).add(str(row["line_id"]))
+
+    pages_changed = 0
+    lines_changed = 0
+    occurrences_replaced = 0
+    skipped_verified = 0
+
+    for pid, line_ids in page_line_filter.items():
+        page = project.get_page(pid)
+        page_dirty = False
+        for reg in page.regions:
+            for ln in reg.lines:
+                if ln.id not in line_ids or not ln.text:
+                    continue
+                norm_text = unicodedata.normalize("NFC", ln.text)
+                hits = [
+                    (start, end, fix_map[tok])
+                    for tok, start, end in tokenize_words(norm_text)
+                    if tok in fix_map
+                ]
+                if not hits:
+                    continue
+                if ln.status == "verified" and not include_verified:
+                    skipped_verified += 1
+                    continue
+                if not any(h.source == "optical" for h in ln.hypotheses):
+                    ln.hypotheses.append(
+                        Hypothesis(
+                            source="optical",
+                            text=norm_text,
+                            conf=ln.conf,
+                            model_id=None,
+                        )
+                    )
+                buf = norm_text
+                cur_styles = list(ln.styles)
+                if cur_styles:
+                    from typolith.proofread.book_adapt import _adjust_styles_for_replacement
+                for start, end, repl in reversed(hits):
+                    buf = buf[:start] + repl + buf[end:]
+                    if cur_styles:
+                        cur_styles = _adjust_styles_for_replacement(
+                            cur_styles, start, end, len(repl), len(buf)
+                        )
+                new_text = unicodedata.normalize("NFC", buf)
+                if new_text != ln.text or (mark_verified and ln.status != "verified"):
+                    ln.text = new_text
+                    ln.styles = cur_styles
+                    if mark_verified:
+                        ln.status = "verified"
+                    page_dirty = True
+                    lines_changed += 1
+                occurrences_replaced += len(hits)
+        if page_dirty:
+            project.save_page(page)
+            pages_changed += 1
+
+    return {
+        "fixes_applied": len(fix_map),
         "pages_changed": pages_changed,
         "lines_changed": lines_changed,
         "occurrences_replaced": occurrences_replaced,

@@ -23,6 +23,7 @@ from .optical import (
     select_onnx_providers,
 )
 from .preprocess import detect_cinnabar_strength, enhance_cinnabar_crop, normalize_dark_crop
+from .spread import SpreadDetection, detect_spread_gutter, split_spread_image
 from .vlm import OpenAIVLMVerifier, needs_vlm_verification, prompt_for_profile
 
 __all__ = [
@@ -36,6 +37,7 @@ __all__ = [
     "OpenAIVLMVerifier",
     "OpticalEngine",
     "ProjectionLayoutEngine",
+    "SpreadDetection",
     "VLMVerifierEngine",
     "available_layout_backends",
     "available_optical_backends",
@@ -44,6 +46,7 @@ __all__ = [
     "ctc_greedy_decode",
     "detect_cinnabar_strength",
     "detect_rubric_spans",
+    "detect_spread_gutter",
     "enhance_cinnabar_crop",
     "export_kraken_to_onnx",
     "get_layout_engine",
@@ -58,4 +61,5 @@ __all__ = [
     "resolve_default_layout_model_path",
     "resolve_onnx_line_workers",
     "select_onnx_providers",
+    "split_spread_image",
 ]
