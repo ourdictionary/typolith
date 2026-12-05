@@ -16,6 +16,7 @@ export type ErrorContext =
   | "splitLine"
   | "mergeLine"
   | "reorderLine"
+  | "regionType"
   | "verifyPage"
   | "settings"
   | "reindex"
@@ -151,6 +152,10 @@ function contextFallback(
       return ru
         ? "Не удалось изменить порядок чтения строки."
         : "Could not change the line reading order.";
+    case "regionType":
+      return ru
+        ? "Не удалось изменить класс области строки."
+        : "Could not update the line region class.";
     case "verifyPage":
       return ru
         ? "Не удалось подтвердить строки страницы."

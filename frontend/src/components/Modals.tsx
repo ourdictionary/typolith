@@ -41,6 +41,8 @@ import type {
   RegistryModelEntry,
   ReplaceResponse,
   ReprintPaper,
+  RestoreScanMode,
+  RubricPreprocessMode,
   ScriptProfile,
   TrainPreview,
 } from "../types";
@@ -725,20 +727,60 @@ interface SettingsDrawerProps {
   engines: EnginesInfo | null;
   fontPreset: FontPreset;
   powerMode: PowerMode;
+  restoreScan: RestoreScanMode;
+  rubricPreprocess: RubricPreprocessMode;
   busy: boolean;
   onChangeFontPreset: (preset: FontPreset) => void;
   onChangePowerMode: (mode: PowerMode) => void;
+  onChangeRestoreScan: (mode: RestoreScanMode) => void;
+  onChangeRubricPreprocess: (mode: RubricPreprocessMode) => void;
   onSaveProject: (payload: {
     name: string;
     script_profile: ScriptProfile;
     raise_top_px: number;
     auto_raise_top: boolean;
   }) => Promise<void>;
+  onNotify?: (msg: string) => void;
   onReindex: () => Promise<void>;
   onUploadModel: (files: FileList, scope: "shared" | "project") => Promise<boolean>;
   onOpenModelCatalog: () => void;
   onClose: () => void;
 }
+
+interface BookPresetSpec {
+  id: "synodal" | "dictionary" | "hsbm" | "field";
+  raise_top_px: number;
+  restore: RestoreScanMode;
+  cinnabar?: RubricPreprocessMode;
+  script_profile?: ScriptProfile;
+}
+
+const BOOK_PRESETS: BookPresetSpec[] = [
+  {
+    id: "synodal",
+    raise_top_px: 52,
+    restore: "auto",
+    cinnabar: "auto",
+    script_profile: "cu-synodal",
+  },
+  {
+    id: "dictionary",
+    raise_top_px: 36,
+    restore: "off",
+  },
+  {
+    id: "hsbm",
+    raise_top_px: 36,
+    restore: "off",
+    script_profile: "belarusian-hist",
+  },
+  {
+    id: "field",
+    raise_top_px: 48,
+    restore: "restore",
+    cinnabar: "auto",
+  },
+];
 
 function formatOnnxProviders(providers: string[]): string[] {
   return providers
@@ -752,10 +794,15 @@ export function SettingsDrawer({
   engines,
   fontPreset,
   powerMode,
+  restoreScan,
+  rubricPreprocess,
   busy,
   onChangeFontPreset,
   onChangePowerMode,
+  onChangeRestoreScan,
+  onChangeRubricPreprocess,
   onSaveProject,
+  onNotify,
   onReindex,
   onUploadModel,
   onOpenModelCatalog,
@@ -823,6 +870,41 @@ export function SettingsDrawer({
     ? formatOnnxProviders(engines.optical.onnx_providers)
     : [];
 
+  const presetLabels: Record<BookPresetSpec["id"], { title: string; meta: string }> = {
+    synodal: { title: t.presetSynodalTitle, meta: t.presetSynodalMeta },
+    dictionary: { title: t.presetDictTitle, meta: t.presetDictMeta },
+    hsbm: { title: t.presetBelTitle, meta: t.presetBelMeta },
+    field: { title: t.presetFieldTitle, meta: t.presetFieldMeta },
+  };
+
+  function isPresetActive(preset: BookPresetSpec): boolean {
+    if (raiseTop !== preset.raise_top_px || restoreScan !== preset.restore) return false;
+    if (preset.cinnabar && rubricPreprocess !== preset.cinnabar) return false;
+    if (preset.script_profile && profile !== preset.script_profile) return false;
+    return true;
+  }
+
+  async function applyPreset(preset: BookPresetSpec) {
+    const nextProfile = preset.script_profile ?? profile;
+    const nextRaiseTop = preset.raise_top_px;
+    setProfile(nextProfile);
+    setRaiseTop(nextRaiseTop);
+    onChangeRestoreScan(preset.restore);
+    if (preset.cinnabar) {
+      onChangeRubricPreprocess(preset.cinnabar);
+    }
+    const effectiveName = name.trim() || project?.manifest.name || "";
+    if (effectiveName) {
+      await onSaveProject({
+        name: effectiveName,
+        script_profile: nextProfile,
+        raise_top_px: nextRaiseTop,
+        auto_raise_top: autoRaiseTop,
+      });
+    }
+    onNotify?.(`${t.presetAppliedNotice} ${presetLabels[preset.id].title}`);
+  }
+
   return (
     <div className="drawer-backdrop" onMouseDown={onClose}>
       <aside className="settings-drawer" onMouseDown={(e) => e.stopPropagation()}>
@@ -837,6 +919,33 @@ export function SettingsDrawer({
         </div>
 
         <div className="drawer-body">
+          {/* Quick Book Presets */}
+          <section className="settings-card">
+            <div className="settings-card-head">
+              <Sparkles size={16} />
+              <h3>{t.presetsSectionLabel}</h3>
+            </div>
+            <small className="field-help">{t.presetsSectionHint}</small>
+            <div className="presets-grid">
+              {BOOK_PRESETS.map((preset) => {
+                const active = isPresetActive(preset);
+                const label = presetLabels[preset.id];
+                return (
+                  <button
+                    key={preset.id}
+                    type="button"
+                    className={active ? "preset-btn active" : "preset-btn"}
+                    disabled={busy}
+                    onClick={() => void applyPreset(preset)}
+                  >
+                    <span className="preset-btn-title">{label.title}</span>
+                    <span className="preset-btn-meta mono-num">{label.meta}</span>
+                  </button>
+                );
+              })}
+            </div>
+          </section>
+
           {/* Section 1: Project & Display */}
           <section className="settings-card">
             <div className="settings-card-head">
@@ -901,6 +1010,56 @@ export function SettingsDrawer({
               />
               <span>{t.autoRaiseTopLabel}</span>
             </label>
+
+            <div className="field">
+              <span>{t.restoreScanLabel}</span>
+              <div className="segmented-control power-mode-seg" role="radiogroup" aria-label={t.restoreScanLabel}>
+                {(
+                  [
+                    { value: "off", label: t.restoreScanOff, tip: t.restoreScanOffTip },
+                    { value: "auto", label: t.restoreScanAuto, tip: t.restoreScanAutoTip },
+                    { value: "restore", label: t.restoreScanRestore, tip: t.restoreScanRestoreTip },
+                  ] as const
+                ).map((opt) => (
+                  <button
+                    key={opt.value}
+                    type="button"
+                    role="radio"
+                    aria-checked={restoreScan === opt.value}
+                    className={`seg-btn ${restoreScan === opt.value ? "active" : ""}`}
+                    title={opt.tip}
+                    onClick={() => onChangeRestoreScan(opt.value)}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div className="field">
+              <span>{t.rubricPreprocessLabel}</span>
+              <div className="segmented-control power-mode-seg" role="radiogroup" aria-label={t.rubricPreprocessLabel}>
+                {(
+                  [
+                    { value: "auto", label: t.rubricPreprocessAuto },
+                    { value: "off", label: t.rubricPreprocessOff },
+                    { value: "cinnabar", label: t.rubricPreprocessCinnabar },
+                  ] as const
+                ).map((opt) => (
+                  <button
+                    key={opt.value}
+                    type="button"
+                    role="radio"
+                    aria-checked={rubricPreprocess === opt.value}
+                    className={`seg-btn ${rubricPreprocess === opt.value ? "active" : ""}`}
+                    onClick={() => onChangeRubricPreprocess(opt.value)}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+              </div>
+              <small className="field-help">{t.rubricPreprocessHint}</small>
+            </div>
 
             <div className="settings-card-footer">
               <button

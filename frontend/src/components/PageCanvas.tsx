@@ -1,5 +1,7 @@
 import {
+  ArrowDown,
   ArrowDownFromLine,
+  ArrowUp,
   ArrowUpFromLine,
   ChevronLeft,
   ChevronRight,
@@ -23,7 +25,16 @@ import {
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { Messages } from "../i18n";
 import { pageImageUrl } from "../platform";
-import type { CanvasTool, LineStatus, Page, Point, TextLine } from "../types";
+import type {
+  CanvasTool,
+  LineStatus,
+  Page,
+  Point,
+  RegionType,
+  TextLine,
+  TextRegion,
+} from "../types";
+import { CustomSelect, type SelectOption } from "./CustomSelect";
 
 interface PageCanvasProps {
   page: Page | null;
@@ -43,12 +54,89 @@ interface PageCanvasProps {
     lineId: string,
     payload: { polygon?: Point[]; baseline?: Point[]; raise_top_delta?: number }
   ) => Promise<void>;
+  onUpdateRegionType: (lineId: string, regionType: RegionType) => Promise<void>;
+  onReorderLine: (lineId: string, direction: "up" | "down") => Promise<void>;
   onAddLine: (polygon: Point[]) => Promise<void>;
   onDeleteLine: (lineId: string) => Promise<void>;
   onSplitLine: (lineId: string, axis: "horizontal" | "vertical") => Promise<void>;
   onMergeLine: (lineId: string) => Promise<void>;
   onSegmentCurrent?: () => void;
   onOpenImport: () => void;
+}
+
+const REGION_STYLE: Record<RegionType, { color: string; stroke: string; fill: string }> = {
+  paragraph: {
+    color: "#1F446E",
+    stroke: "rgba(31, 68, 110, 0.58)",
+    fill: "rgba(31, 68, 110, 0.06)",
+  },
+  heading: {
+    color: "#4F46E5",
+    stroke: "rgba(79, 70, 229, 0.78)",
+    fill: "rgba(79, 70, 229, 0.11)",
+  },
+  header: {
+    color: "#0D9488",
+    stroke: "rgba(13, 148, 136, 0.78)",
+    fill: "rgba(13, 148, 136, 0.10)",
+  },
+  "page-number": {
+    color: "#0284C7",
+    stroke: "rgba(2, 132, 199, 0.78)",
+    fill: "rgba(2, 132, 199, 0.10)",
+  },
+  marginalia: {
+    color: "#7C3AED",
+    stroke: "rgba(124, 58, 237, 0.78)",
+    fill: "rgba(124, 58, 237, 0.11)",
+  },
+  footnote: {
+    color: "#D97706",
+    stroke: "rgba(217, 119, 6, 0.80)",
+    fill: "rgba(217, 119, 6, 0.12)",
+  },
+  "drop-capital": {
+    color: "#DC2626",
+    stroke: "rgba(220, 38, 38, 0.80)",
+    fill: "rgba(220, 38, 38, 0.11)",
+  },
+  ornament: {
+    color: "#BE185D",
+    stroke: "rgba(190, 24, 93, 0.75)",
+    fill: "rgba(190, 24, 93, 0.10)",
+  },
+  table: {
+    color: "#0F766E",
+    stroke: "rgba(15, 118, 110, 0.78)",
+    fill: "rgba(15, 118, 110, 0.10)",
+  },
+  separator: {
+    color: "#64748B",
+    stroke: "rgba(100, 116, 139, 0.78)",
+    fill: "rgba(100, 116, 139, 0.10)",
+  },
+};
+
+function getRegionLabels(t: Messages): Record<RegionType, { label: string; short: string }> {
+  return {
+    paragraph: { label: t.regionClassParagraph, short: t.regionShortParagraph },
+    heading: { label: t.regionClassHeading, short: t.regionShortHeading },
+    header: { label: t.regionClassHeader, short: t.regionShortHeader },
+    "page-number": { label: t.regionClassPageNumber, short: t.regionShortPageNumber },
+    marginalia: { label: t.regionClassMarginalia, short: t.regionShortMarginalia },
+    footnote: { label: t.regionClassFootnote, short: t.regionShortFootnote },
+    "drop-capital": { label: t.regionClassDropCapital, short: t.regionShortDropCapital },
+    ornament: { label: t.regionClassOrnament, short: t.regionShortOrnament },
+    table: { label: t.regionClassTable, short: t.regionShortTable },
+    separator: { label: t.regionClassSeparator, short: t.regionShortSeparator },
+  };
+}
+
+function normalizeRegionType(raw: string | undefined): RegionType {
+  if (raw && raw in REGION_STYLE) {
+    return raw as RegionType;
+  }
+  return "paragraph";
 }
 
 const STATUS_STYLE: Record<LineStatus, { stroke: string; fill: string }> = {
@@ -89,6 +177,8 @@ export function PageCanvas({
   onPrevPage,
   onNextPage,
   onUpdateGeometry,
+  onUpdateRegionType,
+  onReorderLine,
   onAddLine,
   onDeleteLine,
   onSplitLine,
@@ -132,6 +222,22 @@ export function PageCanvas({
     () => allLines.find((l) => l.id === selectedLineId) ?? null,
     [allLines, selectedLineId]
   );
+
+  const selectedLineRegion = useMemo<TextRegion | null>(() => {
+    if (!page || !selectedLineId) return null;
+    return page.regions.find((r) => r.lines.some((l) => l.id === selectedLineId)) ?? null;
+  }, [page, selectedLineId]);
+
+  const selectedRegionType = normalizeRegionType(selectedLineRegion?.region_type);
+
+  const regionOptions = useMemo<Array<SelectOption<RegionType>>>(() => {
+    const labels = getRegionLabels(t);
+    return (Object.keys(REGION_STYLE) as RegionType[]).map((rtype) => ({
+      value: rtype,
+      label: labels[rtype].label,
+      dotColor: REGION_STYLE[rtype].color,
+    }));
+  }, [t]);
 
   const hoveredLine = useMemo(
     () => (hoveredLineId ? allLines.find((l) => l.id === hoveredLineId) ?? null : null),
@@ -303,8 +409,18 @@ export function PageCanvas({
     ctx.save();
     ctx.scale(zoom, zoom);
 
+    const regionLabels = getRegionLabels(t);
+
     for (const region of page.regions) {
-      if (showOrder && page.regions.length > 1 && region.polygon.length >= 3) {
+      const regType = normalizeRegionType(region.region_type);
+      const regPalette = REGION_STYLE[regType];
+      const regMeta = regionLabels[regType];
+
+      if (
+        showOrder &&
+        (page.regions.length > 1 || regType !== "paragraph") &&
+        region.polygon.length >= 3
+      ) {
         const rxs = region.polygon.map((p) => p[0]);
         const rys = region.polygon.map((p) => p[1]);
         const rx0 = Math.min(...rxs);
@@ -314,17 +430,17 @@ export function PageCanvas({
         ctx.save();
         ctx.setLineDash([7 / zoom, 5 / zoom]);
         ctx.lineWidth = 1.4 / zoom;
-        ctx.strokeStyle = "rgba(91, 143, 217, 0.55)";
+        ctx.strokeStyle = regPalette.stroke;
         ctx.strokeRect(rx0, ry0, Math.max(1, rx1 - rx0), Math.max(1, ry1 - ry0));
         ctx.setLineDash([]);
         const rfSize = Math.max(11, Math.round(12 / zoom));
         ctx.font = `700 ${rfSize}px -apple-system, BlinkMacSystemFont, sans-serif`;
         const regLabel =
-          region.region_type === "header" ? "Header" : `Col ${region.reading_order + 1}`;
+          regType === "paragraph" ? `Col ${region.reading_order + 1}` : regMeta.label;
         const rPad = 4 / zoom;
         const rtw = ctx.measureText(regLabel).width + rPad * 2;
         const rth = rfSize + rPad;
-        ctx.fillStyle = "rgba(31, 68, 110, 0.85)";
+        ctx.fillStyle = regPalette.color;
         ctx.fillRect(rx0, ry0, rtw, rth);
         ctx.fillStyle = "#FFFFFF";
         ctx.fillText(regLabel, rx0 + rPad, ry0 + rfSize);
@@ -336,6 +452,7 @@ export function PageCanvas({
         const poly = isSelected && draftPoly ? draftPoly : line.polygon;
         const basePts = isSelected && draftBaseline ? draftBaseline : line.baseline;
         const palette = STATUS_STYLE[line.status] ?? STATUS_STYLE.ok;
+        const useRegionTint = regType !== "paragraph" && line.status === "ok";
 
         if (showPolygons && poly.length >= 2) {
           ctx.beginPath();
@@ -344,11 +461,30 @@ export function PageCanvas({
             ctx.lineTo(poly[i][0], poly[i][1]);
           }
           ctx.closePath();
-          ctx.fillStyle = isSelected ? "rgba(31, 68, 110, 0.20)" : palette.fill;
+          ctx.fillStyle = isSelected
+            ? "rgba(31, 68, 110, 0.20)"
+            : useRegionTint
+              ? regPalette.fill
+              : palette.fill;
           ctx.fill();
           ctx.lineWidth = (isSelected ? 2.5 : 1.3) / zoom;
-          ctx.strokeStyle = isSelected ? "#1F446E" : palette.stroke;
+          ctx.strokeStyle = isSelected
+            ? "#1F446E"
+            : useRegionTint
+              ? regPalette.stroke
+              : palette.stroke;
           ctx.stroke();
+
+          // Colored left-edge bar marks non-paragraph regions without hiding line status
+          if (regType !== "paragraph") {
+            const lxs = poly.map((p) => p[0]);
+            const lys = poly.map((p) => p[1]);
+            const lx0 = Math.min(...lxs);
+            const ly0 = Math.min(...lys);
+            const ly1 = Math.max(...lys);
+            ctx.fillStyle = regPalette.color;
+            ctx.fillRect(lx0, ly0, Math.max(2.5 / zoom, 2), Math.max(1, ly1 - ly0));
+          }
         }
 
         if (showBaselines && basePts.length >= 2) {
@@ -367,11 +503,18 @@ export function PageCanvas({
           const ly = Math.min(...poly.map((p) => p[1]));
           const fontSize = Math.max(11, Math.round(12 / zoom));
           ctx.font = `600 ${fontSize}px -apple-system, BlinkMacSystemFont, sans-serif`;
-          const label = String(line.reading_order + 1);
+          const label =
+            regType === "paragraph"
+              ? String(line.reading_order + 1)
+              : `${line.reading_order + 1} · ${regMeta.short}`;
           const pad = 4 / zoom;
           const tw = ctx.measureText(label).width + pad * 2;
           const th = fontSize + pad;
-          ctx.fillStyle = isSelected ? "#1F446E" : "rgba(23, 23, 26, 0.78)";
+          ctx.fillStyle = isSelected
+            ? "#1F446E"
+            : regType !== "paragraph"
+              ? regPalette.color
+              : "rgba(23, 23, 26, 0.78)";
           ctx.fillRect(lx, Math.max(0, ly - th), tw, th);
           ctx.fillStyle = "#FFFFFF";
           ctx.fillText(label, lx + pad, Math.max(fontSize, ly - pad * 0.5));
@@ -433,6 +576,7 @@ export function PageCanvas({
     showBaselines,
     showOrder,
     dimScan,
+    t,
   ]);
 
   function toPageCoords(evt: React.MouseEvent<HTMLCanvasElement>): Point {
@@ -661,6 +805,34 @@ export function PageCanvas({
 
         {selectedLine && (
           <div className="canvas-line-actions">
+            <CustomSelect
+              size="sm"
+              className="canvas-region-select"
+              value={selectedRegionType}
+              options={regionOptions}
+              onChange={(nextType) => void onUpdateRegionType(selectedLine.id, nextType)}
+              ariaLabel={t.regionClassLabel}
+            />
+            <button
+              type="button"
+              className="mini-action-btn"
+              disabled={allLines[0]?.id === selectedLine.id}
+              onClick={() => void onReorderLine(selectedLine.id, "up")}
+              title={t.moveLineUp}
+              aria-label={t.moveLineUp}
+            >
+              <ArrowUp size={15} />
+            </button>
+            <button
+              type="button"
+              className="mini-action-btn"
+              disabled={allLines[allLines.length - 1]?.id === selectedLine.id}
+              onClick={() => void onReorderLine(selectedLine.id, "down")}
+              title={t.moveLineDown}
+              aria-label={t.moveLineDown}
+            >
+              <ArrowDown size={15} />
+            </button>
             <button
               type="button"
               className="mini-action-btn"

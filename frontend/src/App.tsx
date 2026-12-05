@@ -47,9 +47,11 @@ import type {
   PowerMode,
   ProjectInfo,
   RecognizeResponse,
+  RegionType,
   ReplaceResponse,
   ReprintPaper,
   RestoreScanMode,
+  RubricPreprocessMode,
   ScriptProfile,
   SearchHit,
   SegmentResponse,
@@ -114,6 +116,11 @@ export default function App() {
     if (saved === "off" || saved === "auto" || saved === "restore") return saved;
     return "off";
   });
+  const [rubricPreprocess, setRubricPreprocess] = useState<RubricPreprocessMode>(() => {
+    const saved = localStorage.getItem("typolith_rubric_preprocess");
+    if (saved === "auto" || saved === "off" || saved === "cinnabar") return saved;
+    return "auto";
+  });
 
   const t = useMemo(() => getMessages(lang), [lang]);
 
@@ -143,6 +150,10 @@ export default function App() {
   useEffect(() => {
     localStorage.setItem("typolith_restore_scan", restoreScan);
   }, [restoreScan]);
+
+  useEffect(() => {
+    localStorage.setItem("typolith_rubric_preprocess", rubricPreprocess);
+  }, [rubricPreprocess]);
 
   const handleChangeFontSize = useCallback((delta: number) => {
     setEditorFontSize((prev) => Math.max(17, Math.min(30, prev + delta)));
@@ -776,6 +787,7 @@ export default function App() {
             backend: "auto",
             power_mode: powerMode,
             restore_scan: restoreScan,
+            rubric_preprocess: rubricPreprocess,
           };
           if (dualActive) {
             reqBody.secondary_model_path = secondaryModel;
@@ -849,6 +861,7 @@ export default function App() {
       autoVerifyAgree,
       powerMode,
       restoreScan,
+      rubricPreprocess,
       pages,
       engines,
       activePageId,
@@ -1311,6 +1324,38 @@ export default function App() {
     [activePageId, activePage, pushPageUndo, loadOverview, lang]
   );
 
+  const handleUpdateRegionType = useCallback(
+    async (lineId: string, regionType: RegionType) => {
+      if (!activePageId) return;
+      const beforePage = activePage;
+      try {
+        const res = await fetch(
+          apiUrl(
+            `/api/pages/${encodeURIComponent(activePageId)}/lines/${encodeURIComponent(
+              lineId
+            )}/region-type`
+          ),
+          {
+            method: "PUT",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ region_type: regionType }),
+          }
+        );
+        if (!res.ok) {
+          throw await extractApiError(res, lang, "regionType");
+        }
+        const data = (await res.json()) as { page: Page };
+        setActivePage(data.page);
+        setSelectedLineId(lineId);
+        pushPageUndo(`region ${lineId}`, beforePage, data.page, lineId);
+        await loadOverview();
+      } catch (err) {
+        setError(formatUserError(err, lang, "regionType"));
+      }
+    },
+    [activePageId, activePage, pushPageUndo, loadOverview, lang]
+  );
+
   const handleVerifyPageLines = useCallback(async () => {
     if (!activePageId) return;
     const beforePage = activePage;
@@ -1724,6 +1769,8 @@ export default function App() {
                 onPrevPage={handlePrevPage}
                 onNextPage={handleNextPage}
                 onUpdateGeometry={handleUpdateGeometry}
+                onUpdateRegionType={handleUpdateRegionType}
+                onReorderLine={handleReorderLine}
                 onAddLine={handleAddLine}
                 onDeleteLine={handleDeleteLine}
                 onSplitLine={handleSplitLine}
@@ -1946,10 +1993,15 @@ export default function App() {
           engines={engines}
           fontPreset={fontPreset}
           powerMode={powerMode}
+          restoreScan={restoreScan}
+          rubricPreprocess={rubricPreprocess}
           busy={busyAction !== null}
           onChangeFontPreset={setFontPreset}
           onChangePowerMode={setPowerMode}
+          onChangeRestoreScan={setRestoreScan}
+          onChangeRubricPreprocess={setRubricPreprocess}
           onSaveProject={handleSaveProject}
+          onNotify={showNotice}
           onReindex={handleReindex}
           onUploadModel={handleUploadModel}
           onOpenModelCatalog={() => setActiveModal("models")}

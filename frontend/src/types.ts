@@ -11,6 +11,18 @@ export type LangCode = "ru" | "en";
 export type FontPreset = "auto" | "academic" | "slavonic" | "sans" | "mono";
 export type PowerMode = "quiet" | "normal" | "max";
 export type RestoreScanMode = "off" | "auto" | "restore";
+export type RubricPreprocessMode = "auto" | "off" | "cinnabar";
+export type RegionType =
+  | "paragraph"
+  | "heading"
+  | "header"
+  | "page-number"
+  | "marginalia"
+  | "footnote"
+  | "drop-capital"
+  | "ornament"
+  | "table"
+  | "separator";
 
 export type SpanKind = "rubric" | "bold" | "italic" | "cs" | "spaced" | "greek" | "latin";
 

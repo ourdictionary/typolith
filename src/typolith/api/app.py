@@ -77,6 +77,24 @@ class ReorderLineRequest(BaseModel):
     direction: Literal["up", "down"]
 
 
+EditableRegionType = Literal[
+    "paragraph",
+    "heading",
+    "header",
+    "page-number",
+    "marginalia",
+    "footnote",
+    "drop-capital",
+    "ornament",
+    "table",
+    "separator",
+]
+
+
+class RegionTypeUpdateRequest(BaseModel):
+    region_type: EditableRegionType
+
+
 class VerifyAllRequest(BaseModel):
     include_flagged: bool = False
 
@@ -1036,6 +1054,29 @@ def create_app(
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=_exc_message(exc)) from exc
         return {"page": page.model_dump(), "stats": proj.index.get_stats()}
+
+    @app.put("/api/pages/{page_id}/lines/{line_id}/region-type")
+    def update_line_region_type_endpoint(
+        page_id: str,
+        line_id: str,
+        body: RegionTypeUpdateRequest,
+    ) -> dict:
+        proj = _project()
+        try:
+            page, line = proj.update_line_region_type(
+                page_id=page_id,
+                line_id=line_id,
+                region_type=body.region_type,
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=_exc_message(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=_exc_message(exc)) from exc
+        return {
+            "page": page.model_dump(),
+            "line": line.model_dump(),
+            "stats": proj.index.get_stats(),
+        }
 
     @app.post("/api/pages/{page_id}/verify-all")
     def verify_all_endpoint(page_id: str, body: VerifyAllRequest | None = None) -> dict:

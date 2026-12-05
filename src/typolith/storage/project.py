@@ -26,6 +26,7 @@ from typolith.ir.models import (
     PageStatus,
     Point,
     ProjectManifest,
+    RegionType,
     TextLine,
     TextRegion,
 )
@@ -37,6 +38,19 @@ from typolith.storage.pagexml import read_page_xml, write_page_xml
 
 _IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".tif", ".tiff", ".bmp", ".webp"}
 _VALID_SCRIPT_PROFILES = {"cu-synodal", "pre-1918", "belarusian-hist", "polytonic"}
+_EDITABLE_REGION_TYPES: tuple[str, ...] = (
+    "paragraph",
+    "heading",
+    "header",
+    "page-number",
+    "marginalia",
+    "footnote",
+    "drop-capital",
+    "ornament",
+    "table",
+    "separator",
+)
+_EDITABLE_REGION_TYPE_SET = set(_EDITABLE_REGION_TYPES)
 
 _PROFILE_KEY_CHARS: dict[str, list[str]] = {
     "cu-synodal": ["ѣ", "ꙋ", "ѿ", "ѡ", "ѧ", "ꙗ", "ѯ", "ѱ", "ѕ", "\u0483", "\u0486", "\u0301"],
@@ -1078,6 +1092,101 @@ class TypolithProject:
 
                 self._renumber_page_lines(page)
                 return self.save_page(page)
+        raise KeyError(f"Line {line_id} not found on page {page_id}")
+
+    def _next_region_id(self, page: Page, extra_used: set[str] | None = None) -> str:
+        used = {reg.id for reg in page.regions}
+        if extra_used:
+            used.update(extra_used)
+        existing_nums: list[int] = []
+        for reg_id in used:
+            tail = reg_id.rsplit("_r", 1)[-1]
+            if tail.isdigit():
+                existing_nums.append(int(tail))
+        next_num = (max(existing_nums) + 1) if existing_nums else 1
+        candidate = f"{page.id}_r{next_num:02d}"
+        while candidate in used:
+            next_num += 1
+            candidate = f"{page.id}_r{next_num:02d}"
+        return candidate
+
+    def _region_bbox_polygon(
+        self,
+        lines: list[TextLine],
+        fallback: list[Point] | None = None,
+    ) -> list[Point]:
+        pts = [pt for ln in lines for pt in (ln.polygon or ln.baseline)]
+        if not pts:
+            return list(fallback) if fallback else []
+        xs = [p[0] for p in pts]
+        ys = [p[1] for p in pts]
+        x0, x1 = min(xs), max(xs)
+        y0, y1 = min(ys), max(ys)
+        return [(x0, y0), (x1, y0), (x1, y1), (x0, y1)]
+
+    def update_line_region_type(
+        self,
+        page_id: str,
+        line_id: str,
+        region_type: str,
+    ) -> tuple[Page, TextLine]:
+        """Assign a region class to a line, isolating it into its own region if shared."""
+        if region_type not in _EDITABLE_REGION_TYPE_SET:
+            raise ValueError(
+                f"Invalid region_type '{region_type}'; expected one of {sorted(_EDITABLE_REGION_TYPE_SET)}"
+            )
+        typed_rtype: RegionType = region_type  # type: ignore[assignment]
+        page = self.get_page(page_id)
+        ordered_regions = sorted(page.regions, key=lambda r: r.reading_order)
+
+        for r_idx, src_reg in enumerate(ordered_regions):
+            for l_idx, target_line in enumerate(src_reg.lines):
+                if target_line.id != line_id:
+                    continue
+                if src_reg.region_type == typed_rtype:
+                    return page, target_line
+
+                if len(src_reg.lines) == 1:
+                    src_reg.region_type = typed_rtype
+                else:
+                    before_lines = src_reg.lines[:l_idx]
+                    after_lines = src_reg.lines[l_idx + 1 :]
+                    new_reg_id = self._next_region_id(page)
+                    new_reg = TextRegion(
+                        id=new_reg_id,
+                        reading_order=0,
+                        region_type=typed_rtype,
+                        polygon=self._region_bbox_polygon([target_line]),
+                        lines=[target_line],
+                    )
+                    if not before_lines:
+                        src_reg.lines = after_lines
+                        src_reg.polygon = self._region_bbox_polygon(after_lines, src_reg.polygon)
+                        ordered_regions.insert(r_idx, new_reg)
+                    elif not after_lines:
+                        src_reg.lines = before_lines
+                        src_reg.polygon = self._region_bbox_polygon(before_lines, src_reg.polygon)
+                        ordered_regions.insert(r_idx + 1, new_reg)
+                    else:
+                        src_reg.lines = before_lines
+                        src_reg.polygon = self._region_bbox_polygon(before_lines, src_reg.polygon)
+                        tail_reg = TextRegion(
+                            id=self._next_region_id(page, extra_used={new_reg_id}),
+                            reading_order=0,
+                            region_type=src_reg.region_type,
+                            polygon=self._region_bbox_polygon(after_lines, src_reg.polygon),
+                            lines=after_lines,
+                        )
+                        ordered_regions[r_idx : r_idx + 1] = [src_reg, new_reg, tail_reg]
+
+                    page.regions = ordered_regions
+                    for idx, reg in enumerate(page.regions):
+                        reg.reading_order = idx
+                    self._renumber_page_lines(page)
+
+                saved = self.save_page(page)
+                return saved, target_line
+
         raise KeyError(f"Line {line_id} not found on page {page_id}")
 
     def verify_page_lines(self, page_id: str, include_flagged: bool = False) -> tuple[Page, int]:
