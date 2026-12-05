@@ -38,10 +38,16 @@ from typolith.proofread import (
     audit_dictionary_order,
     build_book_vocabulary,
     build_dehyphenated_page,
+    delete_book_char_lm,
     detect_page_styles,
+    extract_book_tables,
+    extract_page_tables,
+    get_book_lm_status,
     learn_book_lexicon,
     link_book_notes,
     link_page_notes,
+    set_book_lm_enabled,
+    train_book_char_lm,
 )
 from typolith.storage.project import TypolithProject, parse_page_range
 
@@ -290,6 +296,18 @@ class BookLexiconApplyRequest(BaseModel):
     min_verified_pages: int = 3
     min_count: int = 2
     min_precision: float = 0.85
+
+
+class BookLmTrainRequest(BaseModel):
+    min_verified_pages: int = Field(default=5, ge=1, le=500)
+    order: int = Field(default=5, ge=2, le=8)
+    min_count: int = Field(default=2, ge=1, le=20)
+    book_weight: float = Field(default=0.45, ge=0.0, le=1.0)
+    force: bool = False
+
+
+class BookLmToggleRequest(BaseModel):
+    enabled: bool
 
 
 class BatchProcessRequest(BaseModel):
@@ -1191,6 +1209,20 @@ def create_app(
         proj = _project()
         return link_book_notes(proj)
 
+    @app.get("/api/pages/{page_id}/tables")
+    def page_tables_endpoint(page_id: str) -> dict:
+        proj = _project()
+        try:
+            page = proj.get_page(page_id)
+        except (KeyError, FileNotFoundError) as exc:
+            raise HTTPException(status_code=404, detail=_exc_message(exc)) from exc
+        return extract_page_tables(page)
+
+    @app.get("/api/project/tables")
+    def project_tables_endpoint() -> dict:
+        proj = _project()
+        return extract_book_tables(proj)
+
     @app.get("/api/pages/{page_id}/preview")
     def page_preview_endpoint(
         page_id: str,
@@ -1277,6 +1309,42 @@ def create_app(
             raise HTTPException(status_code=404, detail=_exc_message(exc)) from exc
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=_exc_message(exc)) from exc
+
+    @app.get("/api/project/book-lm")
+    def get_book_lm_endpoint(
+        min_verified_pages: int = Query(default=5, ge=1, le=500),
+    ) -> dict:
+        proj = _project()
+        return get_book_lm_status(proj, min_verified_pages=min_verified_pages)
+
+    @app.post("/api/project/book-lm/train")
+    def train_book_lm_endpoint(body: BookLmTrainRequest | None = None) -> dict:
+        proj = _project()
+        req = body or BookLmTrainRequest()
+        try:
+            return train_book_char_lm(
+                proj,
+                min_verified_pages=req.min_verified_pages,
+                order=req.order,
+                min_count=req.min_count,
+                book_weight=req.book_weight,
+                force=req.force,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=_exc_message(exc)) from exc
+
+    @app.post("/api/project/book-lm/toggle")
+    def toggle_book_lm_endpoint(body: BookLmToggleRequest) -> dict:
+        proj = _project()
+        try:
+            return set_book_lm_enabled(proj, enabled=body.enabled)
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=_exc_message(exc)) from exc
+
+    @app.delete("/api/project/book-lm")
+    def delete_book_lm_endpoint() -> dict:
+        proj = _project()
+        return delete_book_char_lm(proj)
 
     @app.post("/api/eval/verified")
     def eval_verified_endpoint(body: EvalVerifiedRequest | None = None) -> dict:

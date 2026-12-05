@@ -183,6 +183,7 @@ def export_docx(
     from docx.shared import Pt, RGBColor
     from typolith.proofread.links import link_page_notes
     from typolith.proofread.structure import build_book_vocabulary, build_dehyphenated_book
+    from typolith.proofread.tables import reconstruct_table_region
 
     targets = list(page_ids) if page_ids is not None else list(project.manifest.pages)
     out = Path(out_docx)
@@ -216,6 +217,38 @@ def export_docx(
                 if r.font.color.rgb is None:
                     r.font.color.rgb = RGBColor(0x4A, 0x44, 0x3D)
 
+    def _add_docx_table(src_reg) -> None:
+        tbl_data = reconstruct_table_region(src_reg)
+        rows_data = tbl_data.get("rows") or []
+        num_cols = int(tbl_data.get("cols_count") or 0)
+        if not rows_data or num_cols <= 0:
+            return
+        tbl = doc.add_table(rows=len(rows_data), cols=num_cols)
+        try:
+            tbl.style = "Table Grid"
+        except (KeyError, ValueError):
+            pass
+        for r_idx, row_item in enumerate(rows_data):
+            row_cells = tbl.rows[r_idx].cells
+            is_header = bool(row_item.get("is_header"))
+            for cell_item in row_item.get("cells") or []:
+                c0 = int(cell_item.get("col") or 0)
+                span = max(1, int(cell_item.get("colspan") or 1))
+                if c0 >= num_cols:
+                    continue
+                target_cell = row_cells[c0]
+                if span > 1 and c0 + span - 1 < num_cols:
+                    target_cell = target_cell.merge(row_cells[c0 + span - 1])
+                para = target_cell.paragraphs[0]
+                para.text = ""
+                txt = str(cell_item.get("text") or "")
+                if txt:
+                    run = para.add_run(txt)
+                    if font_name:
+                        _set_run_font(run, font_name)
+                    if is_header:
+                        run.bold = True
+
     if dehyphenate:
         bw, bh = build_book_vocabulary(project)
         dehyph_book = build_dehyphenated_book(
@@ -235,8 +268,14 @@ def export_docx(
             if any(r.region_type == "marginalia" for r in page.regions):
                 links = link_page_notes(page)
                 marg_sides = {str(mg["marginalia_region_id"]): str(mg["side"]) for mg in links["marginalia"]}
+            reg_by_id = {r.id: r for r in page.regions}
             p_entry = dehyph_by_page.get(page.id, {"regions": []})
             for reg_entry in p_entry["regions"]:
+                if reg_entry["region_type"] == "table":
+                    src_reg = reg_by_id.get(reg_entry["region_id"])
+                    if src_reg is not None:
+                        _add_docx_table(src_reg)
+                    continue
                 merged_line = reg_entry["merged_line"]
                 if not merged_line.text.strip():
                     continue
@@ -265,6 +304,10 @@ def export_docx(
                 sorted_lines = sorted(region.lines, key=lambda ln: ln.reading_order)
                 non_empty = [ln for ln in sorted_lines if ln.text.strip()]
                 if not non_empty:
+                    continue
+                if region.region_type == "table":
+                    _add_docx_table(region)
+                    exported_lines += len(non_empty)
                     continue
                 if region.region_type == "heading":
                     para = doc.add_heading("", level=2)

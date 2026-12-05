@@ -231,6 +231,7 @@ def export_tei_xml(
                 dehyph_by_page_reg[(p_entry["page_id"], reg_entry["region_id"])] = reg_entry
 
     from typolith.proofread.links import link_page_notes
+    from typolith.proofread.tables import reconstruct_table_region
 
     total_lines = 0
     for page in pages:
@@ -252,6 +253,20 @@ def export_tei_xml(
         for region in sorted(page.regions, key=lambda r: r.reading_order):
             sorted_lines = sorted(region.lines, key=lambda ln: ln.reading_order)
             total_lines += len(sorted_lines)
+            if region.region_type == "table":
+                tbl = reconstruct_table_region(region, page_id=page.id)
+                if tbl["rows_count"] > 0:
+                    tbl_el = etree.SubElement(div, _tei("table"), n=region.id)
+                    for row_item in tbl["rows"]:
+                        row_role = "label" if row_item["is_header"] else "data"
+                        row_el = etree.SubElement(tbl_el, _tei("row"), role=row_role)
+                        for cell in row_item["cells"]:
+                            cell_attrs: dict[str, str] = {}
+                            if int(cell.get("colspan") or 1) > 1:
+                                cell_attrs["cols"] = str(int(cell["colspan"]))
+                            cell_el = etree.SubElement(row_el, _tei("cell"), **cell_attrs)
+                            cell_el.text = str(cell.get("text") or "")
+                    continue
             if region.region_type == "footnote":
                 fn_info = fn_by_reg.get(region.id)
                 note_attrs: dict[str, str] = {"place": "foot", "n": region.id}

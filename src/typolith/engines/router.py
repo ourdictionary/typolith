@@ -9,6 +9,7 @@ from typing import Any, Literal, Mapping
 
 from PIL import Image
 
+from typolith.engines.decoder import BlendedCharLM
 from typolith.engines.optical import PowerMode, _load_page_rgb, load_optical_engine
 from typolith.engines.preprocess import DEFAULT_RESTORE_MODE, RestoreMode
 from typolith.engines.style_onnx import OnnxStyleEngine
@@ -127,12 +128,16 @@ def auto_resolve_script_models(
     return resolved
 
 
-def _accepts_page_image(fn: Any) -> bool:
+def _accepts_kwarg(fn: Any, kwarg: str) -> bool:
     try:
         params = inspect.signature(fn).parameters.values()
     except (TypeError, ValueError):
         return False
-    return any(p.name == "page_image" or p.kind == inspect.Parameter.VAR_KEYWORD for p in params)
+    return any(p.name == kwarg or p.kind == inspect.Parameter.VAR_KEYWORD for p in params)
+
+
+def _accepts_page_image(fn: Any) -> bool:
+    return _accepts_kwarg(fn, "page_image")
 
 
 def _run_single_engine(
@@ -148,11 +153,18 @@ def _run_single_engine(
     restore_scan: RestoreMode,
     power_mode: PowerMode,
     page_image: Image.Image | None = None,
+    book_char_lm: tuple[Any, float] | None = None,
 ) -> list[TextLine]:
     engine = load_optical_engine(model_path=model_path, backend=backend, power_mode=power_mode)
     extra: dict[str, Any] = {"restore_scan": restore_scan} if restore_scan != "off" else {}
     if page_image is not None and _accepts_page_image(engine.recognize_lines):
         extra["page_image"] = page_image
+    if book_char_lm is not None and _accepts_kwarg(engine.recognize_lines, "char_lm_override"):
+        book_lm, book_weight = book_char_lm
+        base_lm = getattr(engine, "char_lm", None)
+        extra["char_lm_override"] = (
+            BlendedCharLM(base_lm, book_lm, book_weight) if base_lm is not None else book_lm
+        )
     return engine.recognize_lines(
         image_path=image_path,
         lines=lines,
@@ -180,6 +192,7 @@ def route_and_recognize_lines(
     min_script_conf: float = 0.65,
     style_model_path: Path | None = None,
     page_image: Image.Image | None = None,
+    book_char_lm: tuple[Any, float] | None = None,
 ) -> tuple[list[TextLine], dict[str, Any]]:
     """Route unverified lines to per-script optical models via OnnxStyleEngine pre-OCR."""
     norm_map = normalize_script_models(script_models)
@@ -205,6 +218,7 @@ def route_and_recognize_lines(
             restore_scan=restore_scan,
             power_mode=power_mode,
             page_image=page_image,
+            book_char_lm=book_char_lm,
         )
         return recognized, {
             "enabled": False,
@@ -262,6 +276,7 @@ def route_and_recognize_lines(
             restore_scan=restore_scan,
             power_mode=power_mode,
             page_image=rgb_img,
+            book_char_lm=book_char_lm,
         )
         for rec in recognized_bucket:
             out_by_id[rec.id] = rec

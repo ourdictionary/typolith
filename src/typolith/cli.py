@@ -32,9 +32,15 @@ from typolith.proofread import (
     apply_book_lexicon,
     apply_word_cluster_batch,
     audit_dictionary_order,
+    delete_book_char_lm,
     detect_page_styles,
+    extract_book_tables,
+    format_table_markdown,
+    get_book_lm_status,
     learn_book_lexicon,
     link_book_notes,
+    set_book_lm_enabled,
+    train_book_char_lm,
 )
 from typolith.storage.project import TypolithProject, parse_page_range
 from typolith.train.metrics import compute_cer
@@ -197,6 +203,67 @@ def _cmd_notes(args: argparse.Namespace) -> int:
         for mg in p["marginalia"]:
             status = f"-> {mg['anchor_line_id']} ({mg['side']})" if mg["matched"] else "[UNANCHORED]"
             print(f"  [{p['page_id']}] margin {status}: {mg['text'][:80]}")
+    return 0
+
+
+def _cmd_tables(args: argparse.Namespace) -> int:
+    proj = TypolithProject.open_project(Path(args.project))
+    target_pages = _resolve_pages_or_range(proj, args.pages)
+    report = extract_book_tables(proj, page_ids=target_pages)
+    if args.format == "json":
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+        return 0
+    if args.format == "markdown":
+        blocks = []
+        for p in report["pages"]:
+            for tbl in p["tables"]:
+                md = format_table_markdown(tbl)
+                if md:
+                    blocks.append(f"### {p['page_id']} ({tbl['region_id']})\n\n{md}")
+        print("\n\n".join(blocks) if blocks else "No tables found.")
+        return 0
+    print(
+        f"Tables summary ({report['pages_scanned']} pages): "
+        f"{report['total_tables']} table(s) across {report['pages_with_tables']} page(s), "
+        f"{report['total_rows']} row(s)."
+    )
+    for p in report["pages"]:
+        for tbl in p["tables"]:
+            print(
+                f"  [{p['page_id']}] {tbl['region_id']}: "
+                f"{tbl['rows_count']}x{tbl['cols_count']}"
+            )
+    return 0
+
+
+def _cmd_adapt_lm(args: argparse.Namespace) -> int:
+    proj = TypolithProject.open_project(Path(args.project))
+    if args.delete:
+        res = delete_book_char_lm(proj)
+    elif args.enable:
+        res = set_book_lm_enabled(proj, True)
+    elif args.disable:
+        res = set_book_lm_enabled(proj, False)
+    elif args.status:
+        res = get_book_lm_status(proj, min_verified_pages=args.min_pages)
+    else:
+        res = train_book_char_lm(
+            proj,
+            min_verified_pages=args.min_pages,
+            order=args.order,
+            min_count=args.min_count,
+            book_weight=args.weight,
+            force=args.force,
+        )
+    if args.json:
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return 0
+    state = "enabled" if res["enabled"] else ("disabled" if res["exists"] else "not built")
+    print(
+        f"Book LM [{state}]: verified={res['verified_pages']}/{res['min_verified_pages']} pp "
+        f"({res['verified_lines']} lines) | trained={res['trained_lines']} lines "
+        f"weight={res['book_weight']:.2f} size={res['size_bytes']} B"
+    )
     return 0
 
 
@@ -1345,6 +1412,37 @@ def build_parser() -> argparse.ArgumentParser:
     p_nt.add_argument("--pages", default=None, help="Comma-separated page IDs or 1-based range (default: all)")
     p_nt.add_argument("--json", action="store_true", help="Print full machine-readable JSON output")
     p_nt.set_defaults(func=_cmd_notes)
+
+    p_tb = sub.add_parser(
+        "tables",
+        help="Extract structured row/column grids from table regions",
+    )
+    p_tb.add_argument("project", help="Existing Typolith project directory")
+    p_tb.add_argument("--pages", default=None, help="Comma-separated page IDs or 1-based range (default: all)")
+    p_tb.add_argument(
+        "--format",
+        choices=["text", "markdown", "json"],
+        default="text",
+        help="Output format (default: text)",
+    )
+    p_tb.set_defaults(func=_cmd_tables)
+
+    p_alm = sub.add_parser(
+        "adapt-lm",
+        help="Build, inspect, toggle, or delete the adaptive character language model for a book",
+    )
+    p_alm.add_argument("project", help="Existing Typolith project directory")
+    p_alm.add_argument("--min-pages", type=int, default=5, help="Minimum verified pages required (default: 5)")
+    p_alm.add_argument("--order", type=int, default=5, help="Character n-gram order (default: 5)")
+    p_alm.add_argument("--min-count", type=int, default=2, help="Minimum n-gram frequency (default: 2)")
+    p_alm.add_argument("--weight", type=float, default=0.45, help="Blending weight [0..1] (default: 0.45)")
+    p_alm.add_argument("--force", action="store_true", help="Allow building from >= 10 lines when < min-pages verified")
+    p_alm.add_argument("--status", action="store_true", help="Print current book LM status without training")
+    p_alm.add_argument("--enable", action="store_true", help="Enable existing book LM")
+    p_alm.add_argument("--disable", action="store_true", help="Disable existing book LM")
+    p_alm.add_argument("--delete", action="store_true", help="Delete persisted book LM files")
+    p_alm.add_argument("--json", action="store_true", help="Print full machine-readable JSON output")
+    p_alm.set_defaults(func=_cmd_adapt_lm)
 
     p_ih = sub.add_parser("import-hypotheses", help="Import secondary model readings from TSV and flag disagreements")
     p_ih.add_argument("project", help="Existing Typolith project directory")

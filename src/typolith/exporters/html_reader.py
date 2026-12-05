@@ -14,6 +14,7 @@ from PIL import Image
 
 from typolith.proofread.links import link_page_notes
 from typolith.proofread.structure import build_book_vocabulary, build_dehyphenated_book
+from typolith.proofread.tables import extract_page_tables
 
 if TYPE_CHECKING:
     from typolith.storage.project import TypolithProject
@@ -228,6 +229,11 @@ _READER_INDEX_HTML = """<!doctype html>
   .region-block { margin-bottom: 14px; line-height: 1.65; font-size: 17px; }
   .text-line.region-footnote, .region-block.region-footnote { font-size: 14.5px; color: var(--muted); border-top: 1px dashed var(--border); padding-top: 6px; margin-top: 8px; }
   .text-line.region-marginalia, .region-block.region-marginalia { font-size: 14.5px; font-style: italic; border-left: 2px solid var(--accent); padding-left: 8px; color: var(--ink); }
+  .typolith-table { border-collapse: collapse; width: 100%; margin: 10px 0; font-size: 15px; background: var(--panel); }
+  .typolith-table th, .typolith-table td { border: 1px solid var(--border); padding: 5px 8px; text-align: left; vertical-align: top; }
+  .typolith-table th { background: rgba(139, 38, 29, 0.08); font-weight: 700; }
+  .typolith-table td[data-lid], .typolith-table th[data-lid] { cursor: pointer; }
+  .typolith-table td[data-lid]:hover, .typolith-table th[data-lid]:hover { background: var(--accent-soft); }
   .note-jump-btn { margin-left: 6px; font-size: 11px; padding: 1px 6px; border-radius: 4px; color: var(--accent); border-color: var(--accent-soft); }
   .sp-rubric { color: #a92626; }
   .sp-bold { font-weight: 700; }
@@ -454,8 +460,35 @@ _READER_INDEX_HTML = """<!doctype html>
       });
     }
 
+    function renderTableHtml(tbl) {
+      if (!tbl || !tbl.rows || !tbl.rows.length) return "";
+      var out = ['<table class="typolith-table" data-rid="' + escHtml(tbl.region_id) + '">'];
+      for (var ri = 0; ri < tbl.rows.length; ri++) {
+        var r = tbl.rows[ri];
+        var tag = r.is_header ? "th" : "td";
+        out.push("<tr>");
+        var cells = r.cells || [];
+        for (var ci = 0; ci < cells.length; ci++) {
+          var c = cells[ci];
+          var spanAttr = (c.colspan && c.colspan > 1) ? (' colspan="' + c.colspan + '"') : "";
+          var lidAttr = (c.line_ids && c.line_ids.length) ? (' data-lid="' + escHtml(c.line_ids[0]) + '"') : "";
+          out.push("<" + tag + spanAttr + lidAttr + ">" + escHtml(c.text || "") + "</" + tag + ">");
+        }
+        out.push("</tr>");
+      }
+      out.push("</table>");
+      return out.join("");
+    }
+
+    var tablesByReg = pg.tables || {};
+    var renderedTables = {};
     if (state.dehyphenate && pg.dehyphenated && pg.dehyphenated.length) {
       textPane.innerHTML = pg.dehyphenated.map(function (reg) {
+        if (tablesByReg[reg.region_id]) {
+          if (renderedTables[reg.region_id]) return "";
+          renderedTables[reg.region_id] = true;
+          return renderTableHtml(tablesByReg[reg.region_id]);
+        }
         return '<div class="region-block">' + renderStyledHtml(reg.text, reg.styles) + "</div>";
       }).join("");
     } else {
@@ -473,6 +506,11 @@ _READER_INDEX_HTML = """<!doctype html>
         });
       }
       textPane.innerHTML = pg.lines.map(function (ln) {
+        if (ln.region_type === "table" && tablesByReg[ln.region_id]) {
+          if (renderedTables[ln.region_id]) return "";
+          renderedTables[ln.region_id] = true;
+          return renderTableHtml(tablesByReg[ln.region_id]);
+        }
         var hasText = ln.text && ln.text.trim();
         var rCls = (ln.region_type === "footnote" || ln.region_type === "marginalia") ? (" region-" + ln.region_type) : "";
         var ancId = anchorByLine[ln.id] || "";
@@ -494,6 +532,12 @@ _READER_INDEX_HTML = """<!doctype html>
           if (targetId) highlightLine(targetId, "text");
         });
       }
+    }
+    var tblCells = textPane.querySelectorAll(".typolith-table [data-lid]");
+    for (var tc = 0; tc < tblCells.length; tc++) {
+      tblCells[tc].addEventListener("click", function () {
+        highlightLine(this.getAttribute("data-lid"), "scan");
+      });
     }
 
     if (state.activeLineId) highlightLine(state.activeLineId, null);
@@ -657,6 +701,9 @@ def export_html_reader(
                 "dehyphenated": dehyph_regions,
                 "note_links": link_page_notes(page)
                 if any(r.region_type in {"footnote", "marginalia"} for r in page.regions)
+                else None,
+                "tables": {t["region_id"]: t for t in extract_page_tables(page)["tables"]}
+                if any(r.region_type == "table" for r in page.regions)
                 else None,
             }
         )

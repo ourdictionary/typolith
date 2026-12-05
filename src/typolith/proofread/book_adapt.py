@@ -2,13 +2,24 @@
 
 from __future__ import annotations
 
+import datetime
 import difflib
+import json
+import os
+import tempfile
 import unicodedata
 from collections import defaultdict
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from typolith.engines.decoder import CharNgramLM
 from typolith.ir.models import ColorSpan, Hypothesis
 from typolith.proofread.clusters import tokenize_words
+
+BOOK_LM_FILENAME = "book.charlm.json.gz"
+BOOK_LM_META_FILENAME = "book.charlm.meta.json"
+DEFAULT_BOOK_LM_MIN_PAGES = 5
+DEFAULT_BOOK_LM_WEIGHT = 0.45
 
 if TYPE_CHECKING:
     from typolith.storage.project import TypolithProject
@@ -316,3 +327,194 @@ def apply_book_lexicon(
         "skipped_verified": skipped_verified,
         "stats": project.index.get_stats(),
     }
+
+
+def _book_lm_paths(project: TypolithProject) -> tuple[Path, Path]:
+    models_dir = project.root / "models"
+    return models_dir / BOOK_LM_FILENAME, models_dir / BOOK_LM_META_FILENAME
+
+
+def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    raw = json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
+    with tempfile.NamedTemporaryFile(
+        mode="w", encoding="utf-8", dir=path.parent, prefix=f".{path.name}.", suffix=".tmp", delete=False
+    ) as tf:
+        tmp_path = Path(tf.name)
+        tf.write(raw)
+    try:
+        os.replace(tmp_path, path)
+    except BaseException:
+        if tmp_path.exists():
+            tmp_path.unlink()
+        raise
+
+
+def _collect_verified_book_lines(project: TypolithProject) -> tuple[int, list[str]]:
+    verified_pages = 0
+    lines: list[str] = []
+    for pid in project.manifest.pages:
+        page = project.get_page(pid)
+        page_has_verified = False
+        for reg in sorted(page.regions, key=lambda r: r.reading_order):
+            for ln in sorted(reg.lines, key=lambda item: item.reading_order):
+                if ln.status != "verified":
+                    continue
+                norm = unicodedata.normalize("NFC", ln.text).strip()
+                if not norm:
+                    continue
+                page_has_verified = True
+                lines.append(norm)
+        if page_has_verified:
+            verified_pages += 1
+    return verified_pages, lines
+
+
+def get_book_lm_status(
+    project: TypolithProject,
+    *,
+    min_verified_pages: int = DEFAULT_BOOK_LM_MIN_PAGES,
+) -> dict[str, Any]:
+    """Return adaptive book language model readiness, metadata, and file status."""
+    verified_pages, lines = _collect_verified_book_lines(project)
+    lm_path, meta_path = _book_lm_paths(project)
+    exists = lm_path.is_file()
+    size_bytes = lm_path.stat().st_size if exists else 0
+
+    meta: dict[str, Any] = {}
+    if meta_path.is_file():
+        try:
+            loaded = json.loads(meta_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                meta = loaded
+        except (OSError, json.JSONDecodeError):
+            meta = {}
+
+    enabled = bool(exists and meta.get("enabled", True))
+    return {
+        "exists": exists,
+        "enabled": enabled,
+        "ready_to_train": verified_pages >= min_verified_pages,
+        "min_verified_pages": int(min_verified_pages),
+        "verified_pages": verified_pages,
+        "verified_lines": len(lines),
+        "trained_at": meta.get("trained_at"),
+        "trained_pages": int(meta.get("trained_pages", 0)) if exists else 0,
+        "trained_lines": int(meta.get("trained_lines", 0)) if exists else 0,
+        "order": int(meta.get("order", 5)) if exists else 5,
+        "min_count": int(meta.get("min_count", 2)) if exists else 2,
+        "vocab_size": int(meta.get("vocab_size", 0)) if exists else 0,
+        "book_weight": float(meta.get("book_weight", DEFAULT_BOOK_LM_WEIGHT)) if exists else DEFAULT_BOOK_LM_WEIGHT,
+        "size_bytes": size_bytes,
+        "path": str(lm_path) if exists else None,
+    }
+
+
+def train_book_char_lm(
+    project: TypolithProject,
+    *,
+    min_verified_pages: int = DEFAULT_BOOK_LM_MIN_PAGES,
+    order: int = 5,
+    min_count: int = 2,
+    book_weight: float = DEFAULT_BOOK_LM_WEIGHT,
+    force: bool = False,
+) -> dict[str, Any]:
+    """Train and persist an adaptive book-specific CharNgramLM from verified pages."""
+    if min_verified_pages < 1:
+        raise ValueError("min_verified_pages must be >= 1")
+    if not (0.0 <= book_weight <= 1.0):
+        raise ValueError("book_weight must be in [0.0, 1.0]")
+
+    verified_pages, lines = _collect_verified_book_lines(project)
+    if not lines:
+        raise ValueError("No verified lines available to build a book language model")
+    if verified_pages < min_verified_pages and not (force and len(lines) >= 10):
+        raise ValueError(
+            f"Need at least {min_verified_pages} verified pages (got {verified_pages}); "
+            "or verify at least 10 lines and pass force=True."
+        )
+
+    lm = CharNgramLM.train_from_texts(
+        lines,
+        order=max(2, min(8, int(order))),
+        min_count=max(1, int(min_count)),
+        normalize_unicode="NFC",
+    )
+    lm_path, meta_path = _book_lm_paths(project)
+    lm_path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(
+        dir=lm_path.parent, prefix=f".{lm_path.name}.", suffix=".tmp", delete=False
+    ) as tf:
+        tmp_lm = Path(tf.name)
+    try:
+        lm.save(tmp_lm)
+        os.replace(tmp_lm, lm_path)
+    except BaseException:
+        if tmp_lm.exists():
+            tmp_lm.unlink()
+        raise
+
+    meta_payload = {
+        "version": 1,
+        "enabled": True,
+        "trained_at": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
+        "trained_pages": verified_pages,
+        "trained_lines": len(lines),
+        "order": lm.order,
+        "min_count": lm.min_count,
+        "vocab_size": lm.vocab_size,
+        "book_weight": round(float(book_weight), 4),
+    }
+    _atomic_write_json(meta_path, meta_payload)
+    return get_book_lm_status(project, min_verified_pages=min_verified_pages)
+
+
+def set_book_lm_enabled(project: TypolithProject, enabled: bool) -> dict[str, Any]:
+    """Enable or disable a previously trained adaptive book language model."""
+    lm_path, meta_path = _book_lm_paths(project)
+    if not lm_path.is_file():
+        raise FileNotFoundError("Book language model has not been built yet")
+    meta: dict[str, Any] = {}
+    if meta_path.is_file():
+        try:
+            loaded = json.loads(meta_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                meta = loaded
+        except (OSError, json.JSONDecodeError):
+            meta = {}
+    meta["enabled"] = bool(enabled)
+    _atomic_write_json(meta_path, meta)
+    return get_book_lm_status(project)
+
+
+def delete_book_char_lm(project: TypolithProject) -> dict[str, Any]:
+    """Remove persisted adaptive book language model and metadata files."""
+    lm_path, meta_path = _book_lm_paths(project)
+    for fp in (lm_path, meta_path):
+        if fp.is_file():
+            fp.unlink()
+    return get_book_lm_status(project)
+
+
+def load_active_book_lm(project: TypolithProject) -> tuple[CharNgramLM, float] | None:
+    """Return ``(CharNgramLM, book_weight)`` if a trained book LM exists and is enabled."""
+    lm_path, meta_path = _book_lm_paths(project)
+    if not lm_path.is_file():
+        return None
+    enabled = True
+    weight = DEFAULT_BOOK_LM_WEIGHT
+    if meta_path.is_file():
+        try:
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            if isinstance(meta, dict):
+                enabled = bool(meta.get("enabled", True))
+                weight = float(meta.get("book_weight", DEFAULT_BOOK_LM_WEIGHT))
+        except (OSError, json.JSONDecodeError, ValueError):
+            pass
+    if not enabled:
+        return None
+    try:
+        lm = CharNgramLM.load(lm_path)
+    except Exception:
+        return None
+    return lm, max(0.0, min(1.0, weight))

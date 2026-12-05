@@ -128,6 +128,7 @@ def export_markdown(
     """Export project pages to a structured Markdown document."""
     from typolith.proofread.links import link_page_notes
     from typolith.proofread.structure import build_book_vocabulary, build_dehyphenated_book
+    from typolith.proofread.tables import format_table_markdown, reconstruct_table_region
 
     targets = list(page_ids) if page_ids is not None else list(project.manifest.pages)
     out = Path(out_md)
@@ -184,6 +185,12 @@ def export_markdown(
                 reg_id = reg_entry["region_id"]
                 reg_type = reg_entry["region_type"]
                 src_reg = reg_by_id.get(reg_id)
+                if reg_type == "table" and src_reg is not None:
+                    tbl_md = format_table_markdown(reconstruct_table_region(src_reg, page_id=page.id))
+                    if tbl_md:
+                        sections.append(tbl_md)
+                        sections.append("")
+                    continue
                 if reg_type == "footnote" and src_reg and src_reg.lines and all(ln.id in matched_fn_lines for ln in src_reg.lines):
                     continue
                 merged_line = reg_entry["merged_line"]
@@ -213,6 +220,13 @@ def export_markdown(
             sections.append("")
             callouts_by_line, matched_fn_lines, fn_defs, marg_side_by_reg = _page_note_maps(page)
             for region in sorted(page.regions, key=lambda r: r.reading_order):
+                if region.region_type == "table":
+                    tbl_md = format_table_markdown(reconstruct_table_region(region, page_id=page.id))
+                    if tbl_md:
+                        sections.append(tbl_md)
+                        sections.append("")
+                    exported_lines += sum(1 for ln in region.lines if ln.text.strip())
+                    continue
                 sorted_lines = sorted(region.lines, key=lambda ln: ln.reading_order)
                 lines_out = []
                 for line in sorted_lines:

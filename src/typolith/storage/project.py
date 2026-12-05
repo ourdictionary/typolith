@@ -916,11 +916,14 @@ class TypolithProject:
         script_models: Mapping[str, str | Path] | None = None,
         auto_route_scripts: bool = False,
         route_min_conf: float = 0.65,
+        use_book_lm: bool = True,
     ) -> tuple[Page, str]:
         """Run optical CTC recognition (with optional 2-model arbitration or per-line script routing)."""
+        from typolith.engines.decoder import BlendedCharLM
         from typolith.engines.optical import arbitrate_optical_lines, load_optical_engine
         from typolith.engines.preprocess import DEFAULT_RESTORE_MODE
         from typolith.engines.router import normalize_script_models, route_and_recognize_lines
+        from typolith.proofread.book_adapt import load_active_book_lm
 
         if secondary_model_path is not None and (script_models or auto_route_scripts):
             raise ValueError("Cannot combine secondary_model_path arbitration with per-line script routing")
@@ -943,6 +946,19 @@ class TypolithProject:
         elif auto_route_scripts:
             eff_script_models = self.resolve_auto_script_models(primary_path)
 
+        active_book_lm = load_active_book_lm(self) if use_book_lm else None
+
+        def _book_lm_extra(eng: Any) -> dict[str, Any]:
+            if active_book_lm is None or not _accepts_kwarg(eng.recognize_lines, "char_lm_override"):
+                return {}
+            book_lm, book_weight = active_book_lm
+            base_lm = getattr(eng, "char_lm", None)
+            return {
+                "char_lm_override": (
+                    BlendedCharLM(base_lm, book_lm, book_weight) if base_lm is not None else book_lm
+                )
+            }
+
         extra_kw: dict[str, Any] = {"restore_scan": eff_restore} if eff_restore != "off" else {}
         if eff_script_models is not None or auto_route_scripts:
             self.last_arbitration_report = None
@@ -960,6 +976,7 @@ class TypolithProject:
                 power_mode=power_mode,
                 min_script_conf=route_min_conf,
                 page_image=page_image,
+                book_char_lm=active_book_lm,
             )
             self.last_routing_report = routing_report
             if routing_report.get("enabled") and routing_report.get("models_used"):
@@ -972,6 +989,7 @@ class TypolithProject:
             engine = load_optical_engine(model_path=primary_path, backend=backend, power_mode=power_mode)
             if page_image is not None and _accepts_kwarg(engine.recognize_lines, "page_image"):
                 extra_kw["page_image"] = page_image
+            extra_kw.update(_book_lm_extra(engine))
             recognized = engine.recognize_lines(
                 image_path=image_path,
                 lines=lines,
@@ -1002,8 +1020,16 @@ class TypolithProject:
                 with Image.open(image_path) as im:
                     shared_page_image = im.convert("RGB")
                     shared_page_image.load()
-            extra_a = {**extra_kw, **({"page_image": shared_page_image} if supports_page_a else {})}
-            extra_b = {**extra_kw, **({"page_image": shared_page_image} if supports_page_b else {})}
+            extra_a = {
+                **extra_kw,
+                **_book_lm_extra(engine_a),
+                **({"page_image": shared_page_image} if supports_page_a else {}),
+            }
+            extra_b = {
+                **extra_kw,
+                **_book_lm_extra(engine_b),
+                **({"page_image": shared_page_image} if supports_page_b else {}),
+            }
             primary_lines = engine_a.recognize_lines(
                 image_path=image_path,
                 lines=lines,
@@ -1064,14 +1090,17 @@ class TypolithProject:
         script_models: Mapping[str, str | Path] | None = None,
         auto_route_scripts: bool = False,
         route_min_conf: float = 0.65,
+        use_book_lm: bool = True,
     ) -> list[tuple[Page, str]]:
         """Run layout segmentation and OCR across pages with 1-page lookahead CPU/OCR overlap."""
         from concurrent.futures import ThreadPoolExecutor
 
+        from typolith.engines.decoder import BlendedCharLM
         from typolith.engines.layout import get_layout_engine
         from typolith.engines.optical import load_optical_engine
         from typolith.engines.preprocess import DEFAULT_RESTORE_MODE
         from typolith.engines.router import normalize_script_models, route_and_recognize_lines
+        from typolith.proofread.book_adapt import load_active_book_lm
 
         if not page_ids:
             return []
@@ -1113,6 +1142,10 @@ class TypolithProject:
         layout_accepts_img = _accepts_kwarg(layout_engine.segment_page, "page_image")
         optical_accepts_img = (
             False if optical_engine is None else _accepts_kwarg(optical_engine.recognize_lines, "page_image")
+        )
+        active_book_lm = load_active_book_lm(self) if use_book_lm else None
+        optical_accepts_lm = (
+            False if optical_engine is None else _accepts_kwarg(optical_engine.recognize_lines, "char_lm_override")
         )
 
         pages = [self.get_page(pid) for pid in page_ids]
@@ -1177,6 +1210,7 @@ class TypolithProject:
                     power_mode=power_mode,
                     min_script_conf=route_min_conf,
                     page_image=rgb_img,
+                    book_char_lm=active_book_lm,
                 )
                 assert agg_routing is not None
                 agg_routing["enabled"] = agg_routing["enabled"] or bool(r_rep.get("enabled"))
@@ -1195,6 +1229,12 @@ class TypolithProject:
                 extra_kw: dict[str, Any] = {"restore_scan": page_restore} if page_restore != "off" else {}
                 if optical_accepts_img:
                     extra_kw["page_image"] = rgb_img
+                if active_book_lm is not None and optical_accepts_lm:
+                    book_lm, book_weight = active_book_lm
+                    base_lm = getattr(optical_engine, "char_lm", None)
+                    extra_kw["char_lm_override"] = (
+                        BlendedCharLM(base_lm, book_lm, book_weight) if base_lm is not None else book_lm
+                    )
                 recognized = optical_engine.recognize_lines(
                     image_path=self.effective_page_image_path(page.id),
                     lines=lines,

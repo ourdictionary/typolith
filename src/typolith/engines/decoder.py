@@ -443,6 +443,28 @@ class CharNgramLM:
         return lm
 
 
+class BlendedCharLM:
+    """Convex combination of a base model CharNgramLM and an adapted book CharNgramLM."""
+
+    def __init__(
+        self,
+        base_lm: CharNgramLM,
+        book_lm: CharNgramLM,
+        book_weight: float = 0.45,
+    ) -> None:
+        self.base_lm = base_lm
+        self.book_lm = book_lm
+        self.book_weight = max(0.0, min(1.0, float(book_weight)))
+
+    def score_char(self, context: str, ch: str) -> float:
+        w = self.book_weight
+        return (1.0 - w) * self.base_lm.score_char(context, ch) + w * self.book_lm.score_char(context, ch)
+
+    def score_text(self, text: str) -> float:
+        w = self.book_weight
+        return (1.0 - w) * self.base_lm.score_text(text) + w * self.book_lm.score_text(text)
+
+
 def _to_probs_and_log_probs(logits: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     arr = np.asarray(logits, dtype=np.float32)
     if arr.ndim == 3:
@@ -572,7 +594,7 @@ def selective_ctc_decode(
     beam_trigger_conf: float = 0.55,
     beam_width: int = 12,
     top_k_per_step: int = 8,
-    char_lm: CharNgramLM | None = None,
+    char_lm: CharNgramLM | BlendedCharLM | None = None,
     lm_weight: float = 0.25,
     mixed_script_weight: float = 2.0,
     bad_diacritic_weight: float = 1.8,

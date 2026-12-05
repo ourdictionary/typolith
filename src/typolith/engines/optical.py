@@ -23,6 +23,7 @@ from pydantic import BaseModel, Field
 
 from typolith.engines.base import OpticalEngine
 from typolith.engines.decoder import (
+    BlendedCharLM,
     CharNgramLM,
     DecoderMode,
     ctc_align_char_positions,
@@ -857,14 +858,19 @@ class OnnxCtcOpticalEngine:
         low_conf_threshold: float,
         detect_rubric: bool,
         content_x_span: tuple[float, float] = (0.0, 1.0),
+        char_lm_override: CharNgramLM | BlendedCharLM | None = None,
     ) -> TextLine:
+        eff_lm = char_lm_override if char_lm_override is not None else self.char_lm
+        eff_mode: DecoderMode = (
+            "auto" if (char_lm_override is not None and self._decoder_mode == "greedy") else self._decoder_mode
+        )
         text, mean_conf, min_char_conf = selective_ctc_decode(
             logits,
             alphabet=self.meta.alphabet,
             blank_index=self.meta.blank_index,
             normalize_unicode=self.meta.normalize_unicode,
-            mode=self._decoder_mode,
-            char_lm=self.char_lm,
+            mode=eff_mode,
+            char_lm=eff_lm,
         )
         updated = line.model_copy(deep=True)
         _upsert_optical_hypothesis(updated, text=text, conf=mean_conf, model_id=self.meta.model_id)
@@ -902,6 +908,7 @@ class OnnxCtcOpticalEngine:
         normalize_dark: bool = False,
         restore_scan: RestoreMode = DEFAULT_RESTORE_MODE,
         page_image: Image.Image | None = None,
+        char_lm_override: CharNgramLM | BlendedCharLM | None = None,
     ) -> list[TextLine]:
         rgb_img, rgb_np = _load_page_rgb(image_path, page_image)
 
@@ -1018,6 +1025,7 @@ class OnnxCtcOpticalEngine:
                             low_conf_threshold=low_conf_threshold,
                             detect_rubric=effective_detect_rubric,
                             content_x_span=x_span,
+                            char_lm_override=char_lm_override,
                         )
                     return [ln for ln in out if ln is not None]
 
@@ -1031,6 +1039,7 @@ class OnnxCtcOpticalEngine:
                 low_conf_threshold=low_conf_threshold,
                 detect_rubric=effective_detect_rubric,
                 content_x_span=x_span,
+                char_lm_override=char_lm_override,
             )
             return idx, updated
 
@@ -1089,6 +1098,7 @@ class KrakenOpticalEngine:
         normalize_dark: bool = False,
         restore_scan: RestoreMode = DEFAULT_RESTORE_MODE,
         page_image: Image.Image | None = None,
+        char_lm_override: CharNgramLM | BlendedCharLM | None = None,
     ) -> list[TextLine]:
         exe = self.kraken_bin or shutil.which("kraken")
         if not exe:
