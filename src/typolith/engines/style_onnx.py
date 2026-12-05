@@ -675,6 +675,54 @@ def decode_frame_predictions(
     return deduped
 
 
+def classify_script_logits(
+    script_logits: np.ndarray,
+    *,
+    new_w: int,
+    padded_w: int,
+    out_stride: int = OUT_STRIDE,
+    script_classes: tuple[str, ...] = SCRIPT_CLASSES,
+) -> dict[str, Any]:
+    """Summarize frame-level script logits into a pre-OCR line script classification."""
+    if script_logits.ndim != 2:
+        return {"script": "other", "confidence": 0.0, "probs": {}, "active_frames": 0}
+    t_out = int(script_logits.shape[1])
+    if t_out <= 0:
+        return {"script": "other", "confidence": 0.0, "probs": {}, "active_frames": 0}
+
+    expected_t = padded_w // max(1, out_stride)
+    valid_t = min(t_out, max(1, int(math.ceil(new_w / float(max(1, out_stride)))))) if t_out == expected_t else t_out
+    sc_probs = _softmax(script_logits[:, :valid_t], axis=0)
+
+    other_idx = script_classes.index("other") if "other" in script_classes and script_classes.index("other") < sc_probs.shape[0] else None
+    if other_idx is not None:
+        active_mask = sc_probs[other_idx] < 0.70
+        if int(np.sum(active_mask)) < 2:
+            active_mask = np.ones(valid_t, dtype=bool)
+    else:
+        active_mask = np.ones(valid_t, dtype=bool)
+
+    active_count = int(np.sum(active_mask))
+    probs_map: dict[str, float] = {}
+    for k_idx, sc_name in enumerate(script_classes):
+        if k_idx >= sc_probs.shape[0] or sc_name == "other":
+            continue
+        probs_map[sc_name] = round(float(np.mean(sc_probs[k_idx, active_mask])), 4)
+
+    non_other_mass = 1.0 - float(np.mean(sc_probs[other_idx, active_mask])) if other_idx is not None else 1.0
+    if non_other_mass < 0.25 or not probs_map:
+        return {"script": "other", "confidence": 0.0, "probs": probs_map, "active_frames": active_count}
+
+    best_cls = max(probs_map, key=lambda k: probs_map[k])
+    best_prob = float(probs_map[best_cls])
+    return {
+        "script": best_cls,
+        "confidence": round(best_prob, 4),
+        "probs": probs_map,
+        "active_frames": active_count,
+    }
+
+
 class OnnxStyleEngine:
     """Standalone ONNX Runtime engine for line-level inline style and script detection."""
 
@@ -826,6 +874,53 @@ class OnnxStyleEngine:
                         continue
             filtered.append(item)
         return filtered
+
+    def classify_line_script(self, crop: Image.Image) -> dict[str, Any]:
+        """Classify the dominant script of a line strip pre-OCR without requiring text."""
+        if self.session is None:
+            return {"script": "other", "confidence": 0.0, "probs": {}, "active_frames": 0}
+        tensor, new_w, padded_w, _, _ = preprocess_line_strip(
+            crop,
+            target_height=self.target_height,
+            width_multiple=self.width_multiple,
+            norm_mean=self.norm_mean,
+            norm_std=self.norm_std,
+        )
+        raw_outputs = self.session.run(self.output_names, {self.input_name: tensor})
+        script_logits = np.asarray(raw_outputs[1][0], dtype=np.float32)
+        return classify_script_logits(
+            script_logits,
+            new_w=new_w,
+            padded_w=padded_w,
+            out_stride=self.out_stride,
+            script_classes=self.script_classes,
+        )
+
+    def classify_page_scripts(
+        self,
+        lines: list[TextLine],
+        page_image: Image.Image | Path,
+    ) -> dict[str, dict[str, Any]]:
+        """Classify dominant scripts across unverified page lines pre-OCR."""
+        if self.session is None:
+            return {}
+        if isinstance(page_image, (str, Path)):
+            img_path = Path(page_image)
+            if not img_path.is_file():
+                return {}
+            with Image.open(img_path) as im:
+                rgb = im.convert("RGB")
+                rgb.load()
+        else:
+            rgb = page_image if page_image.mode == "RGB" else page_image.convert("RGB")
+
+        out: dict[str, dict[str, Any]] = {}
+        for ln in lines:
+            if ln.status == "verified" or not (ln.polygon or ln.baseline):
+                continue
+            crop = crop_masked_line(rgb, ln, pad_x=4)
+            out[ln.id] = self.classify_line_script(crop)
+        return out
 
     def predict_page(
         self,

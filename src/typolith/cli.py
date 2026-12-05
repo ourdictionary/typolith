@@ -104,11 +104,28 @@ def _cmd_segment(args: argparse.Namespace) -> int:
     return 0
 
 
+def _parse_script_model_args(raw_items: list[str] | None) -> dict[str, Path] | None:
+    if not raw_items:
+        return None
+    mapping: dict[str, Path] = {}
+    for item in raw_items:
+        if "=" not in item:
+            raise ValueError(f"Expected SCRIPT=PATH for --script-model, got: {item!r}")
+        script_key, raw_path = item.split("=", 1)
+        script_key = script_key.strip()
+        raw_path = raw_path.strip()
+        if not script_key or not raw_path:
+            raise ValueError(f"Invalid --script-model specification: {item!r}")
+        mapping[script_key] = Path(raw_path)
+    return mapping
+
+
 def _cmd_ocr(args: argparse.Namespace) -> int:
     proj = TypolithProject.open_project(Path(args.project))
     targets = _resolve_target_pages(proj, args.pages)
     model_path = Path(args.model)
     sec_path = Path(args.secondary_model) if args.secondary_model else None
+    script_models = _parse_script_model_args(args.script_model)
     total_lines = 0
     used_engine = args.backend
     agg_arb = {"agreed": 0, "disagreed": 0, "auto_verified": 0, "skipped_verified": 0}
@@ -143,6 +160,9 @@ def _cmd_ocr(args: argparse.Namespace) -> int:
                     auto_verify_agree=args.auto_verify_agree,
                     auto_verify_min_conf=args.auto_verify_min_conf,
                     page_image=cur_img,
+                    script_models=script_models,
+                    auto_route_scripts=args.auto_route_scripts,
+                    route_min_conf=args.route_min_conf,
                 )
                 used_engine = engine_name
                 total_lines += sum(len(r.lines) for r in page.regions)
@@ -164,6 +184,9 @@ def _cmd_ocr(args: argparse.Namespace) -> int:
                 secondary_model_path=sec_path,
                 auto_verify_agree=args.auto_verify_agree,
                 auto_verify_min_conf=args.auto_verify_min_conf,
+                script_models=script_models,
+                auto_route_scripts=args.auto_route_scripts,
+                route_min_conf=args.route_min_conf,
             )
             used_engine = engine_name
             total_lines += sum(len(r.lines) for r in page.regions)
@@ -361,6 +384,7 @@ def _cmd_batch(args: argparse.Namespace) -> int:
         steps = "segment_and_ocr" if args.model else "segment_only"
     if steps in ("segment_and_ocr", "ocr_only") and not args.model:
         raise ValueError(f"--model is required when --steps={steps}")
+    script_models = _parse_script_model_args(args.script_model)
 
     skipped_verified: list[str] = []
     skipped_empty: list[str] = []
@@ -389,6 +413,9 @@ def _cmd_batch(args: argparse.Namespace) -> int:
                 ocr_backend="auto",
                 restore_scan=args.restore_scan,
                 power_mode=args.power_mode,
+                script_models=script_models,
+                auto_route_scripts=args.auto_route_scripts,
+                route_min_conf=args.route_min_conf,
             )
             processed_pages = [pg.id for pg, _ in results]
         elif steps == "segment_only":
@@ -408,6 +435,9 @@ def _cmd_batch(args: argparse.Namespace) -> int:
                         backend="auto",
                         restore_scan=args.restore_scan,
                         power_mode=args.power_mode,
+                        script_models=script_models,
+                        auto_route_scripts=args.auto_route_scripts,
+                        route_min_conf=args.route_min_conf,
                     )
                     processed_pages.append(pg.id)
                 except ValueError:
@@ -869,6 +899,24 @@ def build_parser() -> argparse.ArgumentParser:
         default=0.90,
         help="Minimum confidence per model for auto-verification in 2-model arbitration (default: 0.90)",
     )
+    p_ocr.add_argument(
+        "--auto-route-scripts",
+        action="store_true",
+        help="Automatically route each line to a matching local script model via pre-OCR script detection",
+    )
+    p_ocr.add_argument(
+        "--script-model",
+        action="append",
+        default=None,
+        metavar="SCRIPT=PATH",
+        help="Map a script key (cu, ru, el, la) to an optical model path; can be passed multiple times",
+    )
+    p_ocr.add_argument(
+        "--route-min-conf",
+        type=float,
+        default=0.65,
+        help="Minimum script classification confidence to route away from default --model (default: 0.65)",
+    )
     p_ocr.add_argument("--pages", default=None, help="Comma-separated page IDs (default: all)")
     p_ocr.set_defaults(func=_cmd_ocr)
 
@@ -972,6 +1020,24 @@ def build_parser() -> argparse.ArgumentParser:
         choices=["quiet", "normal", "max"],
         default="normal",
         help="CPU thread budget for ONNX optical OCR (default: normal)",
+    )
+    p_bat.add_argument(
+        "--auto-route-scripts",
+        action="store_true",
+        help="Automatically route each line to a matching local script model via pre-OCR script detection",
+    )
+    p_bat.add_argument(
+        "--script-model",
+        action="append",
+        default=None,
+        metavar="SCRIPT=PATH",
+        help="Map a script key (cu, ru, el, la) to an optical model path; can be passed multiple times",
+    )
+    p_bat.add_argument(
+        "--route-min-conf",
+        type=float,
+        default=0.65,
+        help="Minimum script classification confidence to route away from default --model (default: 0.65)",
     )
     p_bat.add_argument(
         "--detect-styles",

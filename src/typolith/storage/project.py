@@ -16,7 +16,7 @@ import unicodedata
 import zipfile
 from collections import Counter
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, Mapping
 
 from PIL import Image, ImageDraw
 
@@ -187,6 +187,7 @@ class TypolithProject:
         self._manifest: ProjectManifest | None = None
         self.index = ProjectIndex(self.db_path)
         self.last_arbitration_report: dict[str, Any] | None = None
+        self.last_routing_report: dict[str, Any] | None = None
 
     @classmethod
     def create_project(
@@ -627,6 +628,39 @@ class TypolithProject:
         page.status = "segmented"
         return self.save_page(page), engine.name
 
+    def resolve_auto_script_models(self, default_model_path: Path | None = None) -> dict[str, Path]:
+        """Discover local OCR models and map them by script profile/filename for routing."""
+        from typolith.engines.registry import load_model_registry
+        from typolith.engines.router import auto_resolve_script_models
+
+        proj_models_dir = self.root / "models"
+        repo_models_dir = Path(__file__).resolve().parents[3] / "models"
+        seen_paths: set[str] = set()
+        seen_names: set[str] = set()
+        local_models: list[str] = []
+        for mdir in (proj_models_dir, repo_models_dir):
+            if not mdir.is_dir():
+                continue
+            for item in sorted(mdir.iterdir()):
+                if not item.is_file() or item.suffix.lower() not in {".onnx", ".safetensors", ".mlmodel"}:
+                    continue
+                if item.name.startswith(("typolith_layout_", "typolith_restore_", "typolith_style_")):
+                    continue
+                res = item.resolve()
+                s = str(res)
+                nk = item.name.lower()
+                if s in seen_paths or nk in seen_names:
+                    continue
+                seen_paths.add(s)
+                seen_names.add(nk)
+                local_models.append(s)
+        registry = load_model_registry(proj_models_dir, repo_models_dir, local_models)
+        return auto_resolve_script_models(
+            local_models,
+            registry=registry,
+            default_model_path=default_model_path,
+        )
+
     def recognize_page(
         self,
         page_id: str,
@@ -643,10 +677,17 @@ class TypolithProject:
         auto_verify_agree: bool = False,
         auto_verify_min_conf: float = 0.90,
         page_image: Image.Image | None = None,
+        script_models: Mapping[str, str | Path] | None = None,
+        auto_route_scripts: bool = False,
+        route_min_conf: float = 0.65,
     ) -> tuple[Page, str]:
-        """Run optical CTC recognition (optionally with 2-model arbitration) over segmented lines on a page."""
+        """Run optical CTC recognition (with optional 2-model arbitration or per-line script routing)."""
         from typolith.engines.optical import arbitrate_optical_lines, load_optical_engine
         from typolith.engines.preprocess import DEFAULT_RESTORE_MODE
+        from typolith.engines.router import normalize_script_models, route_and_recognize_lines
+
+        if secondary_model_path is not None and (script_models or auto_route_scripts):
+            raise ValueError("Cannot combine secondary_model_path arbitration with per-line script routing")
 
         eff_restore = DEFAULT_RESTORE_MODE if restore_scan is None else restore_scan
         page = self.get_page(page_id)
@@ -660,9 +701,38 @@ class TypolithProject:
         if enh_info["enhanced"] and eff_restore == "neural" and enh_info.get("mode") == "deep":
             eff_restore = "off"
 
+        eff_script_models: dict[str, Path] | None = None
+        if script_models:
+            eff_script_models = normalize_script_models(script_models)
+        elif auto_route_scripts:
+            eff_script_models = self.resolve_auto_script_models(primary_path)
+
         extra_kw: dict[str, Any] = {"restore_scan": eff_restore} if eff_restore != "off" else {}
-        if secondary_model_path is None:
+        if eff_script_models is not None or auto_route_scripts:
             self.last_arbitration_report = None
+            recognized, routing_report = route_and_recognize_lines(
+                image_path=image_path,
+                lines=lines,
+                default_model_path=primary_path,
+                script_models=eff_script_models or {},
+                backend=backend,
+                low_conf_threshold=low_conf_threshold,
+                detect_rubric=detect_rubric,
+                rubric_preprocess=rubric_preprocess,
+                normalize_dark=normalize_dark,
+                restore_scan=eff_restore,
+                power_mode=power_mode,
+                min_script_conf=route_min_conf,
+                page_image=page_image,
+            )
+            self.last_routing_report = routing_report
+            if routing_report.get("enabled") and routing_report.get("models_used"):
+                engine_label = f"routed({','.join(sorted(set(routing_report['models_used'].values())))})"
+            else:
+                engine_label = backend if backend != "auto" else "onnx-ctc"
+        elif secondary_model_path is None:
+            self.last_arbitration_report = None
+            self.last_routing_report = None
             engine = load_optical_engine(model_path=primary_path, backend=backend, power_mode=power_mode)
             if page_image is not None and _accepts_kwarg(engine.recognize_lines, "page_image"):
                 extra_kw["page_image"] = page_image
@@ -677,6 +747,7 @@ class TypolithProject:
             )
             engine_label = engine.name
         else:
+            self.last_routing_report = None
             sec_path = Path(secondary_model_path)
             if sec_path.resolve() == primary_path.resolve():
                 raise ValueError("Secondary optical model must differ from the primary model")
@@ -754,6 +825,9 @@ class TypolithProject:
         normalize_dark: bool = False,
         restore_scan: Literal["off", "auto", "restore", "neural"] | None = None,
         power_mode: Literal["quiet", "normal", "max"] = "normal",
+        script_models: Mapping[str, str | Path] | None = None,
+        auto_route_scripts: bool = False,
+        route_min_conf: float = 0.65,
     ) -> list[tuple[Page, str]]:
         """Run layout segmentation and OCR across pages with 1-page lookahead CPU/OCR overlap."""
         from concurrent.futures import ThreadPoolExecutor
@@ -761,6 +835,7 @@ class TypolithProject:
         from typolith.engines.layout import get_layout_engine
         from typolith.engines.optical import load_optical_engine
         from typolith.engines.preprocess import DEFAULT_RESTORE_MODE
+        from typolith.engines.router import normalize_script_models, route_and_recognize_lines
 
         if not page_ids:
             return []
@@ -768,15 +843,41 @@ class TypolithProject:
         eff_raise = self.manifest.raise_top_px if raise_top_px is None else raise_top_px
         eff_auto = self.manifest.auto_raise_top if auto_raise_top is None else auto_raise_top
         eff_restore = DEFAULT_RESTORE_MODE if restore_scan is None else restore_scan
+        primary_path = Path(model_path)
+
+        eff_script_models: dict[str, Path] | None = None
+        if script_models:
+            eff_script_models = normalize_script_models(script_models)
+        elif auto_route_scripts:
+            eff_script_models = self.resolve_auto_script_models(primary_path)
+
+        use_routing = eff_script_models is not None or auto_route_scripts
+        agg_routing: dict[str, Any] | None = (
+            {
+                "enabled": False,
+                "total_lines": 0,
+                "skipped_verified": 0,
+                "routed_by_script": {},
+                "models_used": {},
+            }
+            if use_routing
+            else None
+        )
 
         layout_engine = get_layout_engine(backend=layout_backend)
-        optical_engine = load_optical_engine(
-            model_path=Path(model_path),
-            backend=ocr_backend,
-            power_mode=power_mode,
+        optical_engine = (
+            None
+            if use_routing
+            else load_optical_engine(
+                model_path=primary_path,
+                backend=ocr_backend,
+                power_mode=power_mode,
+            )
         )
         layout_accepts_img = _accepts_kwarg(layout_engine.segment_page, "page_image")
-        optical_accepts_img = _accepts_kwarg(optical_engine.recognize_lines, "page_image")
+        optical_accepts_img = (
+            False if optical_engine is None else _accepts_kwarg(optical_engine.recognize_lines, "page_image")
+        )
 
         pages = [self.get_page(pid) for pid in page_ids]
         for page in pages:
@@ -817,25 +918,58 @@ class TypolithProject:
             lines = [line for region in page.regions for line in region.lines]
             if not lines:
                 page.status = "segmented"
-                return self.save_page(page), f"{layout_engine.name}+{optical_engine.name}"
+                base_opt = optical_engine.name if optical_engine is not None else "routed"
+                return self.save_page(page), f"{layout_engine.name}+{base_opt}"
 
             page_restore = eff_restore
             enh_info = self.page_enhance_info(page.id)
             if enh_info["enhanced"] and page_restore == "neural" and enh_info.get("mode") == "deep":
                 page_restore = "off"
 
-            extra_kw: dict[str, Any] = {"restore_scan": page_restore} if page_restore != "off" else {}
-            if optical_accepts_img:
-                extra_kw["page_image"] = rgb_img
-            recognized = optical_engine.recognize_lines(
-                image_path=self.effective_page_image_path(page.id),
-                lines=lines,
-                low_conf_threshold=low_conf_threshold,
-                detect_rubric=detect_rubric,
-                rubric_preprocess=rubric_preprocess,
-                normalize_dark=normalize_dark,
-                **extra_kw,
-            )
+            if use_routing:
+                recognized, r_rep = route_and_recognize_lines(
+                    image_path=self.effective_page_image_path(page.id),
+                    lines=lines,
+                    default_model_path=primary_path,
+                    script_models=eff_script_models or {},
+                    backend=ocr_backend,
+                    low_conf_threshold=low_conf_threshold,
+                    detect_rubric=detect_rubric,
+                    rubric_preprocess=rubric_preprocess,
+                    normalize_dark=normalize_dark,
+                    restore_scan=page_restore,
+                    power_mode=power_mode,
+                    min_script_conf=route_min_conf,
+                    page_image=rgb_img,
+                )
+                assert agg_routing is not None
+                agg_routing["enabled"] = agg_routing["enabled"] or bool(r_rep.get("enabled"))
+                agg_routing["total_lines"] += int(r_rep.get("total_lines", 0))
+                agg_routing["skipped_verified"] += int(r_rep.get("skipped_verified", 0))
+                for k, v in (r_rep.get("routed_by_script") or {}).items():
+                    agg_routing["routed_by_script"][k] = agg_routing["routed_by_script"].get(k, 0) + int(v)
+                for k, v in (r_rep.get("models_used") or {}).items():
+                    agg_routing["models_used"][k] = v
+                if r_rep.get("enabled") and r_rep.get("models_used"):
+                    opt_label = f"routed({','.join(sorted(set(r_rep['models_used'].values())))})"
+                else:
+                    opt_label = ocr_backend if ocr_backend != "auto" else "onnx-ctc"
+            else:
+                assert optical_engine is not None
+                extra_kw: dict[str, Any] = {"restore_scan": page_restore} if page_restore != "off" else {}
+                if optical_accepts_img:
+                    extra_kw["page_image"] = rgb_img
+                recognized = optical_engine.recognize_lines(
+                    image_path=self.effective_page_image_path(page.id),
+                    lines=lines,
+                    low_conf_threshold=low_conf_threshold,
+                    detect_rubric=detect_rubric,
+                    rubric_preprocess=rubric_preprocess,
+                    normalize_dark=normalize_dark,
+                    **extra_kw,
+                )
+                opt_label = optical_engine.name
+
             by_id = {line.id: line for line in recognized}
             for region in page.regions:
                 region.lines = [by_id.get(line.id, line) for line in region.lines]
@@ -845,12 +979,15 @@ class TypolithProject:
                 for line in region.lines
             )
             page.status = "verified" if all_verified else "ocr"
-            return self.save_page(page), f"{layout_engine.name}+{optical_engine.name}"
+            return self.save_page(page), f"{layout_engine.name}+{opt_label}"
 
         results: list[tuple[Page, str]] = []
+        self.last_routing_report = None
         if len(pages) == 1:
             page, rgb_img, regions = _prep_layout(pages[0])
             results.append(_finish_page(page, rgb_img, regions))
+            if agg_routing is not None:
+                self.last_routing_report = agg_routing
             return results
 
         with ThreadPoolExecutor(max_workers=1) as prep_pool:
@@ -860,6 +997,8 @@ class TypolithProject:
                 if idx + 1 < len(pages):
                     next_fut = prep_pool.submit(_prep_layout, pages[idx + 1])
                 results.append(_finish_page(page, rgb_img, regions))
+        if agg_routing is not None:
+            self.last_routing_report = agg_routing
         return results
 
     def verify_page(

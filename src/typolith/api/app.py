@@ -141,6 +141,9 @@ class RecognizeRequest(BaseModel):
     auto_verify_min_conf: float = 0.90
     detect_styles: bool = False
     use_book_grammar: bool = True
+    auto_route_scripts: bool = False
+    script_models: dict[str, str] | None = None
+    route_min_conf: float = 0.65
 
 
 class EnhancePageRequest(BaseModel):
@@ -280,6 +283,9 @@ class BatchProcessRequest(BaseModel):
     power_mode: Literal["quiet", "normal", "max"] = "normal"
     detect_styles: bool = False
     use_neural_styles: bool | None = None
+    auto_route_scripts: bool = False
+    script_models: dict[str, str] | None = None
+    route_min_conf: float = 0.65
 
 
 _MODEL_VERSION_RE = re.compile(r"_v(\d+)(?:\D|$)")
@@ -546,6 +552,9 @@ def create_app(
                 secondary_backend=body.secondary_backend,
                 auto_verify_agree=body.auto_verify_agree,
                 auto_verify_min_conf=body.auto_verify_min_conf,
+                script_models=body.script_models,
+                auto_route_scripts=body.auto_route_scripts,
+                route_min_conf=body.route_min_conf,
             )
         except (KeyError, FileNotFoundError) as exc:
             raise HTTPException(status_code=404, detail=_exc_message(exc)) from exc
@@ -569,6 +578,8 @@ def create_app(
         payload: dict = {"page": page.model_dump(), "engine": engine_name, "stats": proj.index.get_stats()}
         if proj.last_arbitration_report is not None:
             payload["arbitration"] = proj.last_arbitration_report
+        if proj.last_routing_report is not None:
+            payload["routing"] = proj.last_routing_report
         if body.detect_styles:
             payload["styles_applied"] = styles_applied
             payload["style_engine"] = style_engine
@@ -745,6 +756,17 @@ def create_app(
                 "primary_model": None,
                 "secondary_model": None,
             }
+        agg_routing: dict | None = (
+            {
+                "enabled": False,
+                "total_lines": 0,
+                "skipped_verified": 0,
+                "routed_by_script": {},
+                "models_used": {},
+            }
+            if (body.script_models or body.auto_route_scripts)
+            else None
+        )
         styles_applied = 0
         style_engine: str | None = None
         for pid in list(proj.manifest.pages):
@@ -763,10 +785,22 @@ def create_app(
                     secondary_backend=body.secondary_backend,
                     auto_verify_agree=body.auto_verify_agree,
                     auto_verify_min_conf=body.auto_verify_min_conf,
+                    script_models=body.script_models,
+                    auto_route_scripts=body.auto_route_scripts,
+                    route_min_conf=body.route_min_conf,
                 )
                 used_engine = engine_name
                 processed += 1
                 total_lines += sum(len(r.lines) for r in page.regions)
+                if agg_routing is not None and proj.last_routing_report is not None:
+                    rrep = proj.last_routing_report
+                    agg_routing["enabled"] = agg_routing["enabled"] or bool(rrep.get("enabled"))
+                    agg_routing["total_lines"] += int(rrep.get("total_lines", 0))
+                    agg_routing["skipped_verified"] += int(rrep.get("skipped_verified", 0))
+                    for rk, rv in (rrep.get("routed_by_script") or {}).items():
+                        agg_routing["routed_by_script"][rk] = agg_routing["routed_by_script"].get(rk, 0) + int(rv)
+                    for rk, rv in (rrep.get("models_used") or {}).items():
+                        agg_routing["models_used"][rk] = rv
                 if body.detect_styles and any(r.lines for r in page.regions):
                     st_rep = detect_page_styles(
                         proj,
@@ -803,6 +837,8 @@ def create_app(
         }
         if agg_arb is not None:
             payload["arbitration"] = agg_arb
+        if agg_routing is not None:
+            payload["routing"] = agg_routing
         if body.detect_styles:
             payload["styles_applied"] = styles_applied
             payload["style_engine"] = style_engine
@@ -891,6 +927,9 @@ def create_app(
                         normalize_dark=body.normalize_dark,
                         restore_scan=body.restore_scan,
                         power_mode=body.power_mode,
+                        script_models=body.script_models,
+                        auto_route_scripts=body.auto_route_scripts,
+                        route_min_conf=body.route_min_conf,
                     )
                 except (KeyError, FileNotFoundError) as exc:
                     raise HTTPException(status_code=404, detail=_exc_message(exc)) from exc
@@ -930,6 +969,9 @@ def create_app(
                             normalize_dark=body.normalize_dark,
                             restore_scan=body.restore_scan,
                             power_mode=body.power_mode,
+                            script_models=body.script_models,
+                            auto_route_scripts=body.auto_route_scripts,
+                            route_min_conf=body.route_min_conf,
                         )
                     except FileNotFoundError as exc:
                         raise HTTPException(status_code=404, detail=_exc_message(exc)) from exc
@@ -960,7 +1002,7 @@ def create_app(
                 if st_rep.get("style_engine"):
                     style_engine = str(st_rep["style_engine"])
 
-        return {
+        batch_payload: dict = {
             "scope": body.scope,
             "steps": body.steps,
             "processed": len(processed_pages),
@@ -974,6 +1016,9 @@ def create_app(
             "elapsed_sec": round(time.monotonic() - t0, 2),
             "stats": proj.index.get_stats(),
         }
+        if proj.last_routing_report is not None:
+            batch_payload["routing"] = proj.last_routing_report
+        return batch_payload
 
     @app.get("/api/project/qa")
     def project_qa_endpoint(max_issues: int = Query(default=300, ge=1, le=2000)) -> dict:

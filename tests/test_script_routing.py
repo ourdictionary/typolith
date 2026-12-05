@@ -1,0 +1,276 @@
+"""Tests for pre-OCR line script classification and multi-model routing."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import numpy as np
+import pytest
+from fastapi.testclient import TestClient
+from PIL import Image, ImageDraw, ImageFont
+
+from typolith.api.app import create_app
+from typolith.engines.registry import ModelRegistry, RegistryModelEntry
+from typolith.engines.router import (
+    auto_resolve_script_models,
+    normalize_script_key,
+    normalize_script_models,
+    route_and_recognize_lines,
+)
+from typolith.engines.style_onnx import (
+    OnnxStyleEngine,
+    classify_script_logits,
+    resolve_default_style_model_path,
+)
+from typolith.ir.models import Hypothesis, Page, TextLine, TextRegion
+from typolith.storage.project import TypolithProject
+
+
+def test_classify_script_logits_variants() -> None:
+    # Dominant Church Slavonic (class index 1 = cu)
+    cu_logits = np.full((5, 24), -4.0, dtype=np.float32)
+    cu_logits[1, 2:20] = 5.0
+    cu_logits[0, :2] = 5.0
+    cu_logits[0, 20:] = 5.0
+    res_cu = classify_script_logits(cu_logits, new_w=96, padded_w=96, out_stride=4)
+    assert res_cu["script"] == "cu"
+    assert res_cu["confidence"] > 0.9
+    assert res_cu["active_frames"] == 18
+
+    # Dominant Russian (class index 2 = ru)
+    ru_logits = np.full((5, 16), -4.0, dtype=np.float32)
+    ru_logits[2, :] = 4.5
+    res_ru = classify_script_logits(ru_logits, new_w=64, padded_w=64, out_stride=4)
+    assert res_ru["script"] == "ru"
+    assert res_ru["confidence"] > 0.9
+
+    # Mostly 'other' -> fallback to "other" with 0.0 confidence
+    other_logits = np.full((5, 12), -4.0, dtype=np.float32)
+    other_logits[0, :] = 5.0
+    res_other = classify_script_logits(other_logits, new_w=48, padded_w=48, out_stride=4)
+    assert res_other["script"] == "other"
+    assert res_other["confidence"] == 0.0
+
+    # Empty tensor safety
+    res_empty = classify_script_logits(np.zeros((5, 0), dtype=np.float32), new_w=8, padded_w=32)
+    assert res_empty["script"] == "other"
+    assert res_empty["confidence"] == 0.0
+
+
+def test_real_style_onnx_pre_ocr_classify_line_script() -> None:
+    model_path = resolve_default_style_model_path()
+    assert model_path is not None and model_path.is_file()
+
+    engine = OnnxStyleEngine(model_path=model_path, allow_missing=False)
+    assert engine.available
+
+    # Render a Cyrillic line strip cleanly using bundled Ponomar font
+    font_path = Path(__file__).resolve().parents[1] / "src" / "typolith" / "fonts" / "PonomarUnicode.ttf"
+    assert font_path.is_file()
+    font = ImageFont.truetype(str(font_path), 28)
+
+    img = Image.new("RGB", (480, 48), (245, 242, 234))
+    draw = ImageDraw.Draw(img)
+    draw.text((16, 8), "Во имя Отца и Сына и Святаго Духа", fill=(25, 22, 20), font=font)
+
+    res = engine.classify_line_script(img)
+    assert res["script"] in {"cu", "ru", "el", "la", "other"}
+    assert 0.0 <= float(res["confidence"]) <= 1.0
+    assert isinstance(res["probs"], dict) and set(res["probs"].keys()) == {"cu", "ru", "el", "la"}
+    assert abs(sum(res["probs"].values()) - 1.0) <= 0.15
+
+
+def test_normalize_and_auto_resolve_script_models(tmp_path: Path) -> None:
+    assert normalize_script_key("cs") == "cu"
+    assert normalize_script_key("cu-synodal") == "cu"
+    assert normalize_script_key("ru-prereform") == "ru"
+    assert normalize_script_key("greek") == "el"
+    assert normalize_script_key("latin") == "la"
+
+    with pytest.raises(ValueError, match="Unsupported script routing key"):
+        normalize_script_key("klingon")
+
+    cu_file = tmp_path / "cu_synodal_v3.onnx"
+    ru_file = tmp_path / "ru_prereform_v1.onnx"
+    el_file = tmp_path / "greek_polytonic_v1.onnx"
+    for p in (cu_file, ru_file, el_file):
+        p.write_bytes(b"stub")
+
+    norm = normalize_script_models({"cs": cu_file, "ru-prereform": ru_file})
+    assert norm == {"cu": cu_file.resolve(), "ru": ru_file.resolve()}
+
+    with pytest.raises(FileNotFoundError):
+        normalize_script_models({"ru": tmp_path / "missing.onnx"})
+
+    registry = ModelRegistry(
+        version="2",
+        models=[
+            RegistryModelEntry(
+                id="prereform-1",
+                title="Pre-reform Russian",
+                script_profile="pre-1918",
+                local_filename="ru_prereform_v1.onnx",
+            )
+        ],
+    )
+    resolved = auto_resolve_script_models(
+        [str(cu_file), str(ru_file), str(el_file)],
+        registry=registry,
+    )
+    assert resolved["cu"] == cu_file.resolve()
+    assert resolved["ru"] == ru_file.resolve()
+    assert resolved["el"] == el_file.resolve()
+
+
+class _StubOpticalEngine:
+    def __init__(self, tag: str) -> None:
+        self.name = f"stub-{tag}"
+        self.tag = tag
+        self.called_ids: list[str] = []
+
+    def recognize_lines(
+        self,
+        image_path: Path,
+        lines: list[TextLine],
+        low_conf_threshold: float = 0.85,
+        detect_rubric: bool = True,
+        rubric_preprocess: str = "auto",
+        normalize_dark: bool = False,
+        restore_scan: str = "off",
+        page_image: Image.Image | None = None,
+    ) -> list[TextLine]:
+        out: list[TextLine] = []
+        for ln in lines:
+            self.called_ids.append(ln.id)
+            cp = ln.model_copy(deep=True)
+            cp.text = f"[{self.tag}] {ln.id}"
+            cp.conf = 0.96
+            cp.status = "ok"
+            cp.hypotheses = [Hypothesis(source="optical", text=cp.text, conf=0.96, model_id=self.tag)]
+            out.append(cp)
+        return out
+
+
+def _make_project_with_segmented_page(tmp_path: Path) -> tuple[TypolithProject, str]:
+    proj_dir = tmp_path / "proj"
+    proj = TypolithProject.create_project(proj_dir, name="routing_test", script_profile="cu-synodal")
+    src_img = tmp_path / "page1.png"
+    Image.new("RGB", (300, 200), (245, 240, 230)).save(src_img)
+    page = proj.import_source(src_img)[0]
+    page.regions = [
+        TextRegion(
+            id="r1",
+            reading_order=0,
+            lines=[
+                TextLine(
+                    id="l_cu",
+                    reading_order=0,
+                    polygon=[(10, 10), (280, 10), (280, 45), (10, 45)],
+                    baseline=[(10, 40), (280, 40)],
+                ),
+                TextLine(
+                    id="l_ru",
+                    reading_order=1,
+                    polygon=[(10, 55), (280, 55), (280, 90), (10, 90)],
+                    baseline=[(10, 85), (280, 85)],
+                ),
+                TextLine(
+                    id="l_low",
+                    reading_order=2,
+                    polygon=[(10, 100), (280, 100), (280, 135), (10, 135)],
+                    baseline=[(10, 130), (280, 130)],
+                ),
+                TextLine(
+                    id="l_ver",
+                    reading_order=3,
+                    polygon=[(10, 145), (280, 145), (280, 180), (10, 180)],
+                    baseline=[(10, 175), (280, 175)],
+                    text="уже вычитано",
+                    status="verified",
+                    conf=1.0,
+                ),
+            ],
+        )
+    ]
+    page.status = "segmented"
+    proj.save_page(page)
+    return proj, page.id
+
+
+def test_route_and_recognize_and_api(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    proj, page_id = _make_project_with_segmented_page(tmp_path)
+    cu_path = tmp_path / "cu_synodal_v3.onnx"
+    ru_path = tmp_path / "ru_prereform_v1.onnx"
+    cu_path.write_bytes(b"cu")
+    ru_path.write_bytes(b"ru")
+
+    engines = {
+        cu_path.resolve(): _StubOpticalEngine("cu_stub"),
+        ru_path.resolve(): _StubOpticalEngine("ru_stub"),
+    }
+
+    def _fake_load_optical(model_path: Path, backend: str = "auto", **kwargs) -> _StubOpticalEngine:
+        return engines[Path(model_path).resolve()]
+
+    def _fake_classify_page(self, lines: list[TextLine], page_image) -> dict[str, dict[str, object]]:
+        return {
+            "l_cu": {"script": "cu", "confidence": 0.94, "probs": {"cu": 0.94}},
+            "l_ru": {"script": "ru", "confidence": 0.91, "probs": {"ru": 0.91}},
+            "l_low": {"script": "ru", "confidence": 0.41, "probs": {"ru": 0.41}},
+        }
+
+    monkeypatch.setattr("typolith.engines.router.load_optical_engine", _fake_load_optical)
+    monkeypatch.setattr(OnnxStyleEngine, "classify_page_scripts", _fake_classify_page)
+
+    img_path = proj.effective_page_image_path(page_id)
+    page_before = proj.get_page(page_id)
+    lines = page_before.regions[0].lines
+
+    rec_lines, rep = route_and_recognize_lines(
+        image_path=img_path,
+        lines=lines,
+        default_model_path=cu_path,
+        script_models={"cs": cu_path, "ru-prereform": ru_path},
+        min_script_conf=0.65,
+    )
+
+    assert rep["enabled"] is True
+    assert rep["skipped_verified"] == 1
+    assert rep["routed_by_script"] == {"cu": 1, "default": 1, "ru": 1}
+    assert engines[cu_path.resolve()].called_ids == ["l_cu", "l_low"]
+    assert engines[ru_path.resolve()].called_ids == ["l_ru"]
+
+    by_id = {ln.id: ln for ln in rec_lines}
+    assert by_id["l_cu"].hypotheses[0].model_id == "cu_stub"
+    assert by_id["l_ru"].hypotheses[0].model_id == "ru_stub"
+    assert by_id["l_low"].hypotheses[0].model_id == "cu_stub"
+    assert by_id["l_ver"].text == "уже вычитано" and by_id["l_ver"].status == "verified"
+
+    # Reset stub tracking & test project + FastAPI endpoint
+    for eng in engines.values():
+        eng.called_ids.clear()
+
+    client = TestClient(create_app(project_dir=proj.root))
+    resp = client.post(
+        f"/api/pages/{page_id}/recognize",
+        json={
+            "model_path": str(cu_path),
+            "script_models": {"cu": str(cu_path), "ru": str(ru_path)},
+            "route_min_conf": 0.65,
+        },
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["routing"]["enabled"] is True
+    assert body["routing"]["routed_by_script"] == {"cu": 1, "default": 1, "ru": 1}
+
+    # Cannot mix secondary arbitration with per-line script routing
+    bad = client.post(
+        f"/api/pages/{page_id}/recognize",
+        json={
+            "model_path": str(cu_path),
+            "secondary_model_path": str(ru_path),
+            "script_models": {"ru": str(ru_path)},
+        },
+    )
+    assert bad.status_code == 400
