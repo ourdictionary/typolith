@@ -34,6 +34,7 @@ REGION_CLASSES: tuple[str, ...] = (
     "separator",
 )
 RUBRIC_CHANNEL_IDX = len(REGION_CLASSES)
+PAGE_FRAME_CHANNEL_IDX = len(REGION_CLASSES) + 1
 
 _SESSION_CACHE: dict[tuple[str, PowerMode], tuple[Any, dict[str, Any]]] = {}
 
@@ -59,6 +60,9 @@ def resolve_default_layout_model_path(model_path: Path | None = None) -> Path | 
     cwd_models_dir = Path.cwd() / "models"
     bundled_models_dir = Path(__file__).resolve().parent.parent / "assets" / "models"
     candidates = [
+        models_dir / "typolith_layout_v3.onnx",
+        cwd_models_dir / "typolith_layout_v3.onnx",
+        bundled_models_dir / "typolith_layout_v3.onnx",
         models_dir / "typolith_layout_v2.onnx",
         cwd_models_dir / "typolith_layout_v2.onnx",
         bundled_models_dir / "typolith_layout_v2.onnx",
@@ -318,9 +322,43 @@ def _split_wide_or_multi_row_component(
     ys: np.ndarray,
     xs: np.ndarray,
     p_base: np.ndarray | None = None,
+    p_start: np.ndarray | None = None,
+    p_end: np.ndarray | None = None,
 ) -> list[tuple[np.ndarray, np.ndarray]]:
     x_min, x_max = int(xs.min()), int(xs.max())
     y_min, y_max = int(ys.min()), int(ys.max())
+
+    # 1. Horizontal endpoint-pair / gutter split for cross-column merged baselines
+    if p_base is not None and p_start is not None and p_end is not None and (x_max - x_min + 1) >= 24:
+        gh, gw = p_base.shape
+        cut_xs: list[int] = []
+        y_lo = max(0, y_min - 1)
+        y_hi = min(gh, y_max + 2)
+        for x in range(x_min + 4, x_max - 3):
+            col_m = xs == x
+            if not np.any(col_m):
+                continue
+            col_ys = ys[col_m]
+            b_val = float(p_base[col_ys, x].max())
+            e_near = float(p_end[y_lo:y_hi, max(0, x - 2) : x + 1].max())
+            s_near = float(p_start[y_lo:y_hi, x : min(gw, x + 3)].max())
+            if e_near >= 0.48 and s_near >= 0.48 and b_val < 0.72:
+                if not cut_xs or (x - cut_xs[-1]) >= 8:
+                    cut_xs.append(x)
+        if cut_xs:
+            parts: list[tuple[np.ndarray, np.ndarray]] = []
+            prev_x = x_min - 1
+            for cx in cut_xs + [x_max + 1]:
+                sel = (xs > prev_x) & (xs < cx)
+                if int(sel.sum()) >= 2:
+                    parts.extend(
+                        _split_wide_or_multi_row_component(ys[sel], xs[sel], p_base, p_start, p_end)
+                    )
+                prev_x = cx
+            if parts:
+                return parts
+
+    # 2. Vertical two-row stack split
     if (y_max - y_min + 1) < 4:
         return [(ys, xs)]
 
@@ -772,8 +810,17 @@ def vectorize_layout(
         for sx0, sy0, sx1, sy1 in vert_seps_grid
     ]
 
+    # Optional 12th channel (page_frame) suppresses desk / adjacent-page FPs outside the folio.
+    # Guarded so a degenerate/empty map (<10% coverage) disables gating instead of wiping the page.
+    frame_gate = np.ones((gh, gw), dtype=bool)
+    if region_probs.shape[0] > PAGE_FRAME_CHANNEL_IDX:
+        pf = region_probs[PAGE_FRAME_CHANNEL_IDX]
+        cand_gate = pf >= 0.35
+        if float(cand_gate.mean()) >= 0.10:
+            frame_gate = cand_gate
+
     strong_ends = (p_start >= 0.55) | (p_end >= 0.55)
-    base_mask = (p_base >= baseline_thresh) & (~barrier) & ~((p_base < 0.62) & strong_ends)
+    base_mask = (p_base >= baseline_thresh) & (~barrier) & frame_gate & ~((p_base < 0.62) & strong_ends)
     labels, n_cc = connected_components_2d(base_mask)
 
     rubric_probs = region_probs[RUBRIC_CHANNEL_IDX]
@@ -784,7 +831,7 @@ def vectorize_layout(
         ys, xs = np.nonzero(labels == cid)
         if len(ys) < 2:
             continue
-        sub_ccs = _split_wide_or_multi_row_component(ys, xs, p_base)
+        sub_ccs = _split_wide_or_multi_row_component(ys, xs, p_base, p_start, p_end)
         for sys_, sxs_ in sub_ccs:
             gw_cc = int(sxs_.max()) - int(sxs_.min()) + 1
             if gw_cc < 2:
@@ -927,7 +974,7 @@ def vectorize_layout(
     struct_regions: list[dict[str, Any]] = []
     for cls_name in ("ornament", "separator"):
         ch_idx = REGION_CLASSES.index(cls_name)
-        cmask = region_probs[ch_idx] >= 0.48
+        cmask = (region_probs[ch_idx] >= 0.48) & frame_gate
         clabels, cn = connected_components_2d(cmask)
         for cid in range(1, cn + 1):
             cys, cxs = np.nonzero(clabels == cid)
@@ -976,8 +1023,8 @@ class OnnxLayoutEngine:
         resolved = resolve_default_layout_model_path(model_path)
         if resolved is None or not resolved.is_file():
             raise FileNotFoundError(
-                "Typolith-Layout ONNX model not found (expected models/typolith_layout_v2.onnx, "
-                "models/typolith_layout_v1.onnx, or TYPOLITH_LAYOUT_MODEL)."
+                "Typolith-Layout ONNX model not found (expected models/typolith_layout_v3.onnx, "
+                "models/typolith_layout_v2.onnx, models/typolith_layout_v1.onnx, or TYPOLITH_LAYOUT_MODEL)."
             )
         self.model_path = resolved.resolve()
         self.power_mode: PowerMode = power_mode
