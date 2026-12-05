@@ -24,7 +24,7 @@ RegionType = Literal[
     "separator",
     "other",
 ]
-SpanKind = Literal["rubric", "bold", "italic", "cs", "spaced", "greek", "latin"]
+SpanKind = Literal["rubric", "bold", "italic", "cs", "spaced", "greek", "latin", "superscript"]
 
 
 class ColorSpan(BaseModel):

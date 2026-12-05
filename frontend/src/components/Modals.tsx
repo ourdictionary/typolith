@@ -866,6 +866,21 @@ export function SettingsDrawer({
     [t]
   );
 
+  const restoreOptions = useMemo<Array<SelectOption<RestoreScanMode>>>(
+    () => [
+      { value: "off", label: t.restoreScanOff, description: t.restoreScanOffTip },
+      { value: "auto", label: t.restoreScanAuto, description: t.restoreScanAutoTip },
+      { value: "restore", label: t.restoreScanRestore, description: t.restoreScanRestoreTip },
+      {
+        value: "neural",
+        label: t.restoreScanNeural,
+        description: t.restoreScanNeuralTip,
+        badge: engines && !engines.restore_model_available ? t.notInstalled : undefined,
+      },
+    ],
+    [t, engines]
+  );
+
   const onnxProviders = engines?.optical.onnxruntime
     ? formatOnnxProviders(engines.optical.onnx_providers)
     : [];
@@ -1013,27 +1028,21 @@ export function SettingsDrawer({
 
             <div className="field">
               <span>{t.restoreScanLabel}</span>
-              <div className="segmented-control power-mode-seg" role="radiogroup" aria-label={t.restoreScanLabel}>
-                {(
-                  [
-                    { value: "off", label: t.restoreScanOff, tip: t.restoreScanOffTip },
-                    { value: "auto", label: t.restoreScanAuto, tip: t.restoreScanAutoTip },
-                    { value: "restore", label: t.restoreScanRestore, tip: t.restoreScanRestoreTip },
-                  ] as const
-                ).map((opt) => (
-                  <button
-                    key={opt.value}
-                    type="button"
-                    role="radio"
-                    aria-checked={restoreScan === opt.value}
-                    className={`seg-btn ${restoreScan === opt.value ? "active" : ""}`}
-                    title={opt.tip}
-                    onClick={() => onChangeRestoreScan(opt.value)}
-                  >
-                    {opt.label}
-                  </button>
-                ))}
-              </div>
+              <CustomSelect
+                value={restoreScan}
+                options={restoreOptions}
+                onChange={onChangeRestoreScan}
+                ariaLabel={t.restoreScanLabel}
+              />
+              <small className="field-help">
+                {restoreScan === "neural"
+                  ? t.restoreScanNeuralTip
+                  : restoreScan === "restore"
+                    ? t.restoreScanRestoreTip
+                    : restoreScan === "auto"
+                      ? t.restoreScanAutoTip
+                      : t.restoreScanOffTip}
+              </small>
             </div>
 
             <div className="field">
@@ -1259,6 +1268,18 @@ export function SettingsDrawer({
                   <span className="engine-name">Optical: Kraken</span>
                   <span className={engines.optical.kraken ? "pill-ok" : "pill-muted"}>
                     {engines.optical.kraken ? "Ready" : t.notInstalled}
+                  </span>
+                </div>
+                <div className="engine-row">
+                  <span className="engine-name">Restore: Typolith-Restore (ONNX)</span>
+                  <span className={engines.restore_model_available ? "pill-ok" : "pill-muted"}>
+                    {engines.restore_model_available ? "Ready" : t.notInstalled}
+                  </span>
+                </div>
+                <div className="engine-row">
+                  <span className="engine-name">Style: Typolith-Style (ONNX)</span>
+                  <span className={engines.style_model_available ? "pill-ok" : "pill-muted"}>
+                    {engines.style_model_available ? "Ready" : t.notInstalled}
                   </span>
                 </div>
               </div>

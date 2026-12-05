@@ -10,7 +10,7 @@ export type ThemeMode = "light" | "dark" | "slovesitsa";
 export type LangCode = "ru" | "en";
 export type FontPreset = "auto" | "academic" | "slavonic" | "sans" | "mono";
 export type PowerMode = "quiet" | "normal" | "max";
-export type RestoreScanMode = "off" | "auto" | "restore";
+export type RestoreScanMode = "off" | "auto" | "restore" | "neural";
 export type RubricPreprocessMode = "auto" | "off" | "cinnabar";
 export type RegionType =
   | "paragraph"
@@ -24,7 +24,7 @@ export type RegionType =
   | "table"
   | "separator";
 
-export type SpanKind = "rubric" | "bold" | "italic" | "cs" | "spaced" | "greek" | "latin";
+export type SpanKind = "rubric" | "bold" | "italic" | "cs" | "spaced" | "greek" | "latin" | "superscript";
 
 export interface ColorSpan {
   offset: number;
@@ -191,6 +191,8 @@ export interface EnginesInfo {
     models: RegistryModelEntry[];
   };
   local_models: string[];
+  restore_model_available?: boolean;
+  style_model_available?: boolean;
 }
 
 export interface SegmentResponse {
@@ -662,6 +664,7 @@ export interface DetectedStyleSuggestion {
 export interface DetectStylesResponse {
   page_id: string;
   analyze_visual: boolean;
+  style_engine?: "onnx" | "heuristic";
   applied: number;
   lines_scanned: number;
   total_suggestions: number;

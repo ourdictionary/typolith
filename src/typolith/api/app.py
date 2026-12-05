@@ -23,6 +23,8 @@ from typolith.engines.layout import available_layout_backends
 from typolith.engines.optical import OnnxModelMeta, available_optical_backends
 from typolith.engines.preprocess import DEFAULT_RESTORE_MODE, RestoreMode
 from typolith.engines.registry import ModelInstaller, load_model_registry
+from typolith.engines.restore_onnx import resolve_default_restore_model_path
+from typolith.engines.style_onnx import resolve_default_style_model_path
 from typolith.eval import compare_models_ab, evaluate_against_reference, evaluate_verified_lines
 from typolith.exporters import build_page_preview, export_project
 from typolith.ir.models import ColorSpan, LineStatus, PageStatus, Point, TextRegion
@@ -233,6 +235,7 @@ class WordClusterApplyRequest(BaseModel):
 class DetectStylesRequest(BaseModel):
     analyze_visual: bool = True
     apply: bool = False
+    use_neural: bool | None = None
 
 
 class BookLexiconRuleItem(BaseModel):
@@ -266,14 +269,25 @@ def create_app(
     )
     proj_models_dir = resolved_dir / "models"
 
-    def _is_layout_onnx(path: Path) -> bool:
+    def _is_auxiliary_onnx(path: Path) -> bool:
         if path.suffix.lower() != ".onnx":
             return False
+        if (
+            path.with_name(f"{path.stem}.typolith-model.json").is_file()
+            or path.with_suffix(path.suffix + ".typolith-model.json").is_file()
+        ):
+            return False
+        if path.name.startswith(("typolith_layout_", "typolith_restore_", "typolith_style_")):
+            return True
         meta_json = path.with_suffix(".meta.json")
         if meta_json.is_file():
             try:
                 data = json.loads(meta_json.read_text(encoding="utf-8"))
-                if isinstance(data, dict) and ("line_channels" in data or "region_classes" in data):
+                if isinstance(data, dict) and (
+                    "line_channels" in data
+                    or "region_classes" in data
+                    or "style_classes" in data
+                ):
                     return True
             except Exception:
                 pass
@@ -287,7 +301,7 @@ def create_app(
                 continue
             for item in sorted(mdir.iterdir()):
                 if item.is_file() and item.suffix.lower() in {".onnx", ".safetensors", ".mlmodel"}:
-                    if _is_layout_onnx(item):
+                    if _is_auxiliary_onnx(item):
                         continue
                     s = str(item.resolve())
                     if s not in seen_paths:
@@ -385,6 +399,8 @@ def create_app(
             "optical": available_optical_backends(),
             "registry": registry.model_dump(),
             "local_models": local_models,
+            "restore_model_available": resolve_default_restore_model_path() is not None,
+            "style_model_available": resolve_default_style_model_path() is not None,
         }
 
     @app.post("/api/pages/{page_id}/segment")
@@ -763,6 +779,7 @@ def create_app(
                 page_id=page_id,
                 analyze_visual=req.analyze_visual,
                 apply=req.apply,
+                use_neural=req.use_neural,
             )
         except (KeyError, FileNotFoundError) as exc:
             raise HTTPException(status_code=404, detail=_exc_message(exc)) from exc

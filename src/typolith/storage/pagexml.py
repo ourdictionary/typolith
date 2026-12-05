@@ -42,7 +42,7 @@ _VALID_REGION_TYPES: set[str] = {
     "separator",
     "other",
 }
-_VALID_SPAN_KINDS: set[str] = {"rubric", "bold", "italic", "cs", "spaced", "greek", "latin"}
+_VALID_SPAN_KINDS: set[str] = {"rubric", "bold", "italic", "cs", "spaced", "greek", "latin", "superscript"}
 
 
 def _tag(name: str) -> str:
@@ -121,6 +121,8 @@ def _encode_line_custom(line: TextLine) -> str:
             style_kv["italic"] = "true"
         elif span.kind == "spaced":
             style_kv["letterSpaced"] = "true"
+        elif span.kind == "superscript":
+            style_kv["superscript"] = "true"
         blocks.append(("textStyle", style_kv))
     return _format_custom_attr(blocks)
 
@@ -290,7 +292,8 @@ def read_page_xml(path: Path, page_id: str | None = None, index: int = 0) -> Pag
                         raw_kind = kv.get("kind")
                         if raw_kind in _VALID_SPAN_KINDS:
                             kind = raw_kind
-                            color = kv.get("color", "#B22222")
+                            default_col = "#5B4B8A" if raw_kind == "superscript" else "#B22222"
+                            color = kv.get("color", default_col)
                         elif kv.get("italic", "").lower() == "true":
                             kind = "italic"
                             color = kv.get("color", "#333333")
@@ -300,6 +303,9 @@ def read_page_xml(path: Path, page_id: str | None = None, index: int = 0) -> Pag
                         elif kv.get("letterSpaced", "").lower() == "true":
                             kind = "spaced"
                             color = kv.get("color", "#4A3A28")
+                        elif kv.get("superscript", "").lower() == "true":
+                            kind = "superscript"
+                            color = kv.get("color", "#5B4B8A")
                         elif "color" in kv:
                             kind = "rubric"
                             color = kv["color"]

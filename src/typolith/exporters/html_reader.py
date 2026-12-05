@@ -229,6 +229,7 @@ _READER_INDEX_HTML = """<!doctype html>
   .sp-bold { font-weight: 700; }
   .sp-italic { font-style: italic; }
   .sp-spaced { letter-spacing: 0.12em; }
+  .sp-superscript { vertical-align: super; font-size: 0.78em; }
   .sp-cs { font-family: "Ponomar Unicode", "Monomakh Unicode", "Georgia", serif; }
   .sp-greek { font-family: "Gentium Plus", "Georgia", serif; }
   .overview-grid {
@@ -284,7 +285,7 @@ _READER_INDEX_HTML = """<!doctype html>
     overview: false,
     zoom: 1.0
   };
-  var SPAN_ORDER = ["rubric", "bold", "italic", "spaced", "cs", "greek", "latin"];
+  var SPAN_ORDER = ["rubric", "bold", "italic", "spaced", "superscript", "cs", "greek", "latin"];
   var titleEl = document.getElementById("bookTitle");
   var pageSelect = document.getElementById("pageSelect");
   var prevBtn = document.getElementById("prevBtn");

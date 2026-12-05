@@ -21,7 +21,7 @@ if TYPE_CHECKING:
 
 TEI_NS = "http://www.tei-c.org/ns/1.0"
 XML_NS = "http://www.w3.org/XML/1998/namespace"
-_CANONICAL_SPAN_ORDER = ("rubric", "bold", "italic", "spaced", "cs", "greek", "latin")
+_CANONICAL_SPAN_ORDER = ("rubric", "bold", "italic", "spaced", "superscript", "cs", "greek", "latin")
 _CANONICAL_RANK = {kind: idx for idx, kind in enumerate(_CANONICAL_SPAN_ORDER)}
 
 

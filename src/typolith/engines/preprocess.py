@@ -10,7 +10,7 @@ from PIL import Image, ImageDraw, ImageFilter
 
 from typolith.ir.models import TextLine
 
-RestoreMode = Literal["off", "auto", "restore"]
+RestoreMode = Literal["off", "auto", "restore", "neural"]
 DEFAULT_RESTORE_MODE: RestoreMode = "off"
 
 
@@ -267,6 +267,15 @@ def restore_line_crop(
     bleedthrough_in_auto: bool = False,
 ) -> tuple[Image.Image, dict[str, bool]]:
     """Run local illumination flattening and bleed-through suppression on a line crop."""
+    if mode == "neural":
+        from typolith.engines.restore_onnx import restore_image_neural
+
+        restored_img, neural_applied = restore_image_neural(crop)
+        if neural_applied:
+            return restored_img, {"illumination": True, "bleedthrough": True, "neural": True}
+        fallback_img, fallback_flags = restore_line_crop(crop, mode="restore")
+        return fallback_img, {**fallback_flags, "neural": False}
+
     if mode == "off" or mode not in ("auto", "restore"):
         return crop, {"illumination": False, "bleedthrough": False}
 

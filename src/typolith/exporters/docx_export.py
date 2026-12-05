@@ -76,6 +76,7 @@ def _add_shaped_runs(
     is_italic: bool,
     is_spaced: bool,
     rubric_rgb: tuple[int, int, int] | None,
+    is_superscript: bool = False,
 ) -> None:
     from docx.shared import RGBColor
 
@@ -111,6 +112,8 @@ def _add_shaped_runs(
             run.italic = True
         if is_spaced:
             _set_run_spaced(run)
+        if is_superscript:
+            run.font.superscript = True
         if rubric_rgb is not None:
             r, g, bl = rubric_rgb
             run.font.color.rgb = RGBColor(r, g, bl)
@@ -159,6 +162,7 @@ def _append_styled_line(paragraph: object, line: TextLine, font_name: str | None
             is_italic="italic" in kinds,
             is_spaced="spaced" in kinds,
             rubric_rgb=_parse_hex_rgb(rubric_sp.color) if rubric_sp is not None else None,
+            is_superscript="superscript" in kinds,
         )
 
 

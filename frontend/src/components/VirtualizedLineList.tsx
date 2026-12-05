@@ -81,6 +81,8 @@ export function renderStyledLineText(
         spanStyle = { fontWeight: 700 };
       } else if (span.kind === "spaced") {
         spanStyle = { letterSpacing: "0.14em" };
+      } else if (span.kind === "superscript") {
+        spanStyle = { verticalAlign: "super", fontSize: "0.78em" };
       } else if (span.kind === "greek" || span.kind === "latin" || span.kind === "cs") {
         spanClass = `span-script-${span.kind}`;
       } else {

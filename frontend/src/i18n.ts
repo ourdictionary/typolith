@@ -243,12 +243,15 @@ const RU = {
   restoreScanOff: "Выкл",
   restoreScanAuto: "Авто",
   restoreScanRestore: "Усиленная",
+  restoreScanNeural: "Глубокое восстановление (бета)",
   restoreScanOffTip:
     "Без предобработки формы и фона — быстрее и лучше всего для чистых типографских сканов.",
   restoreScanAutoTip:
     "Авто: выравнивает кривые базовые строки и мягко вытягивает глубокие тени или недоэкспонированные фото.",
   restoreScanRestoreTip:
     "Усиленная: выпрямляет строки, выравнивает освещённость и приглушает просвечивание оборота, сохраняя киноварь.",
+  restoreScanNeuralTip:
+    "Глубокое восстановление (бета): очищает сложные фоны, тени и просвечивание с помощью локальной модели; при её отсутствии мягко переключается на усиленный режим.",
   presetsSectionLabel: "Быстрые профили книги",
   presetsSectionHint: "В один клик настраивает профиль письма, верхний запас полигона и предобработку скана.",
   presetSynodalTitle: "Синодальная (XVIII–XX вв.)",
@@ -778,12 +781,15 @@ const EN: typeof RU = {
   restoreScanOff: "Off",
   restoreScanAuto: "Auto",
   restoreScanRestore: "Strong",
+  restoreScanNeural: "Deep restoration (beta)",
   restoreScanOffTip:
     "No geometric or illumination restoration — fastest and safest for clean typographic scans.",
   restoreScanAutoTip:
     "Auto: straightens curved baselines and gently lifts deep shadows or dark photos.",
   restoreScanRestoreTip:
     "Strong: dewarps curved baselines, flattens uneven lighting, and softens verso bleed-through while keeping cinnabar.",
+  restoreScanNeuralTip:
+    "Deep restoration (beta): cleans heavy shadows, uneven paper, and bleed-through with a local model; falls back to Strong if the model is missing.",
   presetsSectionLabel: "Quick Book Presets",
   presetsSectionHint: "One-click setup for script profile, upper polygon padding, and scan preprocessing.",
   presetSynodalTitle: "Synodal Liturgical (18–20th c.)",

@@ -449,7 +449,7 @@ class TypolithProject:
         detect_rubric: bool = True,
         rubric_preprocess: Literal["auto", "off", "cinnabar"] = "auto",
         normalize_dark: bool = False,
-        restore_scan: Literal["off", "auto", "restore"] | None = None,
+        restore_scan: Literal["off", "auto", "restore", "neural"] | None = None,
         power_mode: Literal["quiet", "normal", "max"] = "normal",
         secondary_model_path: Path | None = None,
         secondary_backend: str = "auto",
@@ -562,7 +562,7 @@ class TypolithProject:
         detect_rubric: bool = True,
         rubric_preprocess: Literal["auto", "off", "cinnabar"] = "auto",
         normalize_dark: bool = False,
-        restore_scan: Literal["off", "auto", "restore"] | None = None,
+        restore_scan: Literal["off", "auto", "restore", "neural"] | None = None,
         power_mode: Literal["quiet", "normal", "max"] = "normal",
     ) -> list[tuple[Page, str]]:
         """Run layout segmentation and OCR across pages with 1-page lookahead CPU/OCR overlap."""

@@ -113,7 +113,7 @@ export default function App() {
   });
   const [restoreScan, setRestoreScan] = useState<RestoreScanMode>(() => {
     const saved = localStorage.getItem("typolith_restore_scan");
-    if (saved === "off" || saved === "auto" || saved === "restore") return saved;
+    if (saved === "off" || saved === "auto" || saved === "restore" || saved === "neural") return saved;
     return "off";
   });
   const [rubricPreprocess, setRubricPreprocess] = useState<RubricPreprocessMode>(() => {

@@ -218,6 +218,21 @@ export function TopBar({
     [modelOptions, selectedModel]
   );
 
+  const restoreOptions = useMemo<Array<SelectOption<RestoreScanMode>>>(
+    () => [
+      { value: "off", label: t.restoreScanOff, description: t.restoreScanOffTip },
+      { value: "auto", label: t.restoreScanAuto, description: t.restoreScanAutoTip },
+      { value: "restore", label: t.restoreScanRestore, description: t.restoreScanRestoreTip },
+      {
+        value: "neural",
+        label: t.restoreScanNeural,
+        description: t.restoreScanNeuralTip,
+        badge: engines && !engines.restore_model_available ? t.notInstalled : undefined,
+      },
+    ],
+    [t, engines]
+  );
+
   const dualActive =
     dualModelEnabled &&
     secondaryModelOptions.length > 0 &&
@@ -450,31 +465,13 @@ export function TopBar({
                   </div>
                   <div className="popover-power-row">
                     <span className="popover-power-label">{t.restoreScanLabel}</span>
-                    <div
-                      className="segmented-control power-mode-seg power-mode-seg-sm"
-                      role="radiogroup"
-                      aria-label={t.restoreScanLabel}
-                    >
-                      {(
-                        [
-                          { value: "off", label: t.restoreScanOff, tip: t.restoreScanOffTip },
-                          { value: "auto", label: t.restoreScanAuto, tip: t.restoreScanAutoTip },
-                          { value: "restore", label: t.restoreScanRestore, tip: t.restoreScanRestoreTip },
-                        ] as const
-                      ).map((opt) => (
-                        <button
-                          key={opt.value}
-                          type="button"
-                          role="radio"
-                          aria-checked={restoreScan === opt.value}
-                          className={`seg-btn ${restoreScan === opt.value ? "active" : ""}`}
-                          title={opt.tip}
-                          onClick={() => onChangeRestoreScan(opt.value)}
-                        >
-                          {opt.label}
-                        </button>
-                      ))}
-                    </div>
+                    <CustomSelect
+                      size="sm"
+                      value={restoreScan}
+                      options={restoreOptions}
+                      onChange={onChangeRestoreScan}
+                      ariaLabel={t.restoreScanLabel}
+                    />
                   </div>
                   {secondaryModelOptions.length > 0 && (
                     <div className="popover-arbitration-box">

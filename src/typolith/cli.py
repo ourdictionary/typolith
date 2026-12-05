@@ -401,6 +401,7 @@ def _cmd_detect_styles(args: argparse.Namespace) -> int:
         page_id=args.page,
         analyze_visual=not args.no_visual,
         apply=args.apply,
+        use_neural=args.neural,
     )
     print(json.dumps(report, ensure_ascii=False, indent=2))
     return 0
@@ -745,7 +746,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_ocr.add_argument(
         "--restore-scan",
-        choices=["off", "auto", "restore"],
+        choices=["off", "auto", "restore", "neural"],
         default=DEFAULT_RESTORE_MODE,
         help="Scan restoration mode before optical OCR (default: off)",
     )
@@ -852,7 +853,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_bat.add_argument("--model", default=None, help="Optional optical model path (.onnx / .safetensors)")
     p_bat.add_argument(
         "--restore-scan",
-        choices=["off", "auto", "restore"],
+        choices=["off", "auto", "restore", "neural"],
         default=DEFAULT_RESTORE_MODE,
         help="Scan restoration mode before optical OCR (default: off)",
     )
@@ -902,6 +903,12 @@ def build_parser() -> argparse.ArgumentParser:
         "--apply",
         action="store_true",
         help="Write detected non-overlapping spans into PAGE XML line styles",
+    )
+    p_ds.add_argument(
+        "--neural",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Enable or disable ONNX style detection (default: auto when model is available)",
     )
     p_ds.set_defaults(func=_cmd_detect_styles)
 
@@ -977,7 +984,7 @@ def build_parser() -> argparse.ArgumentParser:
         )
         p.add_argument(
             "--restore-scan",
-            choices=["off", "auto", "restore"],
+            choices=["off", "auto", "restore", "neural"],
             default=DEFAULT_RESTORE_MODE,
             help="Scan restoration mode before dry-run OCR (default: off)",
         )
