@@ -232,11 +232,20 @@ export interface ArbitrationReport {
   secondary_model: string | null;
 }
 
+export interface ScriptRoutingReport {
+  enabled: boolean;
+  total_lines: number;
+  skipped_verified?: number;
+  routed_by_script: Record<string, number>;
+  models_used: Record<string, string>;
+}
+
 export interface RecognizeResponse {
   page: Page;
   engine: string;
   stats: ProjectStats;
   arbitration?: ArbitrationReport | null;
+  routing?: ScriptRoutingReport | null;
   styles_applied?: number;
   style_engine?: string | null;
 }
@@ -248,6 +257,7 @@ export interface BatchResponse {
   engine: string;
   stats: ProjectStats;
   arbitration?: ArbitrationReport | null;
+  routing?: ScriptRoutingReport | null;
 }
 
 export type BatchScope = "all" | "unverified" | "selected" | "range";
@@ -266,6 +276,7 @@ export interface BatchProcessResult {
   engine: string;
   elapsed_sec: number;
   stats: ProjectStats;
+  routing?: ScriptRoutingReport | null;
 }
 
 export interface VerifyReport {
@@ -803,4 +814,72 @@ export interface BookLexiconApplyResponse {
   occurrences_replaced: number;
   skipped_verified: number;
   stats: ProjectStats;
+}
+
+export interface FootnoteLink {
+  marker: string;
+  raw_marker: string;
+  footnote_region_id: string;
+  footnote_line_id: string;
+  footnote_line_ids: string[];
+  text: string;
+  matched: boolean;
+  match_kind: "exact" | "unmatched";
+  anchor_region_id: string | null;
+  anchor_line_id: string | null;
+  anchor_offset: number | null;
+  anchor_length: number | null;
+  anchor_raw_marker: string | null;
+  anchor_excerpt: string | null;
+}
+
+export interface MarginaliaLink {
+  marginalia_region_id: string;
+  marginalia_line_id: string;
+  marginalia_line_ids: string[];
+  side: "left" | "right";
+  text: string;
+  matched: boolean;
+  anchor_region_id: string | null;
+  anchor_line_id: string | null;
+  anchor_excerpt: string | null;
+}
+
+export interface UnmatchedCallout {
+  region_id: string;
+  line_id: string;
+  offset: number;
+  length: number;
+  raw_marker: string;
+  marker: string;
+  excerpt: string;
+}
+
+export interface PageNoteLinksResponse {
+  page_id: string;
+  footnotes: FootnoteLink[];
+  marginalia: MarginaliaLink[];
+  unmatched_callouts: UnmatchedCallout[];
+  stats: {
+    footnotes_total: number;
+    footnotes_matched: number;
+    footnotes_unmatched: number;
+    marginalia_total: number;
+    marginalia_matched: number;
+    unmatched_callouts: number;
+  };
+}
+
+export interface BookNoteLinksResponse {
+  pages_scanned: number;
+  totals: {
+    pages_with_notes: number;
+    footnotes_total: number;
+    footnotes_matched: number;
+    footnotes_unmatched: number;
+    marginalia_total: number;
+    marginalia_matched: number;
+    unmatched_callouts: number;
+  };
+  pages: PageNoteLinksResponse[];
 }

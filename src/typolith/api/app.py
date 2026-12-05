@@ -40,6 +40,8 @@ from typolith.proofread import (
     build_dehyphenated_page,
     detect_page_styles,
     learn_book_lexicon,
+    link_book_notes,
+    link_page_notes,
 )
 from typolith.storage.project import TypolithProject, parse_page_range
 
@@ -983,6 +985,18 @@ def create_app(
                     processed_pages.append(page.id)
                     total_lines += sum(len(r.lines) for r in page.regions)
             elif body.steps == "ocr_only":
+                use_batch_routing = bool(body.script_models or body.auto_route_scripts)
+                agg_routing: dict | None = (
+                    {
+                        "enabled": False,
+                        "total_lines": 0,
+                        "skipped_verified": 0,
+                        "routed_by_script": {},
+                        "models_used": {},
+                    }
+                    if use_batch_routing
+                    else None
+                )
                 for pid in run_ids:
                     try:
                         page, eng_name = proj.recognize_page(
@@ -1006,9 +1020,22 @@ def create_app(
                         continue
                     except RuntimeError as exc:
                         raise HTTPException(status_code=400, detail=_exc_message(exc)) from exc
+                    if agg_routing is not None and proj.last_routing_report is not None:
+                        rrep = proj.last_routing_report
+                        agg_routing["enabled"] = agg_routing["enabled"] or bool(rrep.get("enabled"))
+                        agg_routing["total_lines"] += int(rrep.get("total_lines", 0))
+                        agg_routing["skipped_verified"] += int(rrep.get("skipped_verified", 0))
+                        for rk, rv in (rrep.get("routed_by_script") or {}).items():
+                            agg_routing["routed_by_script"][rk] = (
+                                agg_routing["routed_by_script"].get(rk, 0) + int(rv)
+                            )
+                        for rk, rv in (rrep.get("models_used") or {}).items():
+                            agg_routing["models_used"][rk] = rv
                     used_engine = eng_name
                     processed_pages.append(page.id)
                     total_lines += sum(len(r.lines) for r in page.regions)
+                if agg_routing is not None:
+                    proj.last_routing_report = agg_routing
 
         styles_updated_lines = 0
         style_engine: str | None = None
@@ -1149,6 +1176,20 @@ def create_app(
             book_words=bw,
             book_hyphenated=bh,
         )
+
+    @app.get("/api/pages/{page_id}/note-links")
+    def page_note_links_endpoint(page_id: str) -> dict:
+        proj = _project()
+        try:
+            page = proj.get_page(page_id)
+        except (KeyError, FileNotFoundError) as exc:
+            raise HTTPException(status_code=404, detail=_exc_message(exc)) from exc
+        return link_page_notes(page)
+
+    @app.get("/api/project/note-links")
+    def project_note_links_endpoint() -> dict:
+        proj = _project()
+        return link_book_notes(proj)
 
     @app.get("/api/pages/{page_id}/preview")
     def page_preview_endpoint(

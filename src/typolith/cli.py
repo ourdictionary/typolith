@@ -34,6 +34,7 @@ from typolith.proofread import (
     audit_dictionary_order,
     detect_page_styles,
     learn_book_lexicon,
+    link_book_notes,
 )
 from typolith.storage.project import TypolithProject, parse_page_range
 from typolith.train.metrics import compute_cer
@@ -164,6 +165,38 @@ def _cmd_typos(args: argparse.Namespace) -> int:
             f"lines={applied_report['lines_changed']} "
             f"skipped_verified={applied_report['skipped_verified']}"
         )
+    return 0
+
+
+def _cmd_notes(args: argparse.Namespace) -> int:
+    proj = TypolithProject.open_project(Path(args.project))
+    target_pages: list[str] | None = None
+    if args.pages:
+        raw_pages = args.pages.strip()
+        all_pages = list(proj.manifest.pages)
+        if any(pid in raw_pages for pid in all_pages):
+            target_pages = _resolve_target_pages(proj, raw_pages)
+        else:
+            idxs = parse_page_range(raw_pages, len(all_pages))
+            target_pages = [all_pages[i] for i in idxs]
+    report = link_book_notes(proj, page_ids=target_pages)
+    if args.json:
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+        return 0
+    totals = report["totals"]
+    print(
+        f"Notes summary ({report['pages_scanned']} pages): "
+        f"footnotes {totals['footnotes_matched']}/{totals['footnotes_total']} matched "
+        f"(unmatched footnotes={totals['footnotes_unmatched']}, unmatched callouts={totals['unmatched_callouts']}); "
+        f"marginalia {totals['marginalia_matched']}/{totals['marginalia_total']} anchored."
+    )
+    for p in report["pages"]:
+        for fn in p["footnotes"]:
+            status = f"-> {fn['anchor_line_id']}" if fn["matched"] else "[UNMATCHED]"
+            print(f"  [{p['page_id']}] fn({fn['marker'] or '?'}) {status}: {fn['text'][:80]}")
+        for mg in p["marginalia"]:
+            status = f"-> {mg['anchor_line_id']} ({mg['side']})" if mg["matched"] else "[UNANCHORED]"
+            print(f"  [{p['page_id']}] margin {status}: {mg['text'][:80]}")
     return 0
 
 
@@ -1303,6 +1336,15 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_ty.add_argument("--json", action="store_true", help="Print full machine-readable JSON output")
     p_ty.set_defaults(func=_cmd_typos)
+
+    p_nt = sub.add_parser(
+        "notes",
+        help="Link footnote regions and marginalia annotations to body lines",
+    )
+    p_nt.add_argument("project", help="Existing Typolith project directory")
+    p_nt.add_argument("--pages", default=None, help="Comma-separated page IDs or 1-based range (default: all)")
+    p_nt.add_argument("--json", action="store_true", help="Print full machine-readable JSON output")
+    p_nt.set_defaults(func=_cmd_notes)
 
     p_ih = sub.add_parser("import-hypotheses", help="Import secondary model readings from TSV and flag disagreements")
     p_ih.add_argument("project", help="Existing Typolith project directory")

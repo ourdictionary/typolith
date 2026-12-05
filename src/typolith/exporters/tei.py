@@ -230,6 +230,8 @@ def export_tei_xml(
             for reg_entry in p_entry["regions"]:
                 dehyph_by_page_reg[(p_entry["page_id"], reg_entry["region_id"])] = reg_entry
 
+    from typolith.proofread.links import link_page_notes
+
     total_lines = 0
     for page in pages:
         facs_page_id = _add_page_surface_zones(facsimile, page)
@@ -237,10 +239,37 @@ def export_tei_xml(
         div = etree.SubElement(body, _tei("div"), type="page", n=page.id)
         etree.SubElement(div, _tei("pb"), n=page.id, facs=f"#{facs_page_id}")
 
+        has_notes = any(r.region_type in {"footnote", "marginalia"} for r in page.regions)
+        fn_by_reg: dict[str, dict[str, Any]] = {}
+        mg_by_reg: dict[str, dict[str, Any]] = {}
+        if has_notes:
+            note_links = link_page_notes(page)
+            for fn in note_links["footnotes"]:
+                fn_by_reg.setdefault(str(fn["footnote_region_id"]), fn)
+            for mg in note_links["marginalia"]:
+                mg_by_reg[str(mg["marginalia_region_id"])] = mg
+
         for region in sorted(page.regions, key=lambda r: r.reading_order):
             sorted_lines = sorted(region.lines, key=lambda ln: ln.reading_order)
             total_lines += len(sorted_lines)
-            ab = etree.SubElement(div, _tei("ab"), type=region.region_type, n=region.id)
+            if region.region_type == "footnote":
+                fn_info = fn_by_reg.get(region.id)
+                note_attrs: dict[str, str] = {"place": "foot", "n": region.id}
+                if fn_info and fn_info.get("marker"):
+                    note_attrs["n"] = str(fn_info["marker"])
+                if fn_info and fn_info.get("anchor_line_id"):
+                    note_attrs["corresp"] = f"#facs_{page.id}_{fn_info['anchor_line_id']}"
+                ab = etree.SubElement(div, _tei("note"), **note_attrs)
+            elif region.region_type == "marginalia":
+                mg_info = mg_by_reg.get(region.id)
+                side = str(mg_info["side"]) if mg_info else "left"
+                note_attrs = {"place": f"margin-{side}", "n": region.id}
+                if mg_info and mg_info.get("anchor_line_id"):
+                    note_attrs["corresp"] = f"#facs_{page.id}_{mg_info['anchor_line_id']}"
+                ab = etree.SubElement(div, _tei("note"), **note_attrs)
+            else:
+                ab = etree.SubElement(div, _tei("ab"), type=region.region_type, n=region.id)
+
             if dehyphenate:
                 joined = dehyph_by_page_reg.get((page.id, region.id))
                 if joined and joined["text"]:

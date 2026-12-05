@@ -180,6 +180,8 @@ def export_docx(
             "python-docx is not installed. Install with `pip install 'typolith[docx]'`."
         ) from exc
 
+    from docx.shared import Pt, RGBColor
+    from typolith.proofread.links import link_page_notes
     from typolith.proofread.structure import build_book_vocabulary, build_dehyphenated_book
 
     targets = list(page_ids) if page_ids is not None else list(project.manifest.pages)
@@ -194,6 +196,25 @@ def export_docx(
     joins_merged = 0
     cross_page_joins = 0
     pages = [project.get_page(pid) for pid in targets]
+
+    def _style_note_paragraph(para: object, reg_type: str, side: str = "left") -> None:
+        if reg_type == "footnote":
+            for r in para.runs:  # type: ignore[attr-defined]
+                if r.font.size is None:
+                    r.font.size = Pt(9)
+                if r.font.color.rgb is None:
+                    r.font.color.rgb = RGBColor(0x55, 0x55, 0x55)
+        elif reg_type == "marginalia":
+            prefix = "[←] " if side == "left" else "[→] "
+            first_run = para.runs[0] if getattr(para, "runs", None) else None  # type: ignore[attr-defined]
+            if first_run is not None:
+                first_run.text = prefix + first_run.text
+            for r in para.runs:  # type: ignore[attr-defined]
+                r.italic = True
+                if r.font.size is None:
+                    r.font.size = Pt(9.5)
+                if r.font.color.rgb is None:
+                    r.font.color.rgb = RGBColor(0x4A, 0x44, 0x3D)
 
     if dehyphenate:
         bw, bh = build_book_vocabulary(project)
@@ -210,6 +231,10 @@ def export_docx(
 
         for page in pages:
             doc.add_heading(page.id, level=1)
+            marg_sides: dict[str, str] = {}
+            if any(r.region_type == "marginalia" for r in page.regions):
+                links = link_page_notes(page)
+                marg_sides = {str(mg["marginalia_region_id"]): str(mg["side"]) for mg in links["marginalia"]}
             p_entry = dehyph_by_page.get(page.id, {"regions": []})
             for reg_entry in p_entry["regions"]:
                 merged_line = reg_entry["merged_line"]
@@ -220,12 +245,22 @@ def export_docx(
                 else:
                     para = doc.add_paragraph()
                 _append_styled_line(para, merged_line, font_name=font_name)
+                if reg_entry["region_type"] in {"footnote", "marginalia"}:
+                    _style_note_paragraph(
+                        para,
+                        reg_entry["region_type"],
+                        marg_sides.get(reg_entry["region_id"], "left"),
+                    )
             exported_lines += sum(
                 1 for reg in page.regions for ln in reg.lines if ln.text.strip()
             )
     else:
         for page in pages:
             doc.add_heading(page.id, level=1)
+            marg_sides = {}
+            if any(r.region_type == "marginalia" for r in page.regions):
+                links = link_page_notes(page)
+                marg_sides = {str(mg["marginalia_region_id"]): str(mg["side"]) for mg in links["marginalia"]}
             for region in sorted(page.regions, key=lambda r: r.reading_order):
                 sorted_lines = sorted(region.lines, key=lambda ln: ln.reading_order)
                 non_empty = [ln for ln in sorted_lines if ln.text.strip()]
@@ -240,6 +275,12 @@ def export_docx(
                         para.add_run("\n" if region.region_type != "heading" else " ")
                     _append_styled_line(para, ln, font_name=font_name)
                     exported_lines += 1
+                if region.region_type in {"footnote", "marginalia"}:
+                    _style_note_paragraph(
+                        para,
+                        region.region_type,
+                        marg_sides.get(region.id, "left"),
+                    )
 
     tmp = out.with_name(f".{out.name}.tmp")
     doc.save(str(tmp))

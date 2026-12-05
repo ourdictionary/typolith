@@ -12,6 +12,10 @@ from typolith.proofread.clusters import (
     tokenize_words,
     word_skeleton,
 )
+from typolith.proofread.links import (
+    link_book_notes,
+    link_page_notes,
+)
 from typolith.proofread.structure import (
     VALID_ALPHABET_PROFILES,
     alphabet_sort_key,
@@ -47,6 +51,8 @@ __all__ = [
     "join_region_lines_dehyphenated",
     "learn_book_lexicon",
     "learn_book_style_grammar",
+    "link_book_notes",
+    "link_page_notes",
     "resolve_alphabet_profile",
     "tokenize_words",
     "word_skeleton",

@@ -67,6 +67,7 @@ interface TopBarProps {
   dualModelEnabled: boolean;
   secondaryModel: string;
   autoVerifyAgree: boolean;
+  autoRouteScripts: boolean;
   powerMode: PowerMode;
   restoreScan: RestoreScanMode;
   rubricPreprocess: RubricPreprocessMode;
@@ -84,6 +85,7 @@ interface TopBarProps {
   onChangeDualModelEnabled: (enabled: boolean) => void;
   onChangeSecondaryModel: (m: string) => void;
   onChangeAutoVerifyAgree: (enabled: boolean) => void;
+  onChangeAutoRouteScripts: (enabled: boolean) => void;
   onChangePowerMode: (mode: PowerMode) => void;
   onChangeRestoreScan: (mode: RestoreScanMode) => void;
   onChangeRubricPreprocess: (mode: RubricPreprocessMode) => void;
@@ -126,6 +128,7 @@ export function TopBar({
   dualModelEnabled,
   secondaryModel,
   autoVerifyAgree,
+  autoRouteScripts,
   powerMode,
   restoreScan,
   rubricPreprocess,
@@ -143,6 +146,7 @@ export function TopBar({
   onChangeDualModelEnabled,
   onChangeSecondaryModel,
   onChangeAutoVerifyAgree,
+  onChangeAutoRouteScripts,
   onChangePowerMode,
   onChangeRestoreScan,
   onChangeRubricPreprocess,
@@ -693,6 +697,19 @@ export function TopBar({
                     />
                     <span>{t.scanAutoStylesLabel}</span>
                   </label>
+                  {engines?.style_model_available && (engines?.local_models?.length ?? 0) >= 2 && (
+                    <div className="popover-arbitration-box" style={{ marginBottom: 4 }}>
+                      <label className="popover-arb-check">
+                        <input
+                          type="checkbox"
+                          checked={autoRouteScripts}
+                          onChange={(e) => onChangeAutoRouteScripts(e.target.checked)}
+                        />
+                        <span>{t.autoRouteScriptsLabel}</span>
+                      </label>
+                      <div className="popover-footnote">{t.autoRouteScriptsHint}</div>
+                    </div>
+                  )}
                   {secondaryModelOptions.length > 0 && (
                     <div className="popover-arbitration-box">
                       <label className="popover-arb-check">

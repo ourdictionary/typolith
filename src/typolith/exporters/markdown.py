@@ -61,6 +61,63 @@ def format_line_markdown(line: TextLine, include_rubric_html: bool = True) -> st
     return "".join(out)
 
 
+def _render_line_with_footnote_refs(
+    line: TextLine,
+    callout_refs: list[tuple[int, int, str]],
+    *,
+    include_rubric_html: bool,
+) -> str:
+    if not callout_refs or not line.text:
+        return format_line_markdown(line, include_rubric_html=include_rubric_html)
+    from typolith.ir.models import ColorSpan as _CS
+    from typolith.ir.models import TextLine as _TL
+
+    # Split text outside matched footnote markers and preserve inline styles on remaining slices
+    sorted_refs = sorted(callout_refs, key=lambda item: item[0])
+    parts: list[str] = []
+    pos = 0
+    for s, e, ref_id in sorted_refs:
+        if s < pos:
+            continue
+        if s > pos:
+            seg_styles = [
+                _CS(
+                    offset=max(0, sp.offset - pos),
+                    length=min(s, sp.offset + sp.length) - max(pos, sp.offset),
+                    color=sp.color,
+                    kind=sp.kind,
+                )
+                for sp in line.styles
+                if min(s, sp.offset + sp.length) > max(pos, sp.offset)
+            ]
+            parts.append(
+                format_line_markdown(
+                    _TL(id=line.id, reading_order=line.reading_order, text=line.text[pos:s], styles=seg_styles),
+                    include_rubric_html=include_rubric_html,
+                )
+            )
+        parts.append(f"[^{ref_id}]")
+        pos = e
+    if pos < len(line.text):
+        seg_styles = [
+            _CS(
+                offset=max(0, sp.offset - pos),
+                length=min(len(line.text), sp.offset + sp.length) - max(pos, sp.offset),
+                color=sp.color,
+                kind=sp.kind,
+            )
+            for sp in line.styles
+            if min(len(line.text), sp.offset + sp.length) > max(pos, sp.offset)
+        ]
+        parts.append(
+            format_line_markdown(
+                _TL(id=line.id, reading_order=line.reading_order, text=line.text[pos:], styles=seg_styles),
+                include_rubric_html=include_rubric_html,
+            )
+        )
+    return "".join(parts)
+
+
 def export_markdown(
     project: TypolithProject,
     out_md: Path,
@@ -69,6 +126,7 @@ def export_markdown(
     dehyphenate: bool = False,
 ) -> dict[str, int | str]:
     """Export project pages to a structured Markdown document."""
+    from typolith.proofread.links import link_page_notes
     from typolith.proofread.structure import build_book_vocabulary, build_dehyphenated_book
 
     targets = list(page_ids) if page_ids is not None else list(project.manifest.pages)
@@ -80,6 +138,28 @@ def export_markdown(
     joins_merged = 0
     cross_page_joins = 0
     pages = [project.get_page(pid) for pid in targets]
+
+    def _page_note_maps(page) -> tuple[dict[str, list[tuple[int, int, str]]], dict[str, str], list[tuple[str, str]], dict[str, str]]:
+        has_notes_regions = any(r.region_type in {"footnote", "marginalia"} for r in page.regions)
+        if not has_notes_regions:
+            return {}, {}, [], {}
+        links = link_page_notes(page)
+        callouts_by_line: dict[str, list[tuple[int, int, str]]] = {}
+        matched_fn_lines: dict[str, str] = {}
+        fn_defs: list[tuple[str, str]] = []
+        for idx, fn in enumerate(links["footnotes"], start=1):
+            if fn["matched"] and fn.get("anchor_line_id"):
+                ref_id = f"fn-{page.id}-{idx}"
+                callouts_by_line.setdefault(str(fn["anchor_line_id"]), []).append(
+                    (int(fn["anchor_offset"]), int(fn["anchor_offset"]) + int(fn["anchor_length"]), ref_id)
+                )
+                for flid in fn.get("footnote_line_ids", []):
+                    matched_fn_lines[str(flid)] = ref_id
+                fn_defs.append((ref_id, str(fn["text"])))
+        marg_side_by_reg = {
+            str(mg["marginalia_region_id"]): str(mg["side"]) for mg in links["marginalia"]
+        }
+        return callouts_by_line, matched_fn_lines, fn_defs, marg_side_by_reg
 
     if dehyphenate:
         bw, bh = build_book_vocabulary(project)
@@ -97,18 +177,33 @@ def export_markdown(
         for page in pages:
             sections.append(f"## {page.id}")
             sections.append("")
+            _callouts_by_line, matched_fn_lines, fn_defs, marg_side_by_reg = _page_note_maps(page)
             p_entry = dehyph_by_page.get(page.id, {"regions": []})
+            reg_by_id = {r.id: r for r in page.regions}
             for reg_entry in p_entry["regions"]:
+                reg_id = reg_entry["region_id"]
+                reg_type = reg_entry["region_type"]
+                src_reg = reg_by_id.get(reg_id)
+                if reg_type == "footnote" and src_reg and src_reg.lines and all(ln.id in matched_fn_lines for ln in src_reg.lines):
+                    continue
                 merged_line = reg_entry["merged_line"]
                 if merged_line.text.strip():
                     rendered = format_line_markdown(
                         merged_line, include_rubric_html=include_rubric_html
                     )
-                    if reg_entry["region_type"] == "heading":
+                    if reg_type == "heading":
                         sections.append(f"### {rendered}")
+                    elif reg_type == "marginalia":
+                        side = marg_side_by_reg.get(reg_id, "left")
+                        side_tag = "Margin L" if side == "left" else "Margin R"
+                        sections.append(f"> *{side_tag}:* {rendered}")
                     else:
                         sections.append(rendered)
                     sections.append("")
+            for ref_id, fn_txt in fn_defs:
+                sections.append(f"[^{ref_id}]: {fn_txt}")
+            if fn_defs:
+                sections.append("")
             exported_lines += sum(
                 1 for reg in page.regions for ln in reg.lines if ln.text.strip()
             )
@@ -116,12 +211,18 @@ def export_markdown(
         for page in pages:
             sections.append(f"## {page.id}")
             sections.append("")
+            callouts_by_line, matched_fn_lines, fn_defs, marg_side_by_reg = _page_note_maps(page)
             for region in sorted(page.regions, key=lambda r: r.reading_order):
                 sorted_lines = sorted(region.lines, key=lambda ln: ln.reading_order)
                 lines_out = []
                 for line in sorted_lines:
-                    rendered = format_line_markdown(
-                        line, include_rubric_html=include_rubric_html
+                    if region.region_type == "footnote" and line.id in matched_fn_lines:
+                        exported_lines += 1
+                        continue
+                    rendered = _render_line_with_footnote_refs(
+                        line,
+                        callouts_by_line.get(line.id, []),
+                        include_rubric_html=include_rubric_html,
                     )
                     if rendered.strip():
                         lines_out.append(rendered)
@@ -129,9 +230,17 @@ def export_markdown(
                 if lines_out:
                     if region.region_type == "heading":
                         sections.append(f"### {' '.join(lines_out)}")
+                    elif region.region_type == "marginalia":
+                        side = marg_side_by_reg.get(region.id, "left")
+                        side_tag = "Margin L" if side == "left" else "Margin R"
+                        sections.append(f"> *{side_tag}:* {' '.join(lines_out)}")
                     else:
                         sections.append("\n".join(lines_out))
                     sections.append("")
+            for ref_id, fn_txt in fn_defs:
+                sections.append(f"[^{ref_id}]: {fn_txt}")
+            if fn_defs:
+                sections.append("")
 
     tmp = out.with_name(f".{out.name}.tmp")
     tmp.write_text("\n".join(sections).rstrip() + "\n", encoding="utf-8")

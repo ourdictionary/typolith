@@ -6,6 +6,7 @@ import {
   Columns2,
   RefreshCw,
   Sparkles,
+  StickyNote,
   WrapText,
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useState } from "react";
@@ -16,17 +17,19 @@ import type {
   AmbiguousStyleSuggestion,
   BookLexiconApplyResponse,
   BookLexiconResponse,
+  BookNoteLinksResponse,
   DehyphenatedPageResponse,
   DetectStylesResponse,
   DictionaryAlphabetProfile,
   DictionaryAuditResponse,
   LangCode,
+  PageNoteLinksResponse,
   SplitSpreadsResponse,
 } from "../types";
 import { CustomSelect, type SelectOption } from "./CustomSelect";
 import { ModalFrame } from "./Modals";
 
-type StructureTab = "alphabet" | "dehyphen" | "styles" | "lexicon" | "spreads";
+type StructureTab = "alphabet" | "dehyphen" | "styles" | "lexicon" | "spreads" | "notes";
 
 interface StructureModalProps {
   t: Messages;
@@ -64,6 +67,8 @@ export function StructureModal({
   const [spreadData, setSpreadData] = useState<SplitSpreadsResponse | null>(null);
   const [selectedSpreads, setSelectedSpreads] = useState<Record<string, boolean>>({});
   const [spreadApplyResult, setSpreadApplyResult] = useState<SplitSpreadsResponse | null>(null);
+  const [noteLinksData, setNoteLinksData] = useState<PageNoteLinksResponse | null>(null);
+  const [bookNotesData, setBookNotesData] = useState<BookNoteLinksResponse | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -254,6 +259,29 @@ export function StructureModal({
     }
   }, [spreadData, selectedSpreads, onSpreadsSplit, onRefreshPage, loadSpreads, lang]);
 
+  const loadNoteLinks = useCallback(
+    async (pageId: string) => {
+      setLoading(true);
+      setError(null);
+      try {
+        const [pageRes, bookRes] = await Promise.all([
+          fetch(apiUrl(`/api/pages/${encodeURIComponent(pageId)}/note-links`)),
+          fetch(apiUrl("/api/project/note-links")),
+        ]);
+        if (!pageRes.ok) throw await extractApiError(pageRes, lang, "structure");
+        setNoteLinksData((await pageRes.json()) as PageNoteLinksResponse);
+        if (bookRes.ok) {
+          setBookNotesData((await bookRes.json()) as BookNoteLinksResponse);
+        }
+      } catch (err) {
+        setError(formatUserError(err, lang, "structure"));
+      } finally {
+        setLoading(false);
+      }
+    },
+    [lang]
+  );
+
   useEffect(() => {
     setOnlyAmbiguous(false);
   }, [activePageId]);
@@ -267,8 +295,10 @@ export function StructureModal({
       void loadLexicon();
     } else if (tab === "spreads") {
       void loadSpreads();
+    } else if (tab === "notes" && activePageId) {
+      void loadNoteLinks(activePageId);
     }
-  }, [tab, alphabet, activePageId, loadAudit, loadDehyphen, loadLexicon, loadSpreads]);
+  }, [tab, alphabet, activePageId, loadAudit, loadDehyphen, loadLexicon, loadSpreads, loadNoteLinks]);
 
   return (
     <ModalFrame title={t.structureTitle} subtitle={t.structureSub} onClose={onClose} wide>
@@ -322,6 +352,16 @@ export function StructureModal({
         >
           <Columns2 size={14} />
           <span>{t.structTabSpreads}</span>
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={tab === "notes"}
+          className={tab === "notes" ? "filter-pill active" : "filter-pill"}
+          onClick={() => setTab("notes")}
+        >
+          <StickyNote size={14} />
+          <span>{t.structTabNotes}</span>
         </button>
       </div>
 
@@ -876,6 +916,160 @@ export function StructureModal({
               )}
             </>
           )}
+        </div>
+      )}
+
+      {tab === "notes" && (
+        <div className="struct-panel">
+          {!activePageId ? (
+            <p className="muted">{t.accuracyNeedPageHint}</p>
+          ) : noteLinksData ? (
+            <>
+              <div className="struct-kpis">
+                <span className="struct-kpi ok">
+                  <strong>
+                    {noteLinksData.stats.footnotes_matched}/{noteLinksData.stats.footnotes_total}
+                  </strong>{" "}
+                  {t.structNotesFootnotes}
+                </span>
+                <span className="struct-kpi ok">
+                  <strong>
+                    {noteLinksData.stats.marginalia_matched}/{noteLinksData.stats.marginalia_total}
+                  </strong>{" "}
+                  {t.structNotesMarginalia}
+                </span>
+                {noteLinksData.stats.footnotes_unmatched + noteLinksData.stats.unmatched_callouts > 0 && (
+                  <span className="struct-kpi warn">
+                    <strong>
+                      {noteLinksData.stats.footnotes_unmatched + noteLinksData.stats.unmatched_callouts}
+                    </strong>{" "}
+                    {t.structNotesWarnings}
+                  </span>
+                )}
+                {bookNotesData && (
+                  <span className="muted mono-num">
+                    {t.structNotesBookTotal}{" "}
+                    {bookNotesData.totals.footnotes_matched}/{bookNotesData.totals.footnotes_total}{" "}
+                    · {bookNotesData.totals.marginalia_matched}/{bookNotesData.totals.marginalia_total}
+                  </span>
+                )}
+              </div>
+
+              {noteLinksData.footnotes.length === 0 &&
+              noteLinksData.marginalia.length === 0 &&
+              noteLinksData.unmatched_callouts.length === 0 ? (
+                <div className="struct-ok-box">{t.structNotesEmpty}</div>
+              ) : (
+                <div className="struct-list">
+                  {noteLinksData.footnotes.map((fn, idx) => (
+                    <div
+                      key={`${fn.footnote_line_id}-${idx}`}
+                      className={fn.matched ? "struct-row" : "struct-row warn"}
+                    >
+                      <div className="struct-row-main">
+                        <div className="struct-row-title">
+                          <span className="cluster-reason-tag">{fn.marker || "?"}</span>
+                          <span className="archival-text">{fn.text}</span>
+                        </div>
+                        <div className="muted archival-text">
+                          {fn.matched ? fn.anchor_excerpt : t.structNotesUnmatchedFn}
+                        </div>
+                      </div>
+                      <div className="struct-actions">
+                        {fn.matched && fn.anchor_line_id && (
+                          <button
+                            type="button"
+                            className="mini-link-btn"
+                            onClick={() => {
+                              onJumpLine(noteLinksData.page_id, fn.anchor_line_id!);
+                              onClose();
+                            }}
+                          >
+                            {t.structNotesJumpAnchor}
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          className="mini-link-btn"
+                          onClick={() => {
+                            onJumpLine(noteLinksData.page_id, fn.footnote_line_id);
+                            onClose();
+                          }}
+                        >
+                          {t.structNotesJumpNote}
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+
+                  {noteLinksData.marginalia.map((mg, idx) => (
+                    <div key={`${mg.marginalia_line_id}-${idx}`} className="struct-row">
+                      <div className="struct-row-main">
+                        <div className="struct-row-title">
+                          <span className="cluster-reason-tag">
+                            {mg.side === "left" ? t.structNotesSideLeft : t.structNotesSideRight}
+                          </span>
+                          <span className="archival-text">{mg.text}</span>
+                        </div>
+                        {mg.anchor_excerpt && (
+                          <div className="muted archival-text">{mg.anchor_excerpt}</div>
+                        )}
+                      </div>
+                      <div className="struct-actions">
+                        {mg.matched && mg.anchor_line_id && (
+                          <button
+                            type="button"
+                            className="mini-link-btn"
+                            onClick={() => {
+                              onJumpLine(noteLinksData.page_id, mg.anchor_line_id!);
+                              onClose();
+                            }}
+                          >
+                            {t.structNotesJumpAnchor}
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          className="mini-link-btn"
+                          onClick={() => {
+                            onJumpLine(noteLinksData.page_id, mg.marginalia_line_id);
+                            onClose();
+                          }}
+                        >
+                          {t.structNotesJumpNote}
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+
+                  {noteLinksData.unmatched_callouts.length > 0 && (
+                    <div className="muted">{t.structNotesUnmatchedCalloutTitle}</div>
+                  )}
+                  {noteLinksData.unmatched_callouts.map((co, idx) => (
+                    <div key={`${co.line_id}-${co.offset}-${idx}`} className="struct-row warn">
+                      <div className="struct-row-main">
+                        <div className="struct-row-title">
+                          <AlertTriangle size={14} />
+                          <span className="cluster-reason-tag">{co.marker}</span>
+                          <span className="archival-text">{co.excerpt}</span>
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        className="mini-link-btn"
+                        onClick={() => {
+                          onJumpLine(noteLinksData.page_id, co.line_id);
+                          onClose();
+                        }}
+                      >
+                        {t.structNotesJumpAnchor}
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </>
+          ) : null}
         </div>
       )}
 

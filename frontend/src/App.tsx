@@ -194,6 +194,11 @@ export default function App() {
   const [autoVerifyAgree, setAutoVerifyAgree] = useState<boolean>(
     () => localStorage.getItem("typolith_auto_verify_agree") === "1"
   );
+  const [autoRouteScripts, setAutoRouteScripts] = useState<boolean>(
+    () =>
+      localStorage.getItem("typolith_auto_route_scripts") === "1" &&
+      localStorage.getItem("typolith_dual_model_enabled") !== "1"
+  );
 
   useEffect(() => {
     localStorage.setItem("typolith_dual_model_enabled", dualModelEnabled ? "1" : "0");
@@ -202,6 +207,20 @@ export default function App() {
   useEffect(() => {
     localStorage.setItem("typolith_auto_verify_agree", autoVerifyAgree ? "1" : "0");
   }, [autoVerifyAgree]);
+
+  useEffect(() => {
+    localStorage.setItem("typolith_auto_route_scripts", autoRouteScripts ? "1" : "0");
+  }, [autoRouteScripts]);
+
+  const handleChangeDualModelEnabled = useCallback((enabled: boolean) => {
+    setDualModelEnabled(enabled);
+    if (enabled) setAutoRouteScripts(false);
+  }, []);
+
+  const handleChangeAutoRouteScripts = useCallback((enabled: boolean) => {
+    setAutoRouteScripts(enabled);
+    if (enabled) setDualModelEnabled(false);
+  }, []);
 
   useEffect(() => {
     const locals = engines?.local_models ?? [];
@@ -781,6 +800,8 @@ export default function App() {
       let stoppedEarly = false;
       let arbSeen = false;
       const arbTotals = { agreed: 0, disagreed: 0, auto_verified: 0 };
+      const routedTotals: Record<string, number> = {};
+      let routingEnabled = false;
 
       try {
         for (let i = 0; i < eligibleSummaries.length; i += 1) {
@@ -820,6 +841,8 @@ export default function App() {
           if (dualActive) {
             reqBody.secondary_model_path = secondaryModel;
             reqBody.auto_verify_agree = autoVerifyAgree;
+          } else if (autoRouteScripts) {
+            reqBody.auto_route_scripts = true;
           }
           const res = await fetch(
             apiUrl(`/api/pages/${encodeURIComponent(pid)}/recognize`),
@@ -845,6 +868,12 @@ export default function App() {
             arbTotals.disagreed += data.arbitration.disagreed;
             arbTotals.auto_verified += data.arbitration.auto_verified;
           }
+          if (data.routing?.enabled) {
+            routingEnabled = true;
+            for (const [sc, cnt] of Object.entries(data.routing.routed_by_script ?? {})) {
+              routedTotals[sc] = (routedTotals[sc] ?? 0) + cnt;
+            }
+          }
 
           processed += 1;
           doneLines += actualLines;
@@ -864,16 +893,21 @@ export default function App() {
                   : ""
               }`
             : "";
+        const routeEntries = Object.entries(routedTotals).filter(([, cnt]) => cnt > 0);
+        const routeNote =
+          routingEnabled && routeEntries.length > 0
+            ? ` · ${t.autoRouteShort}: ${routeEntries.map(([sc, cnt]) => `${sc}: ${cnt}`).join(", ")}`
+            : "";
         const styleNote =
           stylesApplied > 0 ? ` · ${stylesApplied} ${t.stylesAppliedShort}` : "";
         if (stoppedEarly) {
-          showNotice(`${t.activityStoppedNotice} (${processed}/${eligibleSummaries.length})${arbNote}${styleNote}`);
+          showNotice(`${t.activityStoppedNotice} (${processed}/${eligibleSummaries.length})${arbNote}${routeNote}${styleNote}`);
         } else if (isSingle) {
-          showNotice(`${usedEngine}: ${doneLines} ${t.linesCount}${arbNote}${styleNote}`);
+          showNotice(`${usedEngine}: ${doneLines} ${t.linesCount}${arbNote}${routeNote}${styleNote}`);
         } else {
           const skipMsg =
             skippedUnsegmented > 0 ? ` (${t.skippedUnsegmentedNote} ${skippedUnsegmented})` : "";
-          showNotice(`${usedEngine}: ${processed} ${t.pagesCount}, ${doneLines} ${t.linesCount}${arbNote}${styleNote}${skipMsg}`);
+          showNotice(`${usedEngine}: ${processed} ${t.pagesCount}, ${doneLines} ${t.linesCount}${arbNote}${routeNote}${styleNote}${skipMsg}`);
         }
       } catch (err) {
         await loadOverview();
@@ -2009,6 +2043,7 @@ export default function App() {
         dualModelEnabled={dualModelEnabled}
         secondaryModel={secondaryModel}
         autoVerifyAgree={autoVerifyAgree}
+        autoRouteScripts={autoRouteScripts}
         powerMode={powerMode}
         restoreScan={restoreScan}
         rubricPreprocess={rubricPreprocess}
@@ -2023,9 +2058,10 @@ export default function App() {
         t={t}
         onChangeLayoutBackend={setLayoutBackend}
         onChangeSelectedModel={setSelectedModel}
-        onChangeDualModelEnabled={setDualModelEnabled}
+        onChangeDualModelEnabled={handleChangeDualModelEnabled}
         onChangeSecondaryModel={setSecondaryModel}
         onChangeAutoVerifyAgree={setAutoVerifyAgree}
+        onChangeAutoRouteScripts={handleChangeAutoRouteScripts}
         onChangePowerMode={setPowerMode}
         onChangeRestoreScan={setRestoreScan}
         onChangeRubricPreprocess={setRubricPreprocess}
@@ -2265,6 +2301,7 @@ export default function App() {
           defaultModel={selectedModel}
           defaultPowerMode={powerMode}
           defaultRestoreScan={restoreScan}
+          defaultAutoRouteScripts={autoRouteScripts}
           onAfterRun={async () => {
             await loadOverview();
             if (activePageId) {

@@ -26,6 +26,7 @@ interface BatchModalProps {
   defaultModel: string;
   defaultPowerMode: PowerMode;
   defaultRestoreScan: RestoreScanMode;
+  defaultAutoRouteScripts?: boolean;
   onAfterRun: () => Promise<void>;
   onClose: () => void;
 }
@@ -40,6 +41,7 @@ export function BatchModal({
   defaultModel,
   defaultPowerMode,
   defaultRestoreScan,
+  defaultAutoRouteScripts = false,
   onAfterRun,
   onClose,
 }: BatchModalProps) {
@@ -55,6 +57,7 @@ export function BatchModal({
   const [powerMode, setPowerMode] = useState<PowerMode>(defaultPowerMode);
   const [restoreScan, setRestoreScan] = useState<RestoreScanMode>(defaultRestoreScan);
   const [detectStyles, setDetectStyles] = useState(true);
+  const [autoRouteScripts, setAutoRouteScripts] = useState(defaultAutoRouteScripts);
   const [overwriteVerified, setOverwriteVerified] = useState(false);
 
   const [running, setRunning] = useState(false);
@@ -170,6 +173,7 @@ export function BatchModal({
           restore_scan: restoreScan,
           power_mode: powerMode,
           detect_styles: detectStyles,
+          auto_route_scripts: needsOcr ? autoRouteScripts : false,
         }),
       });
       if (!res.ok) {
@@ -301,6 +305,17 @@ export function BatchModal({
         )}
       </div>
 
+      {needsOcr && engines?.style_model_available && (engines?.local_models?.length ?? 0) >= 2 && (
+        <label className="checkbox-field">
+          <input
+            type="checkbox"
+            checked={autoRouteScripts}
+            onChange={(e) => setAutoRouteScripts(e.target.checked)}
+          />
+          <span>{t.batchAutoRouteScripts}</span>
+        </label>
+      )}
+
       {errMsg && <div className="selected-files-note" style={{ color: "var(--color-danger, #c62828)" }}>{errMsg}</div>}
 
       {result && (
@@ -317,6 +332,15 @@ export function BatchModal({
           )}
           {result.styles_updated_lines > 0 && (
             <span>· {t.batchStylesUpdated} {result.styles_updated_lines}</span>
+          )}
+          {result.routing?.enabled && Object.keys(result.routing.routed_by_script ?? {}).length > 0 && (
+            <span>
+              · {t.autoRouteShort}:{" "}
+              {Object.entries(result.routing.routed_by_script)
+                .filter(([, cnt]) => cnt > 0)
+                .map(([sc, cnt]) => `${sc}: ${cnt}`)
+                .join(", ")}
+            </span>
           )}
           <span>· {result.elapsed_sec} {t.batchElapsedSec}</span>
         </div>

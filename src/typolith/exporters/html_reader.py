@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Any
 
 from PIL import Image
 
+from typolith.proofread.links import link_page_notes
 from typolith.proofread.structure import build_book_vocabulary, build_dehyphenated_book
 
 if TYPE_CHECKING:
@@ -225,6 +226,9 @@ _READER_INDEX_HTML = """<!doctype html>
   }
   .text-line:hover, .text-line.active { background: var(--accent-soft); }
   .region-block { margin-bottom: 14px; line-height: 1.65; font-size: 17px; }
+  .text-line.region-footnote, .region-block.region-footnote { font-size: 14.5px; color: var(--muted); border-top: 1px dashed var(--border); padding-top: 6px; margin-top: 8px; }
+  .text-line.region-marginalia, .region-block.region-marginalia { font-size: 14.5px; font-style: italic; border-left: 2px solid var(--accent); padding-left: 8px; color: var(--ink); }
+  .note-jump-btn { margin-left: 6px; font-size: 11px; padding: 1px 6px; border-radius: 4px; color: var(--accent); border-color: var(--accent-soft); }
   .sp-rubric { color: #a92626; }
   .sp-bold { font-weight: 700; }
   .sp-italic { font-style: italic; }
@@ -455,15 +459,39 @@ _READER_INDEX_HTML = """<!doctype html>
         return '<div class="region-block">' + renderStyledHtml(reg.text, reg.styles) + "</div>";
       }).join("");
     } else {
+      var anchorByLine = {};
+      if (pg.note_links) {
+        (pg.note_links.footnotes || []).forEach(function (fn) {
+          if (fn.matched && fn.anchor_line_id && fn.footnote_line_id) {
+            anchorByLine[fn.footnote_line_id] = fn.anchor_line_id;
+          }
+        });
+        (pg.note_links.marginalia || []).forEach(function (mg) {
+          if (mg.matched && mg.anchor_line_id && mg.marginalia_line_id) {
+            anchorByLine[mg.marginalia_line_id] = mg.anchor_line_id;
+          }
+        });
+      }
       textPane.innerHTML = pg.lines.map(function (ln) {
         var hasText = ln.text && ln.text.trim();
-        return '<div class="text-line' + (hasText ? "" : " empty") + '" data-lid="' + escHtml(ln.id) + '">' +
-          (hasText ? renderStyledHtml(ln.text, ln.styles) : '<span style="color:var(--muted);font-style:italic">—</span>') + "</div>";
+        var rCls = (ln.region_type === "footnote" || ln.region_type === "marginalia") ? (" region-" + ln.region_type) : "";
+        var ancId = anchorByLine[ln.id] || "";
+        var jumpHtml = ancId ? (' <button type="button" class="note-jump-btn" data-jump="' + escHtml(ancId) + '" title="Jump to anchor">&#8593;</button>') : "";
+        return '<div class="text-line' + rCls + (hasText ? "" : " empty") + '" data-lid="' + escHtml(ln.id) + '">' +
+          (hasText ? renderStyledHtml(ln.text, ln.styles) : '<span style="color:var(--muted);font-style:italic">—</span>') + jumpHtml + "</div>";
       }).join("");
       var rows = textPane.querySelectorAll(".text-line");
       for (var j = 0; j < rows.length; j++) {
         rows[j].addEventListener("click", function () {
           highlightLine(this.getAttribute("data-lid"), "scan");
+        });
+      }
+      var jumpBtns = textPane.querySelectorAll(".note-jump-btn");
+      for (var jb = 0; jb < jumpBtns.length; jb++) {
+        jumpBtns[jb].addEventListener("click", function (ev) {
+          ev.stopPropagation();
+          var targetId = this.getAttribute("data-jump");
+          if (targetId) highlightLine(targetId, "text");
         });
       }
     }
@@ -627,6 +655,9 @@ def export_html_reader(
                 "status": page.status,
                 "lines": lines_payload,
                 "dehyphenated": dehyph_regions,
+                "note_links": link_page_notes(page)
+                if any(r.region_type in {"footnote", "marginalia"} for r in page.regions)
+                else None,
             }
         )
 
