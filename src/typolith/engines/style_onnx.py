@@ -6,6 +6,7 @@ import importlib.util
 import json
 import math
 import os
+import re
 import unicodedata
 from pathlib import Path
 from typing import Any
@@ -196,6 +197,102 @@ def _is_letter_char(ch: str) -> bool:
     return unicodedata.category(ch).startswith("L")
 
 
+def _is_alnum_char(ch: str) -> bool:
+    return unicodedata.category(ch)[:1] in ("L", "N")
+
+
+def _letter_count(text: str) -> int:
+    return sum(1 for ch in text if _is_letter_char(ch))
+
+
+def _has_alnum_or_superscript(text: str) -> bool:
+    return any(_is_alnum_char(ch) for ch in text)
+
+
+def _has_greek_letter(text: str) -> bool:
+    for ch in text:
+        if not _is_letter_char(ch):
+            continue
+        code = ord(ch)
+        if 0x0370 <= code <= 0x03FF or 0x1F00 <= code <= 0x1FFF:
+            return True
+    return False
+
+
+def _has_latin_letter(text: str) -> bool:
+    for ch in text:
+        if not _is_letter_char(ch):
+            continue
+        code = ord(ch)
+        if (
+            0x0041 <= code <= 0x005A
+            or 0x0061 <= code <= 0x007A
+            or 0x00C0 <= code <= 0x024F
+            or 0x1E00 <= code <= 0x1EFF
+        ):
+            return True
+    return False
+
+
+def _has_cyrillic_letter(text: str) -> bool:
+    for ch in text:
+        if not _is_letter_char(ch):
+            continue
+        code = ord(ch)
+        if 0x0400 <= code <= 0x052F or 0x2DE0 <= code <= 0x2DFF or 0xA640 <= code <= 0xA69F:
+            return True
+    return False
+
+
+def _snap_span_to_words(text: str, s_off: int, e_off: int) -> tuple[int, int]:
+    """Expand a span covering >=50% of a token's alphanumeric chars to clean word boundaries."""
+    matched: list[tuple[int, int]] = []
+    for match in re.finditer(r"\S+", text):
+        w0, w1 = match.span()
+        while w0 < w1 and unicodedata.category(text[w0]).startswith("P"):
+            w0 += 1
+        while w1 > w0 and unicodedata.category(text[w1 - 1]).startswith("P"):
+            w1 -= 1
+        if w1 <= w0:
+            continue
+        core = text[w0:w1]
+        alnum_total = sum(1 for ch in core if _is_alnum_char(ch))
+        if alnum_total == 0:
+            continue
+        ov0 = max(w0, s_off)
+        ov1 = min(w1, e_off)
+        if ov1 <= ov0:
+            continue
+        alnum_ov = sum(1 for ch in text[ov0:ov1] if _is_alnum_char(ch))
+        if alnum_ov >= 1 and (float(alnum_ov) / float(alnum_total)) >= 0.5:
+            matched.append((w0, w1))
+
+    if matched:
+        return matched[0][0], matched[-1][1]
+    return s_off, e_off
+
+
+def _estimate_stroke_width(crop: Image.Image) -> float:
+    """Estimate average dark-ink stroke thickness in pixels for a line or span crop."""
+    if crop.width < 2 or crop.height < 2:
+        return 0.0
+    arr = np.asarray(crop.convert("L"), dtype=np.float32)
+    if arr.size < 4:
+        return 0.0
+    bg = float(np.percentile(arr, 85.0))
+    ink = arr < (bg - 35.0)
+    area = int(np.sum(ink))
+    if area < 4:
+        return 0.0
+    ink_i = ink.astype(np.int8)
+    h_trans = int(np.sum(np.abs(np.diff(ink_i, axis=1))))
+    v_trans = int(np.sum(np.abs(np.diff(ink_i, axis=0))))
+    denom = float(h_trans + v_trans)
+    if denom <= 0.0:
+        return 0.0
+    return float((2.0 * float(area)) / denom)
+
+
 def _decode_runs_to_char_spans(
     runs: list[tuple[int, int, float]],
     text: str,
@@ -274,6 +371,7 @@ def decode_frame_predictions(
     style_threshold: float = 0.50,
     script_threshold: float = 0.55,
     min_frames: int = 2,
+    script_profile: str | None = None,
 ) -> list[dict[str, Any]]:
     """Decode (5, T) style_logits and (5, T) script_logits into detect_page_styles() suggestion dicts."""
     text = unicodedata.normalize("NFC", line.text)
@@ -290,13 +388,31 @@ def decode_frame_predictions(
     st_probs = _sigmoid(style_logits[:, :valid_t])
     sc_probs = _softmax(script_logits[:, :valid_t], axis=0)
 
+    style_thr_map: dict[str, float] = {
+        "bold": max(style_threshold, 0.72),
+        "italic": max(style_threshold, 0.65),
+        "spaced": max(style_threshold, 0.72),
+        "rubric": max(style_threshold, 0.60),
+        "superscript": max(style_threshold, 0.75),
+    }
+
     suggestions: list[dict[str, Any]] = []
 
     for c_idx, kind in enumerate(style_classes):
         if c_idx >= st_probs.shape[0]:
             break
         probs = st_probs[c_idx]
-        runs = _extract_frame_runs(probs >= style_threshold, probs, max_gap=1, min_frames=eff_min_frames)
+        thr = style_thr_map.get(kind, style_threshold)
+        if kind == "bold":
+            min_f = max(eff_min_frames, 4) if valid_t > 12 else eff_min_frames
+        elif kind == "italic":
+            min_f = max(eff_min_frames, 3) if valid_t > 12 else eff_min_frames
+        elif kind == "spaced":
+            min_f = max(eff_min_frames, 5) if valid_t > 16 else eff_min_frames
+        else:
+            min_f = eff_min_frames
+
+        runs = _extract_frame_runs(probs >= thr, probs, max_gap=1, min_frames=min_f)
         spans = _decode_runs_to_char_spans(
             runs,
             text,
@@ -308,13 +424,27 @@ def decode_frame_predictions(
             ink_right=ink_right,
         )
         for s_off, e_off, score in spans:
+            if kind in ("bold", "italic", "spaced"):
+                s_off, e_off = _snap_span_to_words(text, s_off, e_off)
+            snippet = text[s_off:e_off]
+            if not snippet.strip():
+                continue
+            if kind == "bold" and _letter_count(snippet) < 2:
+                continue
+            if kind == "italic" and (len(snippet.strip()) < 2 or _letter_count(snippet) < 1):
+                continue
+            if kind == "spaced" and _letter_count(snippet) < 3:
+                continue
+            if kind in ("rubric", "superscript") and not _has_alnum_or_superscript(snippet):
+                continue
+
             suggestions.append(
                 {
                     "line_id": line.id,
                     "offset": s_off,
                     "length": e_off - s_off,
                     "kind": kind,
-                    "snippet": text[s_off:e_off],
+                    "snippet": snippet,
                     "method": "neural_style",
                     "score": round(score, 3),
                 }
@@ -326,8 +456,18 @@ def decode_frame_predictions(
         mapped_kind = SCRIPT_TO_TYPOLITH_KIND.get(sc_name)
         if mapped_kind is None or k_idx >= sc_probs.shape[0]:
             continue
-        mask = (sc_pred == k_idx) & (sc_max >= script_threshold)
-        runs = _extract_frame_runs(mask, sc_probs[k_idx], max_gap=1, min_frames=eff_min_frames)
+        if mapped_kind == "cs" and script_profile == "cu-synodal":
+            continue
+
+        if mapped_kind == "cs":
+            thr = max(script_threshold, 0.80)
+            min_f = max(eff_min_frames, 4) if valid_t > 16 else eff_min_frames
+        else:
+            thr = script_threshold
+            min_f = eff_min_frames
+
+        mask = (sc_pred == k_idx) & (sc_max >= thr)
+        runs = _extract_frame_runs(mask, sc_probs[k_idx], max_gap=1, min_frames=min_f)
         spans = _decode_runs_to_char_spans(
             runs,
             text,
@@ -339,20 +479,56 @@ def decode_frame_predictions(
             ink_right=ink_right,
         )
         for s_off, e_off, score in spans:
+            if mapped_kind == "cs":
+                s_off, e_off = _snap_span_to_words(text, s_off, e_off)
+            snippet = text[s_off:e_off]
+            if not snippet.strip():
+                continue
+            if mapped_kind == "greek" and not _has_greek_letter(snippet):
+                continue
+            if mapped_kind == "latin" and not _has_latin_letter(snippet):
+                continue
+            if mapped_kind == "cs" and (not _has_cyrillic_letter(snippet) or _letter_count(snippet) < 3):
+                continue
+
             suggestions.append(
                 {
                     "line_id": line.id,
                     "offset": s_off,
                     "length": e_off - s_off,
                     "kind": mapped_kind,
-                    "snippet": text[s_off:e_off],
+                    "snippet": snippet,
                     "method": "neural_style",
                     "score": round(score, 3),
                 }
             )
 
-    suggestions.sort(key=lambda item: (int(item["offset"]), str(item["kind"])))
-    return suggestions
+    # Deduplicate overlapping spans of the same kind within a line
+    deduped: list[dict[str, Any]] = []
+    suggestions.sort(key=lambda item: (str(item["kind"]), int(item["offset"]), -int(item["length"])))
+    for item in suggestions:
+        s0 = int(item["offset"])
+        s1 = s0 + int(item["length"])
+        merged = False
+        for prev in deduped:
+            if prev["kind"] != item["kind"] or prev["line_id"] != item["line_id"]:
+                continue
+            p0 = int(prev["offset"])
+            p1 = p0 + int(prev["length"])
+            if s0 <= p1 and s1 >= p0:
+                u0 = min(p0, s0)
+                u1 = max(p1, s1)
+                prev["offset"] = u0
+                prev["length"] = u1 - u0
+                prev["snippet"] = text[u0:u1]
+                prev["score"] = max(float(prev["score"]), float(item["score"]))
+                merged = True
+                break
+        if not merged:
+            deduped.append(item)
+
+    deduped.sort(key=lambda item: (int(item["offset"]), str(item["kind"])))
+    return deduped
 
 
 class OnnxStyleEngine:
@@ -451,6 +627,8 @@ class OnnxStyleEngine:
         self,
         line: TextLine,
         crop: Image.Image,
+        *,
+        script_profile: str | None = None,
     ) -> list[dict[str, Any]]:
         """Run neural style & script prediction on a cropped RGB line image."""
         if self.session is None or not line.text.strip():
@@ -481,12 +659,15 @@ class OnnxStyleEngine:
             style_threshold=self.style_threshold,
             script_threshold=self.script_threshold,
             min_frames=self.min_frames,
+            script_profile=script_profile,
         )
 
     def predict_page(
         self,
         page: Page,
         page_image: Image.Image | Path,
+        *,
+        script_profile: str | None = None,
     ) -> list[dict[str, Any]]:
         """Detect inline styles and script switches across all geometric lines on a page."""
         if self.session is None:
@@ -502,13 +683,44 @@ class OnnxStyleEngine:
         else:
             rgb = page_image if page_image.mode == "RGB" else page_image.convert("RGB")
 
-        suggestions: list[dict[str, Any]] = []
+        line_crops: list[tuple[TextLine, Image.Image, float]] = []
         for reg in sorted(page.regions, key=lambda r: r.reading_order):
             for ln in sorted(reg.lines, key=lambda item: item.reading_order):
                 if not ln.text.strip() or not (ln.polygon or ln.baseline):
                     continue
                 crop = crop_masked_line(rgb, ln, pad_x=4)
-                suggestions.extend(self.predict_line(ln, crop))
+                line_crops.append((ln, crop, _estimate_stroke_width(crop)))
+
+        valid_strokes = sorted(sw for _, _, sw in line_crops if sw > 0.0)
+        page_med_stroke = valid_strokes[len(valid_strokes) // 2] if len(valid_strokes) >= 3 else 0.0
+
+        suggestions: list[dict[str, Any]] = []
+        for ln, crop, line_sw in line_crops:
+            line_sugs = self.predict_line(ln, crop, script_profile=script_profile)
+            if page_med_stroke <= 0.0:
+                suggestions.extend(line_sugs)
+                continue
+
+            nfc_len = max(1, len(unicodedata.normalize("NFC", ln.text)))
+            for item in line_sugs:
+                if item.get("kind") == "bold":
+                    s0 = int(item.get("offset", 0))
+                    ln_chars = int(item.get("length", 1))
+                    x0 = max(0, int(round((float(s0) / float(nfc_len)) * float(crop.width))) - 4)
+                    x1 = min(crop.width, int(round((float(s0 + ln_chars) / float(nfc_len)) * float(crop.width))) + 4)
+                    if x1 - x0 < 8:
+                        mid = (x0 + x1) // 2
+                        x0 = max(0, mid - 4)
+                        x1 = min(crop.width, x0 + 8)
+                    sub_crop = crop.crop((x0, 0, x1, crop.height))
+                    span_sw = _estimate_stroke_width(sub_crop)
+                    eff_sw = span_sw if span_sw > 0.0 else line_sw
+                    if script_profile == "cu-synodal":
+                        if eff_sw < page_med_stroke * 1.22:
+                            continue
+                    elif eff_sw < page_med_stroke * 1.12 and float(item.get("score", 0.0)) < 0.94:
+                        continue
+                suggestions.append(item)
         return suggestions
 
 
@@ -519,6 +731,7 @@ def detect_line_styles_onnx(
     model_path: Path | None = None,
     style_threshold: float = 0.50,
     script_threshold: float = 0.55,
+    script_profile: str | None = None,
 ) -> list[dict[str, Any]]:
     """Detect inline styles/scripts for a single line, returning [] if the ONNX model is missing."""
     engine = OnnxStyleEngine(
@@ -527,7 +740,7 @@ def detect_line_styles_onnx(
         script_threshold=script_threshold,
         allow_missing=True,
     )
-    return engine.predict_line(line, crop)
+    return engine.predict_line(line, crop, script_profile=script_profile)
 
 
 def detect_page_styles_onnx(
@@ -537,6 +750,7 @@ def detect_page_styles_onnx(
     model_path: Path | None = None,
     style_threshold: float = 0.50,
     script_threshold: float = 0.55,
+    script_profile: str | None = None,
 ) -> list[dict[str, Any]]:
     """Detect inline styles/scripts for a page, returning [] if the ONNX model is missing."""
     engine = OnnxStyleEngine(
@@ -545,4 +759,4 @@ def detect_page_styles_onnx(
         script_threshold=script_threshold,
         allow_missing=True,
     )
-    return engine.predict_page(page, page_image)
+    return engine.predict_page(page, page_image, script_profile=script_profile)

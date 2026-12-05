@@ -271,3 +271,113 @@ def test_decode_frame_predictions_pixel_grid_alignment() -> None:
     assert sugs[0]["kind"] == "rubric"
     assert sugs[0]["offset"] == 0
     assert sugs[0]["snippet"].startswith("Начало")
+
+
+def test_script_unicode_validation_and_synodal_profile_guard() -> None:
+    # Cyrillic text and digits must NOT be tagged as greek or latin
+    t_out = 28
+    st = np.full((5, t_out), -6.0, dtype=np.float32)
+    sc = np.full((5, t_out), -4.0, dtype=np.float32)
+    sc[3, 0:8] = 5.0    # el -> greek predicted on Cyrillic + digits
+    sc[4, 9:14] = 5.0   # la -> latin predicted on Cyrillic
+    sc[1, 15:26] = 5.0  # cu -> cs
+
+    line_cyr = TextLine(id="l_cyr", text="РУСКА 552 а и бг҃ъ")
+    sugs_default = decode_frame_predictions(
+        st,
+        sc,
+        line_cyr,
+        new_w=t_out * 4,
+        padded_w=t_out * 4,
+        ink_left=0,
+        ink_right=t_out * 4,
+        out_stride=4,
+        script_profile="belarusian-hist",
+    )
+    kinds_default = [s["kind"] for s in sugs_default]
+    assert "greek" not in kinds_default
+    assert "latin" not in kinds_default
+    assert "cs" in kinds_default
+
+    # Under cu-synodal profile, neural cs must be suppressed
+    sugs_synodal = decode_frame_predictions(
+        st,
+        sc,
+        line_cyr,
+        new_w=t_out * 4,
+        padded_w=t_out * 4,
+        ink_left=0,
+        ink_right=t_out * 4,
+        out_stride=4,
+        script_profile="cu-synodal",
+    )
+    assert all(s["kind"] != "cs" for s in sugs_synodal)
+
+
+def test_punctuation_single_char_filters_and_word_snap() -> None:
+    t_out = 40
+    st = np.full((5, t_out), -6.0, dtype=np.float32)
+    # 1-char spaced + punctuation-only superscript must be rejected; partial bold snaps to word
+    st[2, 0:3] = 4.5    # spaced over "и"
+    st[4, 4:6] = 5.0    # superscript over "." (index 4 in 29 chars)
+    st[0, 22:32] = 4.5  # bold over partial word "Безоистление"
+
+    sc = np.full((5, t_out), -4.0, dtype=np.float32)
+    sc[2, :] = 4.0
+
+    line = TextLine(id="l_filt", text="и , . строка Безоистление еще")
+    sugs = decode_frame_predictions(
+        st,
+        sc,
+        line,
+        new_w=t_out * 4,
+        padded_w=t_out * 4,
+        ink_left=0,
+        ink_right=t_out * 4,
+        out_stride=4,
+    )
+    assert all(s["kind"] != "spaced" for s in sugs)
+    assert all(s["kind"] != "superscript" for s in sugs)
+    bolds = [s for s in sugs if s["kind"] == "bold"]
+    assert len(bolds) == 1
+    assert bolds[0]["snippet"] == "Безоистление"
+
+
+def test_page_relative_stroke_filters_uniform_bold_fp(tmp_path: Path) -> None:
+    clear_style_session_cache()
+    t_steps = 24
+    st = np.full((1, 5, t_steps), -6.0, dtype=np.float32)
+    st[0, 0, 2:10] = 2.0  # sigmoid(2.0) ~ 0.88 (< 0.94): false bold on uniform thick font
+    sc = np.full((1, 5, t_steps), -4.0, dtype=np.float32)
+    sc[0, 2, :] = 4.0
+
+    onnx_p = _build_synthetic_style_onnx(tmp_path / "uniform_bold.onnx", st, sc)
+    img_path = tmp_path / "uniform_page.png"
+    page_im = Image.new("RGB", (400, 240), (245, 240, 228))
+    dr = ImageDraw.Draw(page_im)
+    regions_lines: list[TextLine] = []
+    for idx in range(4):
+        y0 = 20 + idx * 50
+        y1 = y0 + 28
+        for x in range(24, 340, 12):
+            dr.rectangle((x, y0 + 4, x + 5, y1 - 4), fill=(22, 22, 22))
+        regions_lines.append(
+            TextLine(
+                id=f"lu{idx}",
+                reading_order=idx,
+                polygon=[(20, y0), (350, y0), (350, y1), (20, y1)],
+                baseline=[(20, y1 - 4), (350, y1 - 4)],
+                text="Обычная строка одинаковой толщины",
+            )
+        )
+    page_im.save(img_path)
+
+    page = Page(
+        id="p_uni",
+        image_filename="uniform_page.png",
+        width=400,
+        height=240,
+        regions=[TextRegion(id="r1", lines=regions_lines)],
+    )
+    sugs = detect_page_styles_onnx(page, img_path, model_path=onnx_p, script_profile="cu-synodal")
+    assert all(s["kind"] != "bold" for s in sugs)

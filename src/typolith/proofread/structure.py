@@ -1284,15 +1284,22 @@ def detect_page_styles(
             )
 
             if resolve_default_style_model_path() is not None:
-                onnx_suggestions = detect_page_styles_onnx(page, img_path)
-                seen_keys = {
-                    (s["line_id"], s["offset"], s["length"], s["kind"])
-                    for s in suggestions
-                }
+                onnx_suggestions = detect_page_styles_onnx(
+                    page,
+                    img_path,
+                    script_profile=script_profile,
+                )
                 for item in onnx_suggestions:
-                    key = (item["line_id"], item["offset"], item["length"], item["kind"])
-                    if key not in seen_keys:
-                        seen_keys.add(key)
+                    i0 = int(item["offset"])
+                    i1 = i0 + int(item["length"])
+                    overlaps_existing = any(
+                        s["line_id"] == item["line_id"]
+                        and s["kind"] == item["kind"]
+                        and i0 < (int(s["offset"]) + int(s["length"]))
+                        and i1 > int(s["offset"])
+                        for s in suggestions
+                    )
+                    if not overlaps_existing:
                         suggestions.append(item)
                 style_engine = "onnx"
                 used_onnx = True
