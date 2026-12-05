@@ -139,6 +139,13 @@ class RecognizeRequest(BaseModel):
     secondary_backend: str = "auto"
     auto_verify_agree: bool = False
     auto_verify_min_conf: float = 0.90
+    detect_styles: bool = False
+    use_book_grammar: bool = True
+
+
+class EnhancePageRequest(BaseModel):
+    mode: Literal["light", "deep", "off"]
+    power_mode: Literal["quiet", "normal", "max"] = "normal"
 
 
 class VerifyRequest(BaseModel):
@@ -532,9 +539,27 @@ def create_app(
             raise HTTPException(status_code=404, detail=_exc_message(exc)) from exc
         except (ValueError, RuntimeError) as exc:
             raise HTTPException(status_code=400, detail=_exc_message(exc)) from exc
+        styles_applied = 0
+        style_engine: str | None = None
+        if body.detect_styles and any(r.lines for r in page.regions):
+            st_rep = detect_page_styles(
+                proj,
+                page_id=page_id,
+                analyze_visual=True,
+                apply=True,
+                use_book_grammar=body.use_book_grammar,
+            )
+            styles_applied = int(st_rep.get("applied", 0))
+            if st_rep.get("style_engine"):
+                style_engine = str(st_rep["style_engine"])
+            page = proj.get_page(page_id)
+
         payload: dict = {"page": page.model_dump(), "engine": engine_name, "stats": proj.index.get_stats()}
         if proj.last_arbitration_report is not None:
             payload["arbitration"] = proj.last_arbitration_report
+        if body.detect_styles:
+            payload["styles_applied"] = styles_applied
+            payload["style_engine"] = style_engine
         return payload
 
     @app.post("/api/pages/{page_id}/verify")
@@ -708,6 +733,8 @@ def create_app(
                 "primary_model": None,
                 "secondary_model": None,
             }
+        styles_applied = 0
+        style_engine: str | None = None
         for pid in list(proj.manifest.pages):
             try:
                 page, engine_name = proj.recognize_page(
@@ -728,6 +755,17 @@ def create_app(
                 used_engine = engine_name
                 processed += 1
                 total_lines += sum(len(r.lines) for r in page.regions)
+                if body.detect_styles and any(r.lines for r in page.regions):
+                    st_rep = detect_page_styles(
+                        proj,
+                        page_id=pid,
+                        analyze_visual=True,
+                        apply=True,
+                        use_book_grammar=body.use_book_grammar,
+                    )
+                    styles_applied += int(st_rep.get("applied", 0))
+                    if st_rep.get("style_engine"):
+                        style_engine = str(st_rep["style_engine"])
                 if agg_arb is not None and proj.last_arbitration_report is not None:
                     rep = proj.last_arbitration_report
                     for key in ("total", "agreed", "disagreed", "auto_verified", "skipped_verified"):
@@ -753,6 +791,9 @@ def create_app(
         }
         if agg_arb is not None:
             payload["arbitration"] = agg_arb
+        if body.detect_styles:
+            payload["styles_applied"] = styles_applied
+            payload["style_engine"] = style_engine
         return payload
 
     @app.post("/api/project/batch-process")
@@ -1180,7 +1221,37 @@ def create_app(
     @app.get("/api/pages")
     def list_pages() -> list[dict]:
         proj = _project()
-        return proj.index.list_pages()
+        items = proj.index.list_pages()
+        for item in items:
+            pid = str(item.get("id", ""))
+            if pid:
+                try:
+                    item["enhanced_mode"] = proj.page_enhance_info(pid).get("mode")
+                except (KeyError, FileNotFoundError):
+                    item["enhanced_mode"] = None
+        return items
+
+    @app.get("/api/pages/{page_id}/scan-status")
+    def get_page_scan_status(page_id: str) -> dict:
+        proj = _project()
+        try:
+            return proj.analyze_page_quality(page_id)
+        except (KeyError, FileNotFoundError) as exc:
+            raise HTTPException(status_code=404, detail=_exc_message(exc)) from exc
+
+    @app.post("/api/pages/{page_id}/enhance")
+    def enhance_page_endpoint(page_id: str, body: EnhancePageRequest) -> dict:
+        proj = _project()
+        try:
+            if body.mode == "off":
+                proj.clear_page_enhancement(page_id)
+            else:
+                proj.enhance_page(page_id, mode=body.mode, power_mode=body.power_mode)
+            return proj.analyze_page_quality(page_id)
+        except (KeyError, FileNotFoundError) as exc:
+            raise HTTPException(status_code=404, detail=_exc_message(exc)) from exc
+        except (ValueError, RuntimeError) as exc:
+            raise HTTPException(status_code=400, detail=_exc_message(exc)) from exc
 
     @app.get("/api/pages/{page_id}")
     def get_page(page_id: str) -> dict:
@@ -1384,15 +1455,20 @@ def create_app(
             raise HTTPException(status_code=400, detail=_exc_message(exc)) from exc
 
     @app.get("/api/pages/{page_id}/image")
-    def get_page_image(page_id: str) -> FileResponse:
+    def get_page_image(
+        page_id: str,
+        view: Literal["auto", "original", "enhanced"] = Query(default="auto"),
+    ) -> FileResponse:
         proj = _project()
         try:
-            img_path = proj.page_image_path(page_id)
+            orig_path = proj.page_image_path(page_id)
+            enh_path = proj.enhanced_image_path(page_id)
         except (KeyError, FileNotFoundError) as exc:
             raise HTTPException(status_code=404, detail=_exc_message(exc)) from exc
-        if not img_path.is_file():
-            raise HTTPException(status_code=404, detail=f"Image file missing: {img_path}")
-        return FileResponse(img_path, media_type="image/png")
+        chosen_path = orig_path if (view == "original" or enh_path is None) else enh_path
+        if not chosen_path.is_file():
+            raise HTTPException(status_code=404, detail=f"Image file missing: {chosen_path}")
+        return FileResponse(chosen_path, media_type="image/png", headers={"Cache-Control": "no-store"})
 
     @app.get("/api/pages/{page_id}/thumb")
     def get_page_thumb(page_id: str, max_width: int = Query(default=180, ge=60, le=400)) -> Response:
@@ -1408,10 +1484,15 @@ def create_app(
         )
 
     @app.get("/api/pages/{page_id}/lines/{line_id}/crop")
-    def get_line_crop(page_id: str, line_id: str, pad: int = Query(default=8, ge=0, le=64)) -> Response:
+    def get_line_crop(
+        page_id: str,
+        line_id: str,
+        pad: int = Query(default=8, ge=0, le=64),
+        view: Literal["auto", "original", "enhanced"] = Query(default="auto"),
+    ) -> Response:
         proj = _project()
         try:
-            png_bytes = proj.crop_line_png(page_id=page_id, line_id=line_id, pad=pad)
+            png_bytes = proj.crop_line_png(page_id=page_id, line_id=line_id, pad=pad, view=view)
         except (KeyError, FileNotFoundError) as exc:
             raise HTTPException(status_code=404, detail=_exc_message(exc)) from exc
         return Response(content=png_bytes, media_type="image/png")

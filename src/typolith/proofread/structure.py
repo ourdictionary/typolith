@@ -1290,7 +1290,7 @@ def detect_page_styles(
             suggestions.extend(_detect_text_spans_for_line(ln, script_profile=script_profile))
 
     style_engine = "heuristic"
-    img_path = project.page_image_path(page.id)
+    img_path = project.effective_page_image_path(page.id)
     if analyze_visual and img_path.is_file():
         used_onnx = False
         if use_neural is not False and importlib.util.find_spec("onnxruntime") is not None:

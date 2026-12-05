@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import inspect
 import io
+import json
 import os
 import random
 import re
 import statistics
 import subprocess
 import tempfile
+import time
 import unicodedata
 import zipfile
 from collections import Counter
@@ -179,6 +181,7 @@ class TypolithProject:
         self.root = root.resolve()
         self.manifest_path = self.root / "project.typolith.json"
         self.pages_dir = self.root / "pages"
+        self.enhanced_dir = self.root / ".enhanced"
         self.page_xml_dir = self.root / "page"
         self.db_path = self.root / "project.typolith.db"
         self._manifest: ProjectManifest | None = None
@@ -362,6 +365,144 @@ class TypolithProject:
         page = self.get_page(page_id)
         return self.pages_dir / page.image_filename
 
+    def _enhanced_paths(self, page_id: str) -> tuple[Path, Path]:
+        return self.enhanced_dir / f"{page_id}.png", self.enhanced_dir / f"{page_id}.json"
+
+    def _invalidate_page_thumbs(self, page_id: str) -> None:
+        thumbs_dir = self.root / ".thumbs"
+        if not thumbs_dir.is_dir():
+            return
+        for thumb in thumbs_dir.glob(f"{page_id}_*.png"):
+            try:
+                thumb.unlink()
+            except OSError:
+                pass
+
+    def page_enhance_info(self, page_id: str) -> dict[str, Any]:
+        """Return current non-destructive enhancement state for ``page_id``."""
+        orig_path = self.page_image_path(page_id)
+        enh_img, enh_meta = self._enhanced_paths(page_id)
+        empty = {
+            "page_id": page_id,
+            "enhanced": False,
+            "mode": None,
+            "used_neural": False,
+            "updated_at": None,
+            "bg_luma_before": None,
+            "bg_luma_after": None,
+        }
+        if not enh_img.is_file() or not enh_meta.is_file():
+            return empty
+        try:
+            meta = json.loads(enh_meta.read_text(encoding="utf-8"))
+        except Exception:
+            return empty
+        if not isinstance(meta, dict) or meta.get("mode") not in ("light", "deep"):
+            return empty
+        src_mtime = meta.get("source_mtime")
+        if src_mtime is not None and orig_path.is_file():
+            if abs(float(src_mtime) - float(orig_path.stat().st_mtime)) > 1e-3:
+                return empty
+        return {
+            "page_id": page_id,
+            "enhanced": True,
+            "mode": meta.get("mode"),
+            "used_neural": bool(meta.get("used_neural")),
+            "updated_at": meta.get("updated_at"),
+            "bg_luma_before": meta.get("bg_luma_before"),
+            "bg_luma_after": meta.get("bg_luma_after"),
+        }
+
+    def enhanced_image_path(self, page_id: str) -> Path | None:
+        info = self.page_enhance_info(page_id)
+        if not info["enhanced"]:
+            return None
+        enh_img, _ = self._enhanced_paths(page_id)
+        return enh_img if enh_img.is_file() else None
+
+    def effective_page_image_path(self, page_id: str, *, prefer_enhanced: bool = True) -> Path:
+        if prefer_enhanced:
+            enh = self.enhanced_image_path(page_id)
+            if enh is not None:
+                return enh
+        return self.page_image_path(page_id)
+
+    def enhance_page(
+        self,
+        page_id: str,
+        *,
+        mode: Literal["light", "deep"],
+        power_mode: Literal["quiet", "normal", "max"] = "normal",
+    ) -> dict[str, Any]:
+        """Generate or replace a non-destructive cleaned image in ``.enhanced/`` from the original scan."""
+        from typolith.engines.preprocess import enhance_page_image
+
+        if mode not in ("light", "deep"):
+            raise ValueError(f"Unsupported page enhance mode: {mode!r}")
+
+        orig_path = self.page_image_path(page_id)
+        if not orig_path.is_file():
+            raise FileNotFoundError(f"Missing page image: {orig_path}")
+
+        self.enhanced_dir.mkdir(parents=True, exist_ok=True)
+        enh_img_path, enh_meta_path = self._enhanced_paths(page_id)
+
+        with Image.open(orig_path) as im:
+            rgb = im.convert("RGB")
+            rgb.load()
+
+        out_img, metrics = enhance_page_image(rgb, mode=mode, power_mode=power_mode)
+        tmp_img = enh_img_path.with_name(f".{enh_img_path.name}.tmp")
+        out_img.save(tmp_img, format="PNG", optimize=True)
+        os.replace(tmp_img, enh_img_path)
+
+        meta_payload = {
+            "page_id": page_id,
+            "mode": metrics["mode"],
+            "used_neural": bool(metrics["used_neural"]),
+            "bg_luma_before": metrics["bg_luma_before"],
+            "bg_luma_after": metrics["bg_luma_after"],
+            "source_mtime": orig_path.stat().st_mtime,
+            "updated_at": round(time.time(), 3),
+        }
+        tmp_meta = enh_meta_path.with_name(f".{enh_meta_path.name}.tmp")
+        tmp_meta.write_text(json.dumps(meta_payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        os.replace(tmp_meta, enh_meta_path)
+
+        self._invalidate_page_thumbs(page_id)
+        return self.page_enhance_info(page_id)
+
+    def clear_page_enhancement(self, page_id: str) -> dict[str, Any]:
+        """Remove any non-destructive enhanced image for ``page_id`` and revert to original."""
+        self.get_page(page_id)
+        enh_img_path, enh_meta_path = self._enhanced_paths(page_id)
+        removed = False
+        for target in (enh_img_path, enh_meta_path):
+            if target.is_file():
+                try:
+                    target.unlink()
+                    removed = True
+                except OSError:
+                    pass
+        self._invalidate_page_thumbs(page_id)
+        info = self.page_enhance_info(page_id)
+        info["cleared"] = removed
+        return info
+
+    def analyze_page_quality(self, page_id: str) -> dict[str, Any]:
+        """Analyze scan quality on the archival original and merge current enhancement status."""
+        from typolith.engines.preprocess import analyze_page_scan_quality
+
+        orig_path = self.page_image_path(page_id)
+        if not orig_path.is_file():
+            raise FileNotFoundError(f"Missing page image: {orig_path}")
+        with Image.open(orig_path) as im:
+            rgb = im.convert("RGB")
+            rgb.load()
+        quality = analyze_page_scan_quality(rgb)
+        info = self.page_enhance_info(page_id)
+        return {**info, **quality}
+
     def get_page(self, page_id: str) -> Page:
         manifest = self.manifest
         if page_id not in manifest.pages:
@@ -404,7 +545,13 @@ class TypolithProject:
                     return line
         raise KeyError(f"Line {line_id} not found on page {page_id}")
 
-    def crop_line_png(self, page_id: str, line_id: str, pad: int = 8) -> bytes:
+    def crop_line_png(
+        self,
+        page_id: str,
+        line_id: str,
+        pad: int = 8,
+        view: Literal["auto", "original", "enhanced"] = "auto",
+    ) -> bytes:
         page = self.get_page(page_id)
         target = None
         for region in page.regions:
@@ -417,7 +564,7 @@ class TypolithProject:
         if target is None:
             raise KeyError(f"Line {line_id} not found on page {page_id}")
 
-        img_path = self.pages_dir / page.image_filename
+        img_path = self.effective_page_image_path(page_id, prefer_enhanced=(view != "original"))
         with Image.open(img_path) as im:
             rgb = im.convert("RGB")
             w, h = rgb.size
@@ -471,7 +618,7 @@ class TypolithProject:
         effective_auto = self.manifest.auto_raise_top if auto_raise_top is None else auto_raise_top
         engine = get_layout_engine(backend=backend)
         regions = engine.segment_page(
-            image_path=self.pages_dir / page.image_filename,
+            image_path=self.effective_page_image_path(page.id),
             page_id=page.id,
             raise_top_px=effective_raise,
             auto_raise_top=effective_auto,
@@ -508,7 +655,10 @@ class TypolithProject:
             raise ValueError(f"Page {page_id} has no segmented lines; run segment first")
 
         primary_path = Path(model_path)
-        image_path = self.pages_dir / page.image_filename
+        image_path = self.effective_page_image_path(page_id)
+        enh_info = self.page_enhance_info(page_id)
+        if enh_info["enhanced"] and eff_restore == "neural" and enh_info.get("mode") == "deep":
+            eff_restore = "off"
 
         extra_kw: dict[str, Any] = {"restore_scan": eff_restore} if eff_restore != "off" else {}
         if secondary_model_path is None:
@@ -641,7 +791,7 @@ class TypolithProject:
                 )
 
         def _prep_layout(page: Page) -> tuple[Page, Image.Image, list[TextRegion]]:
-            img_path = self.pages_dir / page.image_filename
+            img_path = self.effective_page_image_path(page.id)
             with Image.open(img_path) as im:
                 rgb_img = im.convert("RGB")
                 rgb_img.load()
@@ -669,11 +819,16 @@ class TypolithProject:
                 page.status = "segmented"
                 return self.save_page(page), f"{layout_engine.name}+{optical_engine.name}"
 
-            extra_kw: dict[str, Any] = {"restore_scan": eff_restore} if eff_restore != "off" else {}
+            page_restore = eff_restore
+            enh_info = self.page_enhance_info(page.id)
+            if enh_info["enhanced"] and page_restore == "neural" and enh_info.get("mode") == "deep":
+                page_restore = "off"
+
+            extra_kw: dict[str, Any] = {"restore_scan": page_restore} if page_restore != "off" else {}
             if optical_accepts_img:
                 extra_kw["page_image"] = rgb_img
             recognized = optical_engine.recognize_lines(
-                image_path=self.pages_dir / page.image_filename,
+                image_path=self.effective_page_image_path(page.id),
                 lines=lines,
                 low_conf_threshold=low_conf_threshold,
                 detect_rubric=detect_rubric,
@@ -772,7 +927,7 @@ class TypolithProject:
 
     def page_thumbnail_png(self, page_id: str, max_width: int = 180) -> bytes:
         """Return a cached PNG thumbnail for the page sidebar."""
-        img_path = self.page_image_path(page_id)
+        img_path = self.effective_page_image_path(page_id)
         if not img_path.is_file():
             raise FileNotFoundError(f"Missing page image: {img_path}")
         thumbs_dir = self.root / ".thumbs"

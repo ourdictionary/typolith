@@ -921,10 +921,7 @@ class OnnxCtcOpticalEngine:
 
         def _prep_one(item: tuple[int, TextLine]) -> tuple[int, TextLine, np.ndarray, tuple[float, float]]:
             idx, line = item
-            if restore_scan != "off":
-                crop, _ = dewarp_baseline_crop(rgb_img, line)
-            else:
-                crop = _crop_masked_line(rgb_img, line)
+            crop, _ = dewarp_baseline_crop(rgb_img, line)
             content_x_span = _compute_tensor_content_span(crop.size[0], crop.size[1], self.meta)
             tensor = self._prepare_tensor(
                 crop,

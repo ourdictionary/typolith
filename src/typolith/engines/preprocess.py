@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import math
-from typing import Literal
+from typing import Any, Literal
 
 import numpy as np
 from PIL import Image, ImageDraw, ImageFilter
@@ -11,6 +11,7 @@ from PIL import Image, ImageDraw, ImageFilter
 from typolith.ir.models import TextLine
 
 RestoreMode = Literal["off", "auto", "restore", "neural"]
+PageEnhanceMode = Literal["light", "deep"]
 DEFAULT_RESTORE_MODE: RestoreMode = "off"
 
 
@@ -407,3 +408,148 @@ def normalize_dark_crop(
 
     lifted = np.clip(np.rint(arr * scale), 0, 255).astype(np.uint8)
     return Image.fromarray(lifted, mode=out_mode), True
+
+
+def _estimate_page_background_2d(rgb_img: Image.Image) -> np.ndarray:
+    """Estimate smooth 2D RGB paper illumination map for a full page."""
+    w, h = rgb_img.size
+    if w <= 0 or h <= 0:
+        return np.zeros((max(1, h), max(1, w), 3), dtype=np.float32)
+
+    scale = 160.0 / float(max(w, h))
+    sw = max(16, int(round(w * scale))) if scale < 1.0 else w
+    sh = max(16, int(round(h * scale))) if scale < 1.0 else h
+    small = rgb_img.resize((sw, sh), Image.Resampling.BILINEAR) if (sw, sh) != (w, h) else rgb_img
+    dilated = small.filter(ImageFilter.MaxFilter(size=9))
+    blurred = dilated.filter(ImageFilter.GaussianBlur(radius=4))
+    bg_full = blurred.resize((w, h), Image.Resampling.BILINEAR) if blurred.size != (w, h) else blurred
+    return np.asarray(bg_full, dtype=np.float32)
+
+
+def analyze_page_scan_quality(image: Image.Image) -> dict[str, Any]:
+    """Quickly inspect a page image for dark background, uneven lighting, show-through, and rubric ink."""
+    rgb_img = image if image.mode == "RGB" else image.convert("RGB")
+    w, h = rgb_img.size
+    scale = min(1.0, 512.0 / float(max(1, w, h)))
+    if scale < 1.0:
+        sw = max(32, int(round(w * scale)))
+        sh = max(32, int(round(h * scale)))
+        work = rgb_img.resize((sw, sh), Image.Resampling.BILINEAR)
+    else:
+        work = rgb_img
+
+    rgb_u8 = np.asarray(work, dtype=np.uint8)
+    bg_map = _estimate_page_background_2d(work)
+    bg_lum = 0.299 * bg_map[:, :, 0] + 0.587 * bg_map[:, :, 1] + 0.114 * bg_map[:, :, 2]
+
+    bg_p05, bg_p90, bg_p95 = np.percentile(bg_lum, [5.0, 90.0, 95.0])
+    uneven_span = float(bg_p95 - bg_p05)
+
+    rgb_f = rgb_u8.astype(np.float32)
+    lum = 0.299 * rgb_f[:, :, 0] + 0.587 * rgb_f[:, :, 1] + 0.114 * rgb_f[:, :, 2]
+    ink_depth = np.maximum(0.0, bg_lum - lum)
+    ink_p98 = float(np.percentile(ink_depth, 98.0))
+
+    alpha_red, _frac, rubric_px, _ = detect_cinnabar_strength(rgb_u8)
+    has_cinnabar = bool(rubric_px >= 24)
+
+    if ink_p98 >= 75.0:
+        high_thr = min(64.0, 0.34 * ink_p98)
+        faint_mask = (ink_depth > 14.0) & (ink_depth < high_thr) & (alpha_red < 0.2)
+        bleed_fraction = float(np.mean(faint_mask))
+    else:
+        bleed_fraction = 0.0
+
+    issues: list[str] = []
+    if float(bg_p90) < 165.0:
+        issues.append("dark")
+    if uneven_span >= 32.0:
+        issues.append("uneven_light")
+    if bleed_fraction >= 0.075:
+        issues.append("bleedthrough")
+
+    if "bleedthrough" in issues or ("dark" in issues and "uneven_light" in issues):
+        recommended_mode = "deep"
+    elif "dark" in issues or "uneven_light" in issues:
+        recommended_mode = "light"
+    else:
+        recommended_mode = "none"
+
+    return {
+        "issues": issues,
+        "recommended_mode": recommended_mode,
+        "has_cinnabar": has_cinnabar,
+        "bg_p90": round(float(bg_p90), 1),
+        "uneven_span": round(uneven_span, 1),
+        "bleed_fraction": round(bleed_fraction, 4),
+    }
+
+
+def enhance_page_image(
+    image: Image.Image,
+    *,
+    mode: PageEnhanceMode,
+    power_mode: Literal["quiet", "normal", "max"] = "normal",
+) -> tuple[Image.Image, dict[str, Any]]:
+    """Apply full-page illumination flattening ('light') or deep restoration ('deep')."""
+    if mode not in ("light", "deep"):
+        raise ValueError(f"Unsupported page enhance mode: {mode!r}")
+
+    rgb_img = image if image.mode == "RGB" else image.convert("RGB")
+    rgb_u8 = np.asarray(rgb_img, dtype=np.uint8)
+    rgb_f = rgb_u8.astype(np.float32)
+    luma_before = 0.299 * rgb_f[:, :, 0] + 0.587 * rgb_f[:, :, 1] + 0.114 * rgb_f[:, :, 2]
+    bg_before = float(np.percentile(luma_before, 90.0))
+
+    used_neural = False
+    out_img: Image.Image
+
+    if mode == "light":
+        bg_map = _estimate_page_background_2d(rgb_img)
+        bg_lum = 0.299 * bg_map[:, :, 0] + 0.587 * bg_map[:, :, 1] + 0.114 * bg_map[:, :, 2]
+        gain = np.clip(236.0 / np.maximum(bg_lum, 38.0), 0.90, 2.15)
+        out_f = rgb_f * gain[:, :, np.newaxis]
+        out_u8 = np.clip(np.rint(out_f), 0, 255).astype(np.uint8)
+        out_img = Image.fromarray(out_u8, mode="RGB")
+    else:
+        from typolith.engines.restore_onnx import restore_image_neural
+
+        restored_img, applied = restore_image_neural(rgb_img, power_mode=power_mode)
+        if applied:
+            out_img = restored_img if restored_img.mode == "RGB" else restored_img.convert("RGB")
+            used_neural = True
+        else:
+            bg_map = _estimate_page_background_2d(rgb_img)
+            bg_lum = 0.299 * bg_map[:, :, 0] + 0.587 * bg_map[:, :, 1] + 0.114 * bg_map[:, :, 2]
+            gain = np.clip(236.0 / np.maximum(bg_lum, 38.0), 0.90, 2.15)
+            light_u8 = np.clip(np.rint(rgb_f * gain[:, :, np.newaxis]), 0, 255).astype(np.uint8)
+            light_img = Image.fromarray(light_u8, mode="RGB")
+            bg2 = _estimate_page_background_2d(light_img)
+            bg2_lum = 0.299 * bg2[:, :, 0] + 0.587 * bg2[:, :, 1] + 0.114 * bg2[:, :, 2]
+            light_f = light_u8.astype(np.float32)
+            lum2 = 0.299 * light_f[:, :, 0] + 0.587 * light_f[:, :, 1] + 0.114 * light_f[:, :, 2]
+            ink_depth = np.maximum(0.0, bg2_lum - lum2)
+            ink_p98 = float(np.percentile(ink_depth, 98.0))
+            if ink_p98 >= 65.0:
+                alpha_red, _, _, _ = detect_cinnabar_strength(light_u8)
+                low_thr = float(np.clip(0.14 * ink_p98, 12.0, 32.0))
+                high_thr = float(np.clip(0.32 * ink_p98, 30.0, 64.0))
+                t = np.clip((ink_depth - low_thr) / max(1.0, high_thr - low_thr), 0.0, 1.0)
+                smooth = t * t * (3.0 - 2.0 * t)
+                keep = np.maximum(smooth, alpha_red)
+                blend = np.where(ink_depth > 8.0, 0.72 * (1.0 - keep), 0.0)[:, :, np.newaxis]
+                out_f = light_f * (1.0 - blend) + bg2 * blend
+                out_img = Image.fromarray(np.clip(np.rint(out_f), 0, 255).astype(np.uint8), mode="RGB")
+            else:
+                out_img = light_img
+
+    out_f_after = np.asarray(out_img, dtype=np.float32)
+    luma_after = 0.299 * out_f_after[:, :, 0] + 0.587 * out_f_after[:, :, 1] + 0.114 * out_f_after[:, :, 2]
+    bg_after = float(np.percentile(luma_after, 90.0))
+
+    return out_img, {
+        "mode": mode,
+        "used_neural": used_neural,
+        "bg_luma_before": round(bg_before, 1),
+        "bg_luma_after": round(bg_after, 1),
+    }
