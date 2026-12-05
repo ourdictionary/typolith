@@ -12,7 +12,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from typolith.api.app import create_app
-from typolith.engines.registry import ModelInstaller
+from typolith.engines.registry import ModelInstaller, load_model_registry
 from typolith.storage.project import TypolithProject
 
 
@@ -343,3 +343,73 @@ def test_install_rejects_path_traversal_and_unsafe_urls(
             json={"model_id": bad_id, "scope": "shared"},
         )
         assert resp.status_code == 400
+
+
+def test_install_model_with_companion_charlm(
+    tmp_path: Path, artifact_transport: tuple[str, dict[str, bytes], httpx.MockTransport]
+) -> None:
+    base_url, base_payloads, _ = artifact_transport
+    charlm_bytes = b"\x1f\x8b\x08\x00dummy-charlm-payload"
+    payloads = dict(base_payloads)
+    payloads["demo_showcase.charlm.json.gz"] = charlm_bytes
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.startswith("/ok/"):
+            name = request.url.path.removeprefix("/ok/")
+            data = payloads.get(name)
+            if data is not None:
+                return httpx.Response(200, content=data, headers={"Content-Length": str(len(data))})
+        return httpx.Response(404)
+
+    models = [
+        {
+            "id": "demo-with-lm",
+            "title": "Demo With CharLM",
+            "script_profile": "belarusian-hist",
+            "format": "onnx",
+            "status": "available",
+            "raise_top_px": 36,
+            "local_filename": "demo_showcase.onnx",
+            "files": [
+                {
+                    "filename": "demo_showcase.onnx",
+                    "mirrors": [f"{base_url}/ok/demo_showcase.onnx"],
+                    "sha256": _sha256_hex(payloads["demo_showcase.onnx"]),
+                    "size_bytes": len(payloads["demo_showcase.onnx"]),
+                },
+                {
+                    "filename": "demo_showcase.typolith-model.json",
+                    "mirrors": [f"{base_url}/ok/demo_showcase.typolith-model.json"],
+                    "sha256": _sha256_hex(payloads["demo_showcase.typolith-model.json"]),
+                    "size_bytes": len(payloads["demo_showcase.typolith-model.json"]),
+                },
+                {
+                    "filename": "demo_showcase.charlm.json.gz",
+                    "mirrors": [f"{base_url}/ok/demo_showcase.charlm.json.gz"],
+                    "sha256": _sha256_hex(charlm_bytes),
+                    "size_bytes": len(charlm_bytes),
+                },
+            ],
+        }
+    ]
+    client, _, shared_dir = _make_client_with_registry(
+        tmp_path, models, transport=httpx.MockTransport(handler)
+    )
+    start_resp = client.post(
+        "/api/models/install",
+        json={"model_id": "demo-with-lm", "scope": "shared"},
+    )
+    assert start_resp.status_code == 200
+    done = _poll_until_done(client, start_resp.json()["job"]["job_id"])
+    assert done["job"]["status"] == "installed"
+    assert "demo_showcase.charlm.json.gz" in done["job"]["saved_files"]
+    assert (shared_dir / "demo_showcase.charlm.json.gz").read_bytes() == charlm_bytes
+
+
+def test_load_model_registry_falls_back_to_bundled_assets(tmp_path: Path) -> None:
+    empty_proj = tmp_path / "proj_models"
+    empty_repo = tmp_path / "repo_models"
+    reg = load_model_registry(empty_proj, empty_repo, [])
+    assert any(m.id == "hsbm-v2" for m in reg.models)
+    no_fallback = load_model_registry(empty_proj, empty_repo, [], fallback_bundled=False)
+    assert no_fallback.models == []

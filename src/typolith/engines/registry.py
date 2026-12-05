@@ -20,6 +20,7 @@ from typolith.engines.optical import OnnxModelMeta
 
 ALLOWED_MODEL_SUFFIXES = (".onnx", ".safetensors", ".mlmodel")
 SIDECAR_SUFFIX = ".typolith-model.json"
+CHARLM_SUFFIX = ".charlm.json.gz"
 _LOCALHOST_HOSTS = {"127.0.0.1", "localhost", "::1"}
 _CHUNK_BYTES = 65536
 
@@ -104,7 +105,11 @@ def validate_safe_filename(name: str) -> str:
     if not name or "/" in name or "\\" in name or name in {".", ".."} or name.startswith("."):
         raise ValueError(f"Unsafe model filename: {name!r}")
     low = name.lower()
-    if not (low.endswith(ALLOWED_MODEL_SUFFIXES) or low.endswith(SIDECAR_SUFFIX)):
+    if not (
+        low.endswith(ALLOWED_MODEL_SUFFIXES)
+        or low.endswith(SIDECAR_SUFFIX)
+        or low.endswith(CHARLM_SUFFIX)
+    ):
         raise ValueError(f"Unsupported model file extension: {name!r}")
     return name
 
@@ -136,10 +141,19 @@ def load_model_registry(
     proj_models_dir: Path,
     repo_models_dir: Path,
     local_models: list[str],
+    *,
+    fallback_bundled: bool = True,
 ) -> ModelRegistry:
-    """Load registry.json from project or repo models dir and enrich with local install state."""
+    """Load registry.json from project, repo, or bundled assets and enrich with local install state."""
+    candidates: list[Path] = [
+        proj_models_dir / "registry.json",
+        repo_models_dir / "registry.json",
+    ]
+    if fallback_bundled:
+        candidates.append(Path(__file__).resolve().parent.parent / "assets" / "registry.json")
+
     raw_data: dict | None = None
-    for candidate in (proj_models_dir / "registry.json", repo_models_dir / "registry.json"):
+    for candidate in candidates:
         if candidate.is_file():
             try:
                 raw_data = json.loads(candidate.read_text(encoding="utf-8"))

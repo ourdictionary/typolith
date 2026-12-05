@@ -4,6 +4,7 @@ import { extractApiError, formatUserError } from "../errors";
 import type { Messages } from "../i18n";
 import { apiUrl } from "../platform";
 import type {
+  AmbiguousStyleSuggestion,
   BookLexiconApplyResponse,
   BookLexiconResponse,
   DehyphenatedPageResponse,
@@ -40,6 +41,8 @@ export function StructureModal({
   const [auditData, setAuditData] = useState<DictionaryAuditResponse | null>(null);
   const [dehyphData, setDehypData] = useState<DehyphenatedPageResponse | null>(null);
   const [analyzeVisual, setAnalyzeVisual] = useState(true);
+  const [useBookGrammar, setUseBookGrammar] = useState(true);
+  const [onlyAmbiguous, setOnlyAmbiguous] = useState(false);
   const [styleData, setStyleData] = useState<DetectStylesResponse | null>(null);
   const [lexiconData, setLexiconData] = useState<BookLexiconResponse | null>(null);
   const [selectedRules, setSelectedRules] = useState<Record<string, boolean>>({});
@@ -106,12 +109,16 @@ export function StructureModal({
             body: JSON.stringify({
               analyze_visual: analyzeVisual,
               apply: applyChanges,
+              use_book_grammar: useBookGrammar,
             }),
           }
         );
         if (!res.ok) throw await extractApiError(res, lang, "structure");
         const payload = (await res.json()) as DetectStylesResponse;
         setStyleData(payload);
+        if (!payload.ambiguous_suggestions || payload.ambiguous_suggestions.length === 0) {
+          setOnlyAmbiguous(false);
+        }
         if (applyChanges && payload.applied > 0) {
           await onRefreshPage();
         }
@@ -121,7 +128,7 @@ export function StructureModal({
         setLoading(false);
       }
     },
-    [analyzeVisual, onRefreshPage, lang]
+    [analyzeVisual, useBookGrammar, onRefreshPage, lang]
   );
 
   const loadLexicon = useCallback(async () => {
@@ -172,6 +179,10 @@ export function StructureModal({
       setLoading(false);
     }
   }, [lexiconData, selectedRules, onRefreshPage, loadLexicon, lang]);
+
+  useEffect(() => {
+    setOnlyAmbiguous(false);
+  }, [activePageId]);
 
   useEffect(() => {
     if (tab === "alphabet") {
@@ -395,14 +406,24 @@ export function StructureModal({
           ) : (
             <>
               <div className="struct-toolbar">
-                <label className="checkbox-field">
-                  <input
-                    type="checkbox"
-                    checked={analyzeVisual}
-                    onChange={(e) => setAnalyzeVisual(e.target.checked)}
-                  />
-                  <span>{t.structVisualCheckbox}</span>
-                </label>
+                <div className="struct-actions">
+                  <label className="checkbox-field">
+                    <input
+                      type="checkbox"
+                      checked={analyzeVisual}
+                      onChange={(e) => setAnalyzeVisual(e.target.checked)}
+                    />
+                    <span>{t.structVisualCheckbox}</span>
+                  </label>
+                  <label className="checkbox-field">
+                    <input
+                      type="checkbox"
+                      checked={useBookGrammar}
+                      onChange={(e) => setUseBookGrammar(e.target.checked)}
+                    />
+                    <span>{t.structBookGrammarCheckbox}</span>
+                  </label>
+                </div>
                 <div className="struct-actions">
                   <button
                     type="button"
@@ -423,17 +444,46 @@ export function StructureModal({
                 </div>
               </div>
 
-              {styleData && (
+              {styleData && (() => {
+                const ambiguousList: AmbiguousStyleSuggestion[] = styleData.ambiguous_suggestions ?? [];
+                const displayedSuggestions: AmbiguousStyleSuggestion[] = onlyAmbiguous
+                  ? ambiguousList
+                  : styleData.suggestions;
+                const promo = styleData.book_grammar_promoted ?? 0;
+                const supp = styleData.book_grammar_suppressed ?? 0;
+                return (
                 <>
                   <div className="struct-kpis">
                     <span className="struct-kpi">
                       <strong>{styleData.total_suggestions}</strong> {t.structFoundSpans}
                     </span>
+                    {styleData.style_engine && (
+                      <span className="cluster-reason-tag">
+                        {styleData.style_engine === "onnx"
+                          ? t.structStyleEngineOnnx
+                          : t.structStyleEngineHeuristic}
+                      </span>
+                    )}
+                    {styleData.book_grammar_applied && (
+                      <span className="struct-kpi ok">
+                        {t.structBookGrammarBadge}
+                        {(promo > 0 || supp > 0) && ` (+${promo} / -${supp})`}
+                      </span>
+                    )}
                     {Object.entries(styleData.by_kind).map(([kind, cnt]) => (
                       <span key={kind} className="cluster-reason-tag">
                         {kind}: {cnt}
                       </span>
                     ))}
+                    {ambiguousList.length > 0 && (
+                      <button
+                        type="button"
+                        className={onlyAmbiguous ? "filter-pill active" : "filter-pill"}
+                        onClick={() => setOnlyAmbiguous((prev) => !prev)}
+                      >
+                        {t.structAmbiguousFilter}: {ambiguousList.length}
+                      </button>
+                    )}
                     {styleData.applied > 0 && (
                       <span className="struct-kpi ok">
                         {t.structAppliedSpans}: {styleData.applied}
@@ -441,15 +491,25 @@ export function StructureModal({
                     )}
                   </div>
                   <div className="struct-list">
-                    {styleData.suggestions.length === 0 ? (
-                      <div className="struct-ok-box">{t.structNoStyleSuggestions}</div>
+                    {displayedSuggestions.length === 0 ? (
+                      <div className="struct-ok-box">
+                        {onlyAmbiguous ? t.structNoAmbiguousSuggestions : t.structNoStyleSuggestions}
+                      </div>
                     ) : (
-                      styleData.suggestions.map((s, idx) => (
+                      displayedSuggestions.map((s, idx) => (
                         <div key={`${s.line_id}-${s.kind}-${idx}`} className="struct-row">
                           <div className="struct-row-main">
                             <span className="cluster-reason-tag">{s.kind}</span>{" "}
                             <span className="archival-text">{s.snippet}</span>{" "}
                             <span className="muted mono-num">({s.method})</span>
+                            {s.reason ? (
+                              <>
+                                {" "}
+                                <span className="cluster-reason-tag">
+                                  {t.structAmbiguousBadge}: {s.reason}
+                                </span>
+                              </>
+                            ) : null}
                           </div>
                           <button
                             type="button"
@@ -466,7 +526,8 @@ export function StructureModal({
                     )}
                   </div>
                 </>
-              )}
+                );
+              })()}
             </>
           )}
         </div>

@@ -679,6 +679,10 @@ export interface DetectedStyleSuggestion {
   score: number;
 }
 
+export interface AmbiguousStyleSuggestion extends DetectedStyleSuggestion {
+  reason?: string;
+}
+
 export interface DetectStylesResponse {
   page_id: string;
   analyze_visual: boolean;
@@ -688,6 +692,10 @@ export interface DetectStylesResponse {
   total_suggestions: number;
   by_kind: Record<string, number>;
   suggestions: DetectedStyleSuggestion[];
+  book_grammar_applied?: boolean;
+  book_grammar_suppressed?: number;
+  book_grammar_promoted?: number;
+  ambiguous_suggestions?: AmbiguousStyleSuggestion[];
 }
 
 export interface BookLexiconRule {

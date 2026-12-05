@@ -4,8 +4,10 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from fastapi.testclient import TestClient
 from PIL import Image, ImageDraw
 
+from typolith.api.app import create_app
 from typolith.ir.models import ColorSpan, Page, TextLine, TextRegion
 from typolith.proofread import (
     apply_book_style_grammar,
@@ -175,3 +177,29 @@ def test_detect_page_styles_applies_book_grammar_promotion(tmp_path: Path) -> No
         s["kind"] == "italic" and s["snippet"] == "прил." and s["method"] == "book_style_grammar"
         for s in res["suggestions"]
     )
+
+
+def test_api_detect_styles_use_book_grammar_flag(tmp_path: Path) -> None:
+    proj = _build_verified_book(tmp_path, verified_count=3)
+    app = create_app(project_dir=proj.root)
+    client = TestClient(app)
+
+    res_on = client.post(
+        "/api/pages/p999/detect-styles",
+        json={"analyze_visual": False, "apply": False, "use_neural": False, "use_book_grammar": True},
+    )
+    assert res_on.status_code == 200
+    body_on = res_on.json()
+    assert body_on["book_grammar_applied"] is True
+    assert body_on["book_grammar_promoted"] >= 1
+    assert isinstance(body_on["ambiguous_suggestions"], list)
+
+    res_off = client.post(
+        "/api/pages/p999/detect-styles",
+        json={"analyze_visual": False, "apply": False, "use_neural": False, "use_book_grammar": False},
+    )
+    assert res_off.status_code == 200
+    body_off = res_off.json()
+    assert body_off["book_grammar_applied"] is False
+    assert body_off["book_grammar_promoted"] == 0
+    assert body_off["ambiguous_suggestions"] == []

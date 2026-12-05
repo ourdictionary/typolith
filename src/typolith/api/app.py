@@ -237,6 +237,7 @@ class DetectStylesRequest(BaseModel):
     analyze_visual: bool = True
     apply: bool = False
     use_neural: bool | None = None
+    use_book_grammar: bool = True
 
 
 class BookLexiconRuleItem(BaseModel):
@@ -969,6 +970,7 @@ def create_app(
                 analyze_visual=req.analyze_visual,
                 apply=req.apply,
                 use_neural=req.use_neural,
+                use_book_grammar=req.use_book_grammar,
             )
         except (KeyError, FileNotFoundError) as exc:
             raise HTTPException(status_code=404, detail=_exc_message(exc)) from exc

@@ -138,3 +138,16 @@ def test_restore_image_neural_invalid_power_mode(tmp_path: Path) -> None:
     img = Image.new("RGB", (32, 32), (200, 200, 200))
     with pytest.raises(ValueError, match="Unknown power_mode"):
         restore_image_neural(img, model_path=onnx_path, power_mode="turbo")  # type: ignore[arg-type]
+
+
+def test_resolve_default_restore_model_prefers_v2_over_v1(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("TYPOLITH_RESTORE_MODEL", raising=False)
+    cwd_models = tmp_path / "cwd_v2" / "models"
+    v1 = _build_dummy_restore_onnx(cwd_models / MODEL_FILENAME)
+    v2 = _build_dummy_restore_onnx(cwd_models / "typolith_restore_v2.onnx")
+    monkeypatch.chdir(tmp_path / "cwd_v2")
+    resolved = resolve_default_restore_model_path()
+    assert resolved == v2
+    assert resolved != v1

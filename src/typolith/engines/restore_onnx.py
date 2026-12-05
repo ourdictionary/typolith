@@ -17,6 +17,7 @@ INPUT_MULTIPLE = 8
 DEFAULT_TILE_SIZE = 512
 DEFAULT_OVERLAP = 48
 MODEL_FILENAME = "typolith_restore_v1.onnx"
+MODEL_FILENAMES: tuple[str, ...] = ("typolith_restore_v2.onnx", "typolith_restore_v1.onnx")
 
 RestorePowerMode = Literal["auto", "quiet", "normal", "max"]
 
@@ -43,13 +44,11 @@ def resolve_default_restore_model_path(model_path: Path | str | None = None) -> 
     models_dir = Path(__file__).resolve().parents[3] / "models"
     cwd_models_dir = Path.cwd() / "models"
     bundled_models_dir = Path(__file__).resolve().parent.parent / "assets" / "models"
-    for cand in (
-        cwd_models_dir / MODEL_FILENAME,
-        models_dir / MODEL_FILENAME,
-        bundled_models_dir / MODEL_FILENAME,
-    ):
-        if cand.is_file():
-            return cand
+    for base_dir in (cwd_models_dir, models_dir, bundled_models_dir):
+        for fname in MODEL_FILENAMES:
+            cand = base_dir / fname
+            if cand.is_file():
+                return cand
     return None
 
 
