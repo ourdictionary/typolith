@@ -1,0 +1,61 @@
+{
+  "model_id": "typolith-restore-v2",
+  "arch": "nafnet_lite_restore_v2",
+  "format": "onnx",
+  "in_channels": 3,
+  "out_channels": 3,
+  "color_space": "RGB",
+  "value_range": [
+    0.0,
+    1.0
+  ],
+  "input_name": "image",
+  "output_name": "restored",
+  "input_multiple": 8,
+  "tile_size": 512,
+  "overlap": 48,
+  "extra": {
+    "eval": {
+      "arch": "nafnet_lite_restore_v2",
+      "params": 748251,
+      "best_epoch": 16,
+      "train_minutes": 153.29,
+      "val_metrics": {
+        "samples": 240,
+        "identity_samples": 36,
+        "faded_archival_samples": 61,
+        "cinnabar_samples": 163,
+        "mild_jpeg_cinnabar_samples": 33,
+        "psnr": 26.2413,
+        "edge_l1": 0.024004,
+        "cinnabar_rgb_delta": 14.9445,
+        "mild_jpeg_cinnabar_delta": 10.967,
+        "clean_identity_psnr": 39.1348,
+        "faded_archival_psnr": 20.4536,
+        "score": 33.0534
+      },
+      "onnx": {
+        "onnx_fp32": "typolith_restore_v2.onnx",
+        "fp32_mb": 3.001,
+        "max_abs_diff": 1e-06,
+        "op_count": 942,
+        "ops": [
+          "Add",
+          "Clip",
+          "Concat",
+          "Constant",
+          "Conv",
+          "Div",
+          "Mul",
+          "ReduceMean",
+          "Resize",
+          "Split",
+          "Sqrt",
+          "Sub"
+        ],
+        "has_expand": false,
+        "has_shape": false
+      }
+    }
+  }
+}
