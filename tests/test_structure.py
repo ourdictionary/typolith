@@ -257,7 +257,7 @@ def test_detect_page_styles_scripts_visual_and_pagexml_roundtrip(tmp_path: Path)
     proj._write_manifest(proj.manifest)
     proj.save_page(page)
 
-    report = detect_page_styles(proj, "p001", analyze_visual=True, apply=True)
+    report = detect_page_styles(proj, "p001", analyze_visual=True, apply=True, use_neural=False)
     kinds = {(s["line_id"], s["kind"]) for s in report["suggestions"]}
     assert ("l1", "greek") in kinds
     assert ("l1", "latin") in kinds
@@ -396,7 +396,7 @@ def test_detect_inline_visual_styles_mixed_line(tmp_path: Path) -> None:
     proj._write_manifest(proj.manifest)
     proj.save_page(page)
 
-    report = detect_page_styles(proj, "p001", analyze_visual=True, apply=True)
+    report = detect_page_styles(proj, "p001", analyze_visual=True, apply=True, use_neural=False)
     inline_hits = [s for s in report["suggestions"] if str(s["method"]).startswith("visual_inline_")]
     assert any(s["line_id"] == "l2" and s["kind"] == "italic" and s["offset"] == 0 for s in inline_hits)
     assert any(s["line_id"] == "l3" and s["kind"] == "bold" and s["offset"] == 0 for s in inline_hits)

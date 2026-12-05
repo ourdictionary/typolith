@@ -246,7 +246,102 @@ def _has_cyrillic_letter(text: str) -> bool:
     return False
 
 
-def _snap_span_to_words(text: str, s_off: int, e_off: int) -> tuple[int, int]:
+_CS_SPECIFIC_CHARS = frozenset("ѣѢѧѦꙋꙊѡѠѳѲѵѴѯѮѱѰїЇ")
+
+
+def _has_cs_specific_char(text: str) -> bool:
+    for ch in text:
+        if ch in _CS_SPECIFIC_CHARS:
+            return True
+        code = ord(ch)
+        if 0x0483 <= code <= 0x0489 or 0x2DE0 <= code <= 0x2DFF or 0xA674 <= code <= 0xA67F:
+            return True
+    return False
+
+
+_SUPERSCRIPT_FOOTNOTE_SYMBOLS = frozenset("*†‡§")
+
+
+def _has_superscript_text_cue(text: str) -> bool:
+    for ch in text:
+        if ch.isascii() and ch.isdigit():
+            return True
+        if unicodedata.category(ch) in ("No", "Lm"):
+            return True
+        code = ord(ch)
+        if 0x2DE0 <= code <= 0x2DFF or 0xA674 <= code <= 0xA67F:
+            return True
+        if ch in _SUPERSCRIPT_FOOTNOTE_SYMBOLS:
+            return True
+    return False
+
+
+def _is_visually_elevated_span(
+    crop: Image.Image,
+    s_off: int,
+    e_off: int,
+    text: str,
+    char_positions: list[float] | None,
+    *,
+    new_w: int,
+    ink_left: int,
+    ink_right: int,
+) -> bool:
+    """Verify dark ink for an ambiguous superscript span actually sits high above the baseline."""
+    if crop.width < 2 or crop.height < 4 or not text.strip():
+        return False
+
+    nfc_len = len(text)
+    if char_positions is not None and len(char_positions) == nfc_len and nfc_len > 0:
+        p0 = float(char_positions[max(0, min(nfc_len - 1, s_off))])
+        p1 = float(char_positions[max(0, min(nfc_len - 1, max(s_off, e_off - 1)))])
+        x0 = max(0, int(round(min(p0, p1) * float(crop.width))) - 3)
+        x1 = min(crop.width, int(round(max(p0, p1) * float(crop.width))) + 3)
+    else:
+        lstrip_len = len(text) - len(text.lstrip())
+        rstrip_len = len(text.rstrip())
+        trimmed_len = max(1, rstrip_len - lstrip_len)
+        rel0 = max(0.0, min(1.0, float(s_off - lstrip_len) / float(trimmed_len)))
+        rel1 = max(0.0, min(1.0, float(e_off - lstrip_len) / float(trimmed_len)))
+        ink_span = float(max(1, ink_right - ink_left))
+        denom_w = float(max(1, new_w))
+        frac0 = (float(ink_left) + rel0 * ink_span) / denom_w
+        frac1 = (float(ink_left) + rel1 * ink_span) / denom_w
+        x0 = max(0, int(round(frac0 * float(crop.width))) - 3)
+        x1 = min(crop.width, int(round(frac1 * float(crop.width))) + 3)
+
+    if x1 - x0 < 6:
+        mid = (x0 + x1) // 2
+        x0 = max(0, mid - 3)
+        x1 = min(crop.width, x0 + 6)
+        x0 = max(0, x1 - 6)
+    if x1 <= x0:
+        return False
+
+    full_gray = np.asarray(crop.convert("L"), dtype=np.float32)
+    if full_gray.size < 4:
+        return False
+    bg = float(np.percentile(full_gray, 85.0))
+    slice_arr = full_gray[:, x0:x1]
+    ink = slice_arr < (bg - 30.0)
+    total_ink = int(np.sum(ink))
+    if total_ink < 4:
+        return False
+
+    h = int(slice_arr.shape[0])
+    y_coords = np.nonzero(ink)[0]
+    cy_ratio = float(np.mean(y_coords)) / float(max(1, h - 1))
+    lower_frac = float(np.sum(ink[int(h * 0.65) :, :])) / float(total_ink)
+    return cy_ratio < 0.44 and lower_frac < 0.15
+
+
+def _snap_span_to_words(
+    text: str,
+    s_off: int,
+    e_off: int,
+    *,
+    require_match: bool = False,
+) -> tuple[int, int] | None:
     """Expand a span covering >=50% of a token's alphanumeric chars to clean word boundaries."""
     matched: list[tuple[int, int]] = []
     for match in re.finditer(r"\S+", text):
@@ -271,7 +366,7 @@ def _snap_span_to_words(text: str, s_off: int, e_off: int) -> tuple[int, int]:
 
     if matched:
         return matched[0][0], matched[-1][1]
-    return s_off, e_off
+    return None if require_match else (s_off, e_off)
 
 
 def _estimate_stroke_width(crop: Image.Image) -> float:
@@ -457,7 +552,9 @@ def decode_frame_predictions(
         )
         for s_off, e_off, score in spans:
             if kind in ("bold", "italic", "spaced"):
-                s_off, e_off = _snap_span_to_words(text, s_off, e_off)
+                snapped = _snap_span_to_words(text, s_off, e_off)
+                if snapped is not None:
+                    s_off, e_off = snapped
             snippet = text[s_off:e_off]
             if not snippet.strip():
                 continue
@@ -469,6 +566,14 @@ def decode_frame_predictions(
                 continue
             if kind in ("rubric", "superscript") and not _has_alnum_or_superscript(snippet):
                 continue
+            if kind == "superscript" and not _has_superscript_text_cue(snippet):
+                if (
+                    s_off > 0
+                    and _is_letter_char(text[s_off - 1])
+                    and e_off < len(text)
+                    and _is_letter_char(text[e_off])
+                ):
+                    continue
 
             suggestions.append(
                 {
@@ -492,8 +597,8 @@ def decode_frame_predictions(
             continue
 
         if mapped_kind == "cs":
-            thr = max(script_threshold, 0.80)
-            min_f = max(eff_min_frames, 4) if valid_t > 16 else eff_min_frames
+            thr = max(script_threshold, 0.92 if valid_t > 16 else 0.80)
+            min_f = max(eff_min_frames, 6) if valid_t > 16 else eff_min_frames
         else:
             thr = script_threshold
             min_f = eff_min_frames
@@ -513,7 +618,10 @@ def decode_frame_predictions(
         )
         for s_off, e_off, score in spans:
             if mapped_kind == "cs":
-                s_off, e_off = _snap_span_to_words(text, s_off, e_off)
+                snapped = _snap_span_to_words(text, s_off, e_off, require_match=True)
+                if snapped is None:
+                    continue
+                s_off, e_off = snapped
             snippet = text[s_off:e_off]
             if not snippet.strip():
                 continue
@@ -521,7 +629,10 @@ def decode_frame_predictions(
                 continue
             if mapped_kind == "latin" and not _has_latin_letter(snippet):
                 continue
-            if mapped_kind == "cs" and (not _has_cyrillic_letter(snippet) or _letter_count(snippet) < 3):
+            if mapped_kind == "cs" and (
+                not _has_cyrillic_letter(snippet)
+                or (_letter_count(snippet) < 4 and not _has_cs_specific_char(snippet))
+            ):
                 continue
 
             suggestions.append(
@@ -678,7 +789,7 @@ class OnnxStyleEngine:
         style_logits = np.asarray(raw_outputs[0][0], dtype=np.float32)
         script_logits = np.asarray(raw_outputs[1][0], dtype=np.float32)
 
-        return decode_frame_predictions(
+        suggestions = decode_frame_predictions(
             style_logits,
             script_logits,
             line,
@@ -694,6 +805,27 @@ class OnnxStyleEngine:
             min_frames=self.min_frames,
             script_profile=script_profile,
         )
+        text = unicodedata.normalize("NFC", line.text)
+        filtered: list[dict[str, Any]] = []
+        for item in suggestions:
+            if item.get("kind") == "superscript":
+                snippet = str(item.get("snippet", ""))
+                if not _has_superscript_text_cue(snippet):
+                    s0 = int(item.get("offset", 0))
+                    s1 = s0 + int(item.get("length", 0))
+                    if not _is_visually_elevated_span(
+                        crop,
+                        s0,
+                        s1,
+                        text,
+                        line.char_positions,
+                        new_w=new_w,
+                        ink_left=ink_left,
+                        ink_right=ink_right,
+                    ):
+                        continue
+            filtered.append(item)
+        return filtered
 
     def predict_page(
         self,

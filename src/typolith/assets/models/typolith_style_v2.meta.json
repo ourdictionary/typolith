@@ -1,0 +1,107 @@
+{
+  "model_id": "typolith-style-v2",
+  "arch": "style_strip_net_v1",
+  "format": "onnx",
+  "in_channels": 3,
+  "color_space": "RGB",
+  "norm_mean": [
+    0.5,
+    0.5,
+    0.5
+  ],
+  "norm_std": [
+    0.5,
+    0.5,
+    0.5
+  ],
+  "input_height": 48,
+  "width_multiple": 8,
+  "out_stride": 4,
+  "style_classes": [
+    "bold",
+    "italic",
+    "spaced",
+    "rubric",
+    "superscript"
+  ],
+  "script_classes": [
+    "other",
+    "cu",
+    "ru",
+    "el",
+    "la"
+  ],
+  "script_to_typolith_kind": {
+    "cu": "cs",
+    "el": "greek",
+    "la": "latin"
+  },
+  "extra": {
+    "eval": {
+      "arch": "style_strip_net_v1",
+      "version": "v2",
+      "params": 586154,
+      "best_epoch": 22,
+      "train_minutes": 119.98,
+      "val": {
+        "lines": 600,
+        "frames": 103708,
+        "style_frame_f1": {
+          "bold": 0.9863,
+          "italic": 0.9978,
+          "spaced": 0.9975,
+          "rubric": 0.9957,
+          "superscript": 0.9512
+        },
+        "style_frame_f1_macro": 0.9857,
+        "style_span_f1": {
+          "bold": 0.965,
+          "italic": 1.0,
+          "spaced": 1.0,
+          "rubric": 1.0,
+          "superscript": 0.9969
+        },
+        "style_span_f1_macro": 0.9924,
+        "script_acc": 0.9974,
+        "script_frame_f1": {
+          "other": 0.9865,
+          "cu": 0.9983,
+          "ru": 0.9989,
+          "el": 0.9934,
+          "la": 0.9935
+        },
+        "script_frame_f1_macro": 0.9941,
+        "script_span_f1": {
+          "cu": 0.995,
+          "ru": 0.9994,
+          "el": 1.0,
+          "la": 1.0
+        },
+        "script_span_f1_macro": 0.9986,
+        "composite": 0.9923
+      },
+      "real_val": {
+        "lines": 120,
+        "real_script_acc": 0.9948,
+        "real_ru_acc": 0.9977,
+        "real_cu_acc": 0.9919,
+        "known_neg_style_fp_rate": 0.0013
+      }
+    },
+    "onnx": {
+      "onnx_fp32": "typolith_style_v2.onnx",
+      "fp32_mb": 2.253,
+      "max_abs_diff": 1.7e-05,
+      "op_count": 112,
+      "has_expand": false,
+      "has_resize": false,
+      "ops": [
+        "Add",
+        "Conv",
+        "Mul",
+        "ReduceMean",
+        "Sigmoid"
+      ]
+    }
+  }
+}

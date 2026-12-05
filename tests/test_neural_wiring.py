@@ -20,7 +20,9 @@ from typolith.engines.restore_onnx import clear_restore_session_cache, resolve_d
 from typolith.engines.style_onnx import (
     SCRIPT_CLASSES,
     STYLE_CLASSES,
+    OnnxStyleEngine,
     clear_style_session_cache,
+    resolve_default_style_model_path,
 )
 from typolith.exporters import export_project
 from typolith.exporters.tei import TEI_NS
@@ -412,3 +414,63 @@ def test_bundled_restore_model_available_by_default(
     resp = client.get("/api/engines")
     assert resp.status_code == 200
     assert resp.json()["restore_model_available"] is True
+
+
+def test_bundled_style_model_available_by_default(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clear_style_session_cache()
+    monkeypatch.delenv("TYPOLITH_STYLE_MODEL", raising=False)
+    monkeypatch.chdir(tmp_path)
+
+    resolved = resolve_default_style_model_path()
+    assert resolved is not None and resolved.is_file()
+    assert resolved.name == "typolith_style_v2.onnx"
+
+    bundled = Path(__file__).resolve().parents[1] / "src" / "typolith" / "assets" / "models" / "typolith_style_v2.onnx"
+    assert bundled.is_file()
+
+    proj = _create_style_project(tmp_path, "BundledStyleProj")
+    shared_models = tmp_path / "shared_models"
+    shared_models.mkdir(parents=True, exist_ok=True)
+    client = TestClient(create_app(project_dir=proj.root, shared_models_dir=shared_models))
+    resp = client.get("/api/engines")
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["style_model_available"] is True
+    assert all("typolith_style_" not in p for p in body["local_models"])
+
+
+def test_style_decoder_rejects_baseline_superscript_and_midword_cs(tmp_path: Path) -> None:
+    clear_style_session_cache()
+    t_steps = 40
+    st = np.full((1, 5, t_steps), -6.0, dtype=np.float32)
+    st[0, 4, 2:5] = 5.0    # interior "пад" inside "Западной" -> rejected
+    st[0, 4, 7:8] = 5.0    # baseline edge "й" in "Западной" -> rejected by elevation check
+    st[0, 4, 38:40] = 5.0  # trailing footnote digit "1" -> kept by text cue
+
+    sc = np.full((1, 5, t_steps), -4.0, dtype=np.float32)
+    sc[0, 2, :] = 4.0      # ru default
+    sc[0, 1, 14:20] = 9.0  # mid-word cross-space blip across "складзе акадэмікаў" -> rejected
+    sc[0, 1, 28:38] = 9.0  # full CS token "Благодать" -> kept
+
+    style_onnx = _build_synthetic_style_onnx(tmp_path / "typolith_style_v2.onnx", st, sc)
+    engine = OnnxStyleEngine(model_path=style_onnx, allow_missing=False)
+
+    crop = Image.new("RGB", (320, 48), (244, 238, 224))
+    dr = ImageDraw.Draw(crop)
+    # Full baseline dark ink bars across the entire crop so baseline letters are never elevated
+    for x in range(8, 312, 8):
+        dr.rectangle((x, 18, x + 4, 40), fill=(25, 25, 25))
+
+    line = TextLine(
+        id="l_guard",
+        reading_order=0,
+        text="Западной складзе акадэмікаў Благодать 1",
+    )
+    preds = engine.predict_line(line, crop, script_profile="belarusian-hist")
+    super_snips = [p["snippet"] for p in preds if p["kind"] == "superscript"]
+    cs_snips = [p["snippet"] for p in preds if p["kind"] == "cs"]
+
+    assert super_snips == ["1"]
+    assert cs_snips == ["Благодать"]
