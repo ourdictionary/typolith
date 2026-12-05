@@ -72,15 +72,14 @@ def resolve_default_style_model_path(model_path: Path | None = None) -> Path | N
     env_val = os.environ.get("TYPOLITH_STYLE_MODEL", "").strip()
     if env_val:
         env_p = Path(env_val)
-        if env_p.is_file():
-            return env_p
+        return env_p if env_p.is_file() else None
 
     models_dir = Path(__file__).resolve().parents[3] / "models"
     cwd_models_dir = Path.cwd() / "models"
     bundled_models_dir = Path(__file__).resolve().parent.parent / "assets" / "models"
     for cand in (
-        models_dir / "typolith_style_v1.onnx",
         cwd_models_dir / "typolith_style_v1.onnx",
+        models_dir / "typolith_style_v1.onnx",
         bundled_models_dir / "typolith_style_v1.onnx",
     ):
         if cand.is_file():

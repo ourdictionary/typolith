@@ -16,7 +16,7 @@ from PIL import Image, ImageDraw
 
 from typolith.api.app import create_app
 from typolith.engines.preprocess import DEFAULT_RESTORE_MODE, restore_line_crop
-from typolith.engines.restore_onnx import clear_restore_session_cache
+from typolith.engines.restore_onnx import clear_restore_session_cache, resolve_default_restore_model_path
 from typolith.engines.style_onnx import (
     SCRIPT_CLASSES,
     STYLE_CLASSES,
@@ -389,3 +389,26 @@ def test_api_engines_detect_styles_and_recognize_neural(
     )
     assert rec_resp.status_code == 200
     assert rec_resp.json()["page"]["regions"][0]["lines"][0]["text"] == "АБ"
+
+
+def test_bundled_restore_model_available_by_default(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clear_restore_session_cache()
+    monkeypatch.delenv("TYPOLITH_RESTORE_MODEL", raising=False)
+    monkeypatch.chdir(tmp_path)
+
+    resolved = resolve_default_restore_model_path()
+    assert resolved is not None and resolved.is_file()
+    assert resolved.name == "typolith_restore_v1.onnx"
+
+    bundled = Path(__file__).resolve().parents[1] / "src" / "typolith" / "assets" / "models" / "typolith_restore_v1.onnx"
+    assert bundled.is_file()
+
+    proj = _create_style_project(tmp_path, "BundledRestoreProj")
+    shared_models = tmp_path / "shared_models"
+    shared_models.mkdir(parents=True, exist_ok=True)
+    client = TestClient(create_app(project_dir=proj.root, shared_models_dir=shared_models))
+    resp = client.get("/api/engines")
+    assert resp.status_code == 200
+    assert resp.json()["restore_model_available"] is True

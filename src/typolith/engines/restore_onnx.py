@@ -38,15 +38,14 @@ def resolve_default_restore_model_path(model_path: Path | str | None = None) -> 
     env_val = os.environ.get("TYPOLITH_RESTORE_MODEL", "").strip()
     if env_val:
         env_p = Path(env_val)
-        if env_p.is_file():
-            return env_p
+        return env_p if env_p.is_file() else None
 
     models_dir = Path(__file__).resolve().parents[3] / "models"
     cwd_models_dir = Path.cwd() / "models"
     bundled_models_dir = Path(__file__).resolve().parent.parent / "assets" / "models"
     for cand in (
-        models_dir / MODEL_FILENAME,
         cwd_models_dir / MODEL_FILENAME,
+        models_dir / MODEL_FILENAME,
         bundled_models_dir / MODEL_FILENAME,
     ):
         if cand.is_file():

@@ -1,0 +1,57 @@
+{
+  "model_id": "typolith-restore-v1",
+  "arch": "nafnet_lite_restore_v1",
+  "format": "onnx",
+  "in_channels": 3,
+  "out_channels": 3,
+  "color_space": "RGB",
+  "value_range": [
+    0.0,
+    1.0
+  ],
+  "input_name": "image",
+  "output_name": "restored",
+  "input_multiple": 8,
+  "tile_size": 512,
+  "overlap": 48,
+  "extra": {
+    "eval": {
+      "arch": "nafnet_lite_restore_v1",
+      "params": 748251,
+      "best_epoch": 28,
+      "train_minutes": 63.85,
+      "val_metrics": {
+        "samples": 200,
+        "identity_samples": 31,
+        "cinnabar_samples": 78,
+        "psnr": 34.7595,
+        "edge_l1": 0.012828,
+        "cinnabar_rgb_delta": 10.6693,
+        "clean_identity_psnr": 54.3594,
+        "score": 45.7227
+      },
+      "onnx": {
+        "onnx_fp32": "typolith_restore_v1.onnx",
+        "fp32_mb": 3.001,
+        "max_abs_diff": 1e-06,
+        "op_count": 942,
+        "ops": [
+          "Add",
+          "Clip",
+          "Concat",
+          "Constant",
+          "Conv",
+          "Div",
+          "Mul",
+          "ReduceMean",
+          "Resize",
+          "Split",
+          "Sqrt",
+          "Sub"
+        ],
+        "has_expand": false,
+        "has_shape": false
+      }
+    }
+  }
+}
