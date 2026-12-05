@@ -37,12 +37,14 @@ docx = [
 ]
 onnx = [
     "onnxruntime>=1.19",
+    "onnx>=1.16",
 ]
 kraken = [
     "kraken>=7.1",
 ]
 all = [
     "onnxruntime>=1.19",
+    "onnx>=1.16",
     "pymupdf>=1.24",
     "pikepdf>=9.0",
     "fonttools>=4.53",
