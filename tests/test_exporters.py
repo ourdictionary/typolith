@@ -608,3 +608,69 @@ def test_reprint_pdf_bold_stroke_and_mixed_font_cluster_split(tmp_path: Path) ->
         assert stroke_widths and max(stroke_widths) <= 0.8
 
 
+def test_superscript_in_markdown_and_reprint_pdf(tmp_path: Path) -> None:
+    from typolith.exporters.markdown import format_line_markdown
+
+    ln_sup = TextLine(
+        id="p0001_lsup",
+        reading_order=0,
+        text="слово1 далее",
+        styles=[
+            ColorSpan(offset=5, length=1, color="#5B4B8A", kind="superscript"),
+            ColorSpan(offset=0, length=6, color="#000000", kind="bold"),
+        ],
+    )
+    assert format_line_markdown(ln_sup, include_rubric_html=True) == "**слово**<sup>**1**</sup> далее"
+    assert format_line_markdown(ln_sup, include_rubric_html=False) == "**слово****1** далее"
+
+    proj_dir = tmp_path / "sup_reprint"
+    proj = TypolithProject.create_project(proj_dir, name="Sup Reprint", script_profile="pre-1918")
+    img_p = tmp_path / "sup1.png"
+    Image.new("RGB", (900, 300), (255, 255, 255)).save(img_p)
+    proj.import_source(img_p)
+
+    pg = proj.get_page("p0001")
+    pg.regions = [
+        TextRegion(
+            id="p0001_r1",
+            reading_order=0,
+            region_type="paragraph",
+            polygon=[(40, 20), (800, 20), (800, 120), (40, 120)],
+            lines=[
+                TextLine(
+                    id="p0001_l1",
+                    reading_order=0,
+                    baseline=[(40, 80), (800, 80)],
+                    polygon=[(40, 40), (800, 40), (800, 90), (40, 90)],
+                    text="Примечание1 текст",
+                    conf=0.97,
+                    status="verified",
+                    styles=[ColorSpan(offset=10, length=1, color="#5B4B8A", kind="superscript")],
+                )
+            ],
+        )
+    ]
+    proj.save_page(pg)
+
+    out_pdf = tmp_path / "sup_reprint.pdf"
+    export_project(proj, "reprint-pdf", out_pdf, dpi=300, paper="white")
+    assert out_pdf.is_file()
+
+    doc = pymupdf.open(out_pdf)
+    text_dict = doc[0].get_text("dict")
+    doc.close()
+
+    spans = [
+        sp
+        for blk in text_dict.get("blocks", [])
+        for line in blk.get("lines", [])
+        for sp in line.get("spans", [])
+        if sp.get("text", "").strip()
+    ]
+    norm_spans = [sp for sp in spans if "Примечание" in sp["text"]]
+    sup_spans = [sp for sp in spans if "1" in sp["text"] and "Примечание" not in sp["text"]]
+    assert norm_spans and sup_spans
+    assert sup_spans[0]["size"] < norm_spans[0]["size"]
+    assert sup_spans[0]["origin"][1] < norm_spans[0]["origin"][1]
+
+

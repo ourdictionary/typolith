@@ -38,7 +38,7 @@ def format_line_markdown(line: TextLine, include_rubric_html: bool = True) -> st
         chunk = text[a:b]
         active = [sp for sp in valid_spans if sp.offset <= a and (sp.offset + sp.length) >= b]
         kinds = {sp.kind for sp in active}
-        if "bold" in kinds or "italic" in kinds:
+        if "bold" in kinds or "italic" in kinds or (include_rubric_html and "superscript" in kinds):
             lead = len(chunk) - len(chunk.lstrip())
             trail = len(chunk) - len(chunk.rstrip())
             core = chunk[lead : len(chunk) - trail if trail else len(chunk)]
@@ -47,6 +47,8 @@ def format_line_markdown(line: TextLine, include_rubric_html: bool = True) -> st
                     core = f"**{core}**"
                 if "italic" in kinds:
                     core = f"*{core}*"
+                if include_rubric_html and "superscript" in kinds:
+                    core = f"<sup>{core}</sup>"
                 chunk = (
                     chunk[:lead]
                     + core

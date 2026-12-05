@@ -236,3 +236,82 @@ def test_cli_batch_scope_range_and_verified_protection(tmp_path: Path, capsys) -
     assert out2["pages"] == 2
     assert out2["processed"] == 2
     assert out2["skipped_verified"] == []
+
+
+def test_cli_batch_extra_exports_and_dehyphenate(tmp_path: Path, capsys) -> None:
+    import zipfile
+    from lxml import etree
+
+    proj_dir, proj = _make_sample_project(tmp_path, n_pages=1)
+    page = proj.get_page("p0001")
+    page.regions = [
+        TextRegion(
+            id="p0001_r1",
+            reading_order=0,
+            region_type="paragraph",
+            polygon=[(30, 20), (440, 20), (440, 140), (30, 140)],
+            lines=[
+                TextLine(
+                    id="p0001_l01",
+                    reading_order=0,
+                    baseline=[(30, 66), (430, 66)],
+                    polygon=[(30, 35), (430, 35), (430, 68), (30, 68)],
+                    text="БОГ, назоўнік слоў-",
+                    conf=0.96,
+                    status="verified",
+                ),
+                TextLine(
+                    id="p0001_l02",
+                    reading_order=1,
+                    baseline=[(30, 126), (400, 126)],
+                    polygon=[(30, 95), (400, 95), (400, 128), (30, 128)],
+                    text="нік беларускі",
+                    conf=0.96,
+                    status="verified",
+                ),
+            ],
+        )
+    ]
+    page.status = "verified"
+    proj.save_page(page)
+    capsys.readouterr()
+
+    out_tei = tmp_path / "exports" / "book.tei.xml"
+    out_lex0 = tmp_path / "exports" / "book.lex0.tei.xml"
+    out_reader = tmp_path / "exports" / "reader.zip"
+
+    rc = cli_main(
+        [
+            "batch",
+            str(proj_dir),
+            "--scope",
+            "all",
+            "--steps",
+            "segment_only",
+            "--backend",
+            "projection",
+            "--export-tei",
+            str(out_tei),
+            "--export-tei-lex0",
+            str(out_lex0),
+            "--export-html-reader",
+            str(out_reader),
+            "--dehyphenate",
+        ]
+    )
+    assert rc == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert set(payload["exports"]) >= {"tei", "tei_lex0", "html_reader"}
+
+    assert out_tei.is_file() and out_tei.stat().st_size > 0
+    tei_root = etree.fromstring(out_tei.read_bytes())
+    assert "слоўнік" in "".join(tei_root.itertext())
+
+    assert out_lex0.is_file() and out_lex0.stat().st_size > 0
+    lex0_root = etree.fromstring(out_lex0.read_bytes())
+    assert "слоўнік" in "".join(lex0_root.itertext())
+
+    assert out_reader.is_file() and out_reader.stat().st_size > 0
+    with zipfile.ZipFile(out_reader) as zf:
+        assert {"index.html", "data.js"}.issubset(set(zf.namelist()))
+        assert "слоўнік" in zf.read("data.js").decode("utf-8")

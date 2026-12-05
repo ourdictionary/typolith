@@ -430,9 +430,25 @@ def _cmd_batch(args: argparse.Namespace) -> int:
     if args.export_alto:
         exports["alto"] = export_project(proj, "alto", Path(args.export_alto))
     if args.export_docx:
-        exports["docx"] = export_project(proj, "docx", Path(args.export_docx))
+        exports["docx"] = export_project(
+            proj, "docx", Path(args.export_docx), dehyphenate=args.dehyphenate
+        )
     if args.export_md:
-        exports["markdown"] = export_project(proj, "markdown", Path(args.export_md))
+        exports["markdown"] = export_project(
+            proj, "markdown", Path(args.export_md), dehyphenate=args.dehyphenate
+        )
+    if args.export_tei:
+        exports["tei"] = export_project(
+            proj, "tei", Path(args.export_tei), dehyphenate=args.dehyphenate
+        )
+    if args.export_tei_lex0:
+        exports["tei_lex0"] = export_project(
+            proj, "tei-lex0", Path(args.export_tei_lex0), dehyphenate=args.dehyphenate
+        )
+    if args.export_html_reader:
+        exports["html_reader"] = export_project(
+            proj, "html-reader", Path(args.export_html_reader), dehyphenate=args.dehyphenate
+        )
 
     print(
         json.dumps(
@@ -972,6 +988,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_bat.add_argument("--export-alto", default=None, help="Optional ALTO 4.4 folder or .zip output path")
     p_bat.add_argument("--export-docx", default=None, help="Optional DOCX output path")
     p_bat.add_argument("--export-md", default=None, help="Optional Markdown output path")
+    p_bat.add_argument("--export-tei", default=None, help="Optional TEI P5 XML output path")
+    p_bat.add_argument("--export-tei-lex0", default=None, help="Optional TEI Lex-0 dictionary XML output path")
+    p_bat.add_argument("--export-html-reader", default=None, help="Optional Offline HTML Reader .zip output path")
+    p_bat.add_argument(
+        "--dehyphenate",
+        action="store_true",
+        help="Join end-of-line broken words in DOCX, Markdown, TEI, TEI Lex-0, and HTML Reader exports",
+    )
     p_bat.set_defaults(func=_cmd_batch)
 
     p_qa = sub.add_parser("qa", help="Run document QA checks (homoglyphs, dangling marks, empty/stub lines)")

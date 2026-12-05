@@ -517,7 +517,7 @@ def _parse_hex_rgb_float(color: str) -> tuple[float, float, float]:
 def _split_line_runs(
     line: TextLine,
     default_color: tuple[float, float, float],
-) -> list[tuple[str, tuple[float, float, float], bool, bool, bool]]:
+) -> list[tuple[str, tuple[float, float, float], bool, bool, bool, bool]]:
     """Split line.text by ColorSpan boundaries, preserving color and style flags before trimming."""
     text = line.text
     n = len(text)
@@ -525,7 +525,7 @@ def _split_line_runs(
         return []
 
     if not line.styles:
-        return [(text.strip(), default_color, False, False, False)]
+        return [(text.strip(), default_color, False, False, False, False)]
 
     boundaries = {0, n}
     valid: list[ColorSpan] = []
@@ -538,10 +538,10 @@ def _split_line_runs(
             valid.append(sp)
 
     if not valid:
-        return [(text.strip(), default_color, False, False, False)]
+        return [(text.strip(), default_color, False, False, False, False)]
 
     pts = sorted(boundaries)
-    runs: list[tuple[str, tuple[float, float, float], bool, bool, bool]] = []
+    runs: list[tuple[str, tuple[float, float, float], bool, bool, bool, bool]] = []
     for a, b in zip(pts, pts[1:]):
         chunk = text[a:b]
         active = [sp for sp in valid if sp.offset <= a and (sp.offset + sp.length) >= b]
@@ -550,23 +550,24 @@ def _split_line_runs(
         is_bold = any(sp.kind == "bold" for sp in active)
         is_italic = any(sp.kind == "italic" for sp in active)
         is_spaced = any(sp.kind == "spaced" for sp in active)
-        if runs and runs[-1][1:] == (col, is_bold, is_italic, is_spaced):
-            runs[-1] = (runs[-1][0] + chunk, col, is_bold, is_italic, is_spaced)
+        is_superscript = any(sp.kind == "superscript" for sp in active)
+        if runs and runs[-1][1:] == (col, is_bold, is_italic, is_spaced, is_superscript):
+            runs[-1] = (runs[-1][0] + chunk, col, is_bold, is_italic, is_spaced, is_superscript)
         else:
-            runs.append((chunk, col, is_bold, is_italic, is_spaced))
+            runs.append((chunk, col, is_bold, is_italic, is_spaced, is_superscript))
 
     # Strip leading/trailing whitespace safely without shifting ColorSpan offsets earlier
     while runs and not runs[0][0].strip():
         runs.pop(0)
     if runs:
-        t0, c0, b0, i0, s0 = runs[0]
-        runs[0] = (t0.lstrip(), c0, b0, i0, s0)
+        t0, c0, b0, i0, s0, sup0 = runs[0]
+        runs[0] = (t0.lstrip(), c0, b0, i0, s0, sup0)
     while runs and not runs[-1][0].strip():
         runs.pop()
     if runs:
-        tn, cn, bn, in_, sn = runs[-1]
-        runs[-1] = (tn.rstrip(), cn, bn, in_, sn)
-    return [(txt, col, bd, it, spc) for txt, col, bd, it, spc in runs if txt]
+        tn, cn, bn, in_, sn, supn = runs[-1]
+        runs[-1] = (tn.rstrip(), cn, bn, in_, sn, supn)
+    return [(txt, col, bd, it, spc, sup) for txt, col, bd, it, spc, sup in runs if txt]
 
 
 def _clamp_fontsize(val: float) -> float:
@@ -824,26 +825,27 @@ def export_reprint_pdf(
                     target_w = max(8.0, float(x1 - x0) * scale)
 
                     tokenized_runs: list[
-                        tuple[str, tuple[float, float, float], bool, bool, bool, list[tuple[str, int]]]
+                        tuple[str, tuple[float, float, float], bool, bool, bool, bool, list[tuple[str, int]]]
                     ] = []
                     primary_fobj = slot_fonts[0][2] if slot_fonts else None
                     natural_w = 0.0
-                    for run_txt, run_color, is_bold, is_italic, is_spaced in runs:
+                    for run_txt, run_color, is_bold, is_italic, is_spaced, is_superscript in runs:
+                        run_fs = max(4.5, fs * 0.72) if is_superscript else fs
                         tok_list: list[tuple[str, int]] = []
                         for tok in _TOKEN_WS_RE.findall(run_txt):
                             if tok.isspace() or not slot_fonts:
                                 slot_idx = 0
                                 fobj = primary_fobj
-                                natural_w += _measure_token_with_spacing(tok, fobj, fs, is_spaced)
+                                natural_w += _measure_token_with_spacing(tok, fobj, run_fs, is_spaced)
                                 tok_list.append((tok, slot_idx))
                             else:
                                 for sub_tok, chosen in _split_token_by_font(tok, font_paths, cmaps):
                                     slot_idx = chosen if chosen in slot_fonts else 0
                                     fobj = slot_fonts[slot_idx][2]
-                                    natural_w += _measure_token_with_spacing(sub_tok, fobj, fs, is_spaced)
+                                    natural_w += _measure_token_with_spacing(sub_tok, fobj, run_fs, is_spaced)
                                     tok_list.append((sub_tok, slot_idx))
                         tokenized_runs.append(
-                            (run_txt, run_color, is_bold, is_italic, is_spaced, tok_list)
+                            (run_txt, run_color, is_bold, is_italic, is_spaced, is_superscript, tok_list)
                         )
 
                     sx = 1.0
@@ -855,10 +857,11 @@ def export_reprint_pdf(
                             # Shrink font size first so horizontal glyph compression stays >= 0.72
                             active_fs = max(5.0, fs * (ratio / 0.72))
                             new_w = 0.0
-                            for _rt, _rc, _bd, _it, is_spc, tok_list in tokenized_runs:
+                            for _rt, _rc, _bd, _it, is_spc, is_sup, tok_list in tokenized_runs:
+                                run_active_fs = max(4.5, active_fs * 0.72) if is_sup else active_fs
                                 for tok, slot_idx in tok_list:
                                     fobj = slot_fonts[slot_idx][2] if slot_fonts else None
-                                    new_w += _measure_token_with_spacing(tok, fobj, active_fs, is_spc)
+                                    new_w += _measure_token_with_spacing(tok, fobj, run_active_fs, is_spc)
                             sx = min(1.0, target_w / max(1.0, new_w))
                         else:
                             sx = ratio
@@ -869,7 +872,7 @@ def export_reprint_pdf(
                     ):
                         gap_tokens = [
                             tok
-                            for _rt, _rc, _bd, _it, _spc, tok_list in tokenized_runs
+                            for _rt, _rc, _bd, _it, _spc, _sup, tok_list in tokenized_runs
                             for tok, _si in tok_list
                             if tok.isspace()
                         ]
@@ -878,10 +881,12 @@ def export_reprint_pdf(
 
                     cursor_x = float(x0) * scale
                     exported_lines += 1
-                    for _run_txt, run_color, is_bold, is_italic, is_spaced, tok_list in tokenized_runs:
+                    for _run_txt, run_color, is_bold, is_italic, is_spaced, is_superscript, tok_list in tokenized_runs:
+                        draw_fs = max(4.5, active_fs * 0.72) if is_superscript else active_fs
+                        draw_y = (pdf_y - 0.30 * active_fs) if is_superscript else pdf_y
                         for tok, slot_idx in tok_list:
                             fobj = slot_fonts[slot_idx][2] if slot_fonts else None
-                            tok_w = _measure_token_with_spacing(tok, fobj, active_fs, is_spaced) * sx
+                            tok_w = _measure_token_with_spacing(tok, fobj, draw_fs, is_spaced) * sx
                             if tok.isspace():
                                 cursor_x += tok_w + extra_gap
                                 continue
@@ -904,17 +909,17 @@ def export_reprint_pdf(
                                 for ch_idx, ch in enumerate(tok_clusters):
                                     ch_morph = (
                                         (
-                                            pymupdf.Point(char_x, pdf_y),
+                                            pymupdf.Point(char_x, draw_y),
                                             pymupdf.Matrix(sx, 0.0, shear, 1.0, 0.0, 0.0),
                                         )
                                         if need_morph
                                         else None
                                     )
                                     pdf_page.insert_text(
-                                        pymupdf.Point(char_x, pdf_y),
+                                        pymupdf.Point(char_x, draw_y),
                                         ch,
                                         fontname=font_name,
-                                        fontsize=active_fs,
+                                        fontsize=draw_fs,
                                         color=run_color,
                                         render_mode=2 if is_bold else 0,
                                         morph=ch_morph,
@@ -922,23 +927,23 @@ def export_reprint_pdf(
                                     )
                                     segments_for_page.append(ch)
                                     exported_runs += 1
-                                    char_x += _measure_text(ch, fobj, active_fs) * sx + (
-                                        0.10 * active_fs * sx if ch_idx + 1 < len(tok_clusters) else 0.0
+                                    char_x += _measure_text(ch, fobj, draw_fs) * sx + (
+                                        0.10 * draw_fs * sx if ch_idx + 1 < len(tok_clusters) else 0.0
                                     )
                             else:
                                 morph = (
                                     (
-                                        pymupdf.Point(cursor_x, pdf_y),
+                                        pymupdf.Point(cursor_x, draw_y),
                                         pymupdf.Matrix(sx, 0.0, shear, 1.0, 0.0, 0.0),
                                     )
                                     if need_morph
                                     else None
                                 )
                                 pdf_page.insert_text(
-                                    pymupdf.Point(cursor_x, pdf_y),
+                                    pymupdf.Point(cursor_x, draw_y),
                                     draw_arg,
                                     fontname=font_name,
-                                    fontsize=active_fs,
+                                    fontsize=draw_fs,
                                     color=run_color,
                                     render_mode=2 if is_bold else 0,
                                     morph=morph,
