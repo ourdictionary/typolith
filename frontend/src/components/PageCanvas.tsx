@@ -17,8 +17,10 @@ import {
   PlusSquare,
   Rows2,
   ScanText,
+  Sparkles,
   Spline,
   Trash2,
+  Wand2,
   ZoomIn,
   ZoomOut,
 } from "lucide-react";
@@ -26,9 +28,11 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { Messages } from "../i18n";
 import { pageImageUrl } from "../platform";
 import type {
+  CanvasImageView,
   CanvasTool,
   LineStatus,
   Page,
+  PageScanStatus,
   Point,
   RegionType,
   TextLine,
@@ -45,6 +49,11 @@ interface PageCanvasProps {
   selectedLineId: string | null;
   tool: CanvasTool;
   modalOpen?: boolean;
+  scanStatus?: PageScanStatus | null;
+  imageView?: CanvasImageView;
+  imageVersion?: number;
+  busy?: boolean;
+  canFullProcess?: boolean;
   t: Messages;
   onChangeTool: (tool: CanvasTool) => void;
   onSelectLine: (lineId: string) => void;
@@ -61,6 +70,9 @@ interface PageCanvasProps {
   onSplitLine: (lineId: string, axis: "horizontal" | "vertical") => Promise<void>;
   onMergeLine: (lineId: string) => Promise<void>;
   onSegmentCurrent?: () => void;
+  onFullProcessCurrent?: () => void;
+  onChangeImageView?: (view: CanvasImageView) => void;
+  onQuickEnhanceCurrent?: (mode: "light" | "deep") => void;
   onOpenImport: () => void;
 }
 
@@ -171,6 +183,11 @@ export function PageCanvas({
   selectedLineId,
   tool,
   modalOpen = false,
+  scanStatus = null,
+  imageView = "auto",
+  imageVersion = 0,
+  busy = false,
+  canFullProcess = false,
   t,
   onChangeTool,
   onSelectLine,
@@ -184,10 +201,14 @@ export function PageCanvas({
   onSplitLine,
   onMergeLine,
   onSegmentCurrent,
+  onFullProcessCurrent,
+  onChangeImageView,
+  onQuickEnhanceCurrent,
   onOpenImport,
 }: PageCanvasProps) {
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const activeBmpRef = useRef<ImageBitmap | null>(null);
 
   const [bitmapEntry, setBitmapEntry] = useState<{ pageId: string; bmp: ImageBitmap } | null>(null);
   const bitmap = page && bitmapEntry?.pageId === page.id ? bitmapEntry.bmp : null;
@@ -324,16 +345,25 @@ export function PageCanvas({
     return () => window.removeEventListener("keydown", onCanvasKey);
   }, [modalOpen, fitWidth, fitPage]);
 
+  useEffect(() => {
+    return () => {
+      activeBmpRef.current?.close();
+      activeBmpRef.current = null;
+    };
+  }, []);
+
   // Load bitmap for active page
   useEffect(() => {
     let cancelled = false;
-    let loaded: ImageBitmap | null = null;
-    setBitmapEntry(null);
     if (!page) {
+      activeBmpRef.current?.close();
+      activeBmpRef.current = null;
+      setBitmapEntry(null);
       return;
     }
     const targetPageId = page.id;
-    fetch(pageImageUrl(targetPageId))
+    setBitmapEntry((prev) => (prev && prev.pageId === targetPageId ? prev : null));
+    fetch(pageImageUrl(targetPageId, imageView, imageVersion))
       .then((res) => res.blob())
       .then((blob) => createImageBitmap(blob))
       .then((bmp) => {
@@ -341,7 +371,10 @@ export function PageCanvas({
           bmp.close();
           return;
         }
-        loaded = bmp;
+        if (activeBmpRef.current && activeBmpRef.current !== bmp) {
+          activeBmpRef.current.close();
+        }
+        activeBmpRef.current = bmp;
         setBitmapEntry({ pageId: targetPageId, bmp });
       })
       .catch(() => {
@@ -349,12 +382,8 @@ export function PageCanvas({
       });
     return () => {
       cancelled = true;
-      if (loaded) {
-        loaded.close();
-        loaded = null;
-      }
     };
-  }, [page?.id]);
+  }, [page?.id, imageView, imageVersion]);
 
   // Auto-fit width when switching pages
   useEffect(() => {
@@ -799,6 +828,54 @@ export function PageCanvas({
               )}
             </span>
           )}
+          {scanStatus?.enhanced && onChangeImageView && (
+            <div className="canvas-view-toggle" role="group" aria-label={t.scanViewCleaned}>
+              <button
+                type="button"
+                className={imageView === "original" ? "canvas-view-btn active" : "canvas-view-btn"}
+                onClick={() => onChangeImageView("original")}
+              >
+                {t.scanViewOriginal}
+              </button>
+              <button
+                type="button"
+                className={imageView !== "original" ? "canvas-view-btn active" : "canvas-view-btn"}
+                onClick={() => onChangeImageView("enhanced")}
+              >
+                {t.scanViewCleaned}
+              </button>
+              <span className="canvas-view-tag">
+                {scanStatus.mode === "deep" ? t.scanModeDeepTag : t.scanModeLightTag}
+              </span>
+            </div>
+          )}
+          {!scanStatus?.enhanced &&
+            scanStatus?.recommended_mode &&
+            scanStatus.recommended_mode !== "none" &&
+            onQuickEnhanceCurrent && (
+              <button
+                type="button"
+                className="scan-hint-chip"
+                disabled={busy}
+                onClick={() => onQuickEnhanceCurrent(scanStatus.recommended_mode === "deep" ? "deep" : "light")}
+                title={scanStatus.recommended_mode === "deep" ? t.scanEnhanceDeepTip : t.scanEnhanceLightTip}
+              >
+                <Wand2 size={12} />
+                <span>
+                  {scanStatus.issues.includes("bleedthrough")
+                    ? t.scanHintBleed
+                    : scanStatus.issues.includes("dark")
+                      ? t.scanHintDark
+                      : t.scanHintShadows}
+                </span>
+                <strong>
+                  ·{" "}
+                  {scanStatus.recommended_mode === "deep"
+                    ? t.scanHintActionDeep
+                    : t.scanHintActionLight}
+                </strong>
+              </button>
+            )}
           {tool === "draw" && <span className="tool-hint-pill">{t.drawHint}</span>}
           {tool === "edit" && <span className="tool-hint-pill">{t.editHint}</span>}
         </div>
@@ -905,11 +982,32 @@ export function PageCanvas({
         />
       </div>
 
-      {allLines.length === 0 && onSegmentCurrent && (
-        <button type="button" className="btn-primary canvas-empty-cta" onClick={onSegmentCurrent}>
-          <ScanText size={16} />
-          <span>{t.segmentNowBtn}</span>
-        </button>
+      {allLines.length === 0 && (onFullProcessCurrent || onSegmentCurrent) && (
+        <div className="canvas-empty-cta-group">
+          {canFullProcess && onFullProcessCurrent && (
+            <button
+              type="button"
+              className="btn-primary canvas-empty-cta-btn"
+              disabled={busy}
+              title={t.processPageFullTip}
+              onClick={onFullProcessCurrent}
+            >
+              <Sparkles size={16} />
+              <span>{t.processPageFullBtn}</span>
+            </button>
+          )}
+          {onSegmentCurrent && (
+            <button
+              type="button"
+              className={canFullProcess && onFullProcessCurrent ? "tb-btn canvas-empty-cta-secondary" : "btn-primary canvas-empty-cta-btn"}
+              disabled={busy}
+              onClick={onSegmentCurrent}
+            >
+              <ScanText size={16} />
+              <span>{canFullProcess && onFullProcessCurrent ? t.segmentOnlyBtn : t.segmentNowBtn}</span>
+            </button>
+          )}
+        </div>
       )}
 
       {hoveredLine && !drawBox && (

@@ -26,6 +26,7 @@ interface LineStripEditorProps {
   lang?: LangCode;
   heightPx: number;
   editorFontSize: number;
+  imageVersion?: number;
   modalOpen?: boolean;
   t: Messages;
   onChangeFontSize: (delta: number) => void;
@@ -56,6 +57,7 @@ export function LineStripEditor({
   lang = "en",
   heightPx,
   editorFontSize,
+  imageVersion = 0,
   modalOpen = false,
   t,
   onChangeFontSize,
@@ -269,8 +271,8 @@ export function LineStripEditor({
   );
 
   const cropVersion = useMemo(
-    () => (line ? line.polygon.map((p) => `${p[0]},${p[1]}`).join(";") : ""),
-    [line?.polygon]
+    () => (line ? `${line.polygon.map((p) => `${p[0]},${p[1]}`).join(";")}|v${imageVersion}` : `v${imageVersion}`),
+    [line?.polygon, imageVersion]
   );
 
   if (!pageId || !line) {

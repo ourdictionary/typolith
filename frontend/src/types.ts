@@ -12,6 +12,26 @@ export type FontPreset = "auto" | "academic" | "slavonic" | "sans" | "mono";
 export type PowerMode = "quiet" | "normal" | "max";
 export type RestoreScanMode = "off" | "auto" | "restore" | "neural";
 export type RubricPreprocessMode = "auto" | "off" | "cinnabar";
+export type ScanEnhanceMode = "light" | "deep" | "off";
+export type ScanScope = "current" | "selected" | "all";
+export type CanvasImageView = "auto" | "original" | "enhanced";
+export type ScanQualityIssue = "dark" | "uneven_light" | "bleedthrough";
+
+export interface PageScanStatus {
+  page_id: string;
+  enhanced: boolean;
+  mode: "light" | "deep" | null;
+  used_neural: boolean;
+  updated_at: string | null;
+  bg_luma_before?: number | null;
+  bg_luma_after?: number | null;
+  issues: ScanQualityIssue[];
+  recommended_mode: "none" | "light" | "deep";
+  has_cinnabar: boolean;
+  bg_p90?: number | null;
+  uneven_span?: number | null;
+  bleed_fraction?: number | null;
+}
 export type RegionType =
   | "paragraph"
   | "heading"
@@ -81,6 +101,7 @@ export interface PageSummary {
   line_count: number;
   flagged_count: number;
   verified_count: number;
+  enhanced_mode?: "light" | "deep" | null;
 }
 
 export interface ProjectStats {
@@ -216,6 +237,8 @@ export interface RecognizeResponse {
   engine: string;
   stats: ProjectStats;
   arbitration?: ArbitrationReport | null;
+  styles_applied?: number;
+  style_engine?: string | null;
 }
 
 export interface BatchResponse {

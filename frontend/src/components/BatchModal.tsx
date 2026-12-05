@@ -54,7 +54,7 @@ export function BatchModal({
   const [modelPath, setModelPath] = useState<string>(defaultModel);
   const [powerMode, setPowerMode] = useState<PowerMode>(defaultPowerMode);
   const [restoreScan, setRestoreScan] = useState<RestoreScanMode>(defaultRestoreScan);
-  const [detectStyles, setDetectStyles] = useState(false);
+  const [detectStyles, setDetectStyles] = useState(true);
   const [overwriteVerified, setOverwriteVerified] = useState(false);
 
   const [running, setRunning] = useState(false);

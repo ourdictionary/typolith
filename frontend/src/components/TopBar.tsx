@@ -6,6 +6,7 @@ import {
   Columns2,
   Cpu,
   Download,
+  Eraser,
   FilePlus2,
   Files,
   FileText,
@@ -18,12 +19,15 @@ import {
   Maximize2,
   Moon,
   Redo2,
+  RotateCcw,
   ScanText,
   Settings2,
   Sparkles,
   Sun,
   Target,
+  Type,
   Undo2,
+  Wand2,
 } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { Messages } from "../i18n";
@@ -36,10 +40,14 @@ import type {
   EnginesInfo,
   LangCode,
   LayoutBackend,
+  PageScanStatus,
   PageSummary,
   PowerMode,
   ProjectInfo,
   RestoreScanMode,
+  RubricPreprocessMode,
+  ScanEnhanceMode,
+  ScanScope,
   ThemeMode,
   WorkspaceMode,
 } from "../types";
@@ -61,6 +69,9 @@ interface TopBarProps {
   autoVerifyAgree: boolean;
   powerMode: PowerMode;
   restoreScan: RestoreScanMode;
+  rubricPreprocess: RubricPreprocessMode;
+  autoDetectStyles: boolean;
+  activeScanStatus: PageScanStatus | null;
   busyAction: string | null;
   workspaceMode: WorkspaceMode;
   canUndo: boolean;
@@ -75,6 +86,10 @@ interface TopBarProps {
   onChangeAutoVerifyAgree: (enabled: boolean) => void;
   onChangePowerMode: (mode: PowerMode) => void;
   onChangeRestoreScan: (mode: RestoreScanMode) => void;
+  onChangeRubricPreprocess: (mode: RubricPreprocessMode) => void;
+  onChangeAutoDetectStyles: (enabled: boolean) => void;
+  onEnhancePages: (scope: ScanScope, mode: ScanEnhanceMode) => void;
+  onDetectStylesScope: (scope: ScanScope) => void;
   onSegmentCurrent: () => void;
   onSegmentSelected: () => void;
   onSegmentAll: () => void;
@@ -113,6 +128,9 @@ export function TopBar({
   autoVerifyAgree,
   powerMode,
   restoreScan,
+  rubricPreprocess,
+  autoDetectStyles,
+  activeScanStatus,
   busyAction,
   workspaceMode,
   canUndo,
@@ -127,6 +145,10 @@ export function TopBar({
   onChangeAutoVerifyAgree,
   onChangePowerMode,
   onChangeRestoreScan,
+  onChangeRubricPreprocess,
+  onChangeAutoDetectStyles,
+  onEnhancePages,
+  onDetectStylesScope,
   onSegmentCurrent,
   onSegmentSelected,
   onSegmentAll,
@@ -149,8 +171,15 @@ export function TopBar({
   onSelectTheme,
   onToggleLang,
 }: TopBarProps) {
-  const [openMenu, setOpenMenu] = useState<"segment" | "recognize" | "theme" | null>(null);
+  const [openMenu, setOpenMenu] = useState<"scan" | "segment" | "recognize" | "theme" | null>(null);
+  const [scanScope, setScanScope] = useState<ScanScope>("current");
   const menuHostRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (scanScope === "selected" && selectedPageIds.length === 0) {
+      setScanScope("current");
+    }
+  }, [scanScope, selectedPageIds.length]);
 
   useEffect(() => {
     const onDocClick = (evt: MouseEvent) => {
@@ -257,6 +286,30 @@ export function TopBar({
   const ocrEstSelected = combineOcrEst(selectedPageSummaries);
   const ocrEstAll = combineOcrEst(pages);
 
+  const selectedWithLinesCount = selectedPageSummaries.filter((p) => p.line_count > 0).length;
+  const allWithLinesCount = pages.filter((p) => p.line_count > 0).length;
+  const hasEnhancedInScope =
+    scanScope === "current"
+      ? Boolean(activeScanStatus?.enhanced)
+      : scanScope === "selected"
+        ? selectedPageSummaries.some((p) => Boolean(p.enhanced_mode))
+        : pages.some((p) => Boolean(p.enhanced_mode));
+  const canEnhanceScope =
+    scanScope === "current"
+      ? Boolean(activePageId)
+      : scanScope === "selected"
+        ? selectedPageSummaries.length > 0
+        : pages.length > 0;
+  const canDetectStylesScope =
+    scanScope === "current"
+      ? Boolean(activePageId && pageHasLines)
+      : scanScope === "selected"
+        ? selectedWithLinesCount > 0
+        : allWithLinesCount > 0;
+  const scanBusy = busyAction === "enhance" || busyAction === "styles";
+  const scanHasActive = Boolean(activeScanStatus?.enhanced);
+  const scanHasHint = !scanHasActive && Boolean(activeScanStatus?.recommended_mode && activeScanStatus.recommended_mode !== "none");
+
   return (
     <header className="studio-topbar" ref={menuHostRef}>
       <div className="topbar-brand">
@@ -309,6 +362,162 @@ export function TopBar({
           {busyAction === "import" ? <Loader2 size={17} className="spin" /> : <FilePlus2 size={17} />}
           <span>{t.importBtn}</span>
         </button>
+
+        <div className="dropdown-anchor">
+          <button
+            type="button"
+            className={`tb-btn ${scanBusy ? "is-busy" : ""}`}
+            disabled={busyAction !== null || (project?.stats.pages ?? 0) === 0}
+            onClick={() => setOpenMenu((m) => (m === "scan" ? null : "scan"))}
+            title={t.scanToolsTitle}
+          >
+            {scanBusy ? <Loader2 size={17} className="spin" /> : <Wand2 size={17} />}
+            <span>{t.scanToolsBtn}</span>
+            {scanHasActive && <span className="tb-btn-dot" aria-hidden="true" />}
+            {scanHasHint && <span className="tb-btn-dot tb-btn-dot-warn" aria-hidden="true" />}
+            <ChevronDown size={14} />
+          </button>
+          {openMenu === "scan" && (
+            <div className="popover-menu scan-tools-popover">
+              <div className="popover-label">{t.scanScopeLabel}</div>
+              <div className="segmented-control scan-menu-scope" role="radiogroup" aria-label={t.scanScopeLabel}>
+                <button
+                  type="button"
+                  role="radio"
+                  aria-checked={scanScope === "current"}
+                  className={`seg-btn ${scanScope === "current" ? "active" : ""}`}
+                  disabled={!activePageId}
+                  onClick={() => setScanScope("current")}
+                >
+                  {t.scanScopeCurrent}
+                </button>
+                <button
+                  type="button"
+                  role="radio"
+                  aria-checked={scanScope === "selected"}
+                  className={`seg-btn ${scanScope === "selected" ? "active" : ""}`}
+                  disabled={selectedPageSummaries.length === 0}
+                  onClick={() => setScanScope("selected")}
+                >
+                  {t.scanScopeSelected} ({selectedPageSummaries.length})
+                </button>
+                <button
+                  type="button"
+                  role="radio"
+                  aria-checked={scanScope === "all"}
+                  className={`seg-btn ${scanScope === "all" ? "active" : ""}`}
+                  disabled={pages.length === 0}
+                  onClick={() => setScanScope("all")}
+                >
+                  {t.scanScopeAll} ({pages.length})
+                </button>
+              </div>
+
+              <div className="popover-sep" />
+              <div className="popover-label">{t.scanCleanupSection}</div>
+              <button
+                type="button"
+                className="popover-item popover-item-with-eta"
+                disabled={!canEnhanceScope || busyAction !== null}
+                title={t.scanEnhanceLightTip}
+                onClick={() => {
+                  setOpenMenu(null);
+                  onEnhancePages(scanScope, "light");
+                }}
+              >
+                <span className="popover-item-icon">
+                  <Sun size={15} />
+                  <span>{t.scanEnhanceLight}</span>
+                </span>
+                {scanScope === "current" && activeScanStatus?.enhanced && activeScanStatus.mode === "light" && (
+                  <span className="popover-item-badge">{t.scanActiveBadge}</span>
+                )}
+              </button>
+              <button
+                type="button"
+                className="popover-item popover-item-with-eta"
+                disabled={!canEnhanceScope || busyAction !== null}
+                title={t.scanEnhanceDeepTip}
+                onClick={() => {
+                  setOpenMenu(null);
+                  onEnhancePages(scanScope, "deep");
+                }}
+              >
+                <span className="popover-item-icon">
+                  <Eraser size={15} />
+                  <span>{t.scanEnhanceDeep}</span>
+                </span>
+                {scanScope === "current" && activeScanStatus?.enhanced && activeScanStatus.mode === "deep" && (
+                  <span className="popover-item-badge">{t.scanActiveBadge}</span>
+                )}
+              </button>
+              <button
+                type="button"
+                className="popover-item popover-item-icon"
+                disabled={!canEnhanceScope || !hasEnhancedInScope || busyAction !== null}
+                onClick={() => {
+                  setOpenMenu(null);
+                  onEnhancePages(scanScope, "off");
+                }}
+              >
+                <RotateCcw size={15} />
+                <span>{t.scanRevertOriginal}</span>
+              </button>
+
+              <div className="popover-sep" />
+              <div className="popover-label">{t.scanStylesSection}</div>
+              <button
+                type="button"
+                className="popover-item popover-item-icon"
+                disabled={!canDetectStylesScope || busyAction !== null}
+                onClick={() => {
+                  setOpenMenu(null);
+                  onDetectStylesScope(scanScope);
+                }}
+              >
+                <Type size={15} />
+                <span>{t.scanDetectStylesBtn}</span>
+              </button>
+              <div className="popover-arbitration-box">
+                <label className="popover-arb-check">
+                  <input
+                    type="checkbox"
+                    checked={autoDetectStyles}
+                    onChange={(e) => onChangeAutoDetectStyles(e.target.checked)}
+                  />
+                  <span>{t.scanAutoStylesLabel}</span>
+                </label>
+                <div className="popover-power-row">
+                  <span className="popover-power-label">{t.scanRubricLabel}</span>
+                  <div
+                    className="segmented-control power-mode-seg power-mode-seg-sm"
+                    role="radiogroup"
+                    aria-label={t.scanRubricLabel}
+                  >
+                    {(
+                      [
+                        { value: "auto", label: t.scanRubricAuto },
+                        { value: "cinnabar", label: t.scanRubricForce },
+                        { value: "off", label: t.scanRubricOff },
+                      ] as const
+                    ).map((opt) => (
+                      <button
+                        key={opt.value}
+                        type="button"
+                        role="radio"
+                        aria-checked={rubricPreprocess === opt.value}
+                        className={`seg-btn ${rubricPreprocess === opt.value ? "active" : ""}`}
+                        onClick={() => onChangeRubricPreprocess(opt.value)}
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              </div>
+            </div>
+          )}
+        </div>
 
         <div className="dropdown-anchor">
           <button
@@ -476,6 +685,14 @@ export function TopBar({
                       ariaLabel={t.restoreScanLabel}
                     />
                   </div>
+                  <label className="popover-arb-check" style={{ margin: "6px 2px 4px" }}>
+                    <input
+                      type="checkbox"
+                      checked={autoDetectStyles}
+                      onChange={(e) => onChangeAutoDetectStyles(e.target.checked)}
+                    />
+                    <span>{t.scanAutoStylesLabel}</span>
+                  </label>
                   {secondaryModelOptions.length > 0 && (
                     <div className="popover-arbitration-box">
                       <label className="popover-arb-check">

@@ -1,3 +1,5 @@
+import type { CanvasImageView } from "./types";
+
 /**
  * Transport adapter isolating backend HTTP/asset calls so the exact same React UI
  * runs over localhost FastAPI or inside a desktop wrapper.
@@ -13,12 +15,30 @@ export function apiUrl(path: string): string {
   return `${getApiBase()}${path}`;
 }
 
-export function pageImageUrl(pageId: string): string {
-  return apiUrl(`/api/pages/${encodeURIComponent(pageId)}/image`);
+export function pageImageUrl(
+  pageId: string,
+  view: CanvasImageView = "auto",
+  version?: number | string
+): string {
+  const base = `/api/pages/${encodeURIComponent(pageId)}/image?view=${encodeURIComponent(view)}`;
+  return apiUrl(
+    version !== undefined && version !== ""
+      ? `${base}&v=${encodeURIComponent(String(version))}`
+      : base
+  );
 }
 
-export function pageThumbUrl(pageId: string, maxWidth = 180): string {
-  return apiUrl(`/api/pages/${encodeURIComponent(pageId)}/thumb?max_width=${maxWidth}`);
+export function pageThumbUrl(
+  pageId: string,
+  maxWidth = 180,
+  version?: number | string
+): string {
+  const base = `/api/pages/${encodeURIComponent(pageId)}/thumb?max_width=${maxWidth}`;
+  return apiUrl(
+    version !== undefined && version !== ""
+      ? `${base}&v=${encodeURIComponent(String(version))}`
+      : base
+  );
 }
 
 export function lineCropUrl(

@@ -33,6 +33,7 @@ import {
   recordSegmentSample,
 } from "./runtimeEstimate";
 import type {
+  CanvasImageView,
   CanvasTool,
   ColorSpan,
   EnginesInfo,
@@ -43,6 +44,7 @@ import type {
   LayoutBackend,
   LineStatus,
   Page,
+  PageScanStatus,
   PageSummary,
   Point,
   PowerMode,
@@ -53,6 +55,8 @@ import type {
   ReprintPaper,
   RestoreScanMode,
   RubricPreprocessMode,
+  ScanEnhanceMode,
+  ScanScope,
   ScriptProfile,
   SearchHit,
   SegmentResponse,
@@ -122,6 +126,9 @@ export default function App() {
     if (saved === "auto" || saved === "off" || saved === "cinnabar") return saved;
     return "auto";
   });
+  const [autoDetectStyles, setAutoDetectStyles] = useState<boolean>(
+    () => localStorage.getItem("typolith_auto_detect_styles") !== "0"
+  );
 
   const t = useMemo(() => getMessages(lang), [lang]);
 
@@ -155,6 +162,10 @@ export default function App() {
   useEffect(() => {
     localStorage.setItem("typolith_rubric_preprocess", rubricPreprocess);
   }, [rubricPreprocess]);
+
+  useEffect(() => {
+    localStorage.setItem("typolith_auto_detect_styles", autoDetectStyles ? "1" : "0");
+  }, [autoDetectStyles]);
 
   const handleChangeFontSize = useCallback((delta: number) => {
     setEditorFontSize((prev) => Math.max(17, Math.min(30, prev + delta)));
@@ -210,6 +221,9 @@ export default function App() {
   const [stopping, setStopping] = useState(false);
   const cancelRunRef = useRef(false);
   const lastCheckedPageRef = useRef<string | null>(null);
+  const [activeScanStatus, setActiveScanStatus] = useState<PageScanStatus | null>(null);
+  const [canvasImageView, setCanvasImageView] = useState<CanvasImageView>("auto");
+  const [imageVersion, setImageVersion] = useState<number>(0);
 
   const [workspaceMode, setWorkspaceMode] = useState<WorkspaceMode>("studio");
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
@@ -284,8 +298,10 @@ export default function App() {
 
   useEffect(() => {
     let cancelled = false;
+    setCanvasImageView("auto");
     if (!activePageId) {
       setActivePage(null);
+      setActiveScanStatus(null);
       return;
     }
     fetch(apiUrl(`/api/pages/${encodeURIComponent(activePageId)}`))
@@ -300,6 +316,14 @@ export default function App() {
       })
       .catch(() => {
         if (!cancelled) setActivePage(null);
+      });
+    fetch(apiUrl(`/api/pages/${encodeURIComponent(activePageId)}/scan-status`))
+      .then((res) => (res.ok ? res.json() : null))
+      .then((st: PageScanStatus | null) => {
+        if (!cancelled) setActiveScanStatus(st);
+      })
+      .catch(() => {
+        if (!cancelled) setActiveScanStatus(null);
       });
     return () => {
       cancelled = true;
@@ -752,6 +776,7 @@ export default function App() {
 
       let processed = 0;
       let doneLines = 0;
+      let stylesApplied = 0;
       let usedEngine = "onnx";
       let stoppedEarly = false;
       let arbSeen = false;
@@ -789,6 +814,8 @@ export default function App() {
             power_mode: powerMode,
             restore_scan: restoreScan,
             rubric_preprocess: rubricPreprocess,
+            detect_styles: autoDetectStyles,
+            use_book_grammar: true,
           };
           if (dualActive) {
             reqBody.secondary_model_path = secondaryModel;
@@ -821,6 +848,7 @@ export default function App() {
 
           processed += 1;
           doneLines += actualLines;
+          stylesApplied += data.styles_applied ?? 0;
 
           if (pid === activePageId) {
             setActivePage(data.page);
@@ -836,14 +864,16 @@ export default function App() {
                   : ""
               }`
             : "";
+        const styleNote =
+          stylesApplied > 0 ? ` · ${stylesApplied} ${t.stylesAppliedShort}` : "";
         if (stoppedEarly) {
-          showNotice(`${t.activityStoppedNotice} (${processed}/${eligibleSummaries.length})${arbNote}`);
+          showNotice(`${t.activityStoppedNotice} (${processed}/${eligibleSummaries.length})${arbNote}${styleNote}`);
         } else if (isSingle) {
-          showNotice(`${usedEngine}: ${doneLines} ${t.linesCount}${arbNote}`);
+          showNotice(`${usedEngine}: ${doneLines} ${t.linesCount}${arbNote}${styleNote}`);
         } else {
           const skipMsg =
             skippedUnsegmented > 0 ? ` (${t.skippedUnsegmentedNote} ${skippedUnsegmented})` : "";
-          showNotice(`${usedEngine}: ${processed} ${t.pagesCount}, ${doneLines} ${t.linesCount}${arbNote}${skipMsg}`);
+          showNotice(`${usedEngine}: ${processed} ${t.pagesCount}, ${doneLines} ${t.linesCount}${arbNote}${styleNote}${skipMsg}`);
         }
       } catch (err) {
         await loadOverview();
@@ -863,6 +893,7 @@ export default function App() {
       powerMode,
       restoreScan,
       rubricPreprocess,
+      autoDetectStyles,
       pages,
       engines,
       activePageId,
@@ -891,6 +922,334 @@ export default function App() {
     if (allIds.length === 0) return;
     await runRecognizePages(allIds);
   }, [selectedModel, pages, runRecognizePages]);
+
+  const resolveScopePageIds = useCallback(
+    (scope: ScanScope): string[] => {
+      if (scope === "current") return activePageId ? [activePageId] : [];
+      if (scope === "selected") {
+        const orderSet = new Set(selectedPageIds);
+        const ordered = pages.map((p) => p.id).filter((id) => orderSet.has(id));
+        return ordered.length > 0 ? ordered : selectedPageIds;
+      }
+      return pages.map((p) => p.id);
+    },
+    [activePageId, selectedPageIds, pages]
+  );
+
+  const handleEnhancePages = useCallback(
+    async (scope: ScanScope, mode: ScanEnhanceMode) => {
+      const targetIds = resolveScopePageIds(scope);
+      if (targetIds.length === 0) return;
+      const isSingle = targetIds.length === 1;
+      const startedAt = Date.now();
+      cancelRunRef.current = false;
+      setStopping(false);
+      setBusyAction("enhance");
+      setError(null);
+
+      let processed = 0;
+      let stoppedEarly = false;
+
+      try {
+        for (let i = 0; i < targetIds.length; i += 1) {
+          if (cancelRunRef.current) {
+            stoppedEarly = true;
+            break;
+          }
+          const pid = targetIds[i];
+          setActivity({
+            kind: "enhance",
+            label:
+              mode === "off"
+                ? isSingle
+                  ? `${t.activityReverting}: ${pid}`
+                  : `${t.activityReverting} (${t.activityPageOf} ${i + 1} ${t.activityOf} ${targetIds.length})`
+                : isSingle
+                  ? `${t.activityEnhancing}: ${pid}`
+                  : `${t.activityEnhancing} (${t.activityPageOf} ${i + 1} ${t.activityOf} ${targetIds.length})`,
+            detail: isSingle ? undefined : pid,
+            current: i + 1,
+            total: targetIds.length,
+            startedAt,
+            estimatedTotalMs: null,
+            completedUnits: i,
+            totalUnits: targetIds.length,
+            cancellable: !isSingle,
+          });
+
+          const res = await fetch(
+            apiUrl(`/api/pages/${encodeURIComponent(pid)}/enhance`),
+            {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ mode, power_mode: powerMode }),
+            }
+          );
+          if (!res.ok) {
+            throw await extractApiError(res, lang, "recognize");
+          }
+          const statusData = (await res.json()) as PageScanStatus;
+          processed += 1;
+          if (pid === activePageId) {
+            setActiveScanStatus(statusData);
+            setCanvasImageView(mode === "off" ? "auto" : "enhanced");
+          }
+        }
+
+        setImageVersion((v) => v + 1);
+        await loadOverview();
+        if (stoppedEarly) {
+          showNotice(`${t.activityStoppedNotice} (${processed}/${targetIds.length})`);
+        } else {
+          const baseMsg = mode === "off" ? t.scanRevertedNotice : t.scanEnhancedNotice;
+          showNotice(isSingle ? baseMsg : `${baseMsg}: ${processed} ${t.pagesCount}`);
+        }
+      } catch (err) {
+        await loadOverview();
+        setError(formatUserError(err, lang, "recognize"));
+      } finally {
+        setBusyAction(null);
+        setActivity(null);
+        setStopping(false);
+        cancelRunRef.current = false;
+      }
+    },
+    [resolveScopePageIds, powerMode, activePageId, loadOverview, showNotice, t, lang]
+  );
+
+  const handleDetectStylesScope = useCallback(
+    async (scope: ScanScope) => {
+      const targetIds = resolveScopePageIds(scope);
+      if (targetIds.length === 0) return;
+      const pageMap = new Map(pages.map((p) => [p.id, p]));
+      const eligibleIds = targetIds.filter((id) => {
+        if (id === activePageId) return pageLines.length > 0;
+        const summary = pageMap.get(id);
+        return Boolean(summary && summary.line_count > 0);
+      });
+      if (eligibleIds.length === 0) {
+        setError(t.noLinesSegmented);
+        return;
+      }
+
+      const isSingle = eligibleIds.length === 1;
+      const startedAt = Date.now();
+      cancelRunRef.current = false;
+      setStopping(false);
+      setBusyAction("styles");
+      setError(null);
+
+      let processed = 0;
+      let totalApplied = 0;
+      let activeUpdated = false;
+      let stoppedEarly = false;
+
+      try {
+        for (let i = 0; i < eligibleIds.length; i += 1) {
+          if (cancelRunRef.current) {
+            stoppedEarly = true;
+            break;
+          }
+          const pid = eligibleIds[i];
+          setActivity({
+            kind: "styles",
+            label: isSingle
+              ? `${t.activityDetectingStyles}: ${pid}`
+              : `${t.activityDetectingStyles} (${t.activityPageOf} ${i + 1} ${t.activityOf} ${eligibleIds.length})`,
+            detail: isSingle ? undefined : pid,
+            current: i + 1,
+            total: eligibleIds.length,
+            startedAt,
+            estimatedTotalMs: null,
+            completedUnits: i,
+            totalUnits: eligibleIds.length,
+            cancellable: !isSingle,
+          });
+
+          const res = await fetch(
+            apiUrl(`/api/pages/${encodeURIComponent(pid)}/detect-styles`),
+            {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                apply: true,
+                analyze_visual: true,
+                use_book_grammar: true,
+              }),
+            }
+          );
+          if (!res.ok) {
+            throw await extractApiError(res, lang, "recognize");
+          }
+          const data = (await res.json()) as { applied?: number };
+          totalApplied += data.applied ?? 0;
+          processed += 1;
+          if (pid === activePageId) activeUpdated = true;
+        }
+
+        if (activeUpdated && activePageId) {
+          const refreshed = (await fetch(
+            apiUrl(`/api/pages/${encodeURIComponent(activePageId)}`)
+          ).then((r) => r.json())) as Page;
+          setActivePage(refreshed);
+        }
+        await loadOverview();
+        if (stoppedEarly) {
+          showNotice(`${t.activityStoppedNotice} (${processed}/${eligibleIds.length})`);
+        } else {
+          showNotice(`${t.stylesDetectedNotice}: ${totalApplied}`);
+        }
+      } catch (err) {
+        await loadOverview();
+        setError(formatUserError(err, lang, "recognize"));
+      } finally {
+        setBusyAction(null);
+        setActivity(null);
+        setStopping(false);
+        cancelRunRef.current = false;
+      }
+    },
+    [resolveScopePageIds, pages, activePageId, pageLines.length, loadOverview, showNotice, t, lang]
+  );
+
+  const handleFullProcessCurrent = useCallback(async () => {
+    if (!activePageId || !selectedModel) return;
+    const pid = activePageId;
+    const segEst = estimateSegmentSeconds(1, layoutBackend, engines);
+    const startedAt = Date.now();
+    cancelRunRef.current = false;
+    setStopping(false);
+    setBusyAction("ocr");
+    setError(null);
+
+    try {
+      setActivity({
+        kind: "segment",
+        label: `${t.activityProcessingPage}: ${pid}`,
+        detail: t.segmentBtn,
+        current: 1,
+        total: 2,
+        startedAt,
+        estimatedTotalMs: segEst.seconds * 1000,
+        completedUnits: 0,
+        totalUnits: 2,
+        cancellable: false,
+      });
+
+      const segT0 = performance.now();
+      const segRes = await fetch(
+        apiUrl(`/api/pages/${encodeURIComponent(pid)}/segment`),
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ backend: layoutBackend }),
+        }
+      );
+      if (!segRes.ok) {
+        throw await extractApiError(segRes, lang, "segment");
+      }
+      recordSegmentSample(layoutBackend, performance.now() - segT0);
+      const segData = (await segRes.json()) as SegmentResponse;
+      const segLines = segData.page.regions.flatMap((r) => r.lines);
+      setActivePage(segData.page);
+      setSelectedLineId(segLines[0]?.id ?? null);
+
+      if (segLines.length === 0) {
+        await loadOverview();
+        showNotice(`${segData.engine}: 0 ${t.linesCount}`);
+        return;
+      }
+
+      const dualActive =
+        dualModelEnabled && Boolean(secondaryModel) && secondaryModel !== selectedModel;
+      const pageForEst: PageSummary = {
+        id: pid,
+        page_index: segData.page.index,
+        image_filename: segData.page.image_filename,
+        width: segData.page.width,
+        height: segData.page.height,
+        status: segData.page.status,
+        line_count: segLines.length,
+        flagged_count: 0,
+        verified_count: 0,
+      };
+      const ocrEst = estimateOcrSeconds([pageForEst], selectedModel, engines, powerMode);
+      setActivity({
+        kind: "ocr",
+        label: `${t.activityProcessingPage}: ${pid}`,
+        detail: `${t.recognizeBtn} · ${segLines.length} ${t.linesCount}`,
+        current: 2,
+        total: 2,
+        startedAt,
+        estimatedTotalMs: Math.max(1000, performance.now() - segT0 + ocrEst.seconds * 1000),
+        completedUnits: 1,
+        totalUnits: 2,
+        cancellable: false,
+      });
+
+      const reqBody: Record<string, unknown> = {
+        model_path: selectedModel,
+        backend: "auto",
+        power_mode: powerMode,
+        restore_scan: restoreScan,
+        rubric_preprocess: rubricPreprocess,
+        detect_styles: autoDetectStyles,
+        use_book_grammar: true,
+      };
+      if (dualActive) {
+        reqBody.secondary_model_path = secondaryModel;
+        reqBody.auto_verify_agree = autoVerifyAgree;
+      }
+
+      const ocrT0 = performance.now();
+      const ocrRes = await fetch(
+        apiUrl(`/api/pages/${encodeURIComponent(pid)}/recognize`),
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(reqBody),
+        }
+      );
+      if (!ocrRes.ok) {
+        throw await extractApiError(ocrRes, lang, "recognize");
+      }
+      const ocrData = (await ocrRes.json()) as RecognizeResponse;
+      if (!dualActive) {
+        recordOcrSample(selectedModel, segLines.length, performance.now() - ocrT0, powerMode);
+      }
+      setActivePage(ocrData.page);
+      await loadOverview();
+      const styleNote =
+        ocrData.styles_applied && ocrData.styles_applied > 0
+          ? ` · ${ocrData.styles_applied} ${t.stylesAppliedShort}`
+          : "";
+      showNotice(`${ocrData.engine}: ${segLines.length} ${t.linesCount}${styleNote}`);
+    } catch (err) {
+      await loadOverview();
+      setError(formatUserError(err, lang, "recognize"));
+    } finally {
+      setBusyAction(null);
+      setActivity(null);
+      setStopping(false);
+      cancelRunRef.current = false;
+    }
+  }, [
+    activePageId,
+    selectedModel,
+    layoutBackend,
+    engines,
+    dualModelEnabled,
+    secondaryModel,
+    autoVerifyAgree,
+    powerMode,
+    restoreScan,
+    rubricPreprocess,
+    autoDetectStyles,
+    loadOverview,
+    showNotice,
+    t,
+    lang,
+  ]);
 
   const handleVerifyPage = useCallback(
     async (forceAll: boolean) => {
@@ -1651,6 +2010,9 @@ export default function App() {
         autoVerifyAgree={autoVerifyAgree}
         powerMode={powerMode}
         restoreScan={restoreScan}
+        rubricPreprocess={rubricPreprocess}
+        autoDetectStyles={autoDetectStyles}
+        activeScanStatus={activeScanStatus}
         busyAction={busyAction}
         workspaceMode={workspaceMode}
         canUndo={historyStack.past.length > 0}
@@ -1665,6 +2027,10 @@ export default function App() {
         onChangeAutoVerifyAgree={setAutoVerifyAgree}
         onChangePowerMode={setPowerMode}
         onChangeRestoreScan={setRestoreScan}
+        onChangeRubricPreprocess={setRubricPreprocess}
+        onChangeAutoDetectStyles={setAutoDetectStyles}
+        onEnhancePages={(scope, mode) => void handleEnhancePages(scope, mode)}
+        onDetectStylesScope={(scope) => void handleDetectStylesScope(scope)}
         onSegmentCurrent={() => void handleSegmentCurrent()}
         onSegmentSelected={() => void handleSegmentSelected()}
         onSegmentAll={() => void handleSegmentAll()}
@@ -1705,6 +2071,7 @@ export default function App() {
             query={query}
             searchHits={searchHits}
             collapsed={sidebarCollapsed}
+            imageVersion={imageVersion}
             t={t}
             onChangeQuery={setQuery}
             onSelectPage={(pid) => setActivePageId(pid)}
@@ -1765,6 +2132,11 @@ export default function App() {
                 selectedLineId={selectedLineId}
                 tool={canvasTool}
                 modalOpen={activeModal !== null}
+                scanStatus={activeScanStatus}
+                imageView={canvasImageView}
+                imageVersion={imageVersion}
+                busy={busyAction !== null}
+                canFullProcess={Boolean(selectedModel)}
                 t={t}
                 onChangeTool={setCanvasTool}
                 onSelectLine={setSelectedLineId}
@@ -1778,6 +2150,9 @@ export default function App() {
                 onSplitLine={handleSplitLine}
                 onMergeLine={handleMergeLine}
                 onSegmentCurrent={() => void handleSegmentCurrent()}
+                onFullProcessCurrent={() => void handleFullProcessCurrent()}
+                onChangeImageView={setCanvasImageView}
+                onQuickEnhanceCurrent={(mode) => void handleEnhancePages("current", mode)}
                 onOpenImport={() => setActiveModal("import")}
               />
             )}
@@ -1819,6 +2194,7 @@ export default function App() {
             lang={lang}
             heightPx={stripHeight}
             editorFontSize={editorFontSize}
+            imageVersion={imageVersion}
             modalOpen={activeModal !== null}
             t={t}
             onChangeFontSize={handleChangeFontSize}

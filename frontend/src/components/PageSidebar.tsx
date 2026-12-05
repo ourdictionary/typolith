@@ -26,6 +26,7 @@ interface PageSidebarProps {
   query: string;
   searchHits: SearchHit[];
   collapsed: boolean;
+  imageVersion?: number;
   t: Messages;
   onChangeQuery: (q: string) => void;
   onSelectPage: (pageId: string) => void;
@@ -49,6 +50,7 @@ export function PageSidebar({
   query,
   searchHits,
   collapsed,
+  imageVersion = 0,
   t,
   onChangeQuery,
   onSelectPage,
@@ -311,12 +313,18 @@ export function PageSidebar({
                   </label>
                   {viewMode === "thumbs" && (
                     <div className="page-thumb-frame">
-                      <img src={pageThumbUrl(p.id, 160)} alt={p.id} loading="lazy" />
+                      <img src={pageThumbUrl(p.id, 160, imageVersion)} alt={p.id} loading="lazy" />
                     </div>
                   )}
                   <div className="page-meta-col">
                     <div className="nav-title">
                       <span className="mono-num">{p.id}</span>
+                      {p.enhanced_mode && (
+                        <span
+                          className="nav-enhanced-dot"
+                          title={p.enhanced_mode === "deep" ? t.scanEnhanceDeep : t.scanEnhanceLight}
+                        />
+                      )}
                       <span className="nav-badge-count mono-num">{p.line_count}</span>
                     </div>
                     <div className="nav-sub mono-num">

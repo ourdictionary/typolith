@@ -8,6 +8,8 @@ export interface ActivityState {
   kind:
     | "segment"
     | "ocr"
+    | "enhance"
+    | "styles"
     | "verify"
     | "import"
     | "export"
