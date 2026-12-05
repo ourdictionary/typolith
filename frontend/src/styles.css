@@ -2642,7 +2642,7 @@ button:disabled {
 .modal-card {
   width: 100%;
   max-width: 540px;
-  max-height: 90vh;
+  max-height: min(92vh, calc(100vh - 24px));
   background: var(--surface-panel);
   border: 1px solid var(--border-strong);
   border-radius: 12px;
@@ -2671,12 +2671,13 @@ button:disabled {
 }
 
 .modal-head {
-  padding: 18px 22px;
+  padding: 14px 20px;
   border-bottom: 1px solid var(--border-subtle);
   display: flex;
   align-items: flex-start;
   justify-content: space-between;
   gap: 12px;
+  flex-shrink: 0;
 }
 
 .modal-head h2 {
@@ -2693,11 +2694,13 @@ button:disabled {
 
 .modal-body,
 .drawer-body {
-  padding: 20px 22px;
+  padding: 16px 20px;
   overflow-y: auto;
   display: flex;
   flex-direction: column;
-  gap: 16px;
+  gap: 12px;
+  min-height: 0;
+  flex: 1;
 }
 
 .settings-card {
@@ -2969,18 +2972,18 @@ button:disabled {
 .export-grid {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(195px, 1fr));
-  gap: 8px;
+  gap: 7px;
 }
 
 .export-card {
   text-align: left;
-  padding: 14px;
+  padding: 10px 12px;
   border: 1px solid var(--border-subtle);
   background: var(--surface-subtle);
   border-radius: var(--radius-md);
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 4px;
 }
 
 .export-card:hover {
@@ -3006,7 +3009,8 @@ button:disabled {
 
 .export-card p {
   margin: 0;
-  font-size: 12.5px;
+  font-size: 12px;
+  line-height: 1.35;
   color: var(--ink-secondary);
 }
 
@@ -3268,20 +3272,38 @@ kbd {
     display: none;
   }
 
+  .topbar-pipeline {
+    gap: 4px;
+  }
+
+  .topbar-right {
+    gap: 4px;
+  }
+
   .topbar-pipeline .tb-btn {
-    padding: 0 10px;
-    font-size: 13px;
+    padding: 0 8px;
+    font-size: 12.5px;
+    gap: 5px;
+  }
+
+  .tb-icon-btn {
+    width: 34px;
+    height: 34px;
   }
 }
 
 @media (max-width: 1360px) {
   :root {
-    --sidebar-w: 224px;
+    --sidebar-w: 210px;
   }
 
   .studio-topbar {
     gap: 0;
-    padding: 0 12px 0 0;
+    padding: 0 10px 0 0;
+  }
+
+  .project-progress-box {
+    display: none;
   }
 
   .canvas-page-dims {
@@ -3301,8 +3323,12 @@ kbd {
   }
 }
 
-@media (max-width: 1280px) {
-  .project-progress-box {
+@media (max-width: 1240px) {
+  :root {
+    --sidebar-w: 196px;
+  }
+
+  .brand-version {
     display: none;
   }
 
@@ -3312,13 +3338,18 @@ kbd {
   }
 
   .tb-icon-btn {
-    width: 34px;
-    height: 34px;
+    width: 30px;
+    height: 30px;
+  }
+
+  .seg-btn {
+    padding: 0 7px;
   }
 
   .topbar-pipeline .tb-btn {
-    padding: 0 9px;
-    font-size: 12.5px;
+    padding: 0 7px;
+    font-size: 12px;
+    gap: 4px;
   }
 }
 
@@ -3329,11 +3360,7 @@ kbd {
   }
 }
 
-@media (max-width: 1120px) {
-  :root {
-    --sidebar-w: 196px;
-  }
-
+@media (max-width: 1080px) {
   .page-mini-stat {
     display: none;
   }

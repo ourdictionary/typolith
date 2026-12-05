@@ -413,3 +413,42 @@ def test_load_model_registry_falls_back_to_bundled_assets(tmp_path: Path) -> Non
     assert any(m.id == "hsbm-v2" for m in reg.models)
     no_fallback = load_model_registry(empty_proj, empty_repo, [], fallback_bundled=False)
     assert no_fallback.models == []
+
+
+def test_engines_prioritizes_profile_matching_local_models(tmp_path: Path) -> None:
+    proj_dir = tmp_path / "proj_profile"
+    shared_dir = tmp_path / "shared_models"
+    shared_dir.mkdir(parents=True, exist_ok=True)
+    TypolithProject.create_project(
+        proj_dir, name="HSBM Profile Test", script_profile="belarusian-hist"
+    )
+    (shared_dir / "registry.json").write_text(
+        json.dumps(
+            {
+                "version": "2",
+                "models": [
+                    {
+                        "id": "hsbm-v2",
+                        "title": "HSBM v2",
+                        "script_profile": "belarusian-hist",
+                        "format": "onnx",
+                        "status": "available",
+                        "recommended": True,
+                        "local_filename": "hsbm_v2.onnx",
+                        "files": [],
+                    }
+                ],
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    for name in ("cu_prenikon_v1.onnx", "cu_synodal_v3.onnx", "hsbm_v2.onnx"):
+        (shared_dir / name).write_bytes(b"ONNX")
+
+    client = TestClient(create_app(project_dir=proj_dir, shared_models_dir=shared_dir))
+    res = client.get("/api/engines")
+    assert res.status_code == 200
+    names = [Path(p).name for p in res.json()["local_models"]]
+    assert names[0] == "hsbm_v2.onnx"
+

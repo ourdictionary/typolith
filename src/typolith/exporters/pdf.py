@@ -125,13 +125,22 @@ def _font_covers_token(token: str, cmap: set[int]) -> bool:
     return False
 
 
+def _split_grapheme_clusters(text: str) -> list[str]:
+    """Group base characters with trailing combining marks so diacritics/titlos stay attached."""
+    if not text:
+        return []
+    clusters: list[str] = []
+    for ch in text:
+        if clusters and unicodedata.category(ch) == "Mn":
+            clusters[-1] += ch
+        else:
+            clusters.append(ch)
+    return clusters
+
+
 def _pick_font_idx(token: str, font_paths: list[Path], cmaps: list[set[int]]) -> int:
     if len(font_paths) <= 1:
         return 0
-    if _CS_EXCLUSIVE_RE.search(token):
-        for idx, p in enumerate(font_paths):
-            if _is_slavonic_font(p) and _font_covers_token(token, cmaps[idx]):
-                return idx
     for idx, cmap in enumerate(cmaps):
         if _font_covers_token(token, cmap):
             return idx
@@ -144,6 +153,32 @@ def _pick_font_idx(token: str, font_paths: list[Path], cmaps: list[set[int]]) ->
             best_hits = hits
             best_idx = idx
     return best_idx
+
+
+def _split_token_by_font(
+    token: str,
+    font_paths: list[Path],
+    cmaps: list[set[int]],
+) -> list[tuple[str, int]]:
+    """Split a non-whitespace token across complementary fonts only when a single font lacks glyphs."""
+    if len(font_paths) <= 1 or not token or token.isspace():
+        return [(token, 0)]
+    idx = _pick_font_idx(token, font_paths, cmaps)
+    if _font_covers_token(token, cmaps[idx]):
+        return [(token, idx)]
+
+    clusters = _split_grapheme_clusters(token)
+    if len(clusters) <= 1:
+        return [(token, idx)]
+
+    parts: list[tuple[str, int]] = []
+    for cl in clusters:
+        c_idx = _pick_font_idx(cl, font_paths, cmaps)
+        if parts and parts[-1][1] == c_idx:
+            parts[-1] = (parts[-1][0] + cl, c_idx)
+        else:
+            parts.append((cl, c_idx))
+    return parts
 
 
 def subset_font_for_text(font_path: Path, text: str, out_path: Path) -> Path:
@@ -321,8 +356,8 @@ def export_searchable_pdf(
                 for line in reg.lines:
                     for word in line.text.strip().split():
                         if word:
-                            idx = _pick_font_idx(word, font_paths, cmaps)
-                            routed_chunks[idx].append(word)
+                            for sub_tok, idx in _split_token_by_font(word, font_paths, cmaps):
+                                routed_chunks[idx].append(sub_tok)
 
     with tempfile.TemporaryDirectory() as td:
         tmp_dir = Path(td)
@@ -379,12 +414,14 @@ def export_searchable_pdf(
                         if tok.isspace() or not slot_fonts:
                             slot_idx = 0
                             fobj = primary_fobj
+                            natural_w += _measure_text(tok, fobj, fontsize)
+                            tok_list.append((tok, slot_idx))
                         else:
-                            chosen = _pick_font_idx(tok, font_paths, cmaps)
-                            slot_idx = chosen if chosen in slot_fonts else 0
-                            fobj = slot_fonts[slot_idx][2]
-                        natural_w += _measure_text(tok, fobj, fontsize)
-                        tok_list.append((tok, slot_idx))
+                            for sub_tok, chosen in _split_token_by_font(tok, font_paths, cmaps):
+                                slot_idx = chosen if chosen in slot_fonts else 0
+                                fobj = slot_fonts[slot_idx][2]
+                                natural_w += _measure_text(sub_tok, fobj, fontsize)
+                                tok_list.append((sub_tok, slot_idx))
 
                     if not any(not tok.isspace() for tok, _ in tok_list):
                         continue
@@ -632,10 +669,13 @@ def _measure_token_with_spacing(
     fontsize: float,
     is_spaced: bool,
 ) -> float:
-    if not is_spaced or tok.isspace() or len(tok) <= 1:
+    if not is_spaced or tok.isspace():
         return _measure_text(tok, font_obj, fontsize)
-    extra = 0.10 * fontsize * float(len(tok) - 1)
-    return sum(_measure_text(ch, font_obj, fontsize) for ch in tok) + extra
+    clusters = _split_grapheme_clusters(tok)
+    if len(clusters) <= 1:
+        return _measure_text(tok, font_obj, fontsize)
+    extra = 0.10 * fontsize * float(len(clusters) - 1)
+    return sum(_measure_text(cl, font_obj, fontsize) for cl in clusters) + extra
 
 
 def export_reprint_pdf(
@@ -688,8 +728,8 @@ def export_reprint_pdf(
                 for line in reg.lines:
                     for tok in _TOKEN_WS_RE.findall(line.text):
                         if tok and not tok.isspace():
-                            idx = _pick_font_idx(tok, font_paths, cmaps)
-                            routed_chunks[idx].append(tok)
+                            for sub_tok, idx in _split_token_by_font(tok, font_paths, cmaps):
+                                routed_chunks[idx].append(sub_tok)
 
     with tempfile.TemporaryDirectory() as td:
         tmp_dir = Path(td)
@@ -794,12 +834,14 @@ def export_reprint_pdf(
                             if tok.isspace() or not slot_fonts:
                                 slot_idx = 0
                                 fobj = primary_fobj
+                                natural_w += _measure_token_with_spacing(tok, fobj, fs, is_spaced)
+                                tok_list.append((tok, slot_idx))
                             else:
-                                chosen = _pick_font_idx(tok, font_paths, cmaps)
-                                slot_idx = chosen if chosen in slot_fonts else 0
-                                fobj = slot_fonts[slot_idx][2]
-                            natural_w += _measure_token_with_spacing(tok, fobj, fs, is_spaced)
-                            tok_list.append((tok, slot_idx))
+                                for sub_tok, chosen in _split_token_by_font(tok, font_paths, cmaps):
+                                    slot_idx = chosen if chosen in slot_fonts else 0
+                                    fobj = slot_fonts[slot_idx][2]
+                                    natural_w += _measure_token_with_spacing(sub_tok, fobj, fs, is_spaced)
+                                    tok_list.append((sub_tok, slot_idx))
                         tokenized_runs.append(
                             (run_txt, run_color, is_bold, is_italic, is_spaced, tok_list)
                         )
@@ -853,11 +895,13 @@ def export_reprint_pdf(
                             need_morph = sx < 0.999 or is_italic
                             insert_kwargs: dict[str, object] = {}
                             if is_bold:
-                                insert_kwargs["border_width"] = max(0.02, active_fs * 0.03)
+                                # PyMuPDF border_width is a fraction of fontsize, not points
+                                insert_kwargs["border_width"] = 0.032
                                 insert_kwargs["fill"] = run_color
-                            if is_spaced and len(tok) > 1 and slot_fonts:
+                            tok_clusters = _split_grapheme_clusters(tok) if (is_spaced and slot_fonts) else []
+                            if is_spaced and len(tok_clusters) > 1 and slot_fonts:
                                 char_x = cursor_x
-                                for ch_idx, ch in enumerate(tok):
+                                for ch_idx, ch in enumerate(tok_clusters):
                                     ch_morph = (
                                         (
                                             pymupdf.Point(char_x, pdf_y),
@@ -879,7 +923,7 @@ def export_reprint_pdf(
                                     segments_for_page.append(ch)
                                     exported_runs += 1
                                     char_x += _measure_text(ch, fobj, active_fs) * sx + (
-                                        0.10 * active_fs * sx if ch_idx + 1 < len(tok) else 0.0
+                                        0.10 * active_fs * sx if ch_idx + 1 < len(tok_clusters) else 0.0
                                     )
                             else:
                                 morph = (

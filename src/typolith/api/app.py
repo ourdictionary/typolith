@@ -5,6 +5,7 @@ from __future__ import annotations
 import io
 import json
 import os
+import re
 import tempfile
 import time
 import zipfile
@@ -274,6 +275,61 @@ class BatchProcessRequest(BaseModel):
     use_neural_styles: bool | None = None
 
 
+_MODEL_VERSION_RE = re.compile(r"_v(\d+)(?:\D|$)")
+
+
+def _sort_models_for_profile(
+    local_models: list[str],
+    registry,
+    script_profile: str,
+) -> list[str]:
+    """Order discovered local OCR models so the active project profile's flagship comes first."""
+    profile = (script_profile or "").strip().lower()
+    reg_by_name: dict[str, tuple[str, bool]] = {}
+    for entry in getattr(registry, "models", []) or []:
+        e_prof = str(getattr(entry, "script_profile", "") or "").strip().lower()
+        e_rec = bool(getattr(entry, "recommended", False))
+        candidates = [getattr(entry, "local_filename", None)] + [
+            getattr(f, "filename", None) for f in (getattr(entry, "files", []) or [])
+        ]
+        for cand in candidates:
+            if cand:
+                reg_by_name[Path(str(cand)).name.lower()] = (e_prof, e_rec)
+
+    def _matches_profile(fname: str, entry_prof: str) -> bool:
+        if not profile:
+            return False
+        if entry_prof == profile:
+            return True
+        if "belarus" in profile and ("hsbm" in fname or "belarus" in fname):
+            return True
+        if "synodal" in profile and "synodal" in fname:
+            return True
+        if "prenikon" in profile and "prenikon" in fname:
+            return True
+        if "pre-1918" in profile and ("prereform" in fname or "pre1918" in fname or "hsbm" in fname):
+            return True
+        if "polytonic" in profile and "greek" in fname:
+            return True
+        return False
+
+    def _key(item: tuple[int, str]) -> tuple[int, int, int, int]:
+        idx, raw_path = item
+        fname = Path(raw_path).name.lower()
+        entry_prof, is_rec = reg_by_name.get(fname, ("", False))
+        if _matches_profile(fname, entry_prof):
+            tier = 0
+        elif is_rec:
+            tier = 1
+        else:
+            tier = 2
+        m = _MODEL_VERSION_RE.search(fname)
+        ver = int(m.group(1)) if m else 0
+        return (tier, 0 if is_rec else 1, -ver, idx)
+
+    return [p for _, p in sorted(enumerate(local_models), key=_key)]
+
+
 def create_app(
     project_dir: Path | None = None,
     frontend_dist: Path | None = None,
@@ -416,12 +472,17 @@ def create_app(
     def get_engines() -> dict:
         local_models = _discover_local_models()
         registry = load_model_registry(proj_models_dir, repo_models_dir, local_models)
+        try:
+            proj_profile = _project().manifest.script_profile
+        except HTTPException:
+            proj_profile = ""
+        ordered_models = _sort_models_for_profile(local_models, registry, proj_profile)
 
         return {
             "layout": available_layout_backends(),
             "optical": available_optical_backends(),
             "registry": registry.model_dump(),
-            "local_models": local_models,
+            "local_models": ordered_models,
             "restore_model_available": resolve_default_restore_model_path() is not None,
             "style_model_available": resolve_default_style_model_path() is not None,
         }

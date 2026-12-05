@@ -542,3 +542,69 @@ def test_searchable_pdf_preserves_lines_and_markdown_alto_train_bundle_fixes(tmp
     res_t = export_project(proj, "train-bundle", train_zip, page_ids=["p0001"], only_verified=True)
     assert res_t["train_pages"] == ["p0001"] and res_t["val_pages"] == []
 
+
+def test_reprint_pdf_bold_stroke_and_mixed_font_cluster_split(tmp_path: Path) -> None:
+    import re
+    from typolith.exporters.pdf import _load_font_cmap, _split_token_by_font
+
+    fonts = find_unicode_fonts(script_profile="belarusian-hist")
+    if len(fonts) >= 2:
+        cmaps = [_load_font_cmap(fp) for fp in fonts]
+        parts = _split_token_by_font("глꙋбокихˢ", fonts, cmaps)
+        assert "".join(seg for seg, _idx in parts) == "глꙋбокихˢ"
+        if ord("ꙋ") not in cmaps[0] and ord("ˢ") not in cmaps[1]:
+            assert any(idx != parts[0][1] for _seg, idx in parts)
+
+    proj_dir = tmp_path / "hsbm_reprint"
+    proj = TypolithProject.create_project(
+        proj_dir, name="HSBM Reprint Regression", script_profile="belarusian-hist"
+    )
+    img_p = tmp_path / "hsbm1.png"
+    Image.new("RGB", (900, 320), (255, 255, 255)).save(img_p)
+    proj.import_source(img_p)
+
+    pg = proj.get_page("p0001")
+    pg.regions = [
+        TextRegion(
+            id="p0001_r1",
+            reading_order=0,
+            region_type="paragraph",
+            polygon=[(40, 20), (840, 20), (840, 240), (40, 240)],
+            lines=[
+                TextLine(
+                    id="p0001_l1",
+                    reading_order=0,
+                    baseline=[(40, 82), (820, 82)],
+                    polygon=[(40, 40), (820, 40), (820, 88), (40, 88)],
+                    text="Безодня наз. завше по водахъ глꙋбокихˢ огнѧ вѣчного",
+                    conf=0.98,
+                    status="verified",
+                    styles=[
+                        ColorSpan(offset=0, length=7, color="#000000", kind="bold"),
+                        ColorSpan(offset=8, length=4, color="#000000", kind="italic"),
+                    ],
+                )
+            ],
+        )
+    ]
+    proj.save_page(pg)
+
+    out_pdf = tmp_path / "hsbm_reprint.pdf"
+    export_project(proj, "reprint-pdf", out_pdf, dpi=300, paper="white")
+    assert out_pdf.is_file()
+
+    doc = pymupdf.open(out_pdf)
+    extracted = doc[0].get_text("text")
+    assert "Безодня" in extracted
+    assert "глꙋбокихˢ" in extracted
+    assert "огнѧ" in extracted
+    assert "вѣчного" in extracted
+    doc.close()
+
+    with pikepdf.open(out_pdf) as pdf:
+        pdf.pages[0].contents_coalesce()
+        stream_text = pdf.pages[0].Contents.read_bytes().decode("latin1")
+        stroke_widths = [float(w) for w in re.findall(r"\b2\s+Tr\s+(\d*(?:\.\d+)?)\s+w\b", stream_text)]
+        assert stroke_widths and max(stroke_widths) <= 0.8
+
+
