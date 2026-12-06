@@ -33,21 +33,52 @@ INT8_MODEL_SUFFIX = ".int8.onnx"
 STUDENT_MODEL_SUFFIX = ".student.onnx"
 STUDENT_INT8_SUFFIX = ".student.int8.onnx"
 STUDENT_META_SUFFIX = ".student.typolith-model.json"
+STUDENT_BIGRU_SUFFIX = ".student_bigru.onnx"
+STUDENT_BIGRU_INT8_SUFFIX = ".student_bigru.int8.onnx"
+STUDENT_BIGRU_META_SUFFIX = ".student_bigru.typolith-model.json"
+SKEPTIC_MODEL_SUFFIX = ".skeptic_conv.onnx"
+SKEPTIC_INT8_SUFFIX = ".skeptic_conv.int8.onnx"
+SKEPTIC_META_SUFFIX = ".skeptic_conv.typolith-model.json"
+ARBITER_MODEL_SUFFIX = ".aed.onnx"
+ARBITER_INT8_SUFFIX = ".aed.int8.onnx"
+ARBITER_META_SUFFIX = ".aed.typolith-model.json"
+CONFORMAL_GATE_SUFFIX = ".gate.json"
 META_SUFFIX = ".typolith-model.json"
 CHARLM_SUFFIX = ".charlm.json.gz"
 CHARLM_BIN_SUFFIX = ".charlm.bin"
 LEXICON_SUFFIX = ".lexicon.tsv.gz"
 
 ROLES = ("ocr_model", "ocr_meta", "charlm", "grapheme_palette", "style_rules", "export_css")
-# Optional sidecar/quantized/student/lexicon roles stay out of ROLES so the
+# Optional sidecar/quantized/student/lexicon/12-in-1 roles stay out of ROLES so the
 # classic role set of typolith-pack/1.0 remains backwards compatible.
-ALL_ROLES = ROLES + ("charlm_bin", "ocr_model_int8", "ocr_student", "ocr_student_int8", "ocr_student_meta", "lexicon")
+ALL_ROLES = ROLES + (
+    "charlm_bin",
+    "ocr_model_int8",
+    "ocr_student",
+    "ocr_student_int8",
+    "ocr_student_meta",
+    "ocr_skeptic",
+    "ocr_skeptic_int8",
+    "ocr_skeptic_meta",
+    "ocr_arbiter",
+    "ocr_arbiter_int8",
+    "ocr_arbiter_meta",
+    "conformal_gate",
+    "lexicon",
+)
 MODEL_ROLES = (
     "ocr_model",
     "ocr_model_int8",
     "ocr_student",
     "ocr_student_int8",
     "ocr_student_meta",
+    "ocr_skeptic",
+    "ocr_skeptic_int8",
+    "ocr_skeptic_meta",
+    "ocr_arbiter",
+    "ocr_arbiter_int8",
+    "ocr_arbiter_meta",
+    "conformal_gate",
     "ocr_meta",
     "charlm",
     "charlm_bin",
@@ -59,12 +90,34 @@ HINT_KEYS_FROM_META = (
     "auto_int8_cpu",
     "int8_model",
     "student_model",
+    "skeptic_model",
+    "arbiter_model",
+    "conformal_gate",
+    "crc_target_cer",
     "student_escalate_mean_conf",
     "student_escalate_min_char_conf",
     "width_buckets",
     "lexicon_model",
     "aux_style_labels",
 )
+_MODEL_ROLE_SUFFIXES: dict[str, tuple[str, ...]] = {
+    "ocr_model": (MODEL_SUFFIX,),
+    "ocr_model_int8": (INT8_MODEL_SUFFIX,),
+    "ocr_student": (STUDENT_MODEL_SUFFIX, STUDENT_BIGRU_SUFFIX),
+    "ocr_student_int8": (STUDENT_INT8_SUFFIX, STUDENT_BIGRU_INT8_SUFFIX),
+    "ocr_student_meta": (STUDENT_META_SUFFIX, STUDENT_BIGRU_META_SUFFIX),
+    "ocr_skeptic": (SKEPTIC_MODEL_SUFFIX, ".skeptic.onnx"),
+    "ocr_skeptic_int8": (SKEPTIC_INT8_SUFFIX, ".skeptic.int8.onnx"),
+    "ocr_skeptic_meta": (SKEPTIC_META_SUFFIX, ".skeptic.typolith-model.json"),
+    "ocr_arbiter": (ARBITER_MODEL_SUFFIX,),
+    "ocr_arbiter_int8": (ARBITER_INT8_SUFFIX,),
+    "ocr_arbiter_meta": (ARBITER_META_SUFFIX,),
+    "conformal_gate": (CONFORMAL_GATE_SUFFIX,),
+    "ocr_meta": (META_SUFFIX,),
+    "charlm": (CHARLM_SUFFIX,),
+    "charlm_bin": (CHARLM_BIN_SUFFIX,),
+    "lexicon": (LEXICON_SUFFIX,),
+}
 FIXED_NAMES = {
     "grapheme_palette": "palette.json",
     "style_rules": "style_rules.json",
@@ -131,19 +184,9 @@ def _check_role_path(role: str, path: str) -> None:
         parts = path.split("/")
         if len(parts) != 2 or parts[0] != "models" or not _BASENAME_RE.match(parts[1]):
             raise PackError(f"Model file must be models/<name>: {path!r}")
-        suffix = {
-            "ocr_model": MODEL_SUFFIX,
-            "ocr_model_int8": INT8_MODEL_SUFFIX,
-            "ocr_student": STUDENT_MODEL_SUFFIX,
-            "ocr_student_int8": STUDENT_INT8_SUFFIX,
-            "ocr_student_meta": STUDENT_META_SUFFIX,
-            "ocr_meta": META_SUFFIX,
-            "charlm": CHARLM_SUFFIX,
-            "charlm_bin": CHARLM_BIN_SUFFIX,
-            "lexicon": LEXICON_SUFFIX,
-        }[role]
-        if not parts[1].endswith(suffix):
-            raise PackError(f"Role {role} requires *{suffix}: {path!r}")
+        suffixes = _MODEL_ROLE_SUFFIXES[role]
+        if not parts[1].endswith(suffixes):
+            raise PackError(f"Role {role} requires *{' or *'.join(suffixes)}: {path!r}")
     elif path != FIXED_NAMES[role]:
         raise PackError(f"Role {role} requires path {FIXED_NAMES[role]!r}: {path!r}")
 
@@ -297,12 +340,13 @@ def _as_bytes_json(value: dict | Path, label: str) -> bytes:
     return data
 
 
-def _model_file(path: Path, suffix: str, label: str) -> tuple[str, bytes]:
+def _model_file(path: Path, suffixes: str | tuple[str, ...], label: str) -> tuple[str, bytes]:
     p = Path(path)
     if not p.is_file() or p.is_symlink():
         raise PackError(f"{label} not found or not a regular file: {p}")
-    if not p.name.endswith(suffix):
-        raise PackError(f"{label} must end with {suffix}: {p.name}")
+    allowed = (suffixes,) if isinstance(suffixes, str) else suffixes
+    if not p.name.endswith(allowed):
+        raise PackError(f"{label} must end with {' or '.join(allowed)}: {p.name}")
     if not _BASENAME_RE.match(p.name):
         raise PackError(f"{label} has unsafe file name: {p.name!r}")
     return f"models/{p.name}", p.read_bytes()
@@ -324,6 +368,13 @@ def create_pack(
     ocr_student: Path | None = None,
     ocr_student_int8: Path | None = None,
     ocr_student_meta: Path | None = None,
+    ocr_skeptic: Path | None = None,
+    ocr_skeptic_int8: Path | None = None,
+    ocr_skeptic_meta: Path | None = None,
+    ocr_arbiter: Path | None = None,
+    ocr_arbiter_int8: Path | None = None,
+    ocr_arbiter_meta: Path | None = None,
+    conformal_gate: Path | None = None,
     ocr_meta: Path | None = None,
     charlm: Path | None = None,
     lexicon: Path | None = None,
@@ -349,14 +400,35 @@ def create_pack(
         p, d = _model_file(ocr_model_int8, INT8_MODEL_SUFFIX, "ocr_model_int8")
         items.append((p, "ocr_model_int8", d))
     if ocr_student is not None:
-        p, d = _model_file(ocr_student, STUDENT_MODEL_SUFFIX, "ocr_student")
+        p, d = _model_file(ocr_student, _MODEL_ROLE_SUFFIXES["ocr_student"], "ocr_student")
         items.append((p, "ocr_student", d))
     if ocr_student_int8 is not None:
-        p, d = _model_file(ocr_student_int8, STUDENT_INT8_SUFFIX, "ocr_student_int8")
+        p, d = _model_file(ocr_student_int8, _MODEL_ROLE_SUFFIXES["ocr_student_int8"], "ocr_student_int8")
         items.append((p, "ocr_student_int8", d))
     if ocr_student_meta is not None:
-        p, d = _model_file(ocr_student_meta, STUDENT_META_SUFFIX, "ocr_student_meta")
+        p, d = _model_file(ocr_student_meta, _MODEL_ROLE_SUFFIXES["ocr_student_meta"], "ocr_student_meta")
         items.append((p, "ocr_student_meta", d))
+    if ocr_skeptic is not None:
+        p, d = _model_file(ocr_skeptic, _MODEL_ROLE_SUFFIXES["ocr_skeptic"], "ocr_skeptic")
+        items.append((p, "ocr_skeptic", d))
+    if ocr_skeptic_int8 is not None:
+        p, d = _model_file(ocr_skeptic_int8, _MODEL_ROLE_SUFFIXES["ocr_skeptic_int8"], "ocr_skeptic_int8")
+        items.append((p, "ocr_skeptic_int8", d))
+    if ocr_skeptic_meta is not None:
+        p, d = _model_file(ocr_skeptic_meta, _MODEL_ROLE_SUFFIXES["ocr_skeptic_meta"], "ocr_skeptic_meta")
+        items.append((p, "ocr_skeptic_meta", d))
+    if ocr_arbiter is not None:
+        p, d = _model_file(ocr_arbiter, _MODEL_ROLE_SUFFIXES["ocr_arbiter"], "ocr_arbiter")
+        items.append((p, "ocr_arbiter", d))
+    if ocr_arbiter_int8 is not None:
+        p, d = _model_file(ocr_arbiter_int8, _MODEL_ROLE_SUFFIXES["ocr_arbiter_int8"], "ocr_arbiter_int8")
+        items.append((p, "ocr_arbiter_int8", d))
+    if ocr_arbiter_meta is not None:
+        p, d = _model_file(ocr_arbiter_meta, _MODEL_ROLE_SUFFIXES["ocr_arbiter_meta"], "ocr_arbiter_meta")
+        items.append((p, "ocr_arbiter_meta", d))
+    if conformal_gate is not None:
+        p, d = _model_file(conformal_gate, _MODEL_ROLE_SUFFIXES["conformal_gate"], "conformal_gate")
+        items.append((p, "conformal_gate", d))
     if ocr_meta is not None:
         p, d = _model_file(ocr_meta, META_SUFFIX, "ocr_meta")
         try:
@@ -368,6 +440,10 @@ def create_pack(
                 "auto_int8_cpu",
                 "int8_model",
                 "student_model",
+                "skeptic_model",
+                "arbiter_model",
+                "conformal_gate",
+                "crc_target_cer",
                 "lexicon_model",
                 "width_buckets",
                 "aux_style_labels",
@@ -669,7 +745,12 @@ def uninstall_pack(pack_id: str, models_dir: Path, packs_dir: Path) -> dict[str,
         if isinstance(fname, str) and _BASENAME_RE.match(fname)
     ]
     for entry in (rec.get("manifest") or {}).get("files", []):
-        if isinstance(entry, dict) and entry.get("role") == "ocr_model_int8":
+        if isinstance(entry, dict) and entry.get("role") in {
+            "ocr_model_int8",
+            "ocr_student_int8",
+            "ocr_skeptic_int8",
+            "ocr_arbiter_int8",
+        }:
             mpath = entry.get("path")
             if isinstance(mpath, str) and mpath.startswith("models/"):
                 fname = mpath.split("/", 1)[1]
@@ -710,10 +791,24 @@ def export_installed_model_as_pack(
     onnx = models_dir / f"{model_id}{MODEL_SUFFIX}"
     if not onnx.is_file():
         raise PackError(f"Installed model not found: {onnx.name}")
-    onnx_int8 = models_dir / f"{model_id}{INT8_MODEL_SUFFIX}"
-    onnx_student = models_dir / f"{model_id}{STUDENT_MODEL_SUFFIX}"
-    onnx_student_int8 = models_dir / f"{model_id}{STUDENT_INT8_SUFFIX}"
-    student_meta = models_dir / f"{model_id}{STUDENT_META_SUFFIX}"
+    def _pick_regular(*suffixes: str) -> Path | None:
+        for sfx in suffixes:
+            cand = models_dir / f"{model_id}{sfx}"
+            if cand.is_file() and not cand.is_symlink():
+                return cand
+        return None
+
+    onnx_int8 = _pick_regular(INT8_MODEL_SUFFIX)
+    onnx_student = _pick_regular(STUDENT_MODEL_SUFFIX, STUDENT_BIGRU_SUFFIX)
+    onnx_student_int8 = _pick_regular(STUDENT_INT8_SUFFIX, STUDENT_BIGRU_INT8_SUFFIX)
+    student_meta = _pick_regular(STUDENT_META_SUFFIX, STUDENT_BIGRU_META_SUFFIX)
+    onnx_skeptic = _pick_regular(SKEPTIC_MODEL_SUFFIX, ".skeptic.onnx")
+    onnx_skeptic_int8 = _pick_regular(SKEPTIC_INT8_SUFFIX, ".skeptic.int8.onnx")
+    skeptic_meta = _pick_regular(SKEPTIC_META_SUFFIX, ".skeptic.typolith-model.json")
+    onnx_arbiter = _pick_regular(ARBITER_MODEL_SUFFIX)
+    onnx_arbiter_int8 = _pick_regular(ARBITER_INT8_SUFFIX)
+    arbiter_meta = _pick_regular(ARBITER_META_SUFFIX)
+    conformal_gate = _pick_regular(CONFORMAL_GATE_SUFFIX)
     meta = models_dir / f"{model_id}{META_SUFFIX}"
     lm = models_dir / f"{model_id}{CHARLM_SUFFIX}"
     lm_bin = models_dir / f"{model_id}{CHARLM_BIN_SUFFIX}"
@@ -735,7 +830,15 @@ def export_installed_model_as_pack(
     hints: dict[str, Any] = {}
     for key in HINT_KEYS_FROM_META:
         val = meta_obj.get(key)
-        if key in ("auto_int8_cpu", "int8_model", "student_model", "lexicon_model"):
+        if key in (
+            "auto_int8_cpu",
+            "int8_model",
+            "student_model",
+            "skeptic_model",
+            "arbiter_model",
+            "conformal_gate",
+            "lexicon_model",
+        ):
             if val is not None:
                 hints[key] = val
         elif key in ("width_buckets", "aux_style_labels"):
@@ -760,12 +863,17 @@ def export_installed_model_as_pack(
         script_profiles=profiles,
         languages=languages,
         ocr_model=onnx,
-        ocr_model_int8=onnx_int8 if onnx_int8.is_file() and not onnx_int8.is_symlink() else None,
-        ocr_student=onnx_student if onnx_student.is_file() and not onnx_student.is_symlink() else None,
-        ocr_student_int8=(
-            onnx_student_int8 if onnx_student_int8.is_file() and not onnx_student_int8.is_symlink() else None
-        ),
-        ocr_student_meta=student_meta if student_meta.is_file() and not student_meta.is_symlink() else None,
+        ocr_model_int8=onnx_int8,
+        ocr_student=onnx_student,
+        ocr_student_int8=onnx_student_int8,
+        ocr_student_meta=student_meta,
+        ocr_skeptic=onnx_skeptic,
+        ocr_skeptic_int8=onnx_skeptic_int8,
+        ocr_skeptic_meta=skeptic_meta,
+        ocr_arbiter=onnx_arbiter,
+        ocr_arbiter_int8=onnx_arbiter_int8,
+        ocr_arbiter_meta=arbiter_meta,
+        conformal_gate=conformal_gate,
         ocr_meta=meta if meta.is_file() else None,
         charlm=lm if lm.is_file() else None,
         charlm_bin=lm_bin if lm_bin.is_file() and not lm_bin.is_symlink() else None,

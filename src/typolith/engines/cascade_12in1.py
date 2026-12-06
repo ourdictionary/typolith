@@ -1,0 +1,860 @@
+"""Runtime inference components for the 12-in-1 v2 optical cascade.
+
+Provides zero-PyTorch NumPy/ONNX Runtime implementations of:
+- Detailed CTC word-span metric decoding with NFD->NFC min-confidence folding
+  and transition-boundary blank ambiguity suppression
+- Tier-1 Student || Skeptic alignment supporting 1<->2 space split/merge spans
+- Word-window Boundary-Clip Re-crop & 3-view micro-TTA
+- 1-pass shared-weight bidirectional L2R+R2L discriminative AED arbiter
+- 2-stratum Mondrian conformal gate (Clopper-Pearson calibrated)
+- Book-level visual prototype bank and cross-page retro-pass proposals
+"""
+
+from __future__ import annotations
+
+import difflib
+import json
+import math
+import os
+import unicodedata
+from collections import Counter, defaultdict
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+from PIL import Image, ImageEnhance, ImageFilter
+
+from typolith.engines.decoder import (
+    _ctc_prefix_beam_from_probs,
+    _to_probs_and_log_probs,
+    compute_structural_penalty,
+)
+from typolith.engines.quantize import configure_ort_session_options
+from typolith.ir.models import Page, TextLine
+
+STRATUM_A_NAMES: list[str] = [
+    "low_stu_conf",
+    "low_skep_conf",
+    "blank_amb",
+    "low_margin12",
+    "struct_pen",
+    "short_word",
+]
+STRATUM_B_NAMES: list[str] = [
+    "low_tea_win_conf",
+    "low_tea_win_margin12",
+    "low_aed_bidir_margin",
+    "bidir_disagree",
+    "tea_vs_winner_diff",
+    "low_tier1_conf",
+]
+PRIOR_WEIGHTS_A = np.array([0.24, 0.24, 0.20, 0.16, 0.10, 0.06], dtype=np.float64)
+PRIOR_WEIGHTS_B = np.array([0.22, 0.16, 0.24, 0.14, 0.12, 0.12], dtype=np.float64)
+
+
+def _norm_nfc(text: str) -> str:
+    return unicodedata.normalize("NFC", text or "")
+
+
+def word_spans(text: str) -> list[tuple[str, int, int]]:
+    """Split text into whitespace-delimited ``(word, start, end)`` spans."""
+    spans: list[tuple[str, int, int]] = []
+    n = len(text)
+    i = 0
+    while i < n:
+        while i < n and text[i].isspace():
+            i += 1
+        if i >= n:
+            break
+        j = i
+        while j < n and not text[j].isspace():
+            j += 1
+        spans.append((text[i:j], i, j))
+        i = j
+    return spans
+
+
+def word_structural_penalty(word: str) -> float:
+    """Detect obvious diacritic/combining anomalies matching training Stratum A."""
+    if not word:
+        return 1.0
+    nfd = unicodedata.normalize("NFD", word)
+    if unicodedata.combining(nfd[0]):
+        return 1.0
+    if nfd.count("\u0483") >= 2:
+        return 1.0
+    run_mn = 0
+    for ch in nfd:
+        if unicodedata.category(ch) == "Mn":
+            run_mn += 1
+            if run_mn >= 4:
+                return 0.7
+        else:
+            run_mn = 0
+    return 0.0 if compute_structural_penalty(word) <= 0.0 else 1.0
+
+
+def _fold_nfd_clusters_to_nfc(
+    raw_chars: list[str],
+    raw_confs: list[float],
+    raw_margins: list[float],
+    raw_frames: list[int],
+    normalize_unicode: str = "NFC",
+) -> tuple[str, list[float], list[float], list[tuple[int, int]]]:
+    """Fold raw char arrays into normalized clusters preserving min conf/margin and frame bounds."""
+    raw_str = "".join(raw_chars)
+    if not raw_str:
+        return "", [], [], []
+
+    clusters: list[tuple[int, int]] = []
+    cur_start = 0
+    for idx, ch in enumerate(raw_str):
+        if idx > 0 and unicodedata.category(ch) != "Mn":
+            clusters.append((cur_start, idx))
+            cur_start = idx
+    clusters.append((cur_start, len(raw_str)))
+
+    built: list[str] = []
+    out_confs: list[float] = []
+    out_margins: list[float] = []
+    out_ranges: list[tuple[int, int]] = []
+    for s, e in clusters:
+        seg_norm = unicodedata.normalize(normalize_unicode, raw_str[s:e])
+        if not seg_norm:
+            continue
+        c_min = float(min(raw_confs[s:e]))
+        m_min = float(min(raw_margins[s:e]))
+        f_lo = int(min(raw_frames[s:e]))
+        f_hi = int(max(raw_frames[s:e]))
+        for nch in seg_norm:
+            built.append(nch)
+            out_confs.append(c_min)
+            out_margins.append(m_min)
+            out_ranges.append((f_lo, f_hi))
+
+    text = unicodedata.normalize(normalize_unicode, "".join(built))
+    if len(out_confs) != len(text):
+        # Safe fallback: linear resample if canonical reordering merged across clusters.
+        n_src = max(1, len(out_confs))
+        n_tgt = len(text)
+        confs_rs: list[float] = []
+        margs_rs: list[float] = []
+        ranges_rs: list[tuple[int, int]] = []
+        for i in range(n_tgt):
+            src_idx = min(n_src - 1, max(0, int(round((i + 0.5) * n_src / max(1, n_tgt) - 0.5))))
+            confs_rs.append(out_confs[src_idx])
+            margs_rs.append(out_margins[src_idx])
+            ranges_rs.append(out_ranges[src_idx])
+        return text, confs_rs, margs_rs, ranges_rs
+    return text, out_confs, out_margins, out_ranges
+
+
+def decode_ctc_word_metrics(
+    logits: np.ndarray,
+    alphabet: list[str],
+    *,
+    blank_index: int = 0,
+    normalize_unicode: str = "NFC",
+    temperature: float = 1.0,
+    with_beam: bool = False,
+    beam_width: int = 8,
+    top_k_per_step: int = 8,
+) -> dict[str, Any]:
+    """Decode CTC logits returning per-character confidences, margins, frame bounds, and blank ambiguity."""
+    arr = np.asarray(logits, dtype=np.float32)
+    if arr.ndim == 3:
+        arr = arr[0]
+    if arr.ndim != 2 or arr.shape[0] == 0:
+        return {
+            "text": "",
+            "mean_conf": 0.0,
+            "min_char_conf": 0.0,
+            "char_confs": [],
+            "char_margins": [],
+            "char_frame_ranges": [],
+            "blank_amb_frames": [],
+            "max_blank_ambiguity": 0.0,
+            "candidates": [],
+        }
+
+    probs, log_probs = _to_probs_and_log_probs(arr, temperature=temperature)
+    t_len, vocab = probs.shape
+    best_idx = np.argmax(probs, axis=-1)
+    top2_idx = np.argpartition(probs, -2, axis=-1)[:, -2] if vocab >= 2 else best_idx
+
+    blank_amb_frames: list[float] = []
+    for t in range(t_len):
+        if int(best_idx[t]) != blank_index:
+            blank_amb_frames.append(0.0)
+            continue
+        t2 = int(top2_idx[t])
+        adj_prev = int(best_idx[t - 1]) if t > 0 else blank_index
+        adj_next = int(best_idx[t + 1]) if t + 1 < t_len else blank_index
+        if t2 != blank_index and (t2 == adj_prev or t2 == adj_next):
+            blank_amb_frames.append(0.0)
+        else:
+            blank_amb_frames.append(max(0.0, min(1.0, float(1.0 - probs[t, blank_index]))))
+
+    raw_chars: list[str] = []
+    raw_confs: list[float] = []
+    raw_margins: list[float] = []
+    raw_frames: list[int] = []
+
+    prev_cls = -1
+    run_cls = blank_index
+    run_start = 0
+
+    def _flush(cls_id: int, t0: int, t1: int) -> None:
+        if cls_id == blank_index or cls_id < 0 or cls_id >= len(alphabet):
+            return
+        tok = alphabet[cls_id]
+        if not tok:
+            return
+        pk = t0 + int(np.argmax(probs[t0:t1, cls_id]))
+        p1 = float(probs[pk, cls_id])
+        row = probs[pk]
+        if vocab >= 2:
+            top2_v = float(np.partition(row, -2)[-2])
+            if abs(top2_v - p1) < 1e-7 and int(np.sum(row >= p1 - 1e-7)) == 1:
+                top2_v = 1e-6
+            p2 = max(1e-6, top2_v)
+        else:
+            p2 = 1e-6
+        margin = math.log(max(1e-6, p1) / p2)
+        for ch in tok:
+            raw_chars.append(ch)
+            raw_confs.append(p1)
+            raw_margins.append(margin)
+            raw_frames.append(pk)
+
+    for t in range(t_len):
+        cls_id = int(best_idx[t])
+        if cls_id != prev_cls:
+            if run_cls != blank_index:
+                _flush(run_cls, run_start, t)
+            run_cls = cls_id
+            run_start = t
+            prev_cls = cls_id
+    if run_cls != blank_index:
+        _flush(run_cls, run_start, t_len)
+
+    text, char_confs, char_margins, char_frame_ranges = _fold_nfd_clusters_to_nfc(
+        raw_chars,
+        raw_confs,
+        raw_margins,
+        raw_frames,
+        normalize_unicode=normalize_unicode,
+    )
+
+    beam_cands: list[tuple[str, float]] = []
+    if with_beam:
+        beam_cands = _ctc_prefix_beam_from_probs(
+            probs,
+            log_probs,
+            alphabet,
+            blank_index=blank_index,
+            normalize_unicode=normalize_unicode,
+            beam_width=beam_width,
+            top_k_per_step=top_k_per_step,
+        )[:6]
+        if text and all(cand_t != text for cand_t, _ in beam_cands):
+            beam_cands.insert(0, (text, -1e-4))
+            beam_cands = beam_cands[:6]
+
+    return {
+        "text": text,
+        "char_confs": char_confs,
+        "char_margins": char_margins,
+        "char_frame_ranges": char_frame_ranges,
+        "blank_amb_frames": blank_amb_frames,
+        "min_char_conf": float(min(char_confs)) if char_confs else 0.0,
+        "mean_conf": float(sum(char_confs) / len(char_confs)) if char_confs else 0.0,
+        "max_blank_ambiguity": float(max(blank_amb_frames)) if blank_amb_frames else 0.0,
+        "candidates": beam_cands,
+    }
+
+
+def _span_frame_bounds(rec: dict[str, Any], s0: int, s1: int) -> tuple[int, int]:
+    ranges = rec["char_frame_ranges"]
+    if not ranges or s1 <= s0 or s0 < 0 or s1 > len(ranges):
+        return (0, max(1, len(rec["blank_amb_frames"])))
+    f_lo = min(r[0] for r in ranges[s0:s1])
+    f_hi = max(r[1] for r in ranges[s0:s1])
+    return (int(f_lo), int(f_hi))
+
+
+def _span_blank_amb(rec: dict[str, Any], s0: int, s1: int) -> float:
+    frames = rec["blank_amb_frames"]
+    if not frames or s1 <= s0 or s1 > len(rec["char_frame_ranges"]):
+        return float(rec["max_blank_ambiguity"])
+    f_lo, f_hi = _span_frame_bounds(rec, s0, s1)
+    f0 = max(0, f_lo - 2)
+    f1 = min(len(frames), f_hi + 3)
+    return float(max(frames[f0:f1])) if f1 > f0 else 0.0
+
+
+def align_tier1_words(
+    stu_dec: dict[str, Any],
+    skep_dec: dict[str, Any],
+) -> list[dict[str, Any]]:
+    """Align Student and Skeptic words merging 1<->2 / replace blocks with exact frame bounds."""
+    stu_ws = word_spans(stu_dec["text"])
+    skep_ws = word_spans(skep_dec["text"])
+    if not stu_ws and not skep_ws:
+        return []
+    if not stu_ws:
+        return [
+            {
+                "stu_text": "",
+                "skep_text": " ".join(w for w, _, _ in skep_ws),
+                "agree": False,
+                "stu_cc": 0.0,
+                "skep_cc": min(skep_dec["char_confs"]) if skep_dec["char_confs"] else 0.0,
+                "m12": min(skep_dec["char_margins"]) if skep_dec["char_margins"] else 0.0,
+                "b_amb": float(skep_dec["max_blank_ambiguity"]),
+                "frame_lo": 0,
+                "frame_hi": max(1, len(skep_dec["blank_amb_frames"])),
+            }
+        ]
+    if not skep_ws:
+        return [
+            {
+                "stu_text": " ".join(w for w, _, _ in stu_ws),
+                "skep_text": "",
+                "agree": False,
+                "stu_cc": min(stu_dec["char_confs"]) if stu_dec["char_confs"] else 0.0,
+                "skep_cc": 0.0,
+                "m12": min(stu_dec["char_margins"]) if stu_dec["char_margins"] else 0.0,
+                "b_amb": float(stu_dec["max_blank_ambiguity"]),
+                "frame_lo": 0,
+                "frame_hi": max(1, len(stu_dec["blank_amb_frames"])),
+            }
+        ]
+
+    s_strs = [_norm_nfc(w) for w, _, _ in stu_ws]
+    k_strs = [_norm_nfc(w) for w, _, _ in skep_ws]
+    sm = difflib.SequenceMatcher(a=s_strs, b=k_strs, autojunk=False)
+    spans: list[dict[str, Any]] = []
+
+    def _span_item(si0: int, si1: int, ki0: int, ki1: int) -> dict[str, Any]:
+        st_txt = " ".join(stu_ws[i][0] for i in range(si0, si1))
+        sk_txt = " ".join(skep_ws[i][0] for i in range(ki0, ki1))
+        agree = (si1 - si0 == 1) and (ki1 - ki0 == 1) and (_norm_nfc(st_txt) == _norm_nfc(sk_txt))
+
+        s_confs: list[float] = []
+        s_margs: list[float] = []
+        f_los: list[int] = []
+        f_his: list[int] = []
+        b_ambs: list[float] = []
+        for i in range(si0, si1):
+            _, a0, a1 = stu_ws[i]
+            s_confs.extend(stu_dec["char_confs"][a0:a1])
+            s_margs.extend(stu_dec["char_margins"][a0:a1])
+            fl, fh = _span_frame_bounds(stu_dec, a0, a1)
+            f_los.append(fl)
+            f_his.append(fh)
+            b_ambs.append(_span_blank_amb(stu_dec, a0, a1))
+
+        k_confs: list[float] = []
+        k_margs: list[float] = []
+        for i in range(ki0, ki1):
+            _, a0, a1 = skep_ws[i]
+            k_confs.extend(skep_dec["char_confs"][a0:a1])
+            k_margs.extend(skep_dec["char_margins"][a0:a1])
+            fl, fh = _span_frame_bounds(skep_dec, a0, a1)
+            f_los.append(fl)
+            f_his.append(fh)
+            b_ambs.append(_span_blank_amb(skep_dec, a0, a1))
+
+        if si1 > si0 and ki1 == ki0:
+            k_confs = [0.0]
+        if ki1 > ki0 and si1 == si0:
+            s_confs = [0.0]
+
+        all_margs = s_margs + k_margs
+        return {
+            "stu_text": st_txt,
+            "skep_text": sk_txt,
+            "agree": agree,
+            "stu_cc": float(min(s_confs)) if s_confs else 0.0,
+            "skep_cc": float(min(k_confs)) if k_confs else 0.0,
+            "m12": float(min(all_margs)) if all_margs else 0.0,
+            "b_amb": float(max(b_ambs)) if b_ambs else 0.0,
+            "frame_lo": int(min(f_los)) if f_los else 0,
+            "frame_hi": int(max(f_his)) if f_his else max(1, len(stu_dec["blank_amb_frames"])),
+        }
+
+    for tag, i1, i2, j1, j2 in sm.get_opcodes():
+        if tag == "equal" or (tag == "replace" and (i2 - i1) == (j2 - j1)):
+            for k in range(i2 - i1):
+                spans.append(_span_item(i1 + k, i1 + k + 1, j1 + k, j1 + k + 1))
+        elif tag == "insert" and spans:
+            prev = spans.pop()
+            merged_sk = (prev["skep_text"] + " " + " ".join(skep_ws[i][0] for i in range(j1, j2))).strip()
+            k_lo, k_hi = _span_frame_bounds(skep_dec, skep_ws[j1][1], skep_ws[j2 - 1][2])
+            k_slice = skep_dec["char_confs"][skep_ws[j1][1] : skep_ws[j2 - 1][2]] or [0.0]
+            spans.append(
+                {
+                    "stu_text": prev["stu_text"],
+                    "skep_text": merged_sk,
+                    "agree": False,
+                    "stu_cc": prev["stu_cc"],
+                    "skep_cc": min(prev["skep_cc"], min(k_slice)),
+                    "m12": prev["m12"],
+                    "b_amb": max(prev["b_amb"], _span_blank_amb(skep_dec, skep_ws[j1][1], skep_ws[j2 - 1][2])),
+                    "frame_lo": min(prev["frame_lo"], k_lo),
+                    "frame_hi": max(prev["frame_hi"], k_hi),
+                }
+            )
+        elif tag == "delete" and spans:
+            prev = spans.pop()
+            merged_st = (prev["stu_text"] + " " + " ".join(stu_ws[i][0] for i in range(i1, i2))).strip()
+            s_lo, s_hi = _span_frame_bounds(stu_dec, stu_ws[i1][1], stu_ws[i2 - 1][2])
+            s_slice = stu_dec["char_confs"][stu_ws[i1][1] : stu_ws[i2 - 1][2]] or [0.0]
+            spans.append(
+                {
+                    "stu_text": merged_st,
+                    "skep_text": prev["skep_text"],
+                    "agree": False,
+                    "stu_cc": min(prev["stu_cc"], min(s_slice)),
+                    "skep_cc": prev["skep_cc"],
+                    "m12": prev["m12"],
+                    "b_amb": max(prev["b_amb"], _span_blank_amb(stu_dec, stu_ws[i1][1], stu_ws[i2 - 1][2])),
+                    "frame_lo": min(prev["frame_lo"], s_lo),
+                    "frame_hi": max(prev["frame_hi"], s_hi),
+                }
+            )
+        else:
+            spans.append(_span_item(i1, i2, j1, j2))
+    return spans
+
+
+def extract_center_span(
+    winner_win: str,
+    left_ctx: str,
+    right_ctx: str,
+    fallback_center: str,
+) -> str:
+    """Extract only the center target span from a winning +/-1 neighbor context window."""
+    w_toks = [w for w, _, _ in word_spans(winner_win)]
+    if not w_toks:
+        return fallback_center
+    l_toks = [w for w, _, _ in word_spans(left_ctx)]
+    r_toks = [w for w, _, _ in word_spans(right_ctx)]
+
+    lo = 0
+    if l_toks and len(w_toks) > len(l_toks):
+        if [_norm_nfc(x) for x in w_toks[: len(l_toks)]] == [_norm_nfc(x) for x in l_toks]:
+            lo = len(l_toks)
+        elif _norm_nfc(w_toks[0]) == _norm_nfc(l_toks[-1]):
+            lo = 1
+
+    hi = len(w_toks)
+    if r_toks and hi - lo > len(r_toks):
+        if [_norm_nfc(x) for x in w_toks[hi - len(r_toks) : hi]] == [_norm_nfc(x) for x in r_toks]:
+            hi -= len(r_toks)
+        elif _norm_nfc(w_toks[hi - 1]) == _norm_nfc(r_toks[0]):
+            hi -= 1
+
+    if hi > lo:
+        return " ".join(w_toks[lo:hi])
+    return fallback_center
+
+
+def recrop_word_window(
+    rgb_img: Image.Image,
+    line: TextLine,
+    base_crop: Image.Image,
+    f_lo: int,
+    f_hi: int,
+    total_frames: int,
+    content_x_span: tuple[float, float],
+    *,
+    num_spans: int = 2,
+    pad_top_px: int = 8,
+    pad_side_px: int = 12,
+    crop_pad_x: int = 4,
+) -> Image.Image:
+    """Extract a boundary-clip-aware +/-1 neighbor word window directly from page or line PNG."""
+    cw, ch = base_crop.size
+    if cw <= 16 or ch <= 1:
+        return base_crop
+
+    x_start, x_end = float(content_x_span[0]), float(content_x_span[1])
+    span_w = max(1e-6, x_end - x_start)
+    t_tot = float(max(1, total_frames))
+
+    if num_spans <= 1:
+        x_frac_lo, x_frac_hi = 0.0, 1.0
+    else:
+        f_norm_lo = float(max(0, f_lo)) / t_tot
+        f_norm_hi = float(min(total_frames, max(f_lo + 1, f_hi + 1))) / t_tot
+        x_frac_lo = max(0.0, min(1.0, (f_norm_lo - x_start) / span_w))
+        x_frac_hi = max(x_frac_lo, min(1.0, (f_norm_hi - x_start) / span_w))
+
+    px0_crop = max(0, min(cw - 16, int(math.floor(x_frac_lo * cw)) - pad_side_px))
+    px1_crop = min(cw, max(px0_crop + 16, int(math.ceil(x_frac_hi * cw)) + pad_side_px))
+
+    pts = line.polygon or line.baseline
+    is_straight = len(line.baseline) < 2 or (
+        max(p[1] for p in line.baseline) - min(p[1] for p in line.baseline) < 2.0
+    )
+    if pts and is_straight and rgb_img.size[0] >= cw and rgb_img.size[1] >= ch:
+        pw, ph = rgb_img.size
+        xs = [p[0] for p in pts]
+        ys = [p[1] for p in pts]
+        line_x0 = max(0, min(xs) - crop_pad_x)
+        line_y0 = max(0, min(ys))
+        line_x1 = min(pw, max(xs) + 1 + crop_pad_x)
+        line_y1 = min(ph, max(ys) + 1)
+        if line_x1 - line_x0 == cw and line_y1 - line_y0 == ch:
+            if num_spans <= 1:
+                rx0 = max(0, line_x0 - pad_side_px)
+                rx1 = min(pw, line_x1 + pad_side_px)
+            else:
+                rx0 = max(0, line_x0 + px0_crop)
+                rx1 = min(pw, max(rx0 + 16, line_x0 + px1_crop))
+            ry0 = max(0, line_y0 - max(0, pad_top_px))
+            ry1 = min(ph, line_y1 + 2)
+            if rx1 > rx0 and ry1 > ry0:
+                return rgb_img.crop((rx0, ry0, rx1, ry1))
+
+    return base_crop.crop((px0_crop, 0, px1_crop, ch))
+
+
+def generate_micro_tta_views(crop: Image.Image) -> list[Image.Image]:
+    """Generate 3 lightweight local views for uncertain Stratum B word windows."""
+    rgb = crop if crop.mode == "RGB" else crop.convert("RGB")
+    v2 = ImageEnhance.Contrast(rgb).enhance(1.12)
+    v3 = rgb.filter(ImageFilter.UnsharpMask(radius=0.9, percent=110, threshold=3))
+    return [rgb, v2, v3]
+
+
+class MondrianConformalGate:
+    """Two-stratum risk calibration gate loaded from a `.gate.json` artifact."""
+
+    def __init__(
+        self,
+        *,
+        weights_a: np.ndarray,
+        weights_b: np.ndarray,
+        tau_a: float,
+        tau_b: float,
+        target_cer_pct: float = 0.10,
+        used_ucb95: bool = False,
+    ) -> None:
+        self.weights_a = np.asarray(weights_a, dtype=np.float64)
+        self.weights_b = np.asarray(weights_b, dtype=np.float64)
+        self.tau_a = float(tau_a)
+        self.tau_b = float(tau_b)
+        self.target_cer_pct = float(target_cer_pct)
+        self.used_ucb95 = bool(used_ucb95)
+
+    @classmethod
+    def from_json(cls, path: Path, target_cer: float = 0.10) -> "MondrianConformalGate":
+        """Load weights and thresholds from a `mondrian_2stratum_clopper_pearson` JSON file."""
+        raw = json.loads(Path(path).read_text(encoding="utf-8"))
+        w_a = np.array(
+            (raw.get("stratum_a") or {}).get("weights") or PRIOR_WEIGHTS_A.tolist(),
+            dtype=np.float64,
+        )
+        w_b = np.array(
+            (raw.get("stratum_b") or {}).get("weights") or PRIOR_WEIGHTS_B.tolist(),
+            dtype=np.float64,
+        )
+        if w_a.shape != PRIOR_WEIGHTS_A.shape:
+            w_a = PRIOR_WEIGHTS_A.copy()
+        if w_b.shape != PRIOR_WEIGHTS_B.shape:
+            w_b = PRIOR_WEIGHTS_B.copy()
+
+        by_target = raw.get("by_target") or {}
+        key = f"{float(target_cer):.2f}"
+        if key not in by_target and by_target:
+            avail = []
+            for k in by_target:
+                try:
+                    avail.append((abs(float(k) - float(target_cer)), k))
+                except ValueError:
+                    continue
+            if avail:
+                key = min(avail, key=lambda x: x[0])[1]
+
+        entry = by_target.get(key) or {}
+        chosen_ucb = entry.get("chosen_ucb95")
+        chosen_emp = entry.get("chosen_emp")
+        chosen = chosen_ucb if isinstance(chosen_ucb, dict) else chosen_emp
+        if not isinstance(chosen, dict):
+            chosen = {"tau_a": 0.15, "tau_b": 0.25}
+        return cls(
+            weights_a=w_a,
+            weights_b=w_b,
+            tau_a=float(chosen.get("tau_a", 0.15)),
+            tau_b=float(chosen.get("tau_b", 0.25)),
+            target_cer_pct=float(entry.get("target_cer_pct", target_cer)),
+            used_ucb95=isinstance(chosen_ucb, dict),
+        )
+
+    def evaluate_stratum_a(self, u_feats: list[float] | np.ndarray) -> tuple[float, bool]:
+        """Return ``(risk_score, accepted)`` for a Stratum A agreed Tier-1 word."""
+        vec = np.asarray(u_feats, dtype=np.float64)
+        risk = float(np.dot(vec, self.weights_a))
+        return risk, risk <= self.tau_a
+
+    def evaluate_stratum_b(self, u_feats: list[float] | np.ndarray) -> tuple[float, bool]:
+        """Return ``(risk_score, accepted)`` for a Stratum B Teacher+AED arbitrated word."""
+        vec = np.asarray(u_feats, dtype=np.float64)
+        risk = float(np.dot(vec, self.weights_b))
+        return risk, risk <= self.tau_b
+
+
+class BidirAedRescorer:
+    """Shared-weight L2R + R2L 1-pass discriminative ONNX Runtime word-window rescorer."""
+
+    def __init__(
+        self,
+        model_path: Path,
+        meta_path: Path | None = None,
+        *,
+        intra_threads: int = 2,
+    ) -> None:
+        import onnxruntime as ort
+
+        self.model_path = Path(model_path)
+        if meta_path is None:
+            cand = self.model_path.with_name(
+                self.model_path.name.replace(".int8.onnx", ".typolith-model.json").replace(
+                    ".onnx", ".typolith-model.json"
+                )
+            )
+            if not cand.is_file():
+                stem_cand = self.model_path.with_name(f"{self.model_path.stem}.typolith-model.json")
+                if stem_cand.is_file():
+                    cand = stem_cand
+            meta_path = cand
+
+        meta = json.loads(Path(meta_path).read_text(encoding="utf-8"))
+        self.meta = meta
+        self.alphabet: list[str] = list(meta["alphabet"])
+        self.blank_index: int = int(meta.get("blank_index", 0))
+        self.bos_l2r_id: int = int(meta["bos_l2r_id"])
+        self.bos_r2l_id: int = int(meta["bos_r2l_id"])
+        self.eos_id: int = int(meta["eos_id"])
+        self.pad_id: int = int(meta["pad_id"])
+        self.max_len: int = int(meta.get("max_len", 192))
+
+        self.char_to_idx: dict[str, int] = {}
+        for idx, ch in enumerate(self.alphabet):
+            if idx != self.blank_index and ch:
+                self.char_to_idx.setdefault(ch, idx)
+
+        active_path = self.model_path
+        prec_mode = os.environ.get("TYPOLITH_ONNX_PRECISION", "").strip().lower()
+        int8_name = str(meta.get("int8_model") or "").strip()
+        if prec_mode != "fp32" and not str(active_path).endswith(".int8.onnx"):
+            if int8_name:
+                cand_i8 = active_path.parent / int8_name
+                if cand_i8.is_file():
+                    active_path = cand_i8
+            else:
+                cand_i8 = active_path.with_suffix(".int8.onnx")
+                if cand_i8.is_file():
+                    active_path = cand_i8
+
+        so = ort.SessionOptions()
+        configure_ort_session_options(so, ["CPUExecutionProvider"], max(1, int(intra_threads)), 1)
+        self.session = ort.InferenceSession(
+            str(active_path),
+            sess_options=so,
+            providers=["CPUExecutionProvider"],
+        )
+        self.output_name = self.session.get_outputs()[0].name
+
+    def _encode_nfd(self, text: str) -> list[int]:
+        norm = unicodedata.normalize("NFD", text or "")
+        ids = [self.char_to_idx[ch] for ch in norm if ch in self.char_to_idx]
+        if not ids:
+            nfc = unicodedata.normalize("NFC", text or "")
+            ids = [self.char_to_idx[ch] for ch in nfc if ch in self.char_to_idx]
+        return ids[: max(1, self.max_len - 2)]
+
+    def score_candidates(
+        self,
+        enc_feat: np.ndarray,
+        cand_texts: list[str],
+    ) -> tuple[list[float], list[float], list[float]]:
+        """Score K candidates in one 2K batched call returning ``(mean_lps, l2r_lps, r2l_lps)``."""
+        if not cand_texts:
+            return [], [], []
+        enc_2d = np.asarray(enc_feat, dtype=np.float32)
+        if enc_2d.ndim == 3:
+            enc_2d = enc_2d[0]
+
+        k = len(cand_texts)
+        encoded = [self._encode_nfd(txt) for txt in cand_texts]
+        all_seqs: list[list[int]] = []
+        all_bos: list[int] = []
+        for seq in encoded:
+            all_seqs.append(seq)
+            all_bos.append(self.bos_l2r_id)
+        for seq in encoded:
+            all_seqs.append(list(reversed(seq)))
+            all_bos.append(self.bos_r2l_id)
+
+        l_max = max(len(s) + 1 for s in all_seqs)
+        token_ids = np.full((2 * k, l_max), self.pad_id, dtype=np.int64)
+        target_ids = np.full((2 * k, l_max), self.pad_id, dtype=np.int64)
+        for idx, (bos_id, seq) in enumerate(zip(all_bos, all_seqs)):
+            in_seq = [bos_id] + seq
+            tgt_seq = seq + [self.eos_id]
+            token_ids[idx, : len(in_seq)] = in_seq
+            target_ids[idx, : len(tgt_seq)] = tgt_seq
+
+        enc_batch = np.repeat(enc_2d[None, :, :], 2 * k, axis=0)
+        enc_mask = np.ones((2 * k, enc_2d.shape[0]), dtype=np.float32)
+        logits = np.asarray(
+            self.session.run(
+                [self.output_name],
+                {"enc_feat": enc_batch, "enc_mask": enc_mask, "token_ids": token_ids},
+            )[0],
+            dtype=np.float32,
+        )
+
+        row_lps: list[float] = []
+        for idx in range(2 * k):
+            l_seq = len(all_seqs[idx]) + 1
+            _, lp_mat = _to_probs_and_log_probs(logits[idx, :l_seq, :], temperature=1.0)
+            lp_tot = 0.0
+            for pos in range(l_seq):
+                tok = int(target_ids[idx, pos])
+                if tok != self.pad_id and 0 <= tok < lp_mat.shape[1]:
+                    lp_tot += float(lp_mat[pos, tok])
+            row_lps.append(lp_tot)
+
+        l2r_lps = row_lps[:k]
+        r2l_lps = row_lps[k:]
+        mean_lps = [0.5 * (a + b) for a, b in zip(l2r_lps, r2l_lps)]
+        return mean_lps, l2r_lps, r2l_lps
+
+
+class BookVisualPrototypeBank:
+    """Running L2-normalized per-character encoder visual prototype bank (~O(V*D) memory)."""
+
+    def __init__(self, min_count: int = 3) -> None:
+        self.min_count = max(1, int(min_count))
+        self._sums: dict[str, np.ndarray] = {}
+        self._counts: dict[str, int] = {}
+
+    @staticmethod
+    def _l2_norm(vec: np.ndarray) -> np.ndarray:
+        arr = np.asarray(vec, dtype=np.float32).reshape(-1)
+        norm = float(np.linalg.norm(arr))
+        return arr / max(norm, 1e-8)
+
+    def update(self, ch: str, feat: np.ndarray) -> None:
+        """Observe one confident encoder feature vector for character ``ch``."""
+        if not ch:
+            return
+        unit = self._l2_norm(feat)
+        if ch not in self._sums:
+            self._sums[ch] = unit.copy()
+            self._counts[ch] = 1
+        else:
+            self._sums[ch] = self._sums[ch] + unit
+            self._counts[ch] += 1
+
+    def count(self, ch: str) -> int:
+        return self._counts.get(ch, 0)
+
+    def similarity(self, ch: str, feat: np.ndarray) -> float | None:
+        """Return cosine similarity against the learned prototype for ``ch`` when ready."""
+        cnt = self._counts.get(ch, 0)
+        if cnt < self.min_count or ch not in self._sums:
+            return None
+        proto = self._l2_norm(self._sums[ch])
+        unit = self._l2_norm(feat)
+        if proto.shape != unit.shape:
+            return None
+        return float(np.dot(proto, unit))
+
+    def proto_delta(
+        self,
+        feat: np.ndarray,
+        pred_char: str,
+        alt_char: str,
+    ) -> float | None:
+        """Return ``cos(feat, mu_alt) - cos(feat, mu_pred)`` when both prototypes exist."""
+        s_pred = self.similarity(pred_char, feat)
+        s_alt = self.similarity(alt_char, feat)
+        if s_pred is None or s_alt is None:
+            return None
+        return float(s_alt - s_pred)
+
+
+def run_book_retro_pass(
+    pages: list[Page],
+    *,
+    proto_bank: BookVisualPrototypeBank | None = None,
+    min_canon_count: int = 3,
+    max_rare_count: int = 2,
+) -> list[dict[str, Any]]:
+    """Collect book-wide rare-vs-frequent skeleton consistency proposals without mutating verified lines."""
+    from typolith.proofread.clusters import tokenize_words, word_skeleton
+
+    word_counts: Counter[str] = Counter()
+    verified_counts: Counter[str] = Counter()
+    skel_to_words: dict[str, set[str]] = defaultdict(set)
+    occurrences: list[tuple[str, str, str, str]] = []  # (page_id, line_id, word, skel)
+
+    for page in pages:
+        for reg in sorted(page.regions, key=lambda r: r.reading_order):
+            for ln in sorted(reg.lines, key=lambda item: item.reading_order):
+                if not ln.text:
+                    continue
+                for tok, _s, _e in tokenize_words(ln.text):
+                    skel = word_skeleton(tok)
+                    if not skel or skel.isdigit():
+                        continue
+                    word_counts[tok] += 1
+                    skel_to_words[skel].add(tok)
+                    if ln.status == "verified":
+                        verified_counts[tok] += 1
+                    else:
+                        occurrences.append((page.id, ln.id, tok, skel))
+
+    proposals: list[dict[str, Any]] = []
+    seen: set[tuple[str, str, str]] = set()
+    for pid, lid, tok, skel in occurrences:
+        cnt = word_counts[tok]
+        if cnt > max_rare_count or (pid, lid, tok) in seen:
+            continue
+        cands = [
+            other
+            for other in skel_to_words.get(skel, ())
+            if other != tok
+            and (word_counts[other] >= max(min_canon_count, cnt * 3) or verified_counts[other] >= 1)
+        ]
+        if not cands:
+            continue
+        best = max(cands, key=lambda w: (verified_counts[w] > 0, word_counts[w], w))
+        seen.add((pid, lid, tok))
+        item: dict[str, Any] = {
+            "page_id": pid,
+            "line_id": lid,
+            "word": tok,
+            "suggested": best,
+            "word_count": cnt,
+            "canon_count": word_counts[best],
+            "canon_verified_count": verified_counts[best],
+            "reason": "book_retro_skeleton",
+            "proto_delta": None,
+        }
+        if proto_bank is not None and len(tok) == len(best):
+            deltas = [
+                d
+                for a, b in zip(tok, best)
+                if a != b and (d := proto_bank.similarity(b, np.zeros((1,), dtype=np.float32))) is not None
+            ]
+            if deltas:
+                item["proto_delta"] = round(float(deltas[0]), 4)
+        proposals.append(item)
+    return proposals

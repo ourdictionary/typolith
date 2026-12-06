@@ -100,16 +100,42 @@ def _greedy_from_probs_full(
                     char_margins_raw.append(margin_12)
         t_idx = run_end
 
-    blank_mask = best_idx == blank_index
-    if 0 <= blank_index < num_classes and bool(np.any(blank_mask)):
-        max_blank_ambiguity = float(np.max(1.0 - probs[blank_mask, blank_index]))
-        max_blank_ambiguity = max(0.0, min(1.0, max_blank_ambiguity))
+    if 0 <= blank_index < num_classes:
+        blank_mask = best_idx == blank_index
+        if bool(np.any(blank_mask)):
+            if num_classes >= 2:
+                top2_idx = np.argpartition(probs, -2, axis=-1)[:, -2]
+            else:
+                top2_idx = best_idx
+            adj_prev = np.empty(t_len, dtype=best_idx.dtype)
+            adj_prev[0] = blank_index
+            if t_len > 1:
+                adj_prev[1:] = best_idx[:-1]
+            adj_next = np.empty(t_len, dtype=best_idx.dtype)
+            adj_next[-1] = blank_index
+            if t_len > 1:
+                adj_next[:-1] = best_idx[1:]
+            transition_boundary = (top2_idx != blank_index) & (
+                (top2_idx == adj_prev) | (top2_idx == adj_next)
+            )
+            interior_blank = blank_mask & (~transition_boundary)
+            if bool(np.any(interior_blank)):
+                max_blank_ambiguity = float(np.max(1.0 - probs[interior_blank, blank_index]))
+                max_blank_ambiguity = max(0.0, min(1.0, max_blank_ambiguity))
+            else:
+                max_blank_ambiguity = 0.0
+        else:
+            max_blank_ambiguity = 0.0
     else:
         max_blank_ambiguity = 0.0
 
     raw_text = "".join(chars)
-    text, mapped_confs = _map_positions_across_unicode_norm(raw_text, char_confs_raw, normalize_unicode)
-    _, mapped_margins = _map_positions_across_unicode_norm(raw_text, char_margins_raw, normalize_unicode)
+    text, mapped_confs = _map_positions_across_unicode_norm(
+        raw_text, char_confs_raw, normalize_unicode, agg="min"
+    )
+    _, mapped_margins = _map_positions_across_unicode_norm(
+        raw_text, char_margins_raw, normalize_unicode, agg="min"
+    )
     if not text or not confs:
         return ("", 0.0, 0.0, [], [], max_blank_ambiguity)
     mean_conf = float(sum(confs) / len(confs))
@@ -153,6 +179,8 @@ def _map_positions_across_unicode_norm(
     raw_str: str,
     raw_pos: list[float],
     normalize_unicode: str,
+    *,
+    agg: Literal["mean", "min"] = "mean",
 ) -> tuple[str, list[float]]:
     """Map raw character positions through Unicode normalization (e.g. NFD -> NFC)."""
     norm_str = unicodedata.normalize(normalize_unicode, raw_str)
@@ -183,7 +211,10 @@ def _map_positions_across_unicode_norm(
         if len(seg_norm) == len(seg_vals):
             mapped_pos.extend(seg_vals)
         elif len(seg_norm) == 1:
-            mapped_pos.append(float(sum(seg_vals) / len(seg_vals)))
+            if agg == "min":
+                mapped_pos.append(float(min(seg_vals)))
+            else:
+                mapped_pos.append(float(sum(seg_vals) / len(seg_vals)))
         else:
             p_lo, p_hi = seg_vals[0], seg_vals[-1]
             for k in range(len(seg_norm)):

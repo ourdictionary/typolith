@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import base64
 import io
+import json
 import re
 import unicodedata
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -298,3 +300,146 @@ class OpenAIVLMVerifier:
 
         self.last_report = report
         return out
+
+    def verify_word_contact_sheets(
+        self,
+        items: list[ContactSheetItem],
+        *,
+        script_profile: str = "cu-synodal",
+        batch_size: int = 16,
+    ) -> dict[str, dict[str, str]]:
+        """Send up to 16 uncertain word-window crops per contact sheet as closed-choice A/B/C/D queries."""
+        if not items:
+            return {}
+        step = max(1, min(16, int(batch_size)))
+        merged: dict[str, dict[str, str]] = {}
+        owns_client = self._external_client is None
+        client = (
+            self._external_client
+            if self._external_client is not None
+            else httpx.Client(timeout=self.config.timeout_s)
+        )
+        try:
+            for start in range(0, len(items), step):
+                chunk = items[start : start + step]
+                png_bytes = build_word_contact_sheet(chunk, max_items=step)
+                prompt = build_closed_choice_prompt(chunk, script_profile=script_profile)
+                raw = self._call_chat_completion(client, png_bytes, prompt)
+                merged.update(parse_closed_choice_response(raw, chunk))
+        finally:
+            if owns_client:
+                client.close()
+        return merged
+
+
+@dataclass(slots=True)
+class ContactSheetItem:
+    """Single uncertain word-window crop paired with closed-choice candidates for external Tier-3 verification."""
+
+    item_id: str
+    crop: Image.Image
+    choices: dict[str, str] = field(default_factory=dict)
+    context: str = ""
+
+
+def build_word_contact_sheet(
+    items: list[ContactSheetItem],
+    *,
+    cols: int = 4,
+    max_items: int = 16,
+    cell_w: int = 320,
+    cell_h: int = 96,
+) -> bytes:
+    """Render up to 16 numbered word-window crops onto one crisp RGB PNG contact sheet."""
+    slice_items = items[: max(1, min(16, int(max_items)))]
+    if not slice_items:
+        raise ValueError("Contact sheet requires at least one item")
+    n_cols = max(1, min(int(cols), len(slice_items)))
+    n_rows = (len(slice_items) + n_cols - 1) // n_cols
+    header_h = 22
+    pad = 8
+    sheet = Image.new("RGB", (n_cols * cell_w, n_rows * cell_h), (250, 248, 242))
+    draw = ImageDraw.Draw(sheet)
+
+    for idx, item in enumerate(slice_items):
+        r = idx // n_cols
+        c = idx % n_cols
+        x0 = c * cell_w
+        y0 = r * cell_h
+        draw.rectangle((x0 + 1, y0 + 1, x0 + cell_w - 2, y0 + cell_h - 2), outline=(190, 185, 175), width=1)
+        draw.text((x0 + 6, y0 + 4), f"#{idx + 1}", fill=(40, 40, 40))
+
+        crop_rgb = item.crop.convert("RGB")
+        avail_w = max(16, cell_w - 2 * pad)
+        avail_h = max(16, cell_h - header_h - pad)
+        cw, ch = crop_rgb.size
+        scale = min(float(avail_w) / float(max(1, cw)), float(avail_h) / float(max(1, ch)))
+        tw = max(1, int(round(cw * scale)))
+        th = max(1, int(round(ch * scale)))
+        resized = crop_rgb.resize((tw, th), Image.Resampling.BILINEAR)
+        px = x0 + pad + (avail_w - tw) // 2
+        py = y0 + header_h + (avail_h - th) // 2
+        sheet.paste(resized, (px, py))
+
+    buf = io.BytesIO()
+    sheet.save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def build_closed_choice_prompt(
+    items: list[ContactSheetItem],
+    script_profile: str = "cu-synodal",
+) -> str:
+    """Build a strict JSON closed-choice prompt (A/B/C/D) for a 16-crop contact sheet."""
+    lines = [
+        f"You are verifying {len(items)} numbered historical word-window crops ({script_profile}).",
+        "Look carefully at each #k box in the contact sheet image.",
+        "For every #k, choose the exact matching option key ('A', 'B', 'C', ...) or 'D:<exact text>' if none match.",
+        "Return ONLY valid JSON mapping index string ('1', '2', ...) to {'choice': 'A'|'B'|'C'|'D', 'text': '<exact NFC text>'}.",
+        "",
+        "Candidates:",
+    ]
+    for idx, item in enumerate(items[:16], start=1):
+        opts = " | ".join(f"{k}: {v}" for k, v in item.choices.items())
+        ctx = f" [ctx: {item.context}]" if item.context else ""
+        lines.append(f"#{idx}{ctx} -> {opts}")
+    return "\n".join(lines)
+
+
+def parse_closed_choice_response(
+    raw_text: str,
+    items: list[ContactSheetItem],
+) -> dict[str, dict[str, str]]:
+    """Parse JSON closed-choice output for contact sheet items into ``{item_id: {'choice', 'text'}}``."""
+    cleaned = raw_text.strip()
+    fence = re.search(r"\{.*\}", cleaned, flags=re.DOTALL)
+    if not fence:
+        return {}
+    try:
+        payload = json.loads(fence.group(0))
+    except json.JSONDecodeError:
+        return {}
+    if not isinstance(payload, dict):
+        return {}
+
+    resolved: dict[str, dict[str, str]] = {}
+    for idx, item in enumerate(items[:16], start=1):
+        entry = payload.get(str(idx)) or payload.get(f"#{idx}")
+        if not isinstance(entry, dict):
+            continue
+        raw_choice = str(entry.get("choice", "")).strip()
+        if raw_choice.upper().startswith("D:"):
+            txt = raw_choice[2:].strip()
+            choice = "D"
+        else:
+            choice = raw_choice.upper()
+            txt = str(entry.get("text", "")).strip()
+        if choice in item.choices and not txt:
+            txt = item.choices[choice]
+        if not choice or not txt:
+            continue
+        resolved[item.item_id] = {
+            "choice": choice,
+            "text": unicodedata.normalize("NFC", _WS_RE.sub(" ", txt).strip()),
+        }
+    return resolved

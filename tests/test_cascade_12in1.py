@@ -1,0 +1,486 @@
+"""Tests for 12-in-1 v2 runtime cascade, packs, VLM contact sheets, prototypes, and decoder."""
+
+from __future__ import annotations
+
+import io
+import json
+from pathlib import Path
+
+import httpx
+import numpy as np
+import pytest
+from PIL import Image
+
+from typolith.engines.base import OpenAIVLMConfig
+from typolith.engines.cascade_12in1 import (
+    BookVisualPrototypeBank,
+    MondrianConformalGate,
+    align_tier1_words,
+    decode_ctc_word_metrics,
+    extract_center_span,
+    recrop_word_window,
+    run_book_retro_pass,
+)
+from typolith.engines.decoder import selective_ctc_decode_detailed
+from typolith.engines.optical import OnnxCtcOpticalEngine, warm_up_optical_model
+from typolith.engines.registry import validate_safe_filename
+from typolith.engines.vlm import (
+    ContactSheetItem,
+    OpenAIVLMVerifier,
+    build_closed_choice_prompt,
+    build_word_contact_sheet,
+    parse_closed_choice_response,
+)
+from typolith.ir.models import Page, TextLine, TextRegion
+from typolith.storage.packs import (
+    create_pack,
+    export_installed_model_as_pack,
+    install_pack,
+    uninstall_pack,
+    verify_pack,
+)
+
+
+def _make_probs(steps: list[dict[int, float]], num_classes: int) -> np.ndarray:
+    probs = np.full((len(steps), num_classes), 1e-4, dtype=np.float32)
+    for t, mapping in enumerate(steps):
+        for idx, p in mapping.items():
+            probs[t, idx] = p
+        rem = 1.0 - float(sum(mapping.values()))
+        others = [c for c in range(num_classes) if c not in mapping]
+        if others:
+            fill = max(1e-6, rem / float(len(others)))
+            for idx in others:
+                probs[t, idx] = fill
+        probs[t] /= probs[t].sum()
+    return probs
+
+
+def test_decoder_transition_boundary_suppression_and_min_folding() -> None:
+    # 0='', 1='а', 2='\u0306' (breve -> NFC й when paired with и), 3='и', 4='ь'
+    alphabet = ["", "а", "\u0306", "и", "ь"]
+    # Transition blank at t=1 has top2='а' (adj_prev=1) -> suppressed!
+    # Interior blank at t=3 has top2='ь' != adj_prev/adj_next -> preserved!
+    probs_suppressed = _make_probs(
+        [
+            {1: 0.96},
+            {0: 0.56, 1: 0.43},
+            {3: 0.96},
+            {2: 0.58, 3: 0.40},  # low-conf combining mark on high-conf base 'и'
+        ],
+        len(alphabet),
+    )
+    dec = selective_ctc_decode_detailed(probs_suppressed, alphabet, mode="auto")
+    assert dec.text == "ай"
+    assert dec.max_blank_ambiguity < 0.05
+    assert dec.char_confs[1] < 0.65  # min(0.96, 0.58) preserved on NFC cluster 'й'
+
+    w_dec = decode_ctc_word_metrics(np.log(probs_suppressed), alphabet, with_beam=True)
+    assert w_dec["text"] == "ай"
+    assert w_dec["max_blank_ambiguity"] < 0.05
+    assert w_dec["char_confs"][1] < 0.65
+    assert len(w_dec["candidates"]) >= 1
+
+
+def test_align_tier1_words_space_spans_and_extract_center() -> None:
+    # Student split a word into 2 tokens; Skeptic kept 1 merged token
+    stu_dec = {
+        "text": "сло во добро",
+        "char_confs": [0.95] * 12,
+        "char_margins": [3.0] * 12,
+        "char_frame_ranges": [(i * 2, i * 2 + 1) for i in range(12)],
+        "blank_amb_frames": [0.01] * 26,
+        "max_blank_ambiguity": 0.01,
+    }
+    skep_dec = {
+        "text": "слово добро",
+        "char_confs": [0.96] * 11,
+        "char_margins": [3.2] * 11,
+        "char_frame_ranges": [(i * 2, i * 2 + 1) for i in range(11)],
+        "blank_amb_frames": [0.01] * 24,
+        "max_blank_ambiguity": 0.01,
+    }
+    spans = align_tier1_words(stu_dec, skep_dec)
+    assert len(spans) == 2
+    assert not spans[0]["agree"]
+    assert spans[0]["stu_text"] == "сло во"
+    assert spans[0]["skep_text"] == "слово"
+    assert spans[1]["agree"]
+    assert spans[1]["stu_text"] == "добро"
+
+    center = extract_center_span("начало слово добро", "начало", "добро", "fallback")
+    assert center == "слово"
+
+
+def test_mondrian_gate_and_prototype_retro_pass(tmp_path: Path) -> None:
+    gate_payload = {
+        "crc_type": "mondrian_2stratum_clopper_pearson",
+        "stratum_a": {"weights": [0.3, 0.3, 0.2, 0.1, 0.05, 0.05]},
+        "stratum_b": {"weights": [0.3, 0.2, 0.2, 0.1, 0.1, 0.1]},
+        "by_target": {
+            "0.10": {
+                "target_cer_pct": 0.10,
+                "chosen_emp": {"tau_a": 0.12, "tau_b": 0.25},
+                "chosen_ucb95": {"tau_a": 0.10, "tau_b": 0.20},
+            }
+        },
+    }
+    gpath = tmp_path / "m.gate.json"
+    gpath.write_text(json.dumps(gate_payload), encoding="utf-8")
+    gate = MondrianConformalGate.from_json(gpath, target_cer=0.10)
+    assert gate.used_ucb95 is True
+    assert gate.evaluate_stratum_a([0.02, 0.02, 0.02, 0.05, 0.0, 0.0])[1] is True
+    assert gate.evaluate_stratum_a([0.50, 0.50, 0.50, 0.50, 0.0, 0.0])[1] is False
+    assert gate.evaluate_stratum_b([0.05, 0.05, 0.05, 0.0, 0.0, 0.0])[1] is True
+    assert gate.evaluate_stratum_b([0.80, 0.80, 0.80, 1.0, 1.0, 0.5])[1] is False
+
+    bank = BookVisualPrototypeBank(min_count=2)
+    bank.update("а", np.array([1.0, 0.0, 0.0], dtype=np.float32))
+    bank.update("а", np.array([0.98, 0.05, 0.0], dtype=np.float32))
+    bank.update("о", np.array([0.0, 1.0, 0.0], dtype=np.float32))
+    bank.update("о", np.array([0.05, 0.98, 0.0], dtype=np.float32))
+    delta = bank.proto_delta(np.array([0.02, 0.99, 0.0], dtype=np.float32), "а", "о")
+    assert delta is not None and delta > 0.8
+
+    pages = [
+        Page(
+            id="p1",
+            index=0,
+            image_filename="p1.png",
+            width=400,
+            height=100,
+            regions=[
+                TextRegion(
+                    id="r1",
+                    lines=[
+                        TextLine(id="l1", text="слово слово слово"),
+                        TextLine(id="l2", text="слѡво", status="ok"),
+                    ],
+                )
+            ],
+        )
+    ]
+    props = run_book_retro_pass(pages, min_canon_count=3)
+    assert len(props) == 1
+    assert props[0]["word"] == "слѡво"
+    assert props[0]["suggested"] == "слово"
+
+
+def test_boundary_clip_recrop_expands_top_on_page() -> None:
+    page = Image.new("RGB", (300, 100), (245, 242, 236))
+    line = TextLine(id="l1", baseline=[(20, 60), (260, 60)], polygon=[(20, 40), (260, 40), (260, 70), (20, 70)])
+    base_crop = page.crop((16, 40, 265, 71))
+    win = recrop_word_window(
+        page,
+        line,
+        base_crop,
+        f_lo=2,
+        f_hi=8,
+        total_frames=20,
+        content_x_span=(0.0, 1.0),
+        num_spans=2,
+        pad_top_px=8,
+        pad_side_px=12,
+    )
+    assert win.size[1] == base_crop.size[1] + 10  # +8 top +2 bottom
+
+
+def test_pack_12in1_roles_roundtrip_and_export(tmp_path: Path) -> None:
+    models_src = tmp_path / "src_models"
+    models_src.mkdir()
+    names = [
+        "cs31.onnx",
+        "cs31.int8.onnx",
+        "cs31.typolith-model.json",
+        "cs31.student_bigru.onnx",
+        "cs31.student_bigru.int8.onnx",
+        "cs31.student_bigru.typolith-model.json",
+        "cs31.skeptic_conv.onnx",
+        "cs31.skeptic_conv.int8.onnx",
+        "cs31.skeptic_conv.typolith-model.json",
+        "cs31.aed.onnx",
+        "cs31.aed.int8.onnx",
+        "cs31.aed.typolith-model.json",
+        "cs31.gate.json",
+    ]
+    for fn in names:
+        assert validate_safe_filename(fn) == fn
+        if fn.endswith(".json"):
+            if fn.endswith(".gate.json"):
+                (models_src / fn).write_text(json.dumps({"by_target": {"0.10": {"chosen_emp": {"tau_a": 0.1, "tau_b": 0.2}}}}), encoding="utf-8")
+            else:
+                (models_src / fn).write_text(
+                    json.dumps(
+                        {
+                            "model_id": "cs31",
+                            "alphabet": ["", "а", "б"],
+                            "student_model": "cs31.student_bigru.onnx",
+                            "skeptic_model": "cs31.skeptic_conv.onnx",
+                            "arbiter_model": "cs31.aed.onnx",
+                            "conformal_gate": "cs31.gate.json",
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+        else:
+            (models_src / fn).write_bytes(b"onnx-bytes-" + fn.encode())
+
+    pack_path = tmp_path / "cs31.typolith-pack"
+    manifest = export_installed_model_as_pack("cs31", models_src, pack_path, name="CS 12in1")
+    roles = {f["role"] for f in manifest["files"]}
+    assert {
+        "ocr_model",
+        "ocr_model_int8",
+        "ocr_student",
+        "ocr_student_int8",
+        "ocr_student_meta",
+        "ocr_skeptic",
+        "ocr_skeptic_int8",
+        "ocr_skeptic_meta",
+        "ocr_arbiter",
+        "ocr_arbiter_int8",
+        "ocr_arbiter_meta",
+        "conformal_gate",
+        "ocr_meta",
+    }.issubset(roles)
+    assert verify_pack(pack_path)["ok"] is True
+
+    inst_models = tmp_path / "inst_models"
+    inst_packs = tmp_path / "inst_packs"
+    res = install_pack(pack_path, inst_models, inst_packs)
+    assert (inst_models / "cs31.skeptic_conv.onnx").is_file()
+    assert (inst_models / "cs31.aed.int8.onnx").is_file()
+    assert (inst_models / "cs31.gate.json").is_file()
+    assert len(res["model_files"]) == len(names)
+
+    un = uninstall_pack(manifest["id"], inst_models, inst_packs)
+    assert len(un["removed_model_files"]) == len(names)
+    for fn in names:
+        assert not (inst_models / fn).exists()
+
+
+def test_vlm_word_contact_sheet_and_closed_choice(tmp_path: Path) -> None:
+    items = [
+        ContactSheetItem(
+            item_id=f"w{i}",
+            crop=Image.new("RGB", (90, 32), (240, 240, 235)),
+            choices={"A": "слово", "B": "слѡво", "C": "слава"},
+            context="в начале",
+        )
+        for i in range(4)
+    ]
+    png_bytes = build_word_contact_sheet(items)
+    sheet_img = Image.open(io.BytesIO(png_bytes))
+    assert sheet_img.size[0] == 4 * 320
+    prompt = build_closed_choice_prompt(items)
+    assert "#1" in prompt and "A: слово" in prompt
+
+    parsed = parse_closed_choice_response(
+        '```json\n{"1": {"choice": "A", "text": "слово"}, "2": {"choice": "D:богъ"}}\n```',
+        items,
+    )
+    assert parsed["w0"] == {"choice": "A", "text": "слово"}
+    assert parsed["w1"] == {"choice": "D", "text": "богъ"}
+
+    def _handler(req: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={"choices": [{"message": {"content": '{"1": {"choice": "B"}}'}}]},
+        )
+
+    client = httpx.Client(transport=httpx.MockTransport(_handler))
+    verifier = OpenAIVLMVerifier(
+        OpenAIVLMConfig(base_url="http://127.0.0.1:8000/v1", model="test-vlm"),
+        client=client,
+    )
+    res = verifier.verify_word_contact_sheets(items[:2])
+    assert res["w0"]["choice"] == "B"
+    assert res["w0"]["text"] == "слѡво"
+
+
+def _build_ctc_onnx(path: Path, probs_seq: list[int], vocab: int, *, with_enc_feat: bool = False) -> None:
+    onnx = pytest.importorskip("onnx")
+    from onnx import TensorProto, helper, numpy_helper
+
+    # Deterministic input-shape-driven CTC logits (1, T, V) using Shape/AveragePool over X (B, 1, 16, W)
+    # Build (1, 1, 1, T) via AveragePool(kernel=[16, 4], stride=[16, 4]) -> Reshape(B, T, 1) -> MatMul(W_cls)
+    T_ref = len(probs_seq)
+    base_logits = np.full((T_ref, vocab), -6.0, dtype=np.float32)
+    for t, c in enumerate(probs_seq):
+        base_logits[t, c] = 4.0
+
+    # Pool input X (B, 1, 16, W) along H=16, W=1 -> (B, 1, 1, W); reduce via Slice to T_ref or Add constant
+    w_enc = np.ones((1, 8), dtype=np.float32) * 0.01
+    w_cls = np.zeros((8, vocab), dtype=np.float32)
+
+    nodes = [
+        helper.make_node("AveragePool", ["x"], ["pooled"], kernel_shape=[16, 4], strides=[16, 4]),
+        helper.make_node("ReduceMean", ["pooled"], ["reduced"], axes=[1, 2], keepdims=0),  # (B, T)
+        helper.make_node("Unsqueeze", ["reduced", "ax2"], ["feat_in"]),  # (B, T, 1)
+        helper.make_node("MatMul", ["feat_in", "w_enc"], ["enc_raw"]),  # (B, T, 8)
+        helper.make_node("Shape", ["enc_raw"], ["enc_shape"]),
+        helper.make_node("Slice", ["enc_shape", "c1", "c2", "c0"], ["t_dim"]),
+        helper.make_node("Concat", ["c0_1", "t_dim", "c8"], ["enc_zero_shape"], axis=0),
+        helper.make_node("ConstantOfShape", ["enc_zero_shape"], ["zero_enc"]),
+        helper.make_node("Add", ["enc_raw", "zero_enc"], ["enc_feat"]),  # (B, T, 8)
+        helper.make_node("MatMul", ["enc_feat", "w_cls"], ["cls_zero"]),
+        # Slice base_logits [:T] dynamically so arbitrary word crop widths work cleanly!
+        helper.make_node("Concat", ["c0_0", "c0_0"], ["starts2"], axis=0),
+        helper.make_node("Concat", ["t_dim", "cV"], ["ends2"], axis=0),
+        helper.make_node("Slice", ["base_table", "starts2", "ends2"], ["sliced_logits"]),  # (T, V)
+        helper.make_node("Add", ["cls_zero", "sliced_logits"], ["logits"]),
+    ]
+    # Pad base_table to 256 steps so longer crops don't truncate
+    table = np.full((256, vocab), -6.0, dtype=np.float32)
+    for t in range(256):
+        c = probs_seq[t] if t < len(probs_seq) else 0
+        table[t, c] = 4.0
+
+    inits = [
+        numpy_helper.from_array(np.array([2], dtype=np.int64), name="ax2"),
+        numpy_helper.from_array(w_enc, name="w_enc"),
+        numpy_helper.from_array(w_cls, name="w_cls"),
+        numpy_helper.from_array(np.array([0], dtype=np.int64), name="c0"),
+        numpy_helper.from_array(np.array([1], dtype=np.int64), name="c1"),
+        numpy_helper.from_array(np.array([2], dtype=np.int64), name="c2"),
+        numpy_helper.from_array(np.array([0], dtype=np.int64), name="c0_0"),
+        numpy_helper.from_array(np.array([1], dtype=np.int64), name="c0_1"),
+        numpy_helper.from_array(np.array([8], dtype=np.int64), name="c8"),
+        numpy_helper.from_array(np.array([vocab], dtype=np.int64), name="cV"),
+        numpy_helper.from_array(table, name="base_table"),
+    ]
+    inputs = [helper.make_tensor_value_info("x", TensorProto.FLOAT, ["B", 1, 16, "W"])]
+    outputs = [helper.make_tensor_value_info("logits", TensorProto.FLOAT, ["B", "T", vocab])]
+    if with_enc_feat:
+        outputs.append(helper.make_tensor_value_info("enc_feat", TensorProto.FLOAT, ["B", "T", 8]))
+
+    graph = helper.make_graph(nodes, "ctc_test", inputs, outputs, initializer=inits)
+    model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 14)])
+    onnx.checker.check_model(model)
+    onnx.save(model, str(path))
+
+
+def test_12in1_full_cascade_onnx_e2e(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    pytest.importorskip("onnx")
+    monkeypatch.setenv("TYPOLITH_ONNX_USE_COREML", "0")
+    monkeypatch.setenv("TYPOLITH_DISABLE_MICRO_TTA", "1")
+    from onnx import TensorProto, helper, numpy_helper
+    import onnx
+
+    # Alphabet: 0='', 1='а', 2='б', 3=' '
+    alphabet = ["", "а", "б", " "]
+    # Line words: Student outputs "а б", Skeptic outputs "а бб" (word 1 agrees, word 2 disagrees -> Teacher + AED!)
+    _build_ctc_onnx(tmp_path / "m.student_bigru.onnx", [1, 1, 0, 3, 3, 2, 2], vocab=len(alphabet))
+    _build_ctc_onnx(tmp_path / "m.skeptic_conv.onnx", [1, 1, 0, 3, 3, 2, 0, 2], vocab=len(alphabet))
+    # Teacher outputs "а б" (when cropped on word 2, base_table starts with 'а' + ' ' + 'б' -> extracts center "б")
+    _build_ctc_onnx(tmp_path / "m.onnx", [1, 0, 3, 2, 0, 0], vocab=len(alphabet), with_enc_feat=True)
+
+    # Tiny Bidir AED model: (enc_feat, enc_mask, token_ids) -> logits favouring 'б'
+    aed_w = np.zeros((8, 6), dtype=np.float32)
+    aed_bias = np.full((6,), -4.0, dtype=np.float32)
+    aed_bias[2] = 3.0  # prefers token 2 ('б') over repeated token
+    aed_graph = helper.make_graph(
+        [
+            helper.make_node("ReduceMean", ["enc_feat"], ["enc_pool"], axes=[1], keepdims=True),  # (B,1,8)
+            helper.make_node("Cast", ["token_ids"], ["tok_f"], to=TensorProto.FLOAT),
+            helper.make_node("Unsqueeze", ["tok_f", "ax_last"], ["tok_f3"]),  # (B,L,1)
+            helper.make_node("MatMul", ["enc_pool", "aed_w"], ["base_l"]),  # (B,1,6)
+            helper.make_node("Mul", ["tok_f3", "zero_scale"], ["tok_zero"]),  # (B,L,1)
+            helper.make_node("Add", ["tok_zero", "base_l"], ["logits_0"]),  # (B,L,6)
+            helper.make_node("Add", ["logits_0", "aed_bias"], ["logits"]),
+        ],
+        "aed_test",
+        [
+            helper.make_tensor_value_info("enc_feat", TensorProto.FLOAT, ["B", "T", 8]),
+            helper.make_tensor_value_info("enc_mask", TensorProto.FLOAT, ["B", "T"]),
+            helper.make_tensor_value_info("token_ids", TensorProto.INT64, ["B", "L"]),
+        ],
+        [helper.make_tensor_value_info("logits", TensorProto.FLOAT, ["B", "L", 6])],
+        initializer=[
+            numpy_helper.from_array(np.array([2], dtype=np.int64), name="ax_last"),
+            numpy_helper.from_array(np.array([0.0], dtype=np.float32), name="zero_scale"),
+            numpy_helper.from_array(aed_w, name="aed_w"),
+            numpy_helper.from_array(aed_bias, name="aed_bias"),
+        ],
+    )
+    aed_model = helper.make_model(aed_graph, opset_imports=[helper.make_opsetid("", 14)])
+    onnx.save(aed_model, str(tmp_path / "m.aed.onnx"))
+    (tmp_path / "m.aed.typolith-model.json").write_text(
+        json.dumps(
+            {
+                "alphabet": ["", "а", "б", " "],
+                "blank_index": 0,
+                "bos_l2r_id": 4,
+                "bos_r2l_id": 4,
+                "eos_id": 5,
+                "pad_id": 0,
+                "max_len": 32,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # Gate JSON that rejects high Stratum-B risk when tau_b is tiny, confirming status=='disagree' works cleanly
+    (tmp_path / "m.gate.json").write_text(
+        json.dumps(
+            {
+                "stratum_a": {"weights": [0.24, 0.24, 0.20, 0.16, 0.10, 0.06]},
+                "stratum_b": {"weights": [0.22, 0.16, 0.24, 0.14, 0.12, 0.12]},
+                "by_target": {"0.10": {"chosen_emp": {"tau_a": 0.50, "tau_b": 0.001}}},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    for suffix, extra in [
+        ("m.student_bigru.typolith-model.json", {}),
+        ("m.skeptic_conv.typolith-model.json", {}),
+        (
+            "m.typolith-model.json",
+            {
+                "student_model": "m.student_bigru.onnx",
+                "skeptic_model": "m.skeptic_conv.onnx",
+                "arbiter_model": "m.aed.onnx",
+                "conformal_gate": "m.gate.json",
+            },
+        ),
+    ]:
+        payload = {
+            "model_id": suffix.split(".")[0],
+            "alphabet": alphabet,
+            "blank_index": 0,
+            "input_height": 16,
+            "channels": 1,
+            "pad_x": 4,
+            "width_multiple": 4,
+            **extra,
+        }
+        (tmp_path / suffix).write_text(json.dumps(payload), encoding="utf-8")
+
+    warm = warm_up_optical_model(tmp_path / "m.onnx", power_mode="normal")
+    assert warm["has_skeptic"] is True
+    assert warm["has_arbiter"] is True
+    assert warm["has_conformal_gate"] is True
+
+    img_path = tmp_path / "page.png"
+    Image.new("RGB", (200, 64), (245, 245, 245)).save(img_path)
+    lines = [
+        TextLine(
+            id="line1",
+            baseline=[(10, 40), (180, 40)],
+            polygon=[(10, 16), (180, 16), (180, 48), (10, 48)],
+        )
+    ]
+
+    eng = OnnxCtcOpticalEngine(tmp_path / "m.onnx", power_mode="normal")
+    out = eng.recognize_lines(img_path, lines, detect_rubric=False)
+    assert len(out) == 1
+    assert eng.last_cascade_stats is not None
+    assert eng.last_cascade_stats["stratum_a_spans"] == 1
+    assert eng.last_cascade_stats["stratum_b_spans"] == 1
+    assert eng.last_cascade_stats["teacher_escalated"] == 1
+    assert out[0].status == "disagree"  # Flagged by strict tau_b=0.001 CRC gate
+
+    monkeypatch.setenv("TYPOLITH_CASCADE_MODE", "off")
+    eng_off = OnnxCtcOpticalEngine(tmp_path / "m.onnx", power_mode="quiet")
+    assert eng_off._student_engine is None and eng_off._skeptic_engine is None
