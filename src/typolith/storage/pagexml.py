@@ -7,12 +7,14 @@ import re
 import unicodedata
 from pathlib import Path
 from typing import Iterable
+from urllib.parse import quote, unquote
 
 from lxml import etree
 
 from typolith.ir.models import (
     ColorSpan,
     Hypothesis,
+    LexicalEdit,
     LineStatus,
     Page,
     PageStatus,
@@ -43,6 +45,7 @@ _VALID_REGION_TYPES: set[str] = {
     "other",
 }
 _VALID_SPAN_KINDS: set[str] = {"rubric", "bold", "italic", "cs", "spaced", "greek", "latin", "superscript"}
+_VALID_LEXICAL_EDIT_SOURCES: set[str] = {"lexicon", "doc_prior", "lm"}
 
 
 _ILLEGAL_XML_CHARS_RE = re.compile(r"[\x00-\x08\x0B\x0C\x0E-\x1F\x7F-\x84\x86-\x9F]")
@@ -138,6 +141,21 @@ def _encode_line_custom(line: TextLine) -> str:
         elif span.kind == "superscript":
             style_kv["superscript"] = "true"
         blocks.append(("textStyle", style_kv))
+    for edit in line.lexical_edits:
+        blocks.append(
+            (
+                "typolith_lex_edit",
+                {
+                    "offset": str(edit.offset),
+                    "length": str(edit.length),
+                    "orig": quote(edit.original, safe=""),
+                    "repl": quote(edit.replacement, safe=""),
+                    "src": edit.source,
+                    "vdelta": f"{float(edit.visual_delta):.4f}",
+                    "gain": f"{float(edit.score_gain):.4f}",
+                },
+            )
+        )
     return _format_custom_attr(blocks)
 
 
@@ -292,6 +310,7 @@ def read_page_xml(path: Path, page_id: str | None = None, index: int = 0) -> Pag
             raw_poly: list[Point] | None = None
             parsed_char_pos: list[float] | None = None
             styles: list[ColorSpan] = []
+            lexical_edits: list[LexicalEdit] = []
 
             for name, kv in _parse_custom_attr(tl_el.get("custom")):
                 if name == "readingOrder" and "index" in kv:
@@ -348,6 +367,31 @@ def read_page_xml(path: Path, page_id: str | None = None, index: int = 0) -> Pag
                                 kind=kind,  # type: ignore[arg-type]
                             )
                         )
+                elif name == "typolith_lex_edit":
+                    try:
+                        ed_offset = int(kv.get("offset", "-1"))
+                        ed_length = int(kv.get("length", "0"))
+                        ed_orig = unquote(kv.get("orig", ""))
+                        ed_repl = unquote(kv.get("repl", ""))
+                        ed_src = kv.get("src", "lexicon")
+                        if ed_src not in _VALID_LEXICAL_EDIT_SOURCES:
+                            ed_src = "lexicon"
+                        ed_vdelta = float(kv.get("vdelta", "0.0"))
+                        ed_gain = float(kv.get("gain", "0.0"))
+                        if ed_offset >= 0 and ed_length > 0:
+                            lexical_edits.append(
+                                LexicalEdit(
+                                    offset=ed_offset,
+                                    length=ed_length,
+                                    original=ed_orig,
+                                    replacement=ed_repl,
+                                    source=ed_src,  # type: ignore[arg-type]
+                                    visual_delta=ed_vdelta,
+                                    score_gain=ed_gain,
+                                )
+                            )
+                    except (TypeError, ValueError):
+                        pass
 
             coords_el = tl_el.find("{*}Coords")
             poly = _decode_points(coords_el.get("points") if coords_el is not None else None)
@@ -403,6 +447,7 @@ def read_page_xml(path: Path, page_id: str | None = None, index: int = 0) -> Pag
                     status=line_status,
                     hypotheses=hyps,
                     styles=styles,
+                    lexical_edits=lexical_edits,
                     char_positions=valid_char_pos,
                 )
             )

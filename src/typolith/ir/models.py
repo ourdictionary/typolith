@@ -11,6 +11,7 @@ Point = tuple[int, int]
 LineStatus = Literal["ok", "low_conf", "disagree", "verified"]
 PageStatus = Literal["new", "segmented", "ocr", "verified"]
 HypothesisSource = Literal["active", "optical", "optical_alt", "vlm", "manual"]
+LexicalEditSource = Literal["lexicon", "doc_prior", "lm"]
 RegionType = Literal[
     "paragraph",
     "heading",
@@ -50,6 +51,18 @@ class Hypothesis(BaseModel):
         return unicodedata.normalize("NFC", value)
 
 
+class LexicalEdit(BaseModel):
+    """Visually grounded lexical checker edit recorded cleanly for review or revert."""
+
+    offset: int = Field(ge=0)
+    length: int = Field(gt=0)
+    original: str
+    replacement: str
+    source: LexicalEditSource = "lexicon"
+    visual_delta: float = 0.0
+    score_gain: float = 0.0
+
+
 class TextLine(BaseModel):
     """Single physical line with geometry, active text, hypotheses, and inline styles."""
 
@@ -63,6 +76,7 @@ class TextLine(BaseModel):
     status: LineStatus = "ok"
     hypotheses: list[Hypothesis] = Field(default_factory=list)
     styles: list[ColorSpan] = Field(default_factory=list)
+    lexical_edits: list[LexicalEdit] = Field(default_factory=list)
     char_positions: list[float] | None = None
 
     @field_validator("text")

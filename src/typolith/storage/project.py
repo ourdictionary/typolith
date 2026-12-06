@@ -950,6 +950,26 @@ class TypolithProject:
                     return line
         raise KeyError(f"Line {line_id} not found on page {page_id}")
 
+    @_locked
+    def revert_line_lexical_edit(
+        self,
+        page_id: str,
+        line_id: str,
+        edit_index: int | None = None,
+    ) -> TextLine:
+        """Revert one or all lexical-checker edits on a saved line and persist PAGE XML."""
+        from typolith.engines.lex_checker import revert_lexical_edit
+
+        page = self.get_page(page_id)
+        for region in page.regions:
+            for idx, line in enumerate(region.lines):
+                if line.id == line_id:
+                    reverted = revert_lexical_edit(line, edit_index=edit_index)
+                    region.lines[idx] = reverted
+                    self.save_page(page)
+                    return reverted
+        raise KeyError(f"Line {line_id} not found on page {page_id}")
+
     def crop_line_png(
         self,
         page_id: str,
@@ -1339,6 +1359,19 @@ class TypolithProject:
         optical_accepts_lm = (
             False if optical_engine is None else _accepts_kwarg(optical_engine.recognize_lines, "char_lm_override")
         )
+        optical_accepts_doc_prior = (
+            False if optical_engine is None else _accepts_kwarg(optical_engine.recognize_lines, "doc_prior")
+        )
+
+        from typolith.engines.lex_checker import DocumentLexiconPrior
+
+        shared_doc_prior = DocumentLexiconPrior()
+        for existing_pid in self.manifest.pages:
+            try:
+                existing_pg = self.get_page(existing_pid)
+                shared_doc_prior.observe_page(existing_pg)
+            except Exception:
+                continue
 
         pages = [self.get_page(pid) for pid in page_ids]
         mtimes_before = {pg.id: self._xml_mtime(pg.id) for pg in pages}
@@ -1453,6 +1486,8 @@ class TypolithProject:
                     extra_kw["char_lm_override"] = (
                         BlendedCharLM(base_lm, book_lm, book_weight) if base_lm is not None else book_lm
                     )
+                if optical_accepts_doc_prior:
+                    extra_kw["doc_prior"] = shared_doc_prior
                 recognized = optical_engine.recognize_lines(
                     image_path=self.effective_page_image_path(page.id),
                     lines=lines,

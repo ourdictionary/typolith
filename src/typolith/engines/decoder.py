@@ -15,7 +15,7 @@ import threading
 import unicodedata
 from collections import Counter, OrderedDict, defaultdict
 from pathlib import Path
-from typing import Iterable, Literal
+from typing import Iterable, Literal, NamedTuple
 
 import numpy as np
 
@@ -58,19 +58,20 @@ def ctc_greedy_decode(
     return _greedy_from_probs(probs, alphabet, blank_index, normalize_unicode)
 
 
-def _greedy_from_probs(
+def _greedy_from_probs_detailed(
     probs: np.ndarray,
     alphabet: list[str],
     blank_index: int,
     normalize_unicode: str,
-) -> tuple[str, float, float]:
+) -> tuple[str, float, float, list[float]]:
     if probs.ndim != 2 or probs.shape[0] == 0:
-        return ("", 0.0, 0.0)
+        return ("", 0.0, 0.0, [])
     best_idx = np.argmax(probs, axis=-1)
     best_prob = np.max(probs, axis=-1)
 
     chars: list[str] = []
     confs: list[float] = []
+    char_confs_raw: list[float] = []
     prev_idx = -1
     for t_idx in range(int(best_idx.shape[0])):
         cls_idx = int(best_idx[t_idx])
@@ -83,15 +84,32 @@ def _greedy_from_probs(
         if 0 <= cls_idx < len(alphabet):
             token = alphabet[cls_idx]
             if token:
+                prob_f = float(best_prob[t_idx])
                 chars.append(token)
-                confs.append(float(best_prob[t_idx]))
+                confs.append(prob_f)
+                for _ch in token:
+                    char_confs_raw.append(prob_f)
 
-    text = unicodedata.normalize(normalize_unicode, "".join(chars))
+    raw_text = "".join(chars)
+    text, mapped_confs = _map_positions_across_unicode_norm(raw_text, char_confs_raw, normalize_unicode)
     if not text or not confs:
-        return ("", 0.0, 0.0)
+        return ("", 0.0, 0.0, [])
     mean_conf = float(sum(confs) / len(confs))
     min_conf = float(min(confs))
-    return (text, max(0.0, min(1.0, mean_conf)), max(0.0, min(1.0, min_conf)))
+    clamped = [max(0.0, min(1.0, float(c))) for c in mapped_confs]
+    return (text, max(0.0, min(1.0, mean_conf)), max(0.0, min(1.0, min_conf)), clamped)
+
+
+def _greedy_from_probs(
+    probs: np.ndarray,
+    alphabet: list[str],
+    blank_index: int,
+    normalize_unicode: str,
+) -> tuple[str, float, float]:
+    text, mean_conf, min_conf, _ = _greedy_from_probs_detailed(
+        probs, alphabet, blank_index, normalize_unicode
+    )
+    return (text, mean_conf, min_conf)
 
 def _map_positions_across_unicode_norm(
     raw_str: str,
@@ -816,6 +834,140 @@ def _ctc_prefix_beam_from_probs(
     return sorted(merged.items(), key=lambda item: item[1], reverse=True)
 
 
+class DecodeResult(NamedTuple):
+    """Detailed CTC decode output exposing per-character confidences and N-best candidates."""
+
+    text: str
+    mean_conf: float
+    min_char_conf: float
+    char_confs: list[float]
+    candidates: list[tuple[str, float]]
+    greedy_text: str
+    structural_penalty: float
+
+
+def selective_ctc_decode_detailed(
+    logits: np.ndarray,
+    alphabet: list[str],
+    *,
+    blank_index: int = 0,
+    normalize_unicode: str = "NFC",
+    mode: DecoderMode = "auto",
+    beam_trigger_conf: float = 0.55,
+    beam_width: int = 12,
+    top_k_per_step: int = 8,
+    char_lm: CharNgramLM | BlendedCharLM | None = None,
+    lm_weight: float = 0.25,
+    mixed_script_weight: float = 2.0,
+    bad_diacritic_weight: float = 1.8,
+    temperature: float = 1.0,
+    force_beam_for_uncertain: bool = False,
+    uncertain_char_conf: float = 0.82,
+) -> DecodeResult:
+    """Decode CTC logits returning selected text, char confidences, and beam N-best candidates."""
+    arr = np.asarray(logits, dtype=np.float32)
+    if arr.ndim == 3:
+        arr = arr[0]
+    if arr.ndim != 2 or arr.shape[0] == 0:
+        return DecodeResult("", 0.0, 0.0, [], [], "", 0.0)
+    probs, log_probs = _to_probs_and_log_probs(arr, temperature=temperature)
+    greedy_text, mean_conf, min_char_conf, char_confs = _greedy_from_probs_detailed(
+        probs, alphabet, blank_index, normalize_unicode
+    )
+    greedy_penalty = compute_structural_penalty(
+        greedy_text,
+        mixed_script_weight=mixed_script_weight,
+        bad_diacritic_weight=bad_diacritic_weight,
+    )
+    if mode == "greedy":
+        return DecodeResult(
+            greedy_text,
+            mean_conf,
+            min_char_conf,
+            char_confs,
+            [(greedy_text, 0.0)] if greedy_text else [],
+            greedy_text,
+            greedy_penalty,
+        )
+
+    needs_beam_for_checker = bool(force_beam_for_uncertain and min_char_conf < uncertain_char_conf)
+    if (
+        mode == "auto"
+        and greedy_text
+        and min_char_conf >= beam_trigger_conf
+        and greedy_penalty <= 0.0
+        and not needs_beam_for_checker
+    ):
+        return DecodeResult(
+            greedy_text,
+            mean_conf,
+            min_char_conf,
+            char_confs,
+            [(greedy_text, 0.0)],
+            greedy_text,
+            greedy_penalty,
+        )
+
+    candidates = _ctc_prefix_beam_from_probs(
+        probs,
+        log_probs,
+        alphabet,
+        blank_index=blank_index,
+        normalize_unicode=normalize_unicode,
+        beam_width=beam_width,
+        top_k_per_step=top_k_per_step,
+    )
+    if not candidates:
+        return DecodeResult(
+            greedy_text,
+            mean_conf,
+            min_char_conf,
+            char_confs,
+            [(greedy_text, 0.0)] if greedy_text else [],
+            greedy_text,
+            greedy_penalty,
+        )
+
+    best_text = greedy_text
+    best_score = _NEG_INF
+    best_penalty = greedy_penalty
+    seen_texts: set[str] = set()
+    for cand_text, ctc_lp in candidates:
+        seen_texts.add(cand_text)
+        lm_bonus = (lm_weight * char_lm.score_text(cand_text)) if (char_lm is not None and lm_weight > 0.0) else 0.0
+        penalty = compute_structural_penalty(
+            cand_text,
+            mixed_script_weight=mixed_script_weight,
+            bad_diacritic_weight=bad_diacritic_weight,
+        )
+        total = float(ctc_lp) + float(lm_bonus) - float(penalty)
+        if total > best_score:
+            best_score = total
+            best_text = cand_text
+            best_penalty = penalty
+
+    if greedy_text and greedy_text not in seen_texts:
+        chosen = best_text or greedy_text
+        return DecodeResult(
+            chosen,
+            mean_conf,
+            min_char_conf,
+            char_confs,
+            candidates,
+            greedy_text,
+            best_penalty if best_text else greedy_penalty,
+        )
+    return DecodeResult(
+        best_text,
+        mean_conf,
+        min_char_conf,
+        char_confs,
+        candidates,
+        greedy_text,
+        best_penalty,
+    )
+
+
 def selective_ctc_decode(
     logits: np.ndarray,
     alphabet: list[str],
@@ -833,55 +985,19 @@ def selective_ctc_decode(
     temperature: float = 1.0,
 ) -> tuple[str, float, float]:
     """Decode CTC logits via greedy fast-path plus selective prefix beam search + structural priors."""
-    arr = np.asarray(logits, dtype=np.float32)
-    if arr.ndim == 3:
-        arr = arr[0]
-    if arr.ndim != 2 or arr.shape[0] == 0:
-        return ("", 0.0, 0.0)
-    probs, log_probs = _to_probs_and_log_probs(arr, temperature=temperature)
-    greedy_text, mean_conf, min_char_conf = _greedy_from_probs(
-        probs, alphabet, blank_index, normalize_unicode
-    )
-    if mode == "greedy":
-        return (greedy_text, mean_conf, min_char_conf)
-
-    greedy_penalty = compute_structural_penalty(
-        greedy_text,
-        mixed_script_weight=mixed_script_weight,
-        bad_diacritic_weight=bad_diacritic_weight,
-    )
-    if mode == "auto" and greedy_text and min_char_conf >= beam_trigger_conf and greedy_penalty <= 0.0:
-        return (greedy_text, mean_conf, min_char_conf)
-
-    candidates = _ctc_prefix_beam_from_probs(
-        probs,
-        log_probs,
+    res = selective_ctc_decode_detailed(
+        logits,
         alphabet,
         blank_index=blank_index,
         normalize_unicode=normalize_unicode,
+        mode=mode,
+        beam_trigger_conf=beam_trigger_conf,
         beam_width=beam_width,
         top_k_per_step=top_k_per_step,
+        char_lm=char_lm,
+        lm_weight=lm_weight,
+        mixed_script_weight=mixed_script_weight,
+        bad_diacritic_weight=bad_diacritic_weight,
+        temperature=temperature,
     )
-    if not candidates:
-        return (greedy_text, mean_conf, min_char_conf)
-
-    best_text = greedy_text
-    best_score = _NEG_INF
-    seen_texts: set[str] = set()
-    for cand_text, ctc_lp in candidates:
-        seen_texts.add(cand_text)
-        lm_bonus = (lm_weight * char_lm.score_text(cand_text)) if (char_lm is not None and lm_weight > 0.0) else 0.0
-        penalty = compute_structural_penalty(
-            cand_text,
-            mixed_script_weight=mixed_script_weight,
-            bad_diacritic_weight=bad_diacritic_weight,
-        )
-        total = float(ctc_lp) + float(lm_bonus) - float(penalty)
-        if total > best_score:
-            best_score = total
-            best_text = cand_text
-
-    if greedy_text and greedy_text not in seen_texts:
-        # Never drop greedy silently if somehow pruned
-        return (best_text or greedy_text, mean_conf, min_char_conf)
-    return (best_text, mean_conf, min_char_conf)
+    return (res.text, res.mean_conf, res.min_char_conf)

@@ -27,11 +27,18 @@ from typolith.engines.decoder import (
     BlendedCharLM,
     CharNgramLM,
     DecoderMode,
+    compute_structural_penalty,
     ctc_align_char_positions,
     ctc_greedy_decode,
     selective_ctc_decode,
+    selective_ctc_decode_detailed,
 )
 from typolith.engines.geometry import detect_rubric_spans
+from typolith.engines.lex_checker import (
+    CompactLexicon,
+    DocumentLexiconPrior,
+    VisualLexicalChecker,
+)
 from typolith.engines.quantize import configure_ort_session_options, resolve_cached_int8_model
 from typolith.engines.preprocess import (
     DEFAULT_RESTORE_MODE,
@@ -42,7 +49,7 @@ from typolith.engines.preprocess import (
     normalize_dark_crop,
     restore_line_crop,
 )
-from typolith.ir.models import Hypothesis, Page, TextLine, TextRegion
+from typolith.ir.models import ColorSpan, Hypothesis, LexicalEdit, Page, SpanKind, TextLine, TextRegion
 from typolith.storage.pagexml import read_page_xml, write_page_xml
 
 PowerMode = Literal["quiet", "normal", "max"]
@@ -71,6 +78,12 @@ class OnnxModelMeta(BaseModel):
     prefer_coreml: bool | None = None
     int8_model: str | None = None
     auto_int8_cpu: bool = False
+    student_model: str | None = None
+    student_escalate_mean_conf: float = Field(default=0.92, ge=0.0, le=1.0)
+    student_escalate_min_char_conf: float = Field(default=0.78, ge=0.0, le=1.0)
+    width_buckets: list[int] | None = None
+    lexicon_model: str | None = None
+    aux_style_labels: list[str] | None = None
 
 
 _COREML_UNFRIENDLY_OPS = frozenset(
@@ -142,20 +155,47 @@ def _resolve_precision_mode() -> Literal["auto", "fp32", "int8"]:
     return "auto"
 
 
-def resolve_companion_int8_path(model_path: Path, meta: OnnxModelMeta) -> Path | None:
-    """Locate a safe companion INT8 ONNX model beside ``model_path``."""
+def _resolve_safe_sidecar_path(
+    model_path: Path,
+    rel: str | None,
+    fallback_suffixes: tuple[str, ...],
+) -> Path | None:
+    """Resolve a path-safe sidecar beside ``model_path`` rejecting directory escapes."""
     base_dir = model_path.parent.resolve()
-    rel = (meta.int8_model or "").strip()
-    if rel:
+    rel_clean = (rel or "").strip()
+    if rel_clean:
         try:
-            cand = (base_dir / rel).resolve()
+            cand = (base_dir / rel_clean).resolve()
         except (OSError, ValueError):
             return None
         if cand == base_dir or not cand.is_relative_to(base_dir):
             return None
         return cand if cand.is_file() else None
-    comp = model_path.with_name(f"{model_path.stem}.int8.onnx")
-    return comp if comp.is_file() else None
+    for sfx in fallback_suffixes:
+        comp = model_path.with_name(f"{model_path.stem}{sfx}")
+        if comp.is_file():
+            return comp
+        full = model_path.with_suffix(model_path.suffix + sfx)
+        if full.is_file():
+            return full
+    return None
+
+
+def resolve_companion_int8_path(model_path: Path, meta: OnnxModelMeta) -> Path | None:
+    """Locate a safe companion INT8 ONNX model beside ``model_path``."""
+    return _resolve_safe_sidecar_path(model_path, meta.int8_model, (".int8.onnx",))
+
+
+def resolve_companion_student_path(model_path: Path, meta: OnnxModelMeta) -> Path | None:
+    """Locate a safe companion distilled student ONNX model beside ``model_path``."""
+    return _resolve_safe_sidecar_path(model_path, meta.student_model, (".student.onnx",))
+
+
+def resolve_companion_lexicon_path(model_path: Path, meta: OnnxModelMeta) -> Path | None:
+    """Locate a safe companion lexicon table beside ``model_path``."""
+    return _resolve_safe_sidecar_path(
+        model_path, meta.lexicon_model, (".lexicon.tsv.gz", ".lexicon.tsv")
+    )
 
 
 def _resolve_coreml_batch_size() -> int:
@@ -668,6 +708,7 @@ class OnnxCtcOpticalEngine:
         model_path: Path,
         meta_path: Path | None = None,
         power_mode: PowerMode = "normal",
+        _allow_student: bool = True,
     ) -> None:
         try:
             import onnxruntime as ort
@@ -776,9 +817,14 @@ class OnnxCtcOpticalEngine:
 
         coreml_mode = _resolve_coreml_mode()
         avail_providers = list(ort.get_available_providers())
+        configured_buckets = (
+            tuple(sorted({int(b) for b in self.meta.width_buckets if int(b) > 0}))
+            if self.meta.width_buckets
+            else COREML_WIDTH_BUCKETS
+        )
         self._coreml_buckets = tuple(
             b
-            for b in COREML_WIDTH_BUCKETS
+            for b in configured_buckets
             if b <= self.meta.max_width and b % max(1, int(self.meta.width_multiple)) == 0
         )
         self._coreml_enabled = (
@@ -819,6 +865,30 @@ class OnnxCtcOpticalEngine:
             except Exception:
                 self.char_lm = None
         self._decoder_mode: DecoderMode = _resolve_decoder_mode(has_char_lm=self.char_lm is not None)
+        self.lexicon: CompactLexicon | None = None
+        lex_path = resolve_companion_lexicon_path(resolved_model, self.meta)
+        if lex_path is not None:
+            try:
+                self.lexicon = CompactLexicon.load(lex_path)
+            except Exception:
+                self.lexicon = None
+        self.has_aux_style_head: bool = bool(
+            len(self.session.get_outputs()) >= 2 and self.meta.aux_style_labels
+        )
+        self.last_cascade_stats: dict[str, int] | None = None
+        self._student_engine: OnnxCtcOpticalEngine | None = None
+        cascade_env = os.environ.get("TYPOLITH_CASCADE_MODE", "").strip().lower()
+        if _allow_student and cascade_env not in {"off", "0", "false"}:
+            stu_path = resolve_companion_student_path(resolved_model, self.meta)
+            if stu_path is not None and stu_path.resolve() != resolved_model:
+                try:
+                    self._student_engine = OnnxCtcOpticalEngine(
+                        model_path=stu_path,
+                        power_mode=power_mode,
+                        _allow_student=False,
+                    )
+                except Exception:
+                    self._student_engine = None
 
     def _get_coreml_bucket_session(
         self,
@@ -945,6 +1015,93 @@ class OnnxCtcOpticalEngine:
         outputs = self.session.run([self.output_name], {self.input_name: tensor})
         return np.asarray(outputs[0], dtype=np.float32)
 
+    def _run_outputs(self, tensor: np.ndarray) -> tuple[np.ndarray, np.ndarray | None]:
+        """Run inference returning primary CTC logits and optional aux style logits."""
+        if self.has_aux_style_head and not self._coreml_enabled:
+            out_names = [o.name for o in self.session.get_outputs()[:2]]
+            outs = self.session.run(out_names, {self.input_name: tensor})
+            logits = np.asarray(outs[0], dtype=np.float32)
+            style_logits = np.asarray(outs[1], dtype=np.float32) if len(outs) >= 2 else None
+            return logits, style_logits
+        return self._run_logits(tensor), None
+
+    def _decode_aux_styles(
+        self,
+        style_logits: np.ndarray | None,
+        char_positions: list[float] | None,
+        text: str,
+        content_x_span: tuple[float, float],
+    ) -> list[ColorSpan]:
+        if style_logits is None or not text or not self.meta.aux_style_labels:
+            return []
+        arr = np.asarray(style_logits, dtype=np.float32)
+        if arr.ndim == 3:
+            arr = arr[0]
+        if arr.ndim != 2 or arr.shape[0] == 0 or arr.shape[1] != len(self.meta.aux_style_labels):
+            return []
+        shifted = arr - np.max(arr, axis=-1, keepdims=True)
+        exps = np.exp(shifted)
+        probs = exps / np.maximum(np.sum(exps, axis=-1, keepdims=True), 1e-12)
+        valid_kinds: set[str] = {"rubric", "bold", "italic", "cs", "spaced", "greek", "latin", "superscript"}
+        default_colors = {
+            "rubric": "#B22222",
+            "bold": "#111111",
+            "italic": "#333333",
+            "cs": "#4A3A28",
+            "spaced": "#4A3A28",
+            "greek": "#2A4B7C",
+            "latin": "#3B5323",
+            "superscript": "#5B4B8A",
+        }
+        t_steps = int(probs.shape[0])
+        x0, x1 = float(content_x_span[0]), float(content_x_span[1])
+        span_w = max(1e-6, x1 - x0)
+        n_ch = len(text)
+        pos_list = (
+            char_positions
+            if (char_positions is not None and len(char_positions) == n_ch)
+            else [(i + 0.5) / float(max(1, n_ch)) for i in range(n_ch)]
+        )
+        per_char_kind: list[str | None] = []
+        for pos in pos_list:
+            fx = x0 + max(0.0, min(1.0, float(pos))) * span_w
+            t_idx = max(0, min(t_steps - 1, int(round(fx * max(0, t_steps - 1)))))
+            cls_idx = int(np.argmax(probs[t_idx]))
+            p_val = float(probs[t_idx, cls_idx])
+            lbl = str(self.meta.aux_style_labels[cls_idx]).strip().lower()
+            if p_val >= 0.55 and lbl in valid_kinds:
+                per_char_kind.append(lbl)
+            else:
+                per_char_kind.append(None)
+
+        spans: list[ColorSpan] = []
+        cur_kind: str | None = None
+        cur_start = 0
+        for i, k in enumerate(per_char_kind):
+            if k == cur_kind:
+                continue
+            if cur_kind is not None:
+                spans.append(
+                    ColorSpan(
+                        offset=cur_start,
+                        length=i - cur_start,
+                        color=default_colors.get(cur_kind, "#111111"),
+                        kind=cur_kind,  # type: ignore[arg-type]
+                    )
+                )
+            cur_kind = k
+            cur_start = i
+        if cur_kind is not None:
+            spans.append(
+                ColorSpan(
+                    offset=cur_start,
+                    length=n_ch - cur_start,
+                    color=default_colors.get(cur_kind, "#111111"),
+                    kind=cur_kind,  # type: ignore[arg-type]
+                )
+            )
+        return spans
+
     def _resolve_batch_size(self, has_gpu_ep: bool | None = None) -> int:
         """Resolve micro-batch size: env, then model meta, then 8 on GPU / 1 on CPU."""
         if has_gpu_ep is None:
@@ -1056,24 +1213,73 @@ class OnnxCtcOpticalEngine:
         detect_rubric: bool,
         content_x_span: tuple[float, float] = (0.0, 1.0),
         char_lm_override: CharNgramLM | BlendedCharLM | None = None,
+        doc_prior: DocumentLexiconPrior | None = None,
+        enable_lexical_checker: bool = True,
+        aux_style_logits: np.ndarray | None = None,
+        min_char_conf_out: dict[str, float] | None = None,
     ) -> TextLine:
         eff_lm = char_lm_override if char_lm_override is not None else self.char_lm
         eff_mode: DecoderMode = (
             "auto" if (char_lm_override is not None and self._decoder_mode == "greedy") else self._decoder_mode
         )
-        text, mean_conf, min_char_conf = selective_ctc_decode(
-            logits,
-            alphabet=self.meta.alphabet,
-            blank_index=self.meta.blank_index,
-            normalize_unicode=self.meta.normalize_unicode,
-            mode=eff_mode,
-            char_lm=eff_lm,
-            temperature=float(self.meta.temperature),
+        use_checker = bool(
+            enable_lexical_checker
+            and (self.lexicon is not None or doc_prior is not None or eff_lm is not None)
         )
+        lexical_edits: list[LexicalEdit] = []
+        raw_text_for_alt: str | None = None
+        if use_checker:
+            dec = selective_ctc_decode_detailed(
+                logits,
+                alphabet=self.meta.alphabet,
+                blank_index=self.meta.blank_index,
+                normalize_unicode=self.meta.normalize_unicode,
+                mode=eff_mode,
+                char_lm=eff_lm,
+                temperature=float(self.meta.temperature),
+                force_beam_for_uncertain=True,
+            )
+            text = dec.text
+            mean_conf = dec.mean_conf
+            min_char_conf = dec.min_char_conf
+            if text:
+                checker = VisualLexicalChecker(
+                    lexicon=self.lexicon,
+                    char_lm=eff_lm,
+                    doc_prior=doc_prior,
+                )
+                checked_text, edits = checker.check_line(text, dec.char_confs, dec.candidates)
+                if edits and checked_text != text:
+                    lexical_edits = edits
+                    raw_text_for_alt = text
+                    text = checked_text
+        else:
+            text, mean_conf, min_char_conf = selective_ctc_decode(
+                logits,
+                alphabet=self.meta.alphabet,
+                blank_index=self.meta.blank_index,
+                normalize_unicode=self.meta.normalize_unicode,
+                mode=eff_mode,
+                char_lm=eff_lm,
+                temperature=float(self.meta.temperature),
+            )
+        if min_char_conf_out is not None:
+            min_char_conf_out[line.id] = float(min_char_conf)
+
         updated = line.model_copy(deep=True)
         _upsert_optical_hypothesis(updated, text=text, conf=mean_conf, model_id=self.meta.model_id)
+        if lexical_edits and raw_text_for_alt is not None:
+            updated.hypotheses.append(
+                Hypothesis(
+                    source="optical_alt",
+                    text=raw_text_for_alt,
+                    conf=round(mean_conf, 4),
+                    model_id=f"{self.meta.model_id}:optical_raw",
+                )
+            )
         updated.text = text
         updated.conf = round(mean_conf, 4)
+        updated.lexical_edits = lexical_edits
         updated.char_positions = (
             ctc_align_char_positions(
                 logits,
@@ -1092,8 +1298,27 @@ class OnnxCtcOpticalEngine:
             if (not text or mean_conf < low_conf_threshold or min_char_conf < 0.65)
             else "ok"
         )
+        styles: list[ColorSpan] = []
+        if aux_style_logits is not None:
+            styles = self._decode_aux_styles(
+                aux_style_logits,
+                updated.char_positions,
+                text,
+                content_x_span,
+            )
         if detect_rubric:
-            updated.styles = detect_rubric_spans(rgb_np, updated)
+            rubrics = detect_rubric_spans(rgb_np, updated)
+            if styles:
+                seen_keys = {(s.offset, s.length, s.kind) for s in styles}
+                for rs in rubrics:
+                    if (rs.offset, rs.length, rs.kind) not in seen_keys:
+                        styles.append(rs)
+            else:
+                styles = rubrics
+        if styles or detect_rubric or aux_style_logits is not None:
+            updated.styles = styles
+        if doc_prior is not None and text:
+            doc_prior.observe_line(text, mean_conf, min_char_conf, verified=False)
         return updated
 
     def recognize_lines(
@@ -1107,6 +1332,8 @@ class OnnxCtcOpticalEngine:
         restore_scan: RestoreMode = DEFAULT_RESTORE_MODE,
         page_image: Image.Image | None = None,
         char_lm_override: CharNgramLM | BlendedCharLM | None = None,
+        doc_prior: DocumentLexiconPrior | None = None,
+        enable_lexical_checker: bool = True,
     ) -> list[TextLine]:
         rgb_img, rgb_np = _load_page_rgb(image_path, page_image)
 
@@ -1123,6 +1350,43 @@ class OnnxCtcOpticalEngine:
                 out[idx] = line
             else:
                 pending_items.append((idx, line))
+
+        if self._student_engine is not None and pending_items:
+            stu_lines = self._student_engine.recognize_lines(
+                image_path=image_path,
+                lines=[it[1] for it in pending_items],
+                low_conf_threshold=low_conf_threshold,
+                detect_rubric=effective_detect_rubric,
+                rubric_preprocess=effective_rubric_preprocess,
+                normalize_dark=normalize_dark,
+                restore_scan=restore_scan,
+                page_image=rgb_img,
+                char_lm_override=char_lm_override or self.char_lm,
+                doc_prior=doc_prior,
+                enable_lexical_checker=enable_lexical_checker,
+            )
+            escalate_items: list[tuple[int, TextLine]] = []
+            accepted_cnt = 0
+            for (orig_idx, orig_line), stu_line in zip(pending_items, stu_lines):
+                stu_conf = float(stu_line.conf if stu_line.conf is not None else 0.0)
+                if (
+                    stu_line.text
+                    and stu_line.status != "low_conf"
+                    and stu_conf >= self.meta.student_escalate_mean_conf
+                    and compute_structural_penalty(stu_line.text) <= 0.0
+                ):
+                    out[orig_idx] = stu_line
+                    accepted_cnt += 1
+                else:
+                    escalate_items.append((orig_idx, orig_line))
+            self.last_cascade_stats = {
+                "student_accepted": accepted_cnt,
+                "teacher_escalated": len(escalate_items),
+                "total": len(pending_items),
+            }
+            pending_items = escalate_items
+        elif pending_items:
+            self.last_cascade_stats = None
 
         def _prep_one(item: tuple[int, TextLine]) -> tuple[int, TextLine, np.ndarray, tuple[float, float]]:
             idx, line = item
@@ -1223,10 +1487,12 @@ class OnnxCtcOpticalEngine:
                             detect_rubric=effective_detect_rubric,
                             content_x_span=x_span,
                             char_lm_override=char_lm_override,
+                            doc_prior=doc_prior,
+                            enable_lexical_checker=enable_lexical_checker,
                         )
                     return [ln for ln in out if ln is not None]
 
-        batch_size = self._resolve_batch_size() if (self._dynamic_batch and not self._coreml_enabled) else 1
+        batch_size = self._resolve_batch_size() if (self._dynamic_batch and not self._coreml_enabled and not self.has_aux_style_head) else 1
         if batch_size > 1 and len(pending) > 1:
             ordered = sorted(pending, key=lambda item: (-int(item[2].shape[-1]), item[0]))
             logits_all = self._run_logits_batch([it[2] for it in ordered], batch_size)
@@ -1240,12 +1506,14 @@ class OnnxCtcOpticalEngine:
                         detect_rubric=effective_detect_rubric,
                         content_x_span=x_span,
                         char_lm_override=char_lm_override,
+                        doc_prior=doc_prior,
+                        enable_lexical_checker=enable_lexical_checker,
                     )
                 return [ln for ln in out if ln is not None]
 
         def _infer_one(item: tuple[int, TextLine, np.ndarray, tuple[float, float]]) -> tuple[int, TextLine]:
             idx, line, tensor, x_span = item
-            logits = self._run_logits(tensor)
+            logits, aux_style = self._run_outputs(tensor)
             updated = self._decode_logits_to_line(
                 line,
                 logits,
@@ -1254,6 +1522,9 @@ class OnnxCtcOpticalEngine:
                 detect_rubric=effective_detect_rubric,
                 content_x_span=x_span,
                 char_lm_override=char_lm_override,
+                doc_prior=doc_prior,
+                enable_lexical_checker=enable_lexical_checker,
+                aux_style_logits=aux_style,
             )
             return idx, updated
 
