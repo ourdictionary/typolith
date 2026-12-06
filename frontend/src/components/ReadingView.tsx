@@ -6,6 +6,7 @@ import {
   Copy,
   Download,
   Link2,
+  Type,
   WrapText,
 } from "lucide-react";
 import {
@@ -22,6 +23,7 @@ import { apiUrl } from "../platform";
 import type {
   ColorSpan,
   DehyphenatedPageResponse,
+  FontPreset,
   LangCode,
   Page,
   PagePreviewFormat,
@@ -41,12 +43,14 @@ interface ReadingViewProps {
   totalPages: number;
   prevPageId?: string | null;
   nextPageId?: string | null;
+  fontPreset: FontPreset;
   editorFontSize: number;
   selectedLineId: string | null;
   busy?: boolean;
   lang: LangCode;
   projectName?: string;
   t: Messages;
+  onChangeFontPreset: (preset: FontPreset) => void;
   onChangeFontSize: (delta: number) => void;
   onPrevPage: () => void;
   onNextPage: () => void;
@@ -400,12 +404,14 @@ export function ReadingView({
   totalPages,
   prevPageId = null,
   nextPageId = null,
+  fontPreset,
   editorFontSize,
   selectedLineId,
   busy = false,
   lang,
   projectName,
   t,
+  onChangeFontPreset,
   onChangeFontSize,
   onPrevPage,
   onNextPage,
@@ -532,6 +538,17 @@ export function ReadingView({
       { value: "tei", label: t.previewFmtTei, badge: "TEI" },
       { value: "alto", label: t.previewFmtAlto, badge: "ALTO" },
       { value: "pagexml", label: t.previewFmtPageXml, badge: "PAGE" },
+    ],
+    [t]
+  );
+
+  const fontOptions = useMemo<Array<SelectOption<FontPreset>>>(
+    () => [
+      { value: "auto", label: t.fontShortAuto, description: t.fontDescAuto },
+      { value: "academic", label: t.fontShortAcademic, description: t.fontDescAcademic },
+      { value: "slavonic", label: t.fontShortSlavonic, description: t.fontDescSlavonic },
+      { value: "sans", label: t.fontShortSans, description: t.fontDescSans },
+      { value: "mono", label: t.fontShortMono, description: t.fontDescMono },
     ],
     [t]
   );
@@ -1471,6 +1488,7 @@ export function ReadingView({
     DEHYPHEN_FORMATS.has(previewFormat) &&
     !(showSourceSwitch && sourceMode === "source" && previewFormat === "tei-lex0");
   const showFontControls = !isSvgFormat && !isSourceActive;
+  const showFontFamilyPicker = !isSourceActive && previewFormat !== "pdf";
 
   return (
     <div ref={readingRootRef} className="reading-view">
@@ -1515,6 +1533,20 @@ export function ReadingView({
               ariaLabel={t.previewFormatLabel}
             />
           </div>
+
+          {showFontFamilyPicker && (
+            <div className="reading-font-picker" title={t.fontMenuTitle}>
+              <Type size={14} className="font-picker-icon" aria-hidden="true" />
+              <CustomSelect<FontPreset>
+                value={fontPreset}
+                options={fontOptions}
+                onChange={onChangeFontPreset}
+                size="sm"
+                className="font-preset-select"
+                ariaLabel={t.fontMenuTitle}
+              />
+            </div>
+          )}
 
           <button
             type="button"

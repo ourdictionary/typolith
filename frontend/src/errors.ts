@@ -13,6 +13,7 @@ export type ErrorContext =
   | "geometry"
   | "addLine"
   | "deleteLine"
+  | "deletePages"
   | "splitLine"
   | "mergeLine"
   | "reorderLine"
@@ -140,6 +141,10 @@ function contextFallback(
       return ru
         ? "Не удалось удалить строку. Возможно, она уже была удалена — обновите страницу."
         : "Could not delete the line. It may already have been removed — try refreshing the page.";
+    case "deletePages":
+      return ru
+        ? "Не удалось удалить выбранные страницы. Попробуйте обновить список страниц."
+        : "Could not delete the selected pages. Try refreshing the page list.";
     case "splitLine":
       return ru
         ? "Не удалось разделить строку. Попробуйте выбрать другую точку разделения или поправить полигон."

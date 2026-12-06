@@ -7,13 +7,14 @@ import {
   Keyboard,
   MoonStar,
   RotateCcw,
+  Type,
   ZoomIn,
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { computeSideDiff } from "../diff";
 import type { Messages } from "../i18n";
 import { lineCropUrl } from "../platform";
-import type { ColorSpan, LangCode, LineStatus, TextLine } from "../types";
+import type { ColorSpan, FontPreset, LangCode, LineStatus, TextLine } from "../types";
 import { CodeMirrorLineEditor, type CodeMirrorLineEditorHandle } from "./CodeMirrorLineEditor";
 import { CustomSelect, type SelectOption } from "./CustomSelect";
 import { GraphemePalette } from "./GraphemePalette";
@@ -26,10 +27,12 @@ interface LineStripEditorProps {
   scriptProfile?: string;
   lang?: LangCode;
   heightPx: number;
+  fontPreset: FontPreset;
   editorFontSize: number;
   imageVersion?: number;
   modalOpen?: boolean;
   t: Messages;
+  onChangeFontPreset: (preset: FontPreset) => void;
   onChangeFontSize: (delta: number) => void;
   onSave: (
     lineId: string,
@@ -58,10 +61,12 @@ export function LineStripEditor({
   scriptProfile,
   lang = "en",
   heightPx,
+  fontPreset,
   editorFontSize,
   imageVersion = 0,
   modalOpen = false,
   t,
+  onChangeFontPreset,
   onChangeFontSize,
   onSave,
   onRevertLexicalEdit,
@@ -280,6 +285,17 @@ export function LineStripEditor({
     [t]
   );
 
+  const fontOptions = useMemo<Array<SelectOption<FontPreset>>>(
+    () => [
+      { value: "auto", label: t.fontShortAuto, description: t.fontDescAuto },
+      { value: "academic", label: t.fontShortAcademic, description: t.fontDescAcademic },
+      { value: "slavonic", label: t.fontShortSlavonic, description: t.fontDescSlavonic },
+      { value: "sans", label: t.fontShortSans, description: t.fontDescSans },
+      { value: "mono", label: t.fontShortMono, description: t.fontDescMono },
+    ],
+    [t]
+  );
+
   const cropVersion = useMemo(
     () => (line ? `${line.polygon.map((p) => `${p[0]},${p[1]}`).join(";")}|v${imageVersion}` : `v${imageVersion}`),
     [line?.polygon, imageVersion]
@@ -384,6 +400,17 @@ export function LineStripEditor({
         </div>
 
         <div className="strip-tools">
+          <div className="strip-font-picker" title={t.fontMenuTitle}>
+            <Type size={14} className="font-picker-icon" aria-hidden="true" />
+            <CustomSelect<FontPreset>
+              value={fontPreset}
+              options={fontOptions}
+              onChange={onChangeFontPreset}
+              size="sm"
+              className="font-preset-select"
+              ariaLabel={t.fontMenuTitle}
+            />
+          </div>
           <button
             type="button"
             className="mini-action-btn"

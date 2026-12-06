@@ -1,4 +1,5 @@
 import {
+  AlertTriangle,
   BookOpen,
   BookType,
   Check,
@@ -21,6 +22,7 @@ import {
   SlidersHorizontal,
   Sparkles,
   Store,
+  Trash2,
   UploadCloud,
   Wrench,
   X,
@@ -37,6 +39,7 @@ import type {
   LangCode,
   ModelInstallJob,
   OrthographyLintResponse,
+  PageSummary,
   PowerMode,
   ProjectInfo,
   QaIssueKind,
@@ -2501,6 +2504,80 @@ export function ModelCatalogModal({
           </details>
         </div>
       </details>
+    </ModalFrame>
+  );
+}
+
+interface ConfirmDeletePagesModalProps {
+  pages: PageSummary[];
+  busy: boolean;
+  t: Messages;
+  onConfirm: () => void;
+  onClose: () => void;
+}
+
+export function ConfirmDeletePagesModal({
+  pages,
+  busy,
+  t,
+  onConfirm,
+  onClose,
+}: ConfirmDeletePagesModalProps) {
+  const totalLines = pages.reduce((acc, p) => acc + p.line_count, 0);
+  const totalVerified = pages.reduce((acc, p) => acc + p.verified_count, 0);
+  const shownPages = pages.slice(0, 6);
+  const remainingCount = Math.max(0, pages.length - shownPages.length);
+  const title =
+    pages.length === 1
+      ? t.deletePageModalTitle
+      : `${t.deletePagesModalTitle} (${pages.length})`;
+
+  return (
+    <ModalFrame
+      title={title}
+      onClose={() => {
+        if (!busy) onClose();
+      }}
+    >
+      <div className="delete-pages-list">
+        {shownPages.map((p) => (
+          <span key={p.id} className="delete-page-chip mono-num">
+            <strong>{p.id}</strong>
+            <span className="muted">
+              {p.line_count} {t.linesCount}
+            </span>
+          </span>
+        ))}
+        {remainingCount > 0 && (
+          <span className="delete-page-chip">
+            … {t.deletePagesAndMore} {remainingCount}
+          </span>
+        )}
+      </div>
+
+      {totalVerified > 0 && (
+        <div className="delete-pages-warn" role="alert">
+          <AlertTriangle size={16} />
+          <span>
+            {t.deletePagesVerifiedWarn}: {totalVerified}
+          </span>
+        </div>
+      )}
+
+      <p className="modal-sub">
+        {t.deletePagesWarning}
+        {totalLines > 0 ? ` (${totalLines} ${t.linesCount})` : ""}
+      </p>
+
+      <div className="modal-actions">
+        <button type="button" className="tb-btn" disabled={busy} onClick={onClose}>
+          {t.deletePagesCancelBtn}
+        </button>
+        <button type="button" className="btn-danger" disabled={busy} onClick={onConfirm}>
+          <Trash2 size={15} />
+          <span>{t.deletePagesConfirmBtn}</span>
+        </button>
+      </div>
     </ModalFrame>
   );
 }

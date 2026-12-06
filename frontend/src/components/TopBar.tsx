@@ -38,6 +38,7 @@ import {
 } from "../runtimeEstimate";
 import type {
   EnginesInfo,
+  FontPreset,
   LangCode,
   LayoutBackend,
   PageScanStatus,
@@ -75,6 +76,8 @@ interface TopBarProps {
   canUndo: boolean;
   canRedo: boolean;
   theme: ThemeMode;
+  fontPreset: FontPreset;
+  editorFontSize: number;
   lang: LangCode;
   t: Messages;
   onChangeLayoutBackend: (b: LayoutBackend) => void;
@@ -107,6 +110,8 @@ interface TopBarProps {
   onUndo: () => void;
   onRedo: () => void;
   onSelectTheme: (mode: ThemeMode) => void;
+  onChangeFontPreset: (preset: FontPreset) => void;
+  onChangeFontSize: (delta: number) => void;
   onToggleLang: () => void;
 }
 
@@ -132,6 +137,8 @@ export function TopBar({
   canUndo,
   canRedo,
   theme,
+  fontPreset,
+  editorFontSize,
   lang,
   t,
   onChangeLayoutBackend,
@@ -164,9 +171,11 @@ export function TopBar({
   onUndo,
   onRedo,
   onSelectTheme,
+  onChangeFontPreset,
+  onChangeFontSize,
   onToggleLang,
 }: TopBarProps) {
-  const [openMenu, setOpenMenu] = useState<"scan" | "segment" | "recognize" | "theme" | null>(null);
+  const [openMenu, setOpenMenu] = useState<"scan" | "segment" | "recognize" | "font" | "theme" | null>(null);
   const [scanScope, setScanScope] = useState<ScanScope>("current");
   const [showAdvancedSeg, setShowAdvancedSeg] = useState(false);
   const [showAdvancedOcr, setShowAdvancedOcr] = useState(false);
@@ -963,6 +972,83 @@ export function TopBar({
         </div>
 
         <div className="icon-btn-group">
+          <div className="dropdown-anchor">
+            <button
+              type="button"
+              className={
+                openMenu === "font" || fontPreset !== "auto"
+                  ? "tb-icon-btn tb-font-btn active"
+                  : "tb-icon-btn tb-font-btn"
+              }
+              onClick={() => setOpenMenu((m) => (m === "font" ? null : "font"))}
+              title={t.fontMenuTitle}
+              aria-label={t.fontMenuTitle}
+            >
+              <span className="tb-font-glyph">Aa</span>
+            </button>
+            {openMenu === "font" && (
+              <div className="popover-menu popover-menu-right font-popover">
+                <div className="popover-label">{t.fontMenuTitle}</div>
+                <div className="font-popover-hint">{t.fontMenuHint}</div>
+                {(
+                  [
+                    { id: "auto", label: t.fontShortAuto, desc: t.fontDescAuto },
+                    { id: "academic", label: t.fontShortAcademic, desc: t.fontDescAcademic },
+                    { id: "slavonic", label: t.fontShortSlavonic, desc: t.fontDescSlavonic },
+                    { id: "sans", label: t.fontShortSans, desc: t.fontDescSans },
+                    { id: "mono", label: t.fontShortMono, desc: t.fontDescMono },
+                  ] as const
+                ).map((item) => {
+                  const active = fontPreset === item.id;
+                  return (
+                    <button
+                      key={item.id}
+                      type="button"
+                      className={active ? "popover-item font-option active" : "popover-item font-option"}
+                      onClick={() => {
+                        onChangeFontPreset(item.id);
+                        setOpenMenu(null);
+                      }}
+                    >
+                      <span className={`font-swatch font-swatch-${item.id}`} aria-hidden="true">
+                        Аа
+                      </span>
+                      <span className="font-option-text">
+                        <span className="font-option-label">{item.label}</span>
+                        <span className="font-option-desc">{item.desc}</span>
+                      </span>
+                      {active && <Check size={14} className="theme-option-check" />}
+                    </button>
+                  );
+                })}
+                <div className="popover-divider" />
+                <div className="font-size-row">
+                  <span className="font-size-label">{t.fontSizeLabel}</span>
+                  <div className="font-size-controls">
+                    <button
+                      type="button"
+                      className="mini-action-btn"
+                      onClick={() => onChangeFontSize(-2)}
+                      disabled={editorFontSize <= 17}
+                      title={t.fontSmaller}
+                    >
+                      A−
+                    </button>
+                    <span className="mono-num font-size-val">{editorFontSize}px</span>
+                    <button
+                      type="button"
+                      className="mini-action-btn"
+                      onClick={() => onChangeFontSize(2)}
+                      disabled={editorFontSize >= 30}
+                      title={t.fontLarger}
+                    >
+                      A+
+                    </button>
+                  </div>
+                </div>
+              </div>
+            )}
+          </div>
           <button
             type="button"
             className="tb-icon-btn tb-lang-btn"

@@ -5,6 +5,7 @@ import { AccuracyModal } from "./components/AccuracyModal";
 import { BatchModal } from "./components/BatchModal";
 import { LineStripEditor } from "./components/LineStripEditor";
 import {
+  ConfirmDeletePagesModal,
   ExportModal,
   ImportModal,
   ModelCatalogModal,
@@ -254,6 +255,7 @@ export default function App() {
   const [error, setError] = useState<string | null>(null);
 
   const [activeModal, setActiveModal] = useState<ModalKind>(null);
+  const [pendingDeletePageIds, setPendingDeletePageIds] = useState<string[] | null>(null);
   const [vlmBaseUrl, setVlmBaseUrl] = useState("http://127.0.0.1:8000/v1");
   const [vlmModel, setVlmModel] = useState("Qwen/Qwen3-VL-8B-Instruct");
   const [vlmThreshold, setVlmThreshold] = useState("0.85");
@@ -1807,6 +1809,74 @@ export default function App() {
     }
   }, [activePageId, activePage, selectedLineId, pushPageUndo, loadOverview, showNotice, t.verifiedOf, lang]);
 
+  const pendingDeletePages = useMemo(() => {
+    if (!pendingDeletePageIds?.length) return [];
+    const idSet = new Set(pendingDeletePageIds);
+    return pages.filter((p) => idSet.has(p.id));
+  }, [pendingDeletePageIds, pages]);
+
+  const handleDeletePages = useCallback(
+    async (pageIds: string[]) => {
+      if (pageIds.length === 0 || busyAction !== null) return;
+      const deleteSet = new Set(pageIds);
+      let nextActivePageId = activePageId;
+      if (activePageId && deleteSet.has(activePageId)) {
+        const curIdx = pages.findIndex((p) => p.id === activePageId);
+        const remaining = pages.filter((p) => !deleteSet.has(p.id));
+        nextActivePageId =
+          remaining.length > 0
+            ? remaining[Math.min(Math.max(0, curIdx), remaining.length - 1)].id
+            : null;
+      }
+
+      setBusyAction("delete-pages");
+      setActivity({
+        kind: "reindex",
+        label: t.activityDeletingPages,
+        current: 1,
+        total: pageIds.length,
+        startedAt: Date.now(),
+        estimatedTotalMs: null,
+        completedUnits: 0,
+        totalUnits: pageIds.length,
+      });
+      try {
+        const res =
+          pageIds.length === 1
+            ? await fetch(apiUrl(`/api/pages/${encodeURIComponent(pageIds[0])}`), {
+                method: "DELETE",
+              })
+            : await fetch(apiUrl("/api/pages/delete"), {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ page_ids: pageIds }),
+              });
+        if (!res.ok) throw await extractApiError(res, lang, "deletePages");
+        const data = (await res.json()) as { deleted: string[] };
+        const deletedSet = new Set(data.deleted);
+        setSelectedPageIds((prev) => prev.filter((id) => !deletedSet.has(id)));
+        if (activePageId && deleteSet.has(activePageId)) {
+          setHistoryStack(createUndoRedoStack());
+          setActivePageId(nextActivePageId);
+          if (!nextActivePageId) {
+            setActivePage(null);
+            setSelectedLineId(null);
+          }
+        }
+        setImageVersion((v) => v + 1);
+        await loadOverview();
+        setPendingDeletePageIds(null);
+        showNotice(`${t.deletedPagesNotice} ${data.deleted.length}`);
+      } catch (err) {
+        setError(formatUserError(err, lang, "deletePages"));
+      } finally {
+        setBusyAction(null);
+        setActivity(null);
+      }
+    },
+    [busyAction, activePageId, pages, t.activityDeletingPages, t.deletedPagesNotice, lang, loadOverview, showNotice]
+  );
+
   const handleSaveProject = useCallback(
     async (payload: {
       name: string;
@@ -1893,7 +1963,7 @@ export default function App() {
         else void handleUndo();
         return;
       }
-      if (!activeModal && evt.altKey && !evt.ctrlKey && !evt.metaKey) {
+      if (!activeModal && !pendingDeletePageIds?.length && evt.altKey && !evt.ctrlKey && !evt.metaKey) {
         if (evt.key === "ArrowLeft" || evt.key === "ArrowUp") {
           evt.preventDefault();
           handlePrevLine();
@@ -1905,7 +1975,7 @@ export default function App() {
           return;
         }
       }
-      if (!isEditableFocus(document.activeElement) && !activeModal) {
+      if (!isEditableFocus(document.activeElement) && !activeModal && !pendingDeletePageIds?.length) {
         if ((evt.metaKey || evt.ctrlKey) && !evt.altKey && (evt.key.toLowerCase() === "z" || evt.code === "KeyZ")) {
           evt.preventDefault();
           if (evt.shiftKey) void handleRedo();
@@ -1976,6 +2046,7 @@ export default function App() {
     selectedLineId,
     pageLines,
     activeModal,
+    pendingDeletePageIds,
   ]);
 
   // Global drag-and-drop import
@@ -2080,6 +2151,8 @@ export default function App() {
         canUndo={historyStack.past.length > 0}
         canRedo={historyStack.future.length > 0}
         theme={theme}
+        fontPreset={fontPreset}
+        editorFontSize={editorFontSize}
         lang={lang}
         t={t}
         onChangeLayoutBackend={setLayoutBackend}
@@ -2112,6 +2185,8 @@ export default function App() {
         onUndo={() => void handleUndo()}
         onRedo={() => void handleRedo()}
         onSelectTheme={setTheme}
+        onChangeFontPreset={setFontPreset}
+        onChangeFontSize={handleChangeFontSize}
         onToggleLang={() => setLang((prev) => (prev === "ru" ? "en" : "ru"))}
       />
 
@@ -2133,6 +2208,7 @@ export default function App() {
             searchMode={searchMode}
             searchHits={searchHits}
             collapsed={sidebarCollapsed}
+            busy={busyAction !== null}
             imageVersion={imageVersion}
             t={t}
             onChangeQuery={setQuery}
@@ -2141,6 +2217,7 @@ export default function App() {
             onToggleSelectPage={handleToggleSelectPage}
             onSelectAllPages={(ids) => setSelectedPageIds(ids)}
             onClearSelectedPages={() => setSelectedPageIds([])}
+            onRequestDeletePages={(ids) => setPendingDeletePageIds(ids)}
             onSelectHit={(hit) => {
               setActivePageId(hit.page_id);
               setSelectedLineId(hit.line_id);
@@ -2164,12 +2241,14 @@ export default function App() {
                 totalPages={pages.length}
                 prevPageId={pages[activePageIndex - 1]?.id ?? null}
                 nextPageId={pages[activePageIndex + 1]?.id ?? null}
+                fontPreset={fontPreset}
                 editorFontSize={editorFontSize}
                 selectedLineId={selectedLineId}
                 busy={busyAction !== null}
                 lang={lang}
                 projectName={project?.manifest.name}
                 t={t}
+                onChangeFontPreset={setFontPreset}
                 onChangeFontSize={handleChangeFontSize}
                 onPrevPage={handlePrevPage}
                 onNextPage={handleNextPage}
@@ -2194,7 +2273,7 @@ export default function App() {
                 flaggedCount={pageFlaggedCount}
                 selectedLineId={selectedLineId}
                 tool={canvasTool}
-                modalOpen={activeModal !== null}
+                modalOpen={activeModal !== null || Boolean(pendingDeletePageIds?.length)}
                 scanStatus={activeScanStatus}
                 imageView={canvasImageView}
                 imageVersion={imageVersion}
@@ -2256,10 +2335,12 @@ export default function App() {
             scriptProfile={project?.manifest.script_profile}
             lang={lang}
             heightPx={stripHeight}
+            fontPreset={fontPreset}
             editorFontSize={editorFontSize}
             imageVersion={imageVersion}
-            modalOpen={activeModal !== null}
+            modalOpen={activeModal !== null || Boolean(pendingDeletePageIds?.length)}
             t={t}
+            onChangeFontPreset={setFontPreset}
             onChangeFontSize={handleChangeFontSize}
             onSave={handleSaveLine}
             onRevertLexicalEdit={handleRevertLexicalEdit}
@@ -2533,6 +2614,18 @@ export default function App() {
 
       {activeModal === "shortcuts" && (
         <ShortcutsModal t={t} onClose={() => setActiveModal(null)} />
+      )}
+
+      {pendingDeletePages.length > 0 && (
+        <ConfirmDeletePagesModal
+          pages={pendingDeletePages}
+          busy={busyAction !== null}
+          t={t}
+          onConfirm={() => void handleDeletePages(pendingDeletePages.map((p) => p.id))}
+          onClose={() => {
+            if (busyAction === null) setPendingDeletePageIds(null);
+          }}
+        />
       )}
     </div>
   );

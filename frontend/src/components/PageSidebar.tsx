@@ -1,6 +1,7 @@
 import { useVirtualizer } from "@tanstack/react-virtual";
 import {
   BookA,
+  ChevronDown,
   FilePlus2,
   LayoutGrid,
   List,
@@ -10,6 +11,7 @@ import {
   Search,
   ShieldCheck,
   SpellCheck2,
+  Trash2,
 } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { Messages } from "../i18n";
@@ -51,6 +53,7 @@ interface PageSidebarProps {
   searchMode: SearchMode;
   searchHits: SearchHit[];
   collapsed: boolean;
+  busy?: boolean;
   imageVersion?: number;
   t: Messages;
   onChangeQuery: (q: string) => void;
@@ -59,6 +62,7 @@ interface PageSidebarProps {
   onToggleSelectPage: (pageId: string, shiftKey: boolean, visibleOrder: string[]) => void;
   onSelectAllPages: (pageIds: string[]) => void;
   onClearSelectedPages: () => void;
+  onRequestDeletePages: (pageIds: string[]) => void;
   onSelectHit: (hit: SearchHit) => void;
   onToggleCollapse: () => void;
   onOpenImport: () => void;
@@ -77,6 +81,7 @@ export function PageSidebar({
   searchMode,
   searchHits,
   collapsed,
+  busy = false,
   imageVersion = 0,
   t,
   onChangeQuery,
@@ -85,6 +90,7 @@ export function PageSidebar({
   onToggleSelectPage,
   onSelectAllPages,
   onClearSelectedPages,
+  onRequestDeletePages,
   onSelectHit,
   onToggleCollapse,
   onOpenImport,
@@ -96,7 +102,14 @@ export function PageSidebar({
 }: PageSidebarProps) {
   const [filter, setFilter] = useState<PageFilter>("all");
   const [viewMode, setViewMode] = useState<SidebarView>("thumbs");
+  const [toolsOpen, setToolsOpen] = useState<boolean>(
+    () => localStorage.getItem("typolith_sidebar_tools_open") !== "0"
+  );
   const scrollRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    localStorage.setItem("typolith_sidebar_tools_open", toolsOpen ? "1" : "0");
+  }, [toolsOpen]);
 
   const filteredPages = useMemo(() => {
     if (filter === "flagged") return pages.filter((p) => p.flagged_count > 0);
@@ -140,44 +153,11 @@ export function PageSidebar({
     <aside className="sidebar">
       <div className="sidebar-head">
         <div className="sidebar-title-row">
-          <span className="sidebar-section-title">{t.pagesHeader}</span>
+          <div className="sidebar-title-left">
+            <span className="sidebar-section-title">{t.pagesHeader}</span>
+            <span className="sidebar-count-pill mono-num">{pages.length}</span>
+          </div>
           <div className="sidebar-head-actions">
-            <button
-              type="button"
-              className="mini-icon"
-              onClick={onOpenReplace}
-              title={t.replaceTitle}
-              aria-label={t.replaceTitle}
-            >
-              <ReplaceAll size={15} />
-            </button>
-            <button
-              type="button"
-              className="mini-icon"
-              onClick={onOpenQa}
-              title={t.qaBtnTitle}
-              aria-label={t.qaBtnTitle}
-            >
-              <ShieldCheck size={15} />
-            </button>
-            <button
-              type="button"
-              className="mini-icon"
-              onClick={onOpenClusters}
-              title={t.clustersBtnTitle}
-              aria-label={t.clustersBtnTitle}
-            >
-              <SpellCheck2 size={15} />
-            </button>
-            <button
-              type="button"
-              className="mini-icon"
-              onClick={onOpenStructure}
-              title={t.structureBtnTitle}
-              aria-label={t.structureBtnTitle}
-            >
-              <BookA size={15} />
-            </button>
             <button
               type="button"
               className="mini-icon"
@@ -292,6 +272,16 @@ export function PageSidebar({
             >
               {t.clearPageSelection}
             </button>
+            <button
+              type="button"
+              className="selection-danger-btn"
+              disabled={busy}
+              onClick={() => onRequestDeletePages(selectedPageIds)}
+              title={t.deleteSelectedPagesBtn}
+            >
+              <Trash2 size={12} />
+              <span>{t.deleteSelectedPagesBtn}</span>
+            </button>
           </div>
         </div>
       )}
@@ -373,14 +363,31 @@ export function PageSidebar({
                   )}
                   <div className="page-meta-col">
                     <div className="nav-title">
-                      <span className="mono-num">{p.id}</span>
-                      {p.enhanced_mode && (
-                        <span
-                          className="nav-enhanced-dot"
-                          title={p.enhanced_mode === "deep" ? t.scanEnhanceDeep : t.scanEnhanceLight}
-                        />
-                      )}
-                      <span className="nav-badge-count mono-num">{p.line_count}</span>
+                      <span className="nav-title-left">
+                        <span className="mono-num">{p.id}</span>
+                        {p.enhanced_mode && (
+                          <span
+                            className="nav-enhanced-dot"
+                            title={p.enhanced_mode === "deep" ? t.scanEnhanceDeep : t.scanEnhanceLight}
+                          />
+                        )}
+                      </span>
+                      <span className="nav-title-right">
+                        <span className="nav-badge-count mono-num">{p.line_count}</span>
+                        <button
+                          type="button"
+                          className="nav-delete-btn"
+                          disabled={busy}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onRequestDeletePages([p.id]);
+                          }}
+                          title={t.deletePageBtn}
+                          aria-label={`${t.deletePageBtn}: ${p.id}`}
+                        >
+                          <Trash2 size={13} />
+                        </button>
+                      </span>
                     </div>
                     <div className="nav-sub mono-num">
                       {p.flagged_count > 0 ? (
@@ -399,6 +406,61 @@ export function PageSidebar({
           </div>
         </div>
       )}
+
+      <div className="sidebar-tools-section">
+        <button
+          type="button"
+          className="sidebar-tools-toggle"
+          aria-expanded={toolsOpen}
+          onClick={() => setToolsOpen((o) => !o)}
+        >
+          <span>{t.sidebarToolsHeader}</span>
+          <ChevronDown
+            size={14}
+            className={toolsOpen ? "sidebar-tools-chevron open" : "sidebar-tools-chevron"}
+          />
+        </button>
+        {toolsOpen && (
+          <div className="sidebar-tools-grid">
+            <button
+              type="button"
+              className="sidebar-tool-btn"
+              onClick={onOpenReplace}
+              title={t.replaceTitle}
+            >
+              <ReplaceAll size={14} />
+              <span>{t.sidebarToolReplace}</span>
+            </button>
+            <button
+              type="button"
+              className="sidebar-tool-btn"
+              onClick={onOpenQa}
+              title={t.qaBtnTitle}
+            >
+              <ShieldCheck size={14} />
+              <span>{t.sidebarToolQa}</span>
+            </button>
+            <button
+              type="button"
+              className="sidebar-tool-btn"
+              onClick={onOpenClusters}
+              title={t.clustersBtnTitle}
+            >
+              <SpellCheck2 size={14} />
+              <span>{t.sidebarToolClusters}</span>
+            </button>
+            <button
+              type="button"
+              className="sidebar-tool-btn"
+              onClick={onOpenStructure}
+              title={t.structureBtnTitle}
+            >
+              <BookA size={14} />
+              <span>{t.sidebarToolStructure}</span>
+            </button>
+          </div>
+        )}
+      </div>
 
       <div className="sidebar-footer">
         <button type="button" className="sidebar-import-btn" onClick={onOpenImport}>

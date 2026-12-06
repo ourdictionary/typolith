@@ -814,7 +814,9 @@ export function PageCanvas({
               <ChevronRight size={17} />
             </button>
           </div>
-          <strong className="mono-num">{page.id}</strong>
+          <strong className="mono-num" title={`${page.width}×${page.height} px`}>
+            {page.id}
+          </strong>
           <span className="muted mono-num canvas-page-dims">
             {page.width}×{page.height}
           </span>
@@ -914,7 +916,7 @@ export function PageCanvas({
               type="button"
               className="mini-action-btn"
               onClick={() => void onUpdateGeometry(selectedLine.id, { raise_top_delta: 8 })}
-              title={t.raiseTopBtn}
+              title={t.raiseTopTip}
             >
               <ArrowUpFromLine size={16} />
               <span>{t.raiseTopBtn}</span>
@@ -923,7 +925,7 @@ export function PageCanvas({
               type="button"
               className="mini-action-btn"
               onClick={() => void onUpdateGeometry(selectedLine.id, { raise_top_delta: -8 })}
-              title={t.lowerTopBtn}
+              title={t.lowerTopTip}
             >
               <ArrowDownFromLine size={16} />
               <span>{t.lowerTopBtn}</span>
