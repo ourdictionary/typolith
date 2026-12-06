@@ -1615,6 +1615,7 @@ def detect_page_styles(
     apply: bool = False,
     use_neural: bool | None = None,
     use_book_grammar: bool = True,
+    skip_visual_line_ids: set[str] | None = None,
 ) -> dict[str, Any]:
     """Detect script switches and typographic styles on a page (non-destructive unless ``apply=True``)."""
     page = project.get_page(page_id)
@@ -1632,111 +1633,131 @@ def detect_page_styles(
             suggestions.extend(_detect_text_spans_for_line(ln, script_profile=script_profile))
 
     style_engine = "heuristic"
+    skip_ids = set(skip_visual_line_ids) if skip_visual_line_ids else set()
+    visual_lines = [ln for ln in lines_by_id.values() if ln.id not in skip_ids]
     img_path = project.effective_page_image_path(page.id)
     if analyze_visual and img_path.is_file():
-        used_onnx = False
-        if use_neural is not False and importlib.util.find_spec("onnxruntime") is not None:
-            from typolith.engines.style_onnx import (
-                detect_page_styles_onnx,
-                resolve_default_style_model_path,
-            )
-
-            if resolve_default_style_model_path() is not None:
-                onnx_suggestions = detect_page_styles_onnx(
-                    page,
-                    img_path,
-                    script_profile=script_profile,
+        if skip_ids and not visual_lines:
+            style_engine = "optical_aux"
+        else:
+            used_onnx = False
+            if use_neural is not False and importlib.util.find_spec("onnxruntime") is not None:
+                from typolith.engines.style_onnx import (
+                    detect_page_styles_onnx,
+                    resolve_default_style_model_path,
                 )
-                for item in onnx_suggestions:
-                    i0 = int(item["offset"])
-                    i1 = i0 + int(item["length"])
-                    overlaps_existing = any(
-                        s["line_id"] == item["line_id"]
-                        and s["kind"] == item["kind"]
-                        and i0 < (int(s["offset"]) + int(s["length"]))
-                        and i1 > int(s["offset"])
-                        for s in suggestions
+
+                if resolve_default_style_model_path() is not None:
+                    visual_page = page
+                    if skip_ids:
+                        visual_page = page.model_copy(
+                            update={
+                                "regions": [
+                                    r.model_copy(
+                                        update={"lines": [ln for ln in r.lines if ln.id not in skip_ids]}
+                                    )
+                                    for r in page.regions
+                                    if any(ln.id not in skip_ids for ln in r.lines)
+                                ]
+                            }
+                        )
+                    onnx_suggestions = detect_page_styles_onnx(
+                        visual_page,
+                        img_path,
+                        script_profile=script_profile,
                     )
-                    if not overlaps_existing:
-                        suggestions.append(item)
-                style_engine = "onnx"
-                used_onnx = True
+                    for item in onnx_suggestions:
+                        i0 = int(item["offset"])
+                        i1 = i0 + int(item["length"])
+                        overlaps_existing = any(
+                            s["line_id"] == item["line_id"]
+                            and s["kind"] == item["kind"]
+                            and i0 < (int(s["offset"]) + int(s["length"]))
+                            and i1 > int(s["offset"])
+                            for s in suggestions
+                        )
+                        if not overlaps_existing:
+                            suggestions.append(item)
+                    style_engine = "optical_aux+onnx" if skip_ids else "onnx"
+                    used_onnx = True
 
-        if not used_onnx:
-            with Image.open(img_path) as im:
-                rgb = im.convert("RGB")
-                feats: list[tuple[TextLine, Image.Image, dict[str, float]]] = []
-                for ln in lines_by_id.values():
-                    if not (ln.polygon or ln.baseline):
-                        continue
-                    crop = crop_masked_line(rgb, ln, pad_x=4)
-                    measured = _measure_visual_line_features(crop)
-                    if measured is not None:
-                        feats.append((ln, crop, measured))
+            if not used_onnx:
+                if skip_ids:
+                    style_engine = "optical_aux+heuristic"
+                with Image.open(img_path) as im:
+                    rgb = im.convert("RGB")
+                    feats: list[tuple[TextLine, Image.Image, dict[str, float]]] = []
+                    for ln in visual_lines:
+                        if not (ln.polygon or ln.baseline):
+                            continue
+                        crop = crop_masked_line(rgb, ln, pad_x=4)
+                        measured = _measure_visual_line_features(crop)
+                        if measured is not None:
+                            feats.append((ln, crop, measured))
 
-            if feats:
-                strokes = sorted(f["stroke_width"] for _, _, f in feats)
-                gaps = sorted(f["gap_ratio"] for _, _, f in feats)
-                med_stroke = strokes[len(strokes) // 2]
-                med_gap = gaps[len(gaps) // 2]
+                if feats:
+                    strokes = sorted(f["stroke_width"] for _, _, f in feats)
+                    gaps = sorted(f["gap_ratio"] for _, _, f in feats)
+                    med_stroke = strokes[len(strokes) // 2]
+                    med_gap = gaps[len(gaps) // 2]
 
-                for ln, crop, f in feats:
-                    t_len = len(unicodedata.normalize("NFC", ln.text))
-                    if t_len == 0:
-                        continue
-                    whole_kinds: set[str] = set()
-                    if len(feats) >= 2 and f["stroke_width"] >= max(2.6, med_stroke * 1.32):
-                        whole_kinds.add("bold")
-                        suggestions.append(
-                            {
-                                "line_id": ln.id,
-                                "offset": 0,
-                                "length": t_len,
-                                "kind": "bold",
-                                "snippet": ln.text.strip(),
-                                "method": "visual_stroke",
-                                "score": round(f["stroke_width"] / max(1e-6, med_stroke), 3),
-                            }
+                    for ln, crop, f in feats:
+                        t_len = len(unicodedata.normalize("NFC", ln.text))
+                        if t_len == 0:
+                            continue
+                        whole_kinds: set[str] = set()
+                        if len(feats) >= 2 and f["stroke_width"] >= max(2.6, med_stroke * 1.32):
+                            whole_kinds.add("bold")
+                            suggestions.append(
+                                {
+                                    "line_id": ln.id,
+                                    "offset": 0,
+                                    "length": t_len,
+                                    "kind": "bold",
+                                    "snippet": ln.text.strip(),
+                                    "method": "visual_stroke",
+                                    "score": round(f["stroke_width"] / max(1e-6, med_stroke), 3),
+                                }
+                            )
+                        if f["slant_best_k"] >= 0.14 and f["slant_gain"] >= 0.16:
+                            whole_kinds.add("italic")
+                            suggestions.append(
+                                {
+                                    "line_id": ln.id,
+                                    "offset": 0,
+                                    "length": t_len,
+                                    "kind": "italic",
+                                    "snippet": ln.text.strip(),
+                                    "method": "visual_slant",
+                                    "score": round(f["slant_gain"], 3),
+                                }
+                            )
+                        non_space_chars = sum(1 for c in ln.text if not c.isspace())
+                        if (
+                            len(feats) >= 2
+                            and non_space_chars >= 4
+                            and f["gap_ratio"] >= max(0.28, med_gap * 1.65)
+                        ):
+                            whole_kinds.add("spaced")
+                            suggestions.append(
+                                {
+                                    "line_id": ln.id,
+                                    "offset": 0,
+                                    "length": t_len,
+                                    "kind": "spaced",
+                                    "snippet": ln.text.strip(),
+                                    "method": "visual_spacing",
+                                    "score": round(f["gap_ratio"], 3),
+                                }
+                            )
+                        suggestions.extend(
+                            _detect_inline_visual_styles(
+                                ln,
+                                crop,
+                                med_stroke=med_stroke,
+                                whole_line_kinds=whole_kinds,
+                            )
                         )
-                    if f["slant_best_k"] >= 0.14 and f["slant_gain"] >= 0.16:
-                        whole_kinds.add("italic")
-                        suggestions.append(
-                            {
-                                "line_id": ln.id,
-                                "offset": 0,
-                                "length": t_len,
-                                "kind": "italic",
-                                "snippet": ln.text.strip(),
-                                "method": "visual_slant",
-                                "score": round(f["slant_gain"], 3),
-                            }
-                        )
-                    non_space_chars = sum(1 for c in ln.text if not c.isspace())
-                    if (
-                        len(feats) >= 2
-                        and non_space_chars >= 4
-                        and f["gap_ratio"] >= max(0.28, med_gap * 1.65)
-                    ):
-                        whole_kinds.add("spaced")
-                        suggestions.append(
-                            {
-                                "line_id": ln.id,
-                                "offset": 0,
-                                "length": t_len,
-                                "kind": "spaced",
-                                "snippet": ln.text.strip(),
-                                "method": "visual_spacing",
-                                "score": round(f["gap_ratio"], 3),
-                            }
-                        )
-                    suggestions.extend(
-                        _detect_inline_visual_styles(
-                            ln,
-                            crop,
-                            med_stroke=med_stroke,
-                            whole_line_kinds=whole_kinds,
-                        )
-                    )
 
     book_grammar_applied = False
     book_grammar_suppressed = 0

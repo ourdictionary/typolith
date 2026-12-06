@@ -717,7 +717,13 @@ def _cmd_batch(args: argparse.Namespace) -> int:
             pg = proj.get_page(pid)
             if not any(r.lines for r in pg.regions):
                 continue
-            rep = detect_page_styles(proj, page_id=pid, analyze_visual=True, apply=True)
+            rep = detect_page_styles(
+                proj,
+                page_id=pid,
+                analyze_visual=True,
+                apply=True,
+                skip_visual_line_ids=proj.last_aux_styled_line_ids or None,
+            )
             styles_updated_lines += int(rep.get("applied", 0))
 
     exports: dict[str, object] = {}
@@ -1244,7 +1250,13 @@ def _cmd_factory(args: argparse.Namespace) -> int:
             if args.detect_styles:
                 for pid in done:
                     if any(r.lines for r in proj.get_page(pid).regions):
-                        detect_page_styles(proj, page_id=pid, analyze_visual=True, apply=True)
+                        detect_page_styles(
+                            proj,
+                            page_id=pid,
+                            analyze_visual=True,
+                            apply=True,
+                            skip_visual_line_ids=proj.last_aux_styled_line_ids or None,
+                        )
 
     report = run_factory_batch(
         [Path(p) for p in args.inputs],

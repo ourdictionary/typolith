@@ -574,3 +574,117 @@ def test_companion_student_and_int8_hidden_from_models_api_and_router(tmp_path: 
 
     assert validate_safe_filename("hsbm_v2.lexicon.tsv.gz") == "hsbm_v2.lexicon.tsv.gz"
     assert validate_safe_filename("hsbm_v2.charlm.bin") == "hsbm_v2.charlm.bin"
+
+
+def test_aux_style_head_skips_redundant_standalone_style_pass(tmp_path: Path, monkeypatch) -> None:
+    from typolith.engines import style_onnx as style_onnx_mod
+    from typolith.proofread.structure import detect_page_styles
+
+    alphabet = ["", "а", "б", "в", "с", "т"]
+    teacher_onnx = tmp_path / "t.onnx"
+    student_onnx = tmp_path / "t.student.onnx"
+
+    # Student produces "абв" with high confidence on white, low confidence on dark, plus aux style logits
+    w_student = _ctc_weights_for_word(alphabet, "абв", scale=4.0)
+    w_style = np.array(
+        [
+            [-4.0, 6.0, -4.0],
+            [-4.0, 6.0, -4.0],
+            [6.0, -4.0, -4.0],
+        ],
+        dtype=np.float32,
+    )
+    w_teacher = _ctc_weights_for_word(alphabet, "сат", scale=12.0)
+
+    _build_mean_to_logits_onnx(student_onnx, w_student, aux_weights=w_style)
+    _build_mean_to_logits_onnx(teacher_onnx, w_teacher)
+
+    _write_meta(
+        tmp_path / "t.student.typolith-model.json",
+        model_id="stu",
+        alphabet=alphabet,
+        input_height=16,
+        channels=1,
+        mean=0.0,
+        std=1.0,
+        prefer_coreml=False,
+        aux_style_labels=["normal", "bold", "italic"],
+    )
+    _write_meta(
+        tmp_path / "t.typolith-model.json",
+        model_id="tea",
+        alphabet=alphabet,
+        input_height=16,
+        channels=1,
+        mean=0.0,
+        std=1.0,
+        prefer_coreml=False,
+        student_model="t.student.onnx",
+        student_escalate_mean_conf=0.90,
+    )
+
+    proj = TypolithProject.create_project(tmp_path / "proj", name="AuxSkipTest")
+    comp = Image.new("RGB", (128, 64), (255, 255, 255))
+    comp.paste(Image.new("RGB", (128, 32), (12, 12, 12)), (0, 32))
+    img_path = proj.pages_dir / "p0001.png"
+    comp.save(img_path)
+
+    pg = Page(
+        id="p0001",
+        index=0,
+        image_filename="p0001.png",
+        width=128,
+        height=64,
+        regions=[
+            TextRegion(
+                id="r1",
+                reading_order=0,
+                lines=[
+                    TextLine(id="l1", reading_order=0, baseline=[(4, 24), (124, 24)], polygon=[(0, 0), (128, 0), (128, 30), (0, 30)]),
+                    TextLine(id="l2", reading_order=1, baseline=[(4, 56), (124, 56)], polygon=[(0, 34), (128, 34), (128, 62), (0, 62)]),
+                ],
+            )
+        ],
+    )
+    proj.save_page(pg)
+
+    proj.recognize_page("p0001", teacher_onnx, backend="onnx", detect_rubric=False, restore_scan="off")
+    # Student accepted l1 (with aux style head); l2 escalated to teacher (no aux style head)
+    assert proj.last_aux_styled_line_ids == {"l1"}
+
+    calls: list[list[str]] = []
+
+    def _fake_detect_page_styles_onnx(page_obj: Page, _img_path: Path, **_kw):
+        ids = [ln.id for reg in page_obj.regions for ln in reg.lines]
+        calls.append(ids)
+        return []
+
+    monkeypatch.setattr(style_onnx_mod, "resolve_default_style_model_path", lambda: tmp_path / "fake_style.onnx")
+    monkeypatch.setattr(style_onnx_mod, "detect_page_styles_onnx", _fake_detect_page_styles_onnx)
+
+    # Partial skip: only escalated l2 should be sent to standalone style ONNX
+    rep_partial = detect_page_styles(
+        proj,
+        "p0001",
+        analyze_visual=True,
+        apply=False,
+        use_neural=True,
+        use_book_grammar=False,
+        skip_visual_line_ids=proj.last_aux_styled_line_ids,
+    )
+    assert rep_partial["style_engine"] == "optical_aux+onnx"
+    assert calls == [["l2"]]
+
+    # Full skip: when every line is covered by aux style head, standalone ONNX is skipped completely
+    calls.clear()
+    rep_full = detect_page_styles(
+        proj,
+        "p0001",
+        analyze_visual=True,
+        apply=False,
+        use_neural=True,
+        use_book_grammar=False,
+        skip_visual_line_ids={"l1", "l2"},
+    )
+    assert rep_full["style_engine"] == "optical_aux"
+    assert calls == []

@@ -738,6 +738,7 @@ def create_app(
                 analyze_visual=True,
                 apply=True,
                 use_book_grammar=body.use_book_grammar,
+                skip_visual_line_ids=proj.last_aux_styled_line_ids or None,
             )
             styles_applied = int(st_rep.get("applied", 0))
             if st_rep.get("style_engine"):
@@ -983,6 +984,7 @@ def create_app(
                         analyze_visual=True,
                         apply=True,
                         use_book_grammar=body.use_book_grammar,
+                        skip_visual_line_ids=proj.last_aux_styled_line_ids or None,
                     )
                     styles_applied += int(st_rep.get("applied", 0))
                     if st_rep.get("style_engine"):
@@ -1197,6 +1199,7 @@ def create_app(
                     analyze_visual=True,
                     apply=True,
                     use_neural=body.use_neural_styles,
+                    skip_visual_line_ids=proj.last_aux_styled_line_ids or None,
                 )
                 styles_updated_lines += int(st_rep.get("applied", 0))
                 if st_rep.get("style_engine"):

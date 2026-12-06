@@ -876,6 +876,7 @@ class OnnxCtcOpticalEngine:
             len(self.session.get_outputs()) >= 2 and self.meta.aux_style_labels
         )
         self.last_cascade_stats: dict[str, int] | None = None
+        self.last_aux_styled_line_ids: set[str] = set()
         self._student_engine: OnnxCtcOpticalEngine | None = None
         self._last_min_char_confs: dict[str, float] = {}
         cascade_env = os.environ.get("TYPOLITH_CASCADE_MODE", "").strip().lower()
@@ -1249,6 +1250,7 @@ class OnnxCtcOpticalEngine:
         lexicon_override: CompactLexicon | None = None,
         aux_style_logits: np.ndarray | None = None,
         min_char_conf_out: dict[str, float] | None = None,
+        aux_styled_out: set[str] | None = None,
     ) -> TextLine:
         eff_lm = char_lm_override if char_lm_override is not None else self.char_lm
         eff_lexicon = lexicon_override if lexicon_override is not None else self.lexicon
@@ -1333,6 +1335,8 @@ class OnnxCtcOpticalEngine:
         )
         styles: list[ColorSpan] = []
         if aux_style_logits is not None:
+            if aux_styled_out is not None:
+                aux_styled_out.add(line.id)
             styles = self._decode_aux_styles(
                 aux_style_logits,
                 updated.char_positions,
@@ -1371,6 +1375,7 @@ class OnnxCtcOpticalEngine:
     ) -> list[TextLine]:
         rgb_img, rgb_np = _load_page_rgb(image_path, page_image)
         min_char_confs: dict[str, float] = {}
+        aux_styled_ids: set[str] = set()
 
         effective_rubric_preprocess = rubric_preprocess
         effective_detect_rubric = detect_rubric
@@ -1416,6 +1421,8 @@ class OnnxCtcOpticalEngine:
                     out[orig_idx] = stu_line
                     accepted_cnt += 1
                     min_char_confs[stu_line.id] = stu_min_ch
+                    if stu_line.id in self._student_engine.last_aux_styled_line_ids:
+                        aux_styled_ids.add(stu_line.id)
                 else:
                     escalate_items.append((orig_idx, orig_line))
             self.last_cascade_stats = {
@@ -1447,6 +1454,7 @@ class OnnxCtcOpticalEngine:
 
         if not pending:
             self._last_min_char_confs = min_char_confs
+            self.last_aux_styled_line_ids = aux_styled_ids
             return [ln for ln in out if ln is not None]
 
         # CoreML bucket batching path (B=4 by default on dominant buckets, B=1 for remainders 1..2).
@@ -1533,6 +1541,7 @@ class OnnxCtcOpticalEngine:
                             min_char_conf_out=min_char_confs,
                         )
                     self._last_min_char_confs = min_char_confs
+                    self.last_aux_styled_line_ids = aux_styled_ids
                     return [ln for ln in out if ln is not None]
 
         batch_size = self._resolve_batch_size() if (self._dynamic_batch and not self._coreml_enabled and not self.has_aux_style_head) else 1
@@ -1555,6 +1564,7 @@ class OnnxCtcOpticalEngine:
                         min_char_conf_out=min_char_confs,
                     )
                 self._last_min_char_confs = min_char_confs
+                self.last_aux_styled_line_ids = aux_styled_ids
                 return [ln for ln in out if ln is not None]
 
         def _infer_one(item: tuple[int, TextLine, np.ndarray, tuple[float, float]]) -> tuple[int, TextLine]:
@@ -1573,6 +1583,7 @@ class OnnxCtcOpticalEngine:
                 lexicon_override=lexicon_override,
                 aux_style_logits=aux_style,
                 min_char_conf_out=min_char_confs,
+                aux_styled_out=aux_styled_ids,
             )
             return idx, updated
 
@@ -1603,6 +1614,7 @@ class OnnxCtcOpticalEngine:
                 out[idx] = updated
 
         self._last_min_char_confs = min_char_confs
+        self.last_aux_styled_line_ids = aux_styled_ids
         return [ln for ln in out if ln is not None]
 
 

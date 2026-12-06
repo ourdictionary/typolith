@@ -257,6 +257,7 @@ class TypolithProject:
         self.index = ProjectIndex(self.db_path)
         self.last_arbitration_report: dict[str, Any] | None = None
         self.last_routing_report: dict[str, Any] | None = None
+        self.last_aux_styled_line_ids: set[str] = set()
 
     @classmethod
     def create_project(
@@ -1147,6 +1148,7 @@ class TypolithProject:
             raise ValueError("Cannot combine secondary_model_path arbitration with per-line script routing")
 
         eff_restore = DEFAULT_RESTORE_MODE if restore_scan is None else restore_scan
+        self.last_aux_styled_line_ids = set()
         page = self.get_page(page_id)
         xml_mtime_before = self._xml_mtime(page_id)
         snapshot = _line_snapshot(page)
@@ -1219,6 +1221,7 @@ class TypolithProject:
                 normalize_dark=normalize_dark,
                 **extra_kw,
             )
+            self.last_aux_styled_line_ids = set(getattr(engine, "last_aux_styled_line_ids", set()))
             engine_label = engine.name
         else:
             self.last_routing_report = None
