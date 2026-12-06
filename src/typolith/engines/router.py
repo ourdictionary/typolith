@@ -35,7 +35,125 @@ SCRIPT_KEY_ALIASES: dict[str, str] = {
     "la": "la",
     "latin": "la",
     "la-classical": "la",
+    "hy": "hy",
+    "grabar": "hy",
+    "old-armenian": "hy",
+    "ka": "ka",
+    "old-georgian": "ka",
+    "cop": "cop",
+    "coptic": "cop",
+    "he": "he",
+    "hebrew": "he",
+    "ar": "ar",
+    "arabic": "ar",
+    "syc": "syc",
+    "syriac": "syc",
+    "glag": "glag",
+    "glagolitic": "glag",
 }
+
+COMPANION_MODEL_SUFFIXES: tuple[str, ...] = (
+    ".student.onnx",
+    ".student_bigru.onnx",
+    ".skeptic_conv.onnx",
+    ".aed.onnx",
+    ".int8.onnx",
+)
+AUX_ENGINE_PREFIXES: tuple[str, ...] = (
+    "typolith_layout_",
+    "typolith_restore_",
+    "typolith_style_",
+)
+
+PACK_FAMILIES: dict[str, dict[str, str]] = {
+    "cu_synodal": {
+        "script": "cu",
+        "title": "Church Slavonic Synodal (XVIII-XXI c.)",
+        "title_ru": "Церковнославянская синодальная печать (XVIII-XXI вв.)",
+    },
+    "cu_prenikon": {
+        "script": "cu",
+        "title": "Early Printed Cyrillic Pre-Nikon (XV-XVII c.)",
+        "title_ru": "Старопечатная кириллица (XV-XVII вв.)",
+    },
+    "hsbm_dict": {
+        "script": "cu",
+        "title": "Historical Dictionaries & Old Belarusian (HSBM)",
+        "title_ru": "Исторические словари и старобелорусский (ГСБМ)",
+    },
+    "ru_prereform": {
+        "script": "ru",
+        "title": "Pre-Reform Russian Civil Print (XVIII c. - 1918)",
+        "title_ru": "Дореформенная русская гражданская печать (XVIII в. - 1918)",
+    },
+    "el_polytonic": {
+        "script": "el",
+        "title": "Polytonic Greek",
+        "title_ru": "Политонический греческий",
+    },
+    "la_classical": {
+        "script": "la",
+        "title": "Classical Latin & Antiqua",
+        "title_ru": "Классическая латынь и антиква",
+    },
+}
+
+DEFAULT_FAMILY_BY_SCRIPT: dict[str, str] = {
+    "cu": "cu_synodal",
+    "ru": "ru_prereform",
+    "el": "el_polytonic",
+    "la": "la_classical",
+}
+
+
+def is_companion_optical_artifact(path: str | Path) -> bool:
+    """Return True for auxiliary engines or 12-in-1 companion weights rather than standalone packs."""
+    low = Path(path).name.lower()
+    return low.startswith(AUX_ENGINE_PREFIXES) or low.endswith(COMPANION_MODEL_SUFFIXES)
+
+
+def infer_pack_family(profile: str, filename: str) -> str | None:
+    """Infer specific optical pack family ID from manifest/registry script_profile and filename."""
+    prof = (profile or "").strip().lower()
+    low = Path(filename).name.lower() if filename else ""
+    if prof in {"belarusian-hist", "hsbm", "hsbm-v2"} or "hsbm" in low:
+        return "hsbm_dict"
+    if prof in {"cu-prenikon", "prenikon"} or "prenikon" in low:
+        return "cu_prenikon"
+    if prof in {"pre-1918", "ru-prereform", "ru-civil"} or prof.startswith("ru") or any(
+        tok in low for tok in ("prereform", "ru_civil", "ru_prereform", "pre1918")
+    ):
+        return "ru_prereform"
+    if prof in {"polytonic", "greek", "el-polytonic"} or prof.startswith("el") or any(
+        tok in low for tok in ("greek", "el_polytonic", "polytonic")
+    ):
+        return "el_polytonic"
+    if prof in {"latin", "la-classical"} or prof.startswith("la") or any(
+        tok in low for tok in ("latin", "la_")
+    ):
+        return "la_classical"
+    if prof in {"cu-synodal", "cu", "cs"} or prof.startswith("cu") or any(
+        tok in low for tok in ("cu_synodal", "synodal", "slavonic")
+    ):
+        return "cu_synodal"
+    return None
+
+
+def _registry_profile_by_filename(registry: Any | None) -> dict[str, str]:
+    out: dict[str, str] = {}
+    if registry is None:
+        return out
+    for entry in getattr(registry, "models", []) or []:
+        prof = str(getattr(entry, "script_profile", "") or "").strip()
+        if not prof:
+            continue
+        cands = [getattr(entry, "local_filename", None)] + [
+            getattr(f, "filename", None) for f in (getattr(entry, "files", []) or [])
+        ]
+        for cand in cands:
+            if cand:
+                out[Path(str(cand)).name.lower()] = prof
+    return out
 
 
 def normalize_script_key(key: str) -> str:
@@ -91,24 +209,15 @@ def auto_resolve_script_models(
     default_model_path: Path | None = None,
 ) -> dict[str, Path]:
     """Infer a canonical script-to-model mapping from installed local optical models."""
-    reg_profile_by_name: dict[str, str] = {}
-    if registry is not None:
-        for entry in getattr(registry, "models", []) or []:
-            prof = str(getattr(entry, "script_profile", "") or "").strip()
-            if not prof:
-                continue
-            cands = [getattr(entry, "local_filename", None)] + [
-                getattr(f, "filename", None) for f in (getattr(entry, "files", []) or [])
-            ]
-            for cand in cands:
-                if cand:
-                    reg_profile_by_name[Path(str(cand)).name.lower()] = prof
+    reg_profile_by_name = _registry_profile_by_filename(registry)
 
     candidates_by_script: dict[str, list[Path]] = {}
-    all_paths: list[Path] = [Path(p) for p in local_models if Path(p).is_file()]
+    all_paths: list[Path] = [
+        Path(p) for p in local_models if Path(p).is_file() and not is_companion_optical_artifact(p)
+    ]
     if default_model_path is not None and Path(default_model_path).is_file():
         dp = Path(default_model_path).resolve()
-        if all(p.resolve() != dp for p in all_paths):
+        if not is_companion_optical_artifact(dp) and all(p.resolve() != dp for p in all_paths):
             all_paths.append(dp)
 
     for p in all_paths:
@@ -126,6 +235,194 @@ def auto_resolve_script_models(
         paths.sort(key=_rank)
         resolved[script_key] = paths[0]
     return resolved
+
+
+def build_main_and_auxiliary_script_map(
+    primary_model_path: str | Path,
+    auxiliary_models: Mapping[str, str | Path] | None = None,
+    *,
+    primary_script: str | None = None,
+    registry: Any | None = None,
+) -> dict[str, Path]:
+    """Build a normalized script->model mapping for main + auxiliary bilingual routing."""
+    primary_p = Path(primary_model_path)
+    if not primary_p.is_file():
+        raise FileNotFoundError(f"Primary optical model not found: {primary_p}")
+    primary_res = primary_p.resolve()
+
+    resolved_primary_script: str | None = None
+    if primary_script is not None and str(primary_script).strip():
+        resolved_primary_script = normalize_script_key(primary_script)
+    else:
+        reg_map = _registry_profile_by_filename(registry)
+        prof = reg_map.get(primary_res.name.lower(), "")
+        resolved_primary_script = _infer_script_from_profile_or_name(prof, primary_res.name)
+
+    out: dict[str, Path] = {}
+    if resolved_primary_script is not None:
+        out[resolved_primary_script] = primary_res
+    if auxiliary_models:
+        out.update(normalize_script_models(auxiliary_models))
+    return out
+
+
+def recommend_pack_for_lines(
+    image_path: Path,
+    lines: list[TextLine],
+    local_models: list[str],
+    *,
+    registry: Any | None = None,
+    preferred_family: str | None = None,
+    style_model_path: Path | None = None,
+    power_mode: PowerMode = "normal",
+    page_image: Image.Image | None = None,
+    max_sample_lines: int = 20,
+    min_script_conf: float = 0.65,
+    min_secondary_share: float = 0.12,
+) -> dict[str, Any]:
+    """Inspect initial page lines to recommend a primary installed pack and auxiliary bilingual packs."""
+    candidates = [ln for ln in lines if ln.polygon or ln.baseline]
+    if max_sample_lines > 0 and len(candidates) > max_sample_lines:
+        n_cand = len(candidates)
+        idxs = [int(i * n_cand / max_sample_lines) for i in range(max_sample_lines)]
+        sampled = [candidates[idx] for idx in idxs]
+    else:
+        sampled = list(candidates)
+    omitted_lines = max(0, len(lines) - len(sampled))
+
+    style_engine = OnnxStyleEngine(
+        model_path=style_model_path,
+        power_mode=power_mode,
+        allow_missing=True,
+    )
+    if not style_engine.available:
+        return {
+            "available": False,
+            "reason": "style_model_unavailable",
+            "sampled_lines": 0,
+            "omitted_lines": len(lines),
+        }
+    if not sampled:
+        return {
+            "available": False,
+            "reason": "no_lines",
+            "sampled_lines": 0,
+            "omitted_lines": omitted_lines,
+        }
+
+    rgb_img, _ = _load_page_rgb(image_path, page_image)
+    preds = style_engine.classify_page_scripts(sampled, rgb_img)
+
+    conf_counts: Counter[str] = Counter()
+    for ln in sampled:
+        pred = preds.get(ln.id, {"script": "other", "confidence": 0.0})
+        sc = str(pred.get("script", "other")).strip().lower()
+        conf = float(pred.get("confidence", 0.0))
+        if sc in SCRIPT_KEY_ALIASES and conf >= float(min_script_conf):
+            conf_counts[normalize_script_key(sc)] += 1
+
+    total_conf = int(sum(conf_counts.values()))
+    if total_conf == 0:
+        return {
+            "available": False,
+            "reason": "low_confidence",
+            "sampled_lines": len(sampled),
+            "omitted_lines": omitted_lines,
+            "confident_lines": 0,
+        }
+
+    reg_map = _registry_profile_by_filename(registry)
+    models_by_script: dict[str, list[Path]] = {}
+    models_by_family: dict[str, list[Path]] = {}
+    valid_paths = sorted(
+        {
+            Path(p).resolve()
+            for p in local_models
+            if Path(p).is_file() and not is_companion_optical_artifact(p)
+        },
+        key=lambda p: (0 if p.suffix.lower() == ".onnx" else 1, p.name.lower()),
+    )
+    for p in valid_paths:
+        prof = reg_map.get(p.name.lower(), "")
+        sc = _infer_script_from_profile_or_name(prof, p.name)
+        if sc is not None:
+            models_by_script.setdefault(sc, []).append(p)
+        fam = infer_pack_family(prof, p.name)
+        if fam is not None:
+            models_by_family.setdefault(fam, []).append(p)
+
+    primary_script = sorted(conf_counts.items(), key=lambda kv: (-kv[1], kv[0]))[0][0]
+
+    chosen_path: Path | None = None
+    primary_family: str | None = None
+    if (
+        preferred_family
+        and preferred_family in PACK_FAMILIES
+        and PACK_FAMILIES[preferred_family]["script"] == primary_script
+        and models_by_family.get(preferred_family)
+    ):
+        chosen_path = models_by_family[preferred_family][0]
+        primary_family = preferred_family
+    elif models_by_script.get(primary_script):
+        chosen_path = models_by_script[primary_script][0]
+        prof = reg_map.get(chosen_path.name.lower(), "")
+        primary_family = infer_pack_family(prof, chosen_path.name) or DEFAULT_FAMILY_BY_SCRIPT.get(primary_script)
+    else:
+        if preferred_family and preferred_family in PACK_FAMILIES and PACK_FAMILIES[preferred_family]["script"] == primary_script:
+            primary_family = preferred_family
+        else:
+            primary_family = DEFAULT_FAMILY_BY_SCRIPT.get(primary_script)
+
+    missing_primary_pack: dict[str, str] | None = None
+    if chosen_path is None:
+        fam_meta = PACK_FAMILIES.get(primary_family or "", {})
+        missing_primary_pack = {
+            "family": primary_family or primary_script,
+            "script": primary_script,
+            "title": fam_meta.get("title", primary_script),
+            "title_ru": fam_meta.get("title_ru", primary_script),
+        }
+
+    auxiliary_packs: list[dict[str, Any]] = []
+    for sc, cnt in sorted(conf_counts.items(), key=lambda kv: (-kv[1], kv[0])):
+        if sc == primary_script:
+            continue
+        share = cnt / float(total_conf)
+        if cnt < 2 or share < float(min_secondary_share):
+            continue
+        sec_cands = models_by_script.get(sc, [])
+        inst_model = str(sec_cands[0]) if sec_cands else None
+        if sec_cands:
+            sec_prof = reg_map.get(sec_cands[0].name.lower(), "")
+            sec_fam = infer_pack_family(sec_prof, sec_cands[0].name) or DEFAULT_FAMILY_BY_SCRIPT.get(sc)
+        else:
+            sec_fam = DEFAULT_FAMILY_BY_SCRIPT.get(sc)
+        fam_meta = PACK_FAMILIES.get(sec_fam or "", {})
+        auxiliary_packs.append(
+            {
+                "script": sc,
+                "line_count": int(cnt),
+                "share": round(share, 4),
+                "installed_model": inst_model,
+                "missing_pack": sec_fam if inst_model is None else None,
+                "recommended_title": fam_meta.get("title", sc),
+                "recommended_title_ru": fam_meta.get("title_ru", sc),
+            }
+        )
+
+    return {
+        "available": True,
+        "sampled_lines": len(sampled),
+        "omitted_lines": omitted_lines,
+        "confident_lines": total_conf,
+        "script_counts": dict(sorted(conf_counts.items())),
+        "primary_script": primary_script,
+        "primary_family": primary_family,
+        "recommended_model": str(chosen_path) if chosen_path is not None else None,
+        "missing_primary_pack": missing_primary_pack,
+        "auxiliary_packs": auxiliary_packs,
+        "suggested_mode": "main_plus_auxiliary" if auxiliary_packs else "single_pack",
+    }
 
 
 def _accepts_kwarg(fn: Any, kwarg: str) -> bool:

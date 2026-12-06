@@ -1053,10 +1053,10 @@ class TypolithProject:
         page.status = "segmented"
         return self.save_page(page), engine.name
 
-    def resolve_auto_script_models(self, default_model_path: Path | None = None) -> dict[str, Path]:
-        """Discover local OCR models and map them by script profile/filename for routing."""
+    def _discover_local_optical_models(self) -> tuple[list[str], Any]:
+        """Discover non-companion optical models across project and repo folders plus registry."""
         from typolith.engines.registry import load_model_registry
-        from typolith.engines.router import auto_resolve_script_models
+        from typolith.engines.router import is_companion_optical_artifact
 
         proj_models_dir = self.root / "models"
         repo_models_dir = Path(__file__).resolve().parents[3] / "models"
@@ -1069,9 +1069,7 @@ class TypolithProject:
             for item in sorted(mdir.iterdir()):
                 if not item.is_file() or item.suffix.lower() not in {".onnx", ".safetensors", ".mlmodel"}:
                     continue
-                if item.name.startswith(("typolith_layout_", "typolith_restore_", "typolith_style_")):
-                    continue
-                if item.name.lower().endswith((".student.onnx", ".int8.onnx")):
+                if is_companion_optical_artifact(item):
                     continue
                 res = item.resolve()
                 s = str(res)
@@ -1082,10 +1080,44 @@ class TypolithProject:
                 seen_names.add(nk)
                 local_models.append(s)
         registry = load_model_registry(proj_models_dir, repo_models_dir, local_models)
+        return local_models, registry
+
+    def resolve_auto_script_models(self, default_model_path: Path | None = None) -> dict[str, Path]:
+        """Discover local OCR models and map them by script profile/filename for routing."""
+        from typolith.engines.router import auto_resolve_script_models
+
+        local_models, registry = self._discover_local_optical_models()
         return auto_resolve_script_models(
             local_models,
             registry=registry,
             default_model_path=default_model_path,
+        )
+
+    def recommend_pack_for_page(
+        self,
+        page_id: str,
+        *,
+        max_sample_lines: int = 20,
+        power_mode: str = "normal",
+        style_model_path: Path | None = None,
+    ) -> dict[str, Any]:
+        """Recommend an installed optical pack (and auxiliary bilingual packs) from a page's lines."""
+        from typolith.engines.router import infer_pack_family, recommend_pack_for_lines
+
+        page = self.get_page(page_id)
+        img_path = self.effective_page_image_path(page_id)
+        lines = [ln for reg in page.regions for ln in reg.lines]
+        local_models, registry = self._discover_local_optical_models()
+        preferred_family = infer_pack_family(getattr(self.manifest, "script_profile", "") or "", "")
+        return recommend_pack_for_lines(
+            img_path,
+            lines,
+            local_models,
+            registry=registry,
+            preferred_family=preferred_family,
+            style_model_path=style_model_path,
+            power_mode=power_mode,  # type: ignore[arg-type]
+            max_sample_lines=max_sample_lines,
         )
 
     def _xml_mtime(self, page_id: str) -> int:

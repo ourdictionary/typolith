@@ -13,8 +13,12 @@ from typolith.api.app import create_app
 from typolith.engines.registry import ModelRegistry, RegistryModelEntry
 from typolith.engines.router import (
     auto_resolve_script_models,
+    build_main_and_auxiliary_script_map,
+    infer_pack_family,
+    is_companion_optical_artifact,
     normalize_script_key,
     normalize_script_models,
+    recommend_pack_for_lines,
     route_and_recognize_lines,
 )
 from typolith.engines.style_onnx import (
@@ -274,3 +278,148 @@ def test_route_and_recognize_and_api(tmp_path: Path, monkeypatch: pytest.MonkeyP
         },
     )
     assert bad.status_code == 400
+
+
+def test_companion_filter_and_pack_family_inference(tmp_path: Path) -> None:
+    assert is_companion_optical_artifact("cu_synodal_v3.student_bigru.onnx") is True
+    assert is_companion_optical_artifact("cu_synodal_v3.skeptic_conv.onnx") is True
+    assert is_companion_optical_artifact("cu_synodal_v3.aed.onnx") is True
+    assert is_companion_optical_artifact("cu_synodal_v3.int8.onnx") is True
+    assert is_companion_optical_artifact("typolith_style_v2.onnx") is True
+    assert is_companion_optical_artifact("cu_synodal_v3.onnx") is False
+    assert is_companion_optical_artifact("hsbm_v2.onnx") is False
+
+    assert infer_pack_family("belarusian-hist", "hsbm_v2.onnx") == "hsbm_dict"
+    assert infer_pack_family("", "cu_prenikon_v1.onnx") == "cu_prenikon"
+    assert infer_pack_family("cu-synodal", "cu_synodal_v3.onnx") == "cu_synodal"
+    assert infer_pack_family("pre-1918", "ru_prereform_v2.onnx") == "ru_prereform"
+    assert normalize_script_key("grabar") == "hy"
+    assert normalize_script_key("coptic") == "cop"
+
+    cu_main = tmp_path / "cu_synodal_v3.onnx"
+    cu_bigru = tmp_path / "cu_synodal_v3.student_bigru.onnx"
+    cu_skeptic = tmp_path / "cu_synodal_v3.skeptic_conv.onnx"
+    cu_aed = tmp_path / "cu_synodal_v3.aed.onnx"
+    for p in (cu_main, cu_bigru, cu_skeptic, cu_aed):
+        p.write_bytes(b"stub")
+
+    resolved = auto_resolve_script_models([str(cu_bigru), str(cu_skeptic), str(cu_aed), str(cu_main)])
+    assert resolved == {"cu": cu_main.resolve()}
+
+
+def test_build_main_and_auxiliary_routing_and_bilingual_dispatch(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    proj, page_id = _make_project_with_segmented_page(tmp_path)
+    cu_path = tmp_path / "cu_synodal_v3.onnx"
+    el_path = tmp_path / "greek_polytonic_v1.onnx"
+    cu_path.write_bytes(b"cu")
+    el_path.write_bytes(b"el")
+
+    smap = build_main_and_auxiliary_script_map(cu_path, {"greek": el_path})
+    assert smap == {"cu": cu_path.resolve(), "el": el_path.resolve()}
+
+    engines = {
+        cu_path.resolve(): _StubOpticalEngine("cu_main"),
+        el_path.resolve(): _StubOpticalEngine("el_aux"),
+    }
+    monkeypatch.setattr("typolith.engines.router.load_optical_engine", lambda model_path, **kw: engines[Path(model_path).resolve()])
+    monkeypatch.setattr(
+        OnnxStyleEngine,
+        "classify_page_scripts",
+        lambda self, lines, page_image: {
+            "l_cu": {"script": "cu", "confidence": 0.96},
+            "l_ru": {"script": "el", "confidence": 0.89},
+            "l_low": {"script": "cu", "confidence": 0.90},
+        },
+    )
+
+    page = proj.get_page(page_id)
+    rec, rep = route_and_recognize_lines(
+        proj.effective_page_image_path(page_id),
+        page.regions[0].lines,
+        default_model_path=cu_path,
+        script_models=smap,
+    )
+    assert rep["enabled"] is True
+    assert rep["routed_by_script"] == {"cu": 2, "el": 1}
+    assert engines[cu_path.resolve()].called_ids == ["l_cu", "l_low"]
+    assert engines[el_path.resolve()].called_ids == ["l_ru"]
+    assert next(ln for ln in rec if ln.id == "l_ru").hypotheses[0].model_id == "el_aux"
+
+
+def test_recommend_pack_for_lines_and_project_page(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    proj = TypolithProject.create_project(tmp_path / "proj_rec", name="hsbm_rec", script_profile="belarusian-hist")
+    src_img = tmp_path / "p1.png"
+    Image.new("RGB", (320, 260), (245, 240, 230)).save(src_img)
+    page = proj.import_source(src_img)[0]
+    page.regions = [
+        TextRegion(
+            id="r1",
+            reading_order=0,
+            lines=[
+                TextLine(
+                    id=f"l{i}",
+                    reading_order=i,
+                    polygon=[(10, 10 + i * 20), (280, 10 + i * 20), (280, 25 + i * 20), (10, 25 + i * 20)],
+                    baseline=[(10, 22 + i * 20), (280, 22 + i * 20)],
+                )
+                for i in range(10)
+            ],
+        )
+    ]
+    proj.save_page(page)
+
+    cu_syn = proj.root / "models" / "cu_synodal_v3.onnx"
+    hsbm = proj.root / "models" / "hsbm_v2.onnx"
+    cu_syn.parent.mkdir(parents=True, exist_ok=True)
+    cu_syn.write_bytes(b"syn")
+    hsbm.write_bytes(b"hsbm")
+
+    # (a) preferred_family="hsbm_dict" picks hsbm_v2.onnx over cu_synodal_v3.onnx
+    monkeypatch.setattr(
+        OnnxStyleEngine,
+        "classify_page_scripts",
+        lambda self, lines, page_image: {ln.id: {"script": "cu", "confidence": 0.93} for ln in lines},
+    )
+    rec_page = proj.recommend_pack_for_page(page.id, max_sample_lines=6)
+    assert rec_page["available"] is True
+    assert rec_page["sampled_lines"] == 6 and rec_page["omitted_lines"] == 4
+    assert rec_page["primary_family"] == "hsbm_dict"
+    assert rec_page["recommended_model"] == str(hsbm.resolve())
+    assert rec_page["suggested_mode"] == "single_pack"
+
+    # (b) Bilingual cu + el triggers main_plus_auxiliary and flags missing el_polytonic pack
+    monkeypatch.setattr(
+        OnnxStyleEngine,
+        "classify_page_scripts",
+        lambda self, lines, page_image: {
+            ln.id: {"script": "el" if idx < 3 else "cu", "confidence": 0.92}
+            for idx, ln in enumerate(lines)
+        },
+    )
+    rec_bi = recommend_pack_for_lines(
+        proj.effective_page_image_path(page.id),
+        page.regions[0].lines,
+        [str(cu_syn), str(hsbm)],
+        preferred_family="cu_synodal",
+    )
+    assert rec_bi["available"] is True
+    assert rec_bi["suggested_mode"] == "main_plus_auxiliary"
+    assert len(rec_bi["auxiliary_packs"]) == 1
+    assert rec_bi["auxiliary_packs"][0]["script"] == "el"
+    assert rec_bi["auxiliary_packs"][0]["installed_model"] is None
+    assert rec_bi["auxiliary_packs"][0]["missing_pack"] == "el_polytonic"
+
+    # (c) Missing primary pack reports missing_primary_pack cleanly
+    rec_miss = recommend_pack_for_lines(
+        proj.effective_page_image_path(page.id),
+        page.regions[0].lines,
+        [],
+        preferred_family="cu_synodal",
+    )
+    assert rec_miss["available"] is True
+    assert rec_miss["recommended_model"] is None
+    assert rec_miss["missing_primary_pack"] is not None
+    assert rec_miss["missing_primary_pack"]["family"] == "cu_synodal"
