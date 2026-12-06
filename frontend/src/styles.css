@@ -5347,8 +5347,11 @@ kbd {
   font-family: "Gentium Plus", var(--font-archival);
 }
 
+:root[data-font="auto"][data-auto-font="academic"] .span-script-cs,
+:root[data-font="academic"] .span-script-cs,
 :root[data-font="sans"] .span-script-cs,
 :root[data-font="mono"] .span-script-cs,
+:root[data-script="belarusian-hist"] .span-script-cs,
 :root[data-font="sans"] .span-script-greek,
 :root[data-font="mono"] .span-script-greek,
 :root[data-font="sans"] .greek-shaped-word,

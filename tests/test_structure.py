@@ -467,3 +467,11 @@ def test_hsbm_belarusian_headword_detection_and_tei_lex0(tmp_path: Path) -> None
     summary = export_project(proj, "tei-lex0", out_lex0)
     assert summary["entries"] == 4
 
+    from typolith.proofread.structure import _detect_text_spans_for_line
+
+    bel_spans = _detect_text_spans_for_line(
+        TextLine(id="l_bel", text="видѣние боѧр земскꙋю цр҃ь"),
+        script_profile="belarusian-hist",
+    )
+    assert all(sp["kind"] != "cs" for sp in bel_spans)
+

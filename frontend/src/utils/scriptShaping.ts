@@ -10,7 +10,13 @@ export interface ScriptRun {
 
 const CS_EXCLUSIVE_RE =
   /[\u0460\u0461\u0464-\u0471\u0476-\u0489\u1C80-\u1C8F\u2DE0-\u2DFF\uA640-\uA69F\uFE2E\uFE2F]/;
+const CS_STRICT_TEST_RE =
+  /[\u0405\u0455\u0460\u0461\u0464-\u0471\u0476-\u0489\u1C80-\u1C8F\u2DE0-\u2DFF\uA640-\uA69F\uFE2E\uFE2F\u030F\u0311]/;
 const GREEK_RE = /[\u0370-\u03FF\u1F00-\u1FFF]/;
+
+export function hasStrictCsChars(text: string): boolean {
+  return CS_STRICT_TEST_RE.test(text);
+}
 
 const ALL_LETTERS_RE =
   /[A-Za-zÀ-ÖØ-öø-ÿĀ-ž\u0370-\u03FF\u1F00-\u1FFF\u0400-\u052F\u1C80-\u1C8F\uA640-\uA69F]/g;

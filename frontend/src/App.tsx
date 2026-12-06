@@ -2258,6 +2258,7 @@ export default function App() {
                 busy={busyAction !== null}
                 lang={lang}
                 projectName={project?.manifest.name}
+                scriptProfile={project?.manifest.script_profile}
                 t={t}
                 onChangeFontPreset={setFontPreset}
                 onChangeFontSize={handleChangeFontSize}

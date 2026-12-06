@@ -35,7 +35,7 @@ import type {
 } from "../types";
 import { CustomSelect, type SelectOption } from "./CustomSelect";
 import { renderStyledLineText } from "./VirtualizedLineList";
-import { splitScriptRuns } from "../utils/scriptShaping";
+import { hasStrictCsChars, splitScriptRuns } from "../utils/scriptShaping";
 
 interface ReadingViewProps {
   page: Page | null;
@@ -50,6 +50,7 @@ interface ReadingViewProps {
   busy?: boolean;
   lang: LangCode;
   projectName?: string;
+  scriptProfile?: string;
   t: Messages;
   onChangeFontPreset: (preset: FontPreset) => void;
   onChangeFontSize: (delta: number) => void;
@@ -293,6 +294,7 @@ function splitLineSegments(
     const fill = rubric ? rubric.color || "#A92626" : defaultFill;
 
     if (hasCs) {
+      const useCsFont = allowExplicitCsFont && (allowCsFont || hasStrictCsChars(chunk));
       pushSegment(
         segs,
         chunk,
@@ -300,7 +302,7 @@ function splitLineSegments(
         bold,
         italic,
         spaced,
-        fontForScriptKind("cs", allowExplicitCsFont, allowGreekFont)
+        fontForScriptKind("cs", useCsFont, allowGreekFont)
       );
     } else if (hasGreek) {
       pushSegment(
@@ -454,6 +456,7 @@ export function ReadingView({
   busy = false,
   lang,
   projectName,
+  scriptProfile,
   t,
   onChangeFontPreset,
   onChangeFontSize,
@@ -740,7 +743,8 @@ export function ReadingView({
     const allowCsFont =
       fontPreset === "slavonic" || (fontPreset === "auto" && autoResolvedFont === "slavonic");
     const allowGreekFont = fontPreset !== "sans" && fontPreset !== "mono";
-    const allowExplicitCsFont = fontPreset !== "sans" && fontPreset !== "mono";
+    const allowExplicitCsFont =
+      fontPreset === "slavonic" || (fontPreset === "auto" && scriptProfile !== "belarusian-hist");
     const out: Array<{
       line: TextLine;
       x0: number;
@@ -784,7 +788,7 @@ export function ReadingView({
       }
     }
     return out;
-  }, [page, fontPreset, autoResolvedFont]);
+  }, [page, fontPreset, autoResolvedFont, scriptProfile]);
 
   const ornamentRegions = useMemo(() => {
     if (!page) return [];

@@ -466,11 +466,13 @@ def test_style_decoder_rejects_baseline_superscript_and_midword_cs(tmp_path: Pat
     line = TextLine(
         id="l_guard",
         reading_order=0,
-        text="Западной складзе акадэмікаў Благодать 1",
+        text="Западной складзе акадэмікаў Бл҃года́ть 1",
     )
-    preds = engine.predict_line(line, crop, script_profile="belarusian-hist")
+    preds = engine.predict_line(line, crop, script_profile="pre-1918")
     super_snips = [p["snippet"] for p in preds if p["kind"] == "superscript"]
     cs_snips = [p["snippet"] for p in preds if p["kind"] == "cs"]
 
     assert super_snips == ["1"]
-    assert cs_snips == ["Благодать"]
+    assert cs_snips == ["Бл҃года́ть"]
+    preds_bel = engine.predict_line(line, crop, script_profile="belarusian-hist")
+    assert [p for p in preds_bel if p["kind"] == "cs"] == []

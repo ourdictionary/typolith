@@ -252,7 +252,7 @@ def _has_cyrillic_letter(text: str) -> bool:
     return False
 
 
-_CS_SPECIFIC_CHARS = frozenset("ѣѢѧѦꙋꙊѡѠѳѲѵѴѯѮѱѰїЇ")
+_CS_SPECIFIC_CHARS = frozenset("ѧѦꙋꙊѡѠѿѾѹѸѯѮѱѰѕЅѻѺꙍꙌѥѤꙗꙖ")
 
 
 def _has_cs_specific_char(text: str) -> bool:
@@ -260,7 +260,13 @@ def _has_cs_specific_char(text: str) -> bool:
         if ch in _CS_SPECIFIC_CHARS:
             return True
         code = ord(ch)
-        if 0x0483 <= code <= 0x0489 or 0x2DE0 <= code <= 0x2DFF or 0xA674 <= code <= 0xA67F:
+        if (
+            0x0483 <= code <= 0x0489
+            or 0x2DE0 <= code <= 0x2DFF
+            or 0xA640 <= code <= 0xA69F
+            or 0xFE2E <= code <= 0xFE2F
+            or code in (0x030F, 0x0311)
+        ):
             return True
     return False
 
@@ -599,7 +605,7 @@ def decode_frame_predictions(
         mapped_kind = SCRIPT_TO_TYPOLITH_KIND.get(sc_name)
         if mapped_kind is None or k_idx >= sc_probs.shape[0]:
             continue
-        if mapped_kind == "cs" and script_profile == "cu-synodal":
+        if mapped_kind == "cs" and script_profile in {"cu-synodal", "cu-prenikon", "belarusian-hist"}:
             continue
 
         if mapped_kind == "cs":
@@ -637,7 +643,7 @@ def decode_frame_predictions(
                 continue
             if mapped_kind == "cs" and (
                 not _has_cyrillic_letter(snippet)
-                or (_letter_count(snippet) < 4 and not _has_cs_specific_char(snippet))
+                or not _has_cs_specific_char(snippet)
             ):
                 continue
 

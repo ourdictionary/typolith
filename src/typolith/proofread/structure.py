@@ -1277,7 +1277,7 @@ def _classify_script_char(ch: str, script_profile: str) -> str | None:
         return "greek"
     if (0x0041 <= cp <= 0x024F) or (0x1E00 <= cp <= 0x1EFF):
         return "latin"
-    if script_profile != "cu-synodal":
+    if script_profile not in {"cu-synodal", "cu-prenikon", "belarusian-hist"}:
         if ch in _CS_DISTINCT_CHARS:
             return "cs"
         if (0x0460 <= cp <= 0x0489) or (0x2DE0 <= cp <= 0x2DFF) or (0xA640 <= cp <= 0xA69F):

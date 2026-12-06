@@ -229,7 +229,7 @@ def test_script_mapping_cu_el_la_and_page_prediction(tmp_path: Path) -> None:
                         id="l1",
                         polygon=[(20, 20), (350, 20), (350, 60), (20, 60)],
                         baseline=[(20, 52), (350, 52)],
-                        text="Сти́хъ terra с л о в о",
+                        text="Ст҃ы́й terra с л о в о",
                     ),
                     TextLine(
                         id="l2",
@@ -292,26 +292,42 @@ def test_script_unicode_validation_and_synodal_profile_guard() -> None:
         ink_left=0,
         ink_right=t_out * 4,
         out_stride=4,
-        script_profile="belarusian-hist",
+        script_profile="pre-1918",
     )
     kinds_default = [s["kind"] for s in sugs_default]
     assert "greek" not in kinds_default
     assert "latin" not in kinds_default
     assert "cs" in kinds_default
 
-    # Under cu-synodal profile, neural cs must be suppressed
-    sugs_synodal = decode_frame_predictions(
+    # Under cu-synodal and belarusian-hist profiles, neural cs must be suppressed
+    for suppressed_profile in ("cu-synodal", "belarusian-hist"):
+        sugs_suppressed = decode_frame_predictions(
+            st,
+            sc,
+            line_cyr,
+            new_w=t_out * 4,
+            padded_w=t_out * 4,
+            ink_left=0,
+            ink_right=t_out * 4,
+            out_stride=4,
+            script_profile=suppressed_profile,
+        )
+        assert all(s["kind"] != "cs" for s in sugs_suppressed)
+
+    # Plain civil Cyrillic words without CS glyphs/titlos must NEVER get tagged "cs"
+    plain_line = TextLine(id="l_civil", text="земскую посполъ видѣлъ")
+    sugs_plain = decode_frame_predictions(
         st,
         sc,
-        line_cyr,
+        plain_line,
         new_w=t_out * 4,
         padded_w=t_out * 4,
         ink_left=0,
         ink_right=t_out * 4,
         out_stride=4,
-        script_profile="cu-synodal",
+        script_profile="pre-1918",
     )
-    assert all(s["kind"] != "cs" for s in sugs_synodal)
+    assert all(s["kind"] != "cs" for s in sugs_plain)
 
 
 def test_punctuation_single_char_filters_and_word_snap() -> None:
