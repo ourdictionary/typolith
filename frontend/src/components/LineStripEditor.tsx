@@ -6,6 +6,7 @@ import {
   Highlighter,
   Keyboard,
   MoonStar,
+  RotateCcw,
   ZoomIn,
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -38,6 +39,7 @@ interface LineStripEditorProps {
     preserveSelection?: boolean,
     overridePageId?: string
   ) => Promise<void>;
+  onRevertLexicalEdit?: (lineId: string, editIndex?: number) => Promise<void>;
   onConfirmAndAdvance: (
     lineId: string,
     text: string,
@@ -62,6 +64,7 @@ export function LineStripEditor({
   t,
   onChangeFontSize,
   onSave,
+  onRevertLexicalEdit,
   onConfirmAndAdvance,
   onPrevLine,
   onNextLine,
@@ -85,6 +88,13 @@ export function LineStripEditor({
   const [cropInvert, setCropInvert] = useState<boolean>(
     () => localStorage.getItem("typolith_crop_invert") === "1"
   );
+  const [showLexicalEdits, setShowLexicalEdits] = useState<boolean>(
+    () => localStorage.getItem("typolith_show_lexical_edits") !== "0"
+  );
+
+  useEffect(() => {
+    localStorage.setItem("typolith_show_lexical_edits", showLexicalEdits ? "1" : "0");
+  }, [showLexicalEdits]);
 
   useEffect(() => {
     localStorage.setItem("typolith_crop_scale", String(cropScale));
@@ -358,6 +368,19 @@ export function LineStripEditor({
                 {t.stylesCount}: {draftStyles.length}
               </span>
             ))}
+          {line.lexical_edits && line.lexical_edits.length > 0 && (
+            <button
+              type="button"
+              className={showLexicalEdits ? "mini-action-btn active" : "mini-action-btn"}
+              onClick={() => setShowLexicalEdits((v) => !v)}
+              title={t.lexicalEditsTitle}
+            >
+              <RotateCcw size={13} />
+              <span>
+                {t.lexicalEditsToggle}: {line.lexical_edits.length}
+              </span>
+            </button>
+          )}
         </div>
 
         <div className="strip-tools">
@@ -468,6 +491,51 @@ export function LineStripEditor({
           lang={lang}
           onInsert={(snippet) => editorRef.current?.insertText(snippet)}
         />
+      )}
+
+      {showLexicalEdits && line.lexical_edits && line.lexical_edits.length > 0 && (
+        <div className="lexical-edits-bar">
+          <span className="hyp-tag">{t.lexicalEditsHeading}:</span>
+          {line.lexical_edits.map((ed, idx) => {
+            const srcLabel =
+              ed.source === "doc_prior"
+                ? t.lexicalSourceDocPrior
+                : ed.source === "lm"
+                ? t.lexicalSourceLm
+                : t.lexicalSourceLexicon;
+            return (
+              <span key={`${ed.offset}-${idx}`} className="lex-edit-pill">
+                <span className="lex-edit-src">{srcLabel}</span>
+                <span className="archival-text lex-edit-orig">{ed.original}</span>
+                <span aria-hidden="true">→</span>
+                <span className="archival-text lex-edit-repl">{ed.replacement}</span>
+                {onRevertLexicalEdit && (
+                  <button
+                    type="button"
+                    className="lex-edit-revert-btn"
+                    disabled={saving}
+                    onClick={() => void onRevertLexicalEdit(line.id, idx)}
+                    title={t.lexicalEditRevert}
+                  >
+                    <RotateCcw size={12} />
+                    <span>{t.lexicalEditRevert}</span>
+                  </button>
+                )}
+              </span>
+            );
+          })}
+          {onRevertLexicalEdit && line.lexical_edits.length > 1 && (
+            <button
+              type="button"
+              className="mini-action-btn"
+              disabled={saving}
+              onClick={() => void onRevertLexicalEdit(line.id)}
+            >
+              <RotateCcw size={13} />
+              <span>{t.lexicalEditRevertAll}</span>
+            </button>
+          )}
+        </div>
       )}
 
       {(optical || opticalAlt || vlm) && (

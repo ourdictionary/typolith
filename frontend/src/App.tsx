@@ -509,6 +509,39 @@ export default function App() {
     [activePage?.id, pageLines, applyLineUpdate]
   );
 
+  const handleRevertLexicalEdit = useCallback(
+    async (lineId: string, editIndex?: number) => {
+      if (!activePageId) return;
+      try {
+        const res = await fetch(
+          apiUrl(
+            `/api/pages/${encodeURIComponent(activePageId)}/lines/${encodeURIComponent(
+              lineId
+            )}/revert-lexical-edit`
+          ),
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(editIndex === undefined ? {} : { edit_index: editIndex }),
+          }
+        );
+        if (!res.ok) {
+          throw await extractApiError(res, lang, "saveLine");
+        }
+        await loadOverview();
+        const pageRes = await fetch(apiUrl(`/api/pages/${encodeURIComponent(activePageId)}`));
+        if (pageRes.ok) {
+          const updatedPage = (await pageRes.json()) as Page;
+          setActivePage(updatedPage);
+        }
+        setSelectedLineId(lineId);
+      } catch (err) {
+        setError(formatUserError(err, lang, "saveLine"));
+      }
+    },
+    [activePageId, lang, loadOverview]
+  );
+
   const handleConfirmAndAdvance = useCallback(
     async (lineId: string, text: string, styles?: ColorSpan[]) => {
       if (!activePageId) return;
@@ -2238,6 +2271,7 @@ export default function App() {
             t={t}
             onChangeFontSize={handleChangeFontSize}
             onSave={handleSaveLine}
+            onRevertLexicalEdit={handleRevertLexicalEdit}
             onConfirmAndAdvance={handleConfirmAndAdvance}
             onPrevLine={handlePrevLine}
             onNextLine={handleNextLine}

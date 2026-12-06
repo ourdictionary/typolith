@@ -90,6 +90,10 @@ class LineUpdateRequest(BaseModel):
     styles: list[ColorSpan] | None = None
 
 
+class RevertLexicalEditRequest(BaseModel):
+    edit_index: int | None = None
+
+
 class GeometryUpdateRequest(BaseModel):
     polygon: list[Point] | None = None
     baseline: list[Point] | None = None
@@ -1721,6 +1725,26 @@ def create_app(
             )
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=_exc_message(exc)) from exc
+        return {"line": line.model_dump(), "stats": proj.index.get_stats()}
+
+    @app.post("/api/pages/{page_id}/lines/{line_id}/revert-lexical-edit")
+    def revert_line_lexical_edit_endpoint(
+        page_id: str,
+        line_id: str,
+        body: RevertLexicalEditRequest | None = None,
+    ) -> dict:
+        proj = _project()
+        edit_index = body.edit_index if body is not None else None
+        try:
+            line = proj.revert_line_lexical_edit(
+                page_id=page_id,
+                line_id=line_id,
+                edit_index=edit_index,
+            )
+        except (KeyError, FileNotFoundError) as exc:
+            raise HTTPException(status_code=404, detail=_exc_message(exc)) from exc
+        except (IndexError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=_exc_message(exc)) from exc
         return {"line": line.model_dump(), "stats": proj.index.get_stats()}
 
     @app.put("/api/pages/{page_id}/lines/{line_id}/geometry")

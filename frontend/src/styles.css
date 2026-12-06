@@ -2418,6 +2418,59 @@ button:disabled {
   padding: 0 1px;
 }
 
+.lexical-edits-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+}
+
+.lex-edit-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 8px;
+  border-radius: 7px;
+  border: 1px solid var(--btn-accent-soft-border);
+  background: var(--btn-accent-soft-bg);
+  font-size: 13.5px;
+}
+
+.lex-edit-src {
+  font-family: var(--font-ui);
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--ink-secondary);
+  text-transform: lowercase;
+}
+
+.lex-edit-orig {
+  text-decoration: line-through;
+  opacity: 0.72;
+}
+
+.lex-edit-repl {
+  font-weight: 600;
+}
+
+.lex-edit-revert-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  border: 1px solid var(--btn-border);
+  background: var(--btn-bg);
+  color: var(--ink);
+  border-radius: 5px;
+  padding: 2px 6px;
+  font-size: 11.5px;
+  cursor: pointer;
+}
+
+.lex-edit-revert-btn:hover:not(:disabled) {
+  border-color: var(--accent);
+  background: var(--btn-bg-hover);
+}
+
 .strip-actions {
   display: flex;
   justify-content: flex-end;

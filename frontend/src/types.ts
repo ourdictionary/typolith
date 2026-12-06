@@ -60,6 +60,18 @@ export interface Hypothesis {
   model_id: string | null;
 }
 
+export type LexicalEditSource = "lexicon" | "doc_prior" | "lm";
+
+export interface LexicalEdit {
+  offset: number;
+  length: number;
+  original: string;
+  replacement: string;
+  source: LexicalEditSource;
+  visual_delta?: number;
+  score_gain?: number;
+}
+
 export interface TextLine {
   id: string;
   reading_order: number;
@@ -71,6 +83,7 @@ export interface TextLine {
   status: LineStatus;
   hypotheses: Hypothesis[];
   styles: ColorSpan[];
+  lexical_edits?: LexicalEdit[];
 }
 
 export interface TextRegion {

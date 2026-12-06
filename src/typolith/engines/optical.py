@@ -877,6 +877,7 @@ class OnnxCtcOpticalEngine:
         )
         self.last_cascade_stats: dict[str, int] | None = None
         self._student_engine: OnnxCtcOpticalEngine | None = None
+        self._last_min_char_confs: dict[str, float] = {}
         cascade_env = os.environ.get("TYPOLITH_CASCADE_MODE", "").strip().lower()
         if _allow_student and cascade_env not in {"off", "0", "false"}:
             stu_path = resolve_companion_student_path(resolved_model, self.meta)
@@ -1017,7 +1018,37 @@ class OnnxCtcOpticalEngine:
 
     def _run_outputs(self, tensor: np.ndarray) -> tuple[np.ndarray, np.ndarray | None]:
         """Run inference returning primary CTC logits and optional aux style logits."""
-        if self.has_aux_style_head and not self._coreml_enabled:
+        if self.has_aux_style_head:
+            if self._coreml_enabled:
+                w_axis = 3 if self.meta.input_layout == "NCHW" else 2
+                orig_w = int(tensor.shape[w_axis])
+                bucket_w = _pick_coreml_bucket(orig_w, self._coreml_buckets)
+                if bucket_w is not None:
+                    try:
+                        cm_sess, out_t, cm_in, _ = self._get_coreml_bucket_session(bucket_w)
+                        out_names = [o.name for o in cm_sess.get_outputs()[:2]]
+                        if orig_w < bucket_w:
+                            pad_widths = [(0, 0)] * tensor.ndim
+                            pad_widths[w_axis] = (0, bucket_w - orig_w)
+                            padded = np.pad(
+                                tensor,
+                                pad_widths,
+                                mode="constant",
+                                constant_values=_compute_line_pad_value(self.meta),
+                            )
+                        else:
+                            padded = tensor
+                        outs = cm_sess.run(out_names, {cm_in: padded})
+                        orig_t = max(1, min(out_t, int(round(orig_w * out_t / bucket_w))))
+                        raw0 = np.asarray(outs[0], dtype=np.float32)
+                        logits = raw0[:, :orig_t, :] if raw0.ndim >= 3 else raw0[:orig_t, :]
+                        style_logits: np.ndarray | None = None
+                        if len(outs) >= 2:
+                            raw1 = np.asarray(outs[1], dtype=np.float32)
+                            style_logits = raw1[:, :orig_t, :] if raw1.ndim >= 3 else raw1[:orig_t, :]
+                        return logits, style_logits
+                    except Exception:
+                        self._coreml_enabled = False
             out_names = [o.name for o in self.session.get_outputs()[:2]]
             outs = self.session.run(out_names, {self.input_name: tensor})
             logits = np.asarray(outs[0], dtype=np.float32)
@@ -1215,16 +1246,18 @@ class OnnxCtcOpticalEngine:
         char_lm_override: CharNgramLM | BlendedCharLM | None = None,
         doc_prior: DocumentLexiconPrior | None = None,
         enable_lexical_checker: bool = True,
+        lexicon_override: CompactLexicon | None = None,
         aux_style_logits: np.ndarray | None = None,
         min_char_conf_out: dict[str, float] | None = None,
     ) -> TextLine:
         eff_lm = char_lm_override if char_lm_override is not None else self.char_lm
+        eff_lexicon = lexicon_override if lexicon_override is not None else self.lexicon
         eff_mode: DecoderMode = (
             "auto" if (char_lm_override is not None and self._decoder_mode == "greedy") else self._decoder_mode
         )
         use_checker = bool(
             enable_lexical_checker
-            and (self.lexicon is not None or doc_prior is not None or eff_lm is not None)
+            and (eff_lexicon is not None or doc_prior is not None or eff_lm is not None)
         )
         lexical_edits: list[LexicalEdit] = []
         raw_text_for_alt: str | None = None
@@ -1244,7 +1277,7 @@ class OnnxCtcOpticalEngine:
             min_char_conf = dec.min_char_conf
             if text:
                 checker = VisualLexicalChecker(
-                    lexicon=self.lexicon,
+                    lexicon=eff_lexicon,
                     char_lm=eff_lm,
                     doc_prior=doc_prior,
                 )
@@ -1334,8 +1367,10 @@ class OnnxCtcOpticalEngine:
         char_lm_override: CharNgramLM | BlendedCharLM | None = None,
         doc_prior: DocumentLexiconPrior | None = None,
         enable_lexical_checker: bool = True,
+        lexicon_override: CompactLexicon | None = None,
     ) -> list[TextLine]:
         rgb_img, rgb_np = _load_page_rgb(image_path, page_image)
+        min_char_confs: dict[str, float] = {}
 
         effective_rubric_preprocess = rubric_preprocess
         effective_detect_rubric = detect_rubric
@@ -1364,19 +1399,23 @@ class OnnxCtcOpticalEngine:
                 char_lm_override=char_lm_override or self.char_lm,
                 doc_prior=doc_prior,
                 enable_lexical_checker=enable_lexical_checker,
+                lexicon_override=lexicon_override or self.lexicon,
             )
             escalate_items: list[tuple[int, TextLine]] = []
             accepted_cnt = 0
             for (orig_idx, orig_line), stu_line in zip(pending_items, stu_lines):
                 stu_conf = float(stu_line.conf if stu_line.conf is not None else 0.0)
+                stu_min_ch = float(self._student_engine._last_min_char_confs.get(stu_line.id, 1.0))
                 if (
                     stu_line.text
                     and stu_line.status != "low_conf"
                     and stu_conf >= self.meta.student_escalate_mean_conf
+                    and stu_min_ch >= self.meta.student_escalate_min_char_conf
                     and compute_structural_penalty(stu_line.text) <= 0.0
                 ):
                     out[orig_idx] = stu_line
                     accepted_cnt += 1
+                    min_char_confs[stu_line.id] = stu_min_ch
                 else:
                     escalate_items.append((orig_idx, orig_line))
             self.last_cascade_stats = {
@@ -1407,10 +1446,11 @@ class OnnxCtcOpticalEngine:
             pending = [_prep_one(item) for item in pending_items]
 
         if not pending:
+            self._last_min_char_confs = min_char_confs
             return [ln for ln in out if ln is not None]
 
         # CoreML bucket batching path (B=4 by default on dominant buckets, B=1 for remainders 1..2).
-        if self._coreml_enabled and self._coreml_batch_size > 1:
+        if self._coreml_enabled and self._coreml_batch_size > 1 and not self.has_aux_style_head:
             w_axis = 3 if self.meta.input_layout == "NCHW" else 2
             by_bucket: dict[int, list[tuple[int, TextLine, np.ndarray, tuple[float, float]]]] = {}
             cpu_overflow: list[tuple[int, TextLine, np.ndarray, tuple[float, float]]] = []
@@ -1489,7 +1529,10 @@ class OnnxCtcOpticalEngine:
                             char_lm_override=char_lm_override,
                             doc_prior=doc_prior,
                             enable_lexical_checker=enable_lexical_checker,
+                            lexicon_override=lexicon_override,
+                            min_char_conf_out=min_char_confs,
                         )
+                    self._last_min_char_confs = min_char_confs
                     return [ln for ln in out if ln is not None]
 
         batch_size = self._resolve_batch_size() if (self._dynamic_batch and not self._coreml_enabled and not self.has_aux_style_head) else 1
@@ -1508,7 +1551,10 @@ class OnnxCtcOpticalEngine:
                         char_lm_override=char_lm_override,
                         doc_prior=doc_prior,
                         enable_lexical_checker=enable_lexical_checker,
+                        lexicon_override=lexicon_override,
+                        min_char_conf_out=min_char_confs,
                     )
+                self._last_min_char_confs = min_char_confs
                 return [ln for ln in out if ln is not None]
 
         def _infer_one(item: tuple[int, TextLine, np.ndarray, tuple[float, float]]) -> tuple[int, TextLine]:
@@ -1524,7 +1570,9 @@ class OnnxCtcOpticalEngine:
                 char_lm_override=char_lm_override,
                 doc_prior=doc_prior,
                 enable_lexical_checker=enable_lexical_checker,
+                lexicon_override=lexicon_override,
                 aux_style_logits=aux_style,
+                min_char_conf_out=min_char_confs,
             )
             return idx, updated
 
@@ -1554,6 +1602,7 @@ class OnnxCtcOpticalEngine:
                 idx, updated = _infer_one(item)
                 out[idx] = updated
 
+        self._last_min_char_confs = min_char_confs
         return [ln for ln in out if ln is not None]
 
 

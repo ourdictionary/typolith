@@ -404,3 +404,123 @@ def test_five_in_one_pack_roles_create_install_export(tmp_path: Path) -> None:
 
     packs.uninstall_pack("five-in-one", models_dir, packs_dir)
     assert list(models_dir.iterdir()) == []
+
+
+def test_student_escalate_min_char_conf_triggers_teacher(tmp_path: Path) -> None:
+    alphabet = ["", "а", "б", "в", "с", "т"]
+    teacher_onnx = tmp_path / "m.onnx"
+    student_onnx = tmp_path / "m.student.onnx"
+
+    # Student predicts "абвт": chars 0..2 very high (~0.9999), char 3 moderate (~0.72) -> mean ~0.93 >= 0.90, min ~0.72.
+    w_student = np.full((4, len(alphabet)), -6.0, dtype=np.float32)
+    for t_idx, ch in enumerate(("а", "б", "в", "т")):
+        scale = 1.28 if t_idx == 3 else 6.0
+        w_student[t_idx, :] = -scale
+        w_student[t_idx, alphabet.index(ch)] = scale
+    w_teacher = _ctc_weights_for_word(alphabet, "сат", scale=10.0)
+
+    _build_mean_to_logits_onnx(student_onnx, w_student)
+    _build_mean_to_logits_onnx(teacher_onnx, w_teacher)
+
+    _write_meta(
+        tmp_path / "m.student.typolith-model.json",
+        model_id="stu",
+        alphabet=alphabet,
+        input_height=16,
+        channels=1,
+        mean=0.0,
+        std=1.0,
+        prefer_coreml=False,
+    )
+    _write_meta(
+        tmp_path / "m.typolith-model.json",
+        model_id="tea",
+        alphabet=alphabet,
+        input_height=16,
+        channels=1,
+        mean=0.0,
+        std=1.0,
+        prefer_coreml=False,
+        student_model="m.student.onnx",
+        student_escalate_mean_conf=0.90,
+        student_escalate_min_char_conf=0.85,
+    )
+
+    img_p = _make_blank_image(tmp_path / "p.png", brightness=255)
+    ln = TextLine(id="l1", reading_order=0, baseline=[(4, 24), (124, 24)], polygon=[(0, 0), (128, 0), (128, 30), (0, 30)])
+
+    eng_strict = OnnxCtcOpticalEngine(teacher_onnx, power_mode="quiet")
+    res_strict = eng_strict.recognize_lines(img_p, [ln], detect_rubric=False, rubric_preprocess="off", restore_scan="off")
+    assert res_strict[0].text == "сат"
+    assert eng_strict.last_cascade_stats == {"student_accepted": 0, "teacher_escalated": 1, "total": 1}
+
+    # Lowering min_char threshold below ~0.72 accepts Student cleanly
+    _write_meta(
+        tmp_path / "m.typolith-model.json",
+        model_id="tea",
+        alphabet=alphabet,
+        input_height=16,
+        channels=1,
+        mean=0.0,
+        std=1.0,
+        prefer_coreml=False,
+        student_model="m.student.onnx",
+        student_escalate_mean_conf=0.90,
+        student_escalate_min_char_conf=0.65,
+    )
+    eng_loose = OnnxCtcOpticalEngine(teacher_onnx, power_mode="quiet")
+    res_loose = eng_loose.recognize_lines(img_p, [ln], detect_rubric=False, rubric_preprocess="off", restore_scan="off")
+    assert res_loose[0].text == "абвт"
+    assert eng_loose.last_cascade_stats == {"student_accepted": 1, "teacher_escalated": 0, "total": 1}
+
+
+def test_api_revert_lexical_edit_endpoint(tmp_path: Path) -> None:
+    from fastapi.testclient import TestClient
+    from typolith.api.app import create_app
+
+    proj = TypolithProject.create_project(tmp_path / "proj", name="RevertTest")
+    _make_blank_image(proj.pages_dir / "p0001.png", 255)
+    pg = Page(
+        id="p0001",
+        index=0,
+        image_filename="p0001.png",
+        width=128,
+        height=32,
+        regions=[
+            TextRegion(
+                id="r1",
+                reading_order=0,
+                lines=[
+                    TextLine(
+                        id="l1",
+                        reading_order=0,
+                        text="слово дело",
+                        conf=0.92,
+                        hypotheses=[
+                            Hypothesis(source="optical", text="слово дело", conf=0.92, model_id="m"),
+                            Hypothesis(source="optical_alt", text="славо дѣло", conf=0.92, model_id="m:optical_raw"),
+                        ],
+                        lexical_edits=[
+                            LexicalEdit(offset=0, length=5, original="славо", replacement="слово", source="lexicon"),
+                            LexicalEdit(offset=6, length=4, original="дѣло", replacement="дело", source="doc_prior"),
+                        ],
+                    )
+                ],
+            )
+        ],
+    )
+    proj.save_page(pg)
+
+    client = TestClient(create_app(project_dir=proj.root))
+    r1 = client.post("/api/pages/p0001/lines/l1/revert-lexical-edit", json={"edit_index": 0})
+    assert r1.status_code == 200
+    assert r1.json()["line"]["text"] == "славо дело"
+    assert len(r1.json()["line"]["lexical_edits"]) == 1
+
+    r_bad = client.post("/api/pages/p0001/lines/l1/revert-lexical-edit", json={"edit_index": 9})
+    assert r_bad.status_code == 400
+
+    r_all = client.post("/api/pages/p0001/lines/l1/revert-lexical-edit", json={})
+    assert r_all.status_code == 200
+    assert r_all.json()["line"]["text"] == "славо дѣло"
+    assert r_all.json()["line"]["lexical_edits"] == []
