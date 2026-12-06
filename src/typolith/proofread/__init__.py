@@ -32,9 +32,18 @@ from typolith.proofread.collation import (
     extract_witness_from_project,
     extract_witness_from_text,
 )
+from typolith.proofread.collab import (
+    merge_quire_into_project,
+    split_project_into_quires,
+)
 from typolith.proofread.dictionary import (
     parse_dictionary_entries,
     parse_project_dictionary,
+)
+from typolith.proofread.factory import (
+    audit_project_quality,
+    render_quality_audit_html,
+    run_factory_batch,
 )
 from typolith.proofread.links import (
     link_book_notes,
@@ -79,6 +88,7 @@ __all__ = [
     "apply_word_cluster_batch",
     "apply_word_cluster_fix",
     "audit_dictionary_order",
+    "audit_project_quality",
     "build_book_vocabulary",
     "build_dehyphenated_book",
     "build_dehyphenated_page",
@@ -102,11 +112,15 @@ __all__ = [
     "link_book_notes",
     "link_page_notes",
     "load_active_book_lm",
+    "merge_quire_into_project",
     "parse_dictionary_entries",
     "parse_project_dictionary",
     "reconstruct_table_region",
+    "render_quality_audit_html",
     "resolve_alphabet_profile",
+    "run_factory_batch",
     "set_book_lm_enabled",
+    "split_project_into_quires",
     "tokenize_words",
     "train_book_char_lm",
     "word_skeleton",

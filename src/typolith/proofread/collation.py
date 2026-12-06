@@ -86,13 +86,38 @@ def _normalize_token(token: str, mode: str) -> str:
     return mapped
 
 
-def _sanitize_siglum(siglum: str, fallback_idx: int) -> str:
-    cleaned = re.sub(r"[^A-Za-z0-9_.\-]", "_", siglum.strip())
+_CYR_TRANSLIT = {
+    "А": "A", "Б": "B", "В": "V", "Г": "G", "Д": "D", "Е": "E", "Ё": "Yo", "Ж": "Zh",
+    "З": "Z", "И": "I", "І": "I", "Ї": "Yi", "Й": "Y", "К": "K", "Л": "L", "М": "M",
+    "Н": "N", "О": "O", "П": "P", "Р": "R", "С": "S", "Т": "T", "У": "U", "Ф": "F",
+    "Х": "Kh", "Ц": "Ts", "Ч": "Ch", "Ш": "Sh", "Щ": "Shch", "Ъ": "Y", "Ы": "Y",
+    "Ь": "Y", "Ѣ": "Ye", "Э": "E", "Ю": "Yu", "Я": "Ya", "Ѳ": "Th", "Ѵ": "I",
+    "а": "a", "б": "b", "в": "v", "г": "g", "д": "d", "е": "e", "ё": "yo", "ж": "zh",
+    "з": "z", "и": "i", "і": "i", "ї": "yi", "й": "y", "к": "k", "л": "l", "м": "m",
+    "н": "n", "о": "o", "п": "p", "р": "r", "с": "s", "т": "t", "у": "u", "ф": "f",
+    "х": "kh", "ц": "ts", "ч": "ch", "ш": "sh", "щ": "shch", "ъ": "y", "ы": "y",
+    "ь": "y", "ѣ": "ye", "э": "e", "ю": "yu", "я": "ya", "ѳ": "th", "ѵ": "i",
+}
+
+
+def _sanitize_siglum(siglum: str, fallback_idx: int, used_ids: set[str] | None = None) -> str:
+    translit = "".join(_CYR_TRANSLIT.get(ch, ch) for ch in siglum.strip())
+    cleaned = re.sub(r"[^A-Za-z0-9_.\-]", "_", translit).strip("_")
     if not cleaned:
-        return f"W{fallback_idx}"
-    if not (cleaned[0].isalpha() or cleaned[0] == "_"):
-        return f"W_{cleaned}"
-    return cleaned
+        base = f"wit{fallback_idx}"
+    elif not (cleaned[0].isalpha() or cleaned[0] == "_"):
+        base = f"W_{cleaned}"
+    else:
+        base = cleaned
+    if used_ids is None:
+        return base
+    cand = base
+    suffix = 2
+    while cand in used_ids:
+        cand = f"{base}_{suffix}"
+        suffix += 1
+    used_ids.add(cand)
+    return cand
 
 
 def extract_witness_from_text(
@@ -524,6 +549,7 @@ def collate_witnesses(
     agreement_pct = round(100.0 * invariant_count / total_segments, 2) if total_segments else 100.0
 
     witness_summaries = []
+    used_xml_ids: set[str] = set()
     for idx, w in enumerate(normalized_witnesses):
         sig = w["siglum"]
         stats = witness_diffs[sig]
@@ -536,7 +562,7 @@ def collate_witnesses(
         witness_summaries.append(
             {
                 "siglum": sig,
-                "xml_id": _sanitize_siglum(sig, idx + 1),
+                "xml_id": _sanitize_siglum(sig, idx + 1, used_xml_ids),
                 "label": w["label"],
                 "is_base": is_base,
                 "token_count": len(w["tokens"]),
@@ -600,12 +626,19 @@ def export_collation_tei_app(report: dict[str, Any]) -> str:
     list_wit = ET.SubElement(source_desc, "listWit")
 
     sig_to_xml_id: dict[str, str] = {}
+    used_xml_ids: set[str] = set()
     for idx, w in enumerate(report.get("witnesses", []), start=1):
         sig = str(w["siglum"])
-        xml_id = str(w.get("xml_id") or _sanitize_siglum(sig, idx))
+        cand_id = str(w.get("xml_id") or "")
+        if not cand_id or cand_id in used_xml_ids:
+            xml_id = _sanitize_siglum(sig, idx, used_xml_ids)
+        else:
+            used_xml_ids.add(cand_id)
+            xml_id = cand_id
         sig_to_xml_id[sig] = xml_id
         wit_el = ET.SubElement(list_wit, "witness")
         wit_el.set("{http://www.w3.org/XML/1998/namespace}id", xml_id)
+        wit_el.set("n", sig)
         wit_el.text = f"{sig}: {w.get('label', sig)}"
 
     text_el = ET.SubElement(root, "text")

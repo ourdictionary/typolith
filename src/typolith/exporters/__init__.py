@@ -1,4 +1,4 @@
-"""Document exporters for Typolith (Searchable PDF, ALTO 4.4, TEI P5/Lex-0, DOCX, Markdown, HTML Reader, PAGE XML)."""
+"""Document exporters for Typolith (Searchable PDF, ALTO 4.4, TEI P5/Lex-0, EPUB 3.3, DOCX, Markdown, HTML Reader, PAGE XML)."""
 
 from __future__ import annotations
 
@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Any
 from .alto import build_alto_tree, export_alto
 from .dict_export import export_dictionary_json, export_dictionary_sqlite
 from .docx_export import export_docx
+from .epub3 import export_epub3
 from .html_reader import export_html_reader
 from .markdown import export_markdown, format_line_markdown
 from .pagexml_bundle import export_pagexml_bundle
@@ -69,6 +70,8 @@ def export_project(
         return export_html_reader(project, out_path=out_path, page_ids=page_ids, dehyphenate=dehyphenate)
     if key == "docx":
         return export_docx(project, out_docx=out_path, page_ids=page_ids, dehyphenate=dehyphenate)
+    if key in {"epub", "epub3"}:
+        return export_epub3(project, out_path=out_path, page_ids=page_ids, dehyphenate=dehyphenate)
     if key in {"md", "markdown"}:
         return export_markdown(project, out_md=out_path, page_ids=page_ids, dehyphenate=dehyphenate)
     if key in {"pagexml", "page-xml", "page"}:
@@ -93,6 +96,7 @@ __all__ = [
     "export_dictionary_json",
     "export_dictionary_sqlite",
     "export_docx",
+    "export_epub3",
     "export_html_reader",
     "export_markdown",
     "export_pagexml_bundle",

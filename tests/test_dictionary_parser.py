@@ -356,3 +356,53 @@ def test_dictionary_api_and_cli(tmp_path: Path, capsys, monkeypatch) -> None:
     assert out_data["total_matched"] == 1
     assert out_data["entries"][0]["headword"] == "ЗАКОНЪ"
     assert cli_json.is_file() and cli_sql.is_file()
+
+
+def test_dictionary_roman_numerals_include_v_and_x(tmp_path: Path) -> None:
+    from typolith.proofread.dictionary import _split_senses
+
+    senses = _split_senses(
+        "I. Рѣчь. IV. Даръ. V. Мысль. VI. Дѣло. IX. Законъ. X. Заповѣдь. XI. Свидѣтельство."
+    )
+    assert [s["index"] for s in senses] == ["I", "IV", "V", "VI", "IX", "X", "XI"]
+
+    proj = TypolithProject.create_project(tmp_path / "roman_proj", name="Roman", script_profile="pre-1918")
+    _make_blank_image(proj.pages_dir / "p001.png")
+    page = Page(
+        id="p001",
+        index=0,
+        image_filename="p001.png",
+        width=1200,
+        height=1600,
+        regions=[
+            TextRegion(
+                id="r1",
+                reading_order=0,
+                region_type="paragraph",
+                lines=[
+                    TextLine(
+                        id="l1",
+                        reading_order=0,
+                        text=(
+                            "СЛОВО, а, с. ж. I. Рѣчь. IV. Даръ. V. Мысль. VI. Дѣло. "
+                            "IX. Законъ. X. Заповѣдь."
+                        ),
+                        styles=[ColorSpan(offset=0, length=5, color="#111111", kind="bold")],
+                    ),
+                    TextLine(
+                        id="l2",
+                        reading_order=1,
+                        text="ДѢЛО, а, с. ж. I. Занятие. V. Поступокъ.",
+                        styles=[ColorSpan(offset=0, length=4, color="#111111", kind="bold")],
+                    ),
+                ],
+            )
+        ],
+        status="ocr",
+    )
+    proj.manifest.pages.append("p001")
+    proj._write_manifest(proj.manifest)
+    proj.save_page(page)
+    parsed = parse_project_dictionary(proj)
+    assert [s["index"] for s in parsed["entries"][0]["senses"]] == ["I", "IV", "V", "VI", "IX", "X"]
+

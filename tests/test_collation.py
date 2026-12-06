@@ -228,3 +228,21 @@ def test_collate_api_and_cli(tmp_path: Path, monkeypatch) -> None:
     assert "<!DOCTYPE html>" in out_html.read_text(encoding="utf-8")
     parsed_out = json.loads(out_json.read_text(encoding="utf-8"))
     assert parsed_out["witness_count"] == 2
+
+
+def test_collate_cyrillic_sigla_unique_xml_ids() -> None:
+    w_e = extract_witness_from_text("Слово добро и мир", siglum="Е", label="Список Е")
+    w_zh = extract_witness_from_text("Слово благо и мир", siglum="Ж", label="Список Ж")
+    w_syn = extract_witness_from_text("Слово благо да мир", siglum="Синод.", label="Синодальное")
+    rep = collate_witnesses([w_e, w_zh, w_syn], mode="orthographic")
+    ids = [w["xml_id"] for w in rep["witnesses"]]
+    assert len(set(ids)) == 3
+    tei = export_collation_tei_app(rep)
+    root = ET.fromstring(tei)
+    ns = {"tei": TEI_NS}
+    xml_ids = [
+        el.attrib["{http://www.w3.org/XML/1998/namespace}id"]
+        for el in root.findall(".//tei:listWit/tei:witness", ns)
+    ]
+    assert len(set(xml_ids)) == 3
+
