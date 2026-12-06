@@ -1142,8 +1142,17 @@ def _cmd_pack(args: argparse.Namespace) -> int:
                 languages=args.language or None,
                 ocr_model=Path(args.ocr_model) if args.ocr_model else None,
                 ocr_model_int8=Path(args.ocr_model_int8) if getattr(args, "ocr_model_int8", None) else None,
+                ocr_student=Path(args.ocr_student) if getattr(args, "ocr_student", None) else None,
+                ocr_student_int8=(
+                    Path(args.ocr_student_int8) if getattr(args, "ocr_student_int8", None) else None
+                ),
+                ocr_student_meta=(
+                    Path(args.ocr_student_meta) if getattr(args, "ocr_student_meta", None) else None
+                ),
                 ocr_meta=Path(args.ocr_meta) if args.ocr_meta else None,
                 charlm=Path(args.charlm) if args.charlm else None,
+                charlm_bin=Path(args.charlm_bin) if getattr(args, "charlm_bin", None) else None,
+                lexicon=Path(args.lexicon) if getattr(args, "lexicon", None) else None,
                 grapheme_palette=Path(args.palette) if args.palette else None,
                 style_rules=Path(args.style_rules) if args.style_rules else None,
                 export_css=Path(args.export_css) if args.export_css else None,
@@ -2019,8 +2028,13 @@ def build_parser() -> argparse.ArgumentParser:
     pk_create.add_argument("--language", action="append", default=None, help="Repeatable")
     pk_create.add_argument("--ocr-model", default=None, help="ONNX optical model")
     pk_create.add_argument("--ocr-model-int8", default=None, help="Optional INT8 quantized ONNX optical model (*.int8.onnx)")
+    pk_create.add_argument("--ocr-student", default=None, help="Optional distilled student ONNX model (*.student.onnx)")
+    pk_create.add_argument("--ocr-student-int8", default=None, help="Optional INT8 student ONNX model (*.student.int8.onnx)")
+    pk_create.add_argument("--ocr-student-meta", default=None, help="Optional student metadata JSON (*.student.typolith-model.json)")
     pk_create.add_argument("--ocr-meta", default=None, help="Model metadata JSON")
     pk_create.add_argument("--charlm", default=None, help="Character language model file")
+    pk_create.add_argument("--charlm-bin", default=None, help="Optional binary character language model (*.charlm.bin)")
+    pk_create.add_argument("--lexicon", default=None, help="Optional compact lexicon table (*.lexicon.tsv.gz)")
     pk_create.add_argument("--palette", default=None, help="Grapheme palette JSON")
     pk_create.add_argument("--style-rules", default=None, help="Style rules JSON")
     pk_create.add_argument("--export-css", default=None, help="Export CSS file")

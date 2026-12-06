@@ -31,6 +31,7 @@ PACK_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{1,63}$")
 MODEL_SUFFIX = ".onnx"
 INT8_MODEL_SUFFIX = ".int8.onnx"
 STUDENT_MODEL_SUFFIX = ".student.onnx"
+STUDENT_INT8_SUFFIX = ".student.int8.onnx"
 STUDENT_META_SUFFIX = ".student.typolith-model.json"
 META_SUFFIX = ".typolith-model.json"
 CHARLM_SUFFIX = ".charlm.json.gz"
@@ -40,11 +41,12 @@ LEXICON_SUFFIX = ".lexicon.tsv.gz"
 ROLES = ("ocr_model", "ocr_meta", "charlm", "grapheme_palette", "style_rules", "export_css")
 # Optional sidecar/quantized/student/lexicon roles stay out of ROLES so the
 # classic role set of typolith-pack/1.0 remains backwards compatible.
-ALL_ROLES = ROLES + ("charlm_bin", "ocr_model_int8", "ocr_student", "ocr_student_meta", "lexicon")
+ALL_ROLES = ROLES + ("charlm_bin", "ocr_model_int8", "ocr_student", "ocr_student_int8", "ocr_student_meta", "lexicon")
 MODEL_ROLES = (
     "ocr_model",
     "ocr_model_int8",
     "ocr_student",
+    "ocr_student_int8",
     "ocr_student_meta",
     "ocr_meta",
     "charlm",
@@ -133,6 +135,7 @@ def _check_role_path(role: str, path: str) -> None:
             "ocr_model": MODEL_SUFFIX,
             "ocr_model_int8": INT8_MODEL_SUFFIX,
             "ocr_student": STUDENT_MODEL_SUFFIX,
+            "ocr_student_int8": STUDENT_INT8_SUFFIX,
             "ocr_student_meta": STUDENT_META_SUFFIX,
             "ocr_meta": META_SUFFIX,
             "charlm": CHARLM_SUFFIX,
@@ -319,6 +322,7 @@ def create_pack(
     ocr_model: Path | None = None,
     ocr_model_int8: Path | None = None,
     ocr_student: Path | None = None,
+    ocr_student_int8: Path | None = None,
     ocr_student_meta: Path | None = None,
     ocr_meta: Path | None = None,
     charlm: Path | None = None,
@@ -347,6 +351,9 @@ def create_pack(
     if ocr_student is not None:
         p, d = _model_file(ocr_student, STUDENT_MODEL_SUFFIX, "ocr_student")
         items.append((p, "ocr_student", d))
+    if ocr_student_int8 is not None:
+        p, d = _model_file(ocr_student_int8, STUDENT_INT8_SUFFIX, "ocr_student_int8")
+        items.append((p, "ocr_student_int8", d))
     if ocr_student_meta is not None:
         p, d = _model_file(ocr_student_meta, STUDENT_META_SUFFIX, "ocr_student_meta")
         items.append((p, "ocr_student_meta", d))
@@ -705,6 +712,7 @@ def export_installed_model_as_pack(
         raise PackError(f"Installed model not found: {onnx.name}")
     onnx_int8 = models_dir / f"{model_id}{INT8_MODEL_SUFFIX}"
     onnx_student = models_dir / f"{model_id}{STUDENT_MODEL_SUFFIX}"
+    onnx_student_int8 = models_dir / f"{model_id}{STUDENT_INT8_SUFFIX}"
     student_meta = models_dir / f"{model_id}{STUDENT_META_SUFFIX}"
     meta = models_dir / f"{model_id}{META_SUFFIX}"
     lm = models_dir / f"{model_id}{CHARLM_SUFFIX}"
@@ -754,6 +762,9 @@ def export_installed_model_as_pack(
         ocr_model=onnx,
         ocr_model_int8=onnx_int8 if onnx_int8.is_file() and not onnx_int8.is_symlink() else None,
         ocr_student=onnx_student if onnx_student.is_file() and not onnx_student.is_symlink() else None,
+        ocr_student_int8=(
+            onnx_student_int8 if onnx_student_int8.is_file() and not onnx_student_int8.is_symlink() else None
+        ),
         ocr_student_meta=student_meta if student_meta.is_file() and not student_meta.is_symlink() else None,
         ocr_meta=meta if meta.is_file() else None,
         charlm=lm if lm.is_file() else None,

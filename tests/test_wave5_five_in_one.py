@@ -355,6 +355,7 @@ def test_five_in_one_pack_roles_create_install_export(tmp_path: Path) -> None:
     (src / "flagship.onnx").write_bytes(b"teacher-fp32" * 10)
     (src / "flagship.int8.onnx").write_bytes(b"teacher-int8" * 10)
     (src / "flagship.student.onnx").write_bytes(b"student-onnx" * 10)
+    (src / "flagship.student.int8.onnx").write_bytes(b"student-int8" * 10)
     (src / "flagship.student.typolith-model.json").write_text('{"alphabet":["","a"]}', encoding="utf-8")
     (src / "flagship.typolith-model.json").write_text(
         json.dumps(
@@ -381,13 +382,23 @@ def test_five_in_one_pack_roles_create_install_export(tmp_path: Path) -> None:
         ocr_model=src / "flagship.onnx",
         ocr_model_int8=src / "flagship.int8.onnx",
         ocr_student=src / "flagship.student.onnx",
+        ocr_student_int8=src / "flagship.student.int8.onnx",
         ocr_student_meta=src / "flagship.student.typolith-model.json",
         ocr_meta=src / "flagship.typolith-model.json",
         charlm=src / "flagship.charlm.json.gz",
         lexicon=src / "flagship.lexicon.tsv.gz",
     )
     roles = {f["role"] for f in manifest["files"]}
-    assert {"ocr_model", "ocr_model_int8", "ocr_student", "ocr_student_meta", "ocr_meta", "charlm", "lexicon"} <= roles
+    assert {
+        "ocr_model",
+        "ocr_model_int8",
+        "ocr_student",
+        "ocr_student_int8",
+        "ocr_student_meta",
+        "ocr_meta",
+        "charlm",
+        "lexicon",
+    } <= roles
     assert manifest["runtime_hints"]["width_buckets"] == [384, 768, 1152, 1536]
     assert manifest["runtime_hints"]["aux_style_labels"] == ["normal", "bold"]
     assert packs.verify_pack(out_pack)["ok"] is True
@@ -395,8 +406,9 @@ def test_five_in_one_pack_roles_create_install_export(tmp_path: Path) -> None:
     models_dir, packs_dir = tmp_path / "models", tmp_path / "packs"
     res = packs.install_pack(out_pack, models_dir, packs_dir, prewarm_lm=False)
     assert (models_dir / "flagship.student.onnx").is_file()
+    assert (models_dir / "flagship.student.int8.onnx").is_file()
     assert (models_dir / "flagship.lexicon.tsv.gz").is_file()
-    assert len(res["model_files"]) == 7
+    assert len(res["model_files"]) == 8
 
     exported = tmp_path / "reexported.typolith-pack"
     ex_man = packs.export_installed_model_as_pack("flagship", models_dir, exported)
@@ -524,3 +536,41 @@ def test_api_revert_lexical_edit_endpoint(tmp_path: Path) -> None:
     assert r_all.status_code == 200
     assert r_all.json()["line"]["text"] == "славо дѣло"
     assert r_all.json()["line"]["lexical_edits"] == []
+
+
+def test_companion_student_and_int8_hidden_from_models_api_and_router(tmp_path: Path) -> None:
+    from fastapi.testclient import TestClient
+    from typolith.api.app import create_app
+    from typolith.engines.registry import validate_safe_filename
+
+    proj = TypolithProject.create_project(tmp_path / "proj", name="ModelHideTest")
+    mdir = proj.root / "models"
+    mdir.mkdir(exist_ok=True)
+    for name in (
+        "flagship.onnx",
+        "flagship.int8.onnx",
+        "flagship.student.onnx",
+        "flagship.student.int8.onnx",
+    ):
+        (mdir / name).write_bytes(b"onnx-stub")
+    for meta_name in ("flagship.typolith-model.json", "flagship.student.typolith-model.json"):
+        (mdir / meta_name).write_text(
+            json.dumps({"model_id": meta_name, "script_profile": "church_slavonic", "alphabet": ["", "а"]}),
+            encoding="utf-8",
+        )
+
+    shared_empty = tmp_path / "shared_empty"
+    shared_empty.mkdir()
+    client = TestClient(create_app(project_dir=proj.root, shared_models_dir=shared_empty))
+    resp = client.get("/api/engines")
+    assert resp.status_code == 200
+    names = [Path(p).name for p in resp.json()["local_models"]]
+    assert names == ["flagship.onnx"]
+
+    routed = proj.resolve_auto_script_models()
+    for p in routed.values():
+        low = p.name.lower()
+        assert not low.endswith((".student.onnx", ".int8.onnx"))
+
+    assert validate_safe_filename("hsbm_v2.lexicon.tsv.gz") == "hsbm_v2.lexicon.tsv.gz"
+    assert validate_safe_filename("hsbm_v2.charlm.bin") == "hsbm_v2.charlm.bin"

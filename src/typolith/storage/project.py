@@ -1070,6 +1070,8 @@ class TypolithProject:
                     continue
                 if item.name.startswith(("typolith_layout_", "typolith_restore_", "typolith_style_")):
                     continue
+                if item.name.lower().endswith((".student.onnx", ".int8.onnx")):
+                    continue
                 res = item.resolve()
                 s = str(res)
                 nk = item.name.lower()

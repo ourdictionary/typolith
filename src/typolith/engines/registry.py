@@ -21,6 +21,8 @@ from typolith.engines.optical import OnnxModelMeta
 ALLOWED_MODEL_SUFFIXES = (".onnx", ".safetensors", ".mlmodel")
 SIDECAR_SUFFIX = ".typolith-model.json"
 CHARLM_SUFFIX = ".charlm.json.gz"
+CHARLM_BIN_SUFFIX = ".charlm.bin"
+LEXICON_SUFFIX = ".lexicon.tsv.gz"
 _LOCALHOST_HOSTS = {"127.0.0.1", "localhost", "::1"}
 _CHUNK_BYTES = 65536
 
@@ -109,6 +111,8 @@ def validate_safe_filename(name: str) -> str:
         low.endswith(ALLOWED_MODEL_SUFFIXES)
         or low.endswith(SIDECAR_SUFFIX)
         or low.endswith(CHARLM_SUFFIX)
+        or low.endswith(CHARLM_BIN_SUFFIX)
+        or low.endswith(LEXICON_SUFFIX)
     ):
         raise ValueError(f"Unsupported model file extension: {name!r}")
     return name

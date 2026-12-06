@@ -509,6 +509,9 @@ def create_app(
     def _is_auxiliary_onnx(path: Path) -> bool:
         if path.suffix.lower() != ".onnx":
             return False
+        low_name = path.name.lower()
+        if low_name.endswith((".student.onnx", ".int8.onnx")):
+            return True
         if (
             path.with_name(f"{path.stem}.typolith-model.json").is_file()
             or path.with_suffix(path.suffix + ".typolith-model.json").is_file()
