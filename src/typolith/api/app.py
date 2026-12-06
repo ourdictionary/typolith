@@ -27,6 +27,7 @@ from typolith.engines.base import OpenAIVLMConfig
 from typolith.engines.layout import available_layout_backends
 from typolith.engines.optical import OnnxModelMeta, available_optical_backends
 from typolith.engines.preprocess import DEFAULT_RESTORE_MODE, RestoreMode
+from typolith.engines.quantize import detect_hardware_profile
 from typolith.engines.registry import ModelInstaller, load_model_registry
 from typolith.engines.restore_onnx import resolve_default_restore_model_path
 from typolith.engines.style_onnx import resolve_default_style_model_path
@@ -649,6 +650,10 @@ def create_app(
     @app.get("/api/health")
     def health() -> dict[str, str]:
         return {"status": "ok", "version": __version__, "project_dir": str(resolved_dir)}
+
+    @app.get("/api/system/hardware")
+    def get_system_hardware() -> dict:
+        return detect_hardware_profile()
 
     @app.get("/api/engines")
     def get_engines() -> dict:

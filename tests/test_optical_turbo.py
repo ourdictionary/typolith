@@ -16,9 +16,13 @@ from typolith.engines.optical import (
     OnnxCtcOpticalEngine,
     OnnxModelMeta,
     _onnx_has_coreml_unfriendly_ops,
+    _resolve_precision_mode,
     clear_optical_session_cache,
+    resolve_companion_int8_path,
+    select_onnx_providers,
     warm_up_optical_model,
 )
+from typolith.engines.quantize import build_turbo_int8_model
 
 ALPHABET = ["_", "a", "b"]
 
@@ -73,7 +77,12 @@ def _build_dynamic_model(
 @pytest.fixture(autouse=True)
 def _clean(monkeypatch: pytest.MonkeyPatch) -> None:
     clear_optical_session_cache()
-    for var in ("TYPOLITH_ONNX_USE_COREML", "TYPOLITH_ONNX_BATCH_SIZE"):
+    for var in (
+        "TYPOLITH_ONNX_USE_COREML",
+        "TYPOLITH_ONNX_BATCH_SIZE",
+        "TYPOLITH_ONNX_PRECISION",
+        "TYPOLITH_INT8_CACHE_DIR",
+    ):
         monkeypatch.delenv(var, raising=False)
 
 
@@ -225,6 +234,7 @@ def test_warm_up_optical_model(tmp_path: Path) -> None:
     model = _build_dynamic_model(tmp_path / "w.onnx")
     info = warm_up_optical_model(model, power_mode="quiet")
     assert info["ready"] is True
+    assert info["precision"] == "fp32"
     assert info["has_char_lm"] is False
     assert info["coreml_enabled"] is False
     assert info["warmed_buckets"] == []
@@ -252,3 +262,247 @@ def test_layout_session_uses_enable_all(tmp_path: Path, monkeypatch: pytest.Monk
     opts = captured["opts"]
     assert opts.graph_optimization_level == ort.GraphOptimizationLevel.ORT_ENABLE_ALL
     assert opts.intra_op_num_threads <= 4
+
+
+def _build_matmul_model(
+    out_onnx: Path,
+    *,
+    meta_extra: dict[str, Any] | None = None,
+) -> Path:
+    """Valid dynamic-batch ONNX CTC graph with MatMul weights for INT8 quantization tests."""
+    num_classes = len(ALPHABET)
+    w_proj = np.zeros((48, 2 * num_classes), dtype=np.float32)
+    bias_vals = np.full((1, 2, num_classes), -2.0, dtype=np.float32)
+    bias_vals[0, 0, 1] = 8.0
+    bias_vals[0, 1, 2] = 8.0
+
+    nodes = [
+        helper.make_node("ReduceMean", ["input"], ["pooled"], axes=[1, 3], keepdims=0),
+        helper.make_node("MatMul", ["pooled", "w_proj"], ["mm"]),
+        helper.make_node("Reshape", ["mm", "out_shape"], ["reshaped"]),
+        helper.make_node("Add", ["reshaped", "bias_logits"], ["logits"]),
+    ]
+    graph = helper.make_graph(
+        nodes,
+        "MatMulCTC",
+        [helper.make_tensor_value_info("input", TensorProto.FLOAT, ["batch", 1, 48, "width"])],
+        [helper.make_tensor_value_info("logits", TensorProto.FLOAT, ["batch", 2, num_classes])],
+        initializer=[
+            helper.make_tensor("w_proj", TensorProto.FLOAT, list(w_proj.shape), w_proj.flatten().tolist()),
+            helper.make_tensor("out_shape", TensorProto.INT64, [3], [1, 2, num_classes]),
+            helper.make_tensor("bias_logits", TensorProto.FLOAT, list(bias_vals.shape), bias_vals.flatten().tolist()),
+        ],
+    )
+    model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 17)])
+    model.ir_version = 9
+    onnx.checker.check_model(model)
+    out_onnx.parent.mkdir(parents=True, exist_ok=True)
+    out_onnx.write_bytes(model.SerializeToString())
+    meta = {
+        "model_id": out_onnx.stem,
+        "alphabet": ALPHABET,
+        "input_height": 48,
+        "max_width": 2048,
+        **(meta_extra or {}),
+    }
+    out_onnx.with_name(f"{out_onnx.stem}.typolith-model.json").write_text(json.dumps(meta), encoding="utf-8")
+    return out_onnx
+
+
+def test_select_onnx_providers_openvino_ordering(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("TYPOLITH_ONNX_USE_COREML", raising=False)
+    ordered = select_onnx_providers(
+        ["CPUExecutionProvider", "OpenVINOExecutionProvider", "DmlExecutionProvider", "CUDAExecutionProvider"]
+    )
+    assert ordered == [
+        "CUDAExecutionProvider",
+        "DmlExecutionProvider",
+        "OpenVINOExecutionProvider",
+        "CPUExecutionProvider",
+    ]
+    assert select_onnx_providers(["CPUExecutionProvider", "OpenVINOExecutionProvider"]) == [
+        "OpenVINOExecutionProvider",
+        "CPUExecutionProvider",
+    ]
+    monkeypatch.setenv("TYPOLITH_ONNX_USE_COREML", "1")
+    assert select_onnx_providers(
+        ["CoreMLExecutionProvider", "OpenVINOExecutionProvider", "CPUExecutionProvider"]
+    ) == [
+        "CoreMLExecutionProvider",
+        "OpenVINOExecutionProvider",
+        "CPUExecutionProvider",
+    ]
+
+
+def test_precision_mode_env_resolution(monkeypatch: pytest.MonkeyPatch) -> None:
+    assert _resolve_precision_mode() == "auto"
+    for raw, expected in (
+        ("", "auto"),
+        ("auto", "auto"),
+        ("unknown", "auto"),
+        ("fp32", "fp32"),
+        ("FLOAT32", "fp32"),
+        ("int8", "int8"),
+        ("uint8", "int8"),
+        ("quant", "int8"),
+    ):
+        monkeypatch.setenv("TYPOLITH_ONNX_PRECISION", raw)
+        assert _resolve_precision_mode() == expected
+
+
+def test_companion_int8_autoselect_and_precision_override(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    model = _build_matmul_model(tmp_path / "m.onnx")
+    comp = tmp_path / "m.int8.onnx"
+    build_turbo_int8_model(model, comp, exclude_stem_head=False, include_conv=False)
+
+    eng_auto = OnnxCtcOpticalEngine(model)
+    assert eng_auto.precision == "int8"
+
+    info = warm_up_optical_model(model, power_mode="quiet")
+    assert info["precision"] == "int8"
+
+    monkeypatch.setenv("TYPOLITH_ONNX_PRECISION", "fp32")
+    eng_fp32 = OnnxCtcOpticalEngine(model)
+    assert eng_fp32.precision == "fp32"
+    assert eng_fp32.session is not eng_auto.session
+
+
+def test_companion_int8_corrupt_falls_back_to_fp32(tmp_path: Path) -> None:
+    model = _build_matmul_model(tmp_path / "badcomp.onnx")
+    (tmp_path / "badcomp.int8.onnx").write_bytes(b"not a valid onnx model")
+
+    eng = OnnxCtcOpticalEngine(model)
+    assert eng.precision == "fp32"
+    assert eng.session is not None
+
+
+def test_auto_int8_cpu_caching_and_gpu_openvino_bypass(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import onnxruntime as ort
+
+    cache_dir = tmp_path / "int8_cache"
+    monkeypatch.setenv("TYPOLITH_INT8_CACHE_DIR", str(cache_dir))
+    model = _build_matmul_model(tmp_path / "auto_m.onnx", meta_extra={"auto_int8_cpu": True})
+
+    # CPU auto_int8_cpu=True builds cached INT8 graph and sets precision="int8"
+    eng_cpu = OnnxCtcOpticalEngine(model)
+    assert eng_cpu.precision == "int8"
+    cached_files = list(cache_dir.glob("*_qu8_pc_conv_v1.onnx"))
+    assert len(cached_files) == 1
+
+    # Bypass INT8 on CUDA / DirectML GPU EPs even if precision=int8 and companion exists
+    (tmp_path / "auto_m.int8.onnx").write_bytes(cached_files[0].read_bytes())
+    real_session_cls = ort.InferenceSession
+    captured_calls: list[tuple[str, Any, Any]] = []
+
+    class _DummyTensorInfo:
+        def __init__(self, name: str, shape: list[Any]) -> None:
+            self.name = name
+            self.shape = shape
+
+    class _DummySession:
+        def get_inputs(self) -> list[Any]:
+            return [_DummyTensorInfo("input", ["batch", 1, 48, "width"])]
+
+        def get_outputs(self) -> list[Any]:
+            return [_DummyTensorInfo("logits", ["batch", 2, len(ALPHABET)])]
+
+    def fake_session(path: str, sess_options: Any = None, providers: Any = None) -> Any:
+        captured_calls.append((path, sess_options, providers))
+        return _DummySession()
+
+    monkeypatch.setattr(ort, "InferenceSession", fake_session)
+    for gpu_ep in ("CUDAExecutionProvider", "DmlExecutionProvider"):
+        clear_optical_session_cache()
+        captured_calls.clear()
+        monkeypatch.setenv("TYPOLITH_ONNX_PRECISION", "int8")
+        monkeypatch.setattr(ort, "get_available_providers", lambda ep=gpu_ep: [ep, "CPUExecutionProvider"])
+        eng_gpu = OnnxCtcOpticalEngine(model)
+        assert eng_gpu.precision == "fp32"
+        assert len(captured_calls) == 1
+        assert Path(captured_calls[0][0]).resolve() == model.resolve()
+        assert captured_calls[0][1].intra_op_num_threads <= 4
+        if gpu_ep == "DmlExecutionProvider":
+            assert captured_calls[0][1].enable_mem_pattern is False
+
+    # OpenVINO in auto mode skips auto_int8_cpu cache quantization (stays fp32 unless companion/int8 forced)
+    clear_optical_session_cache()
+    monkeypatch.delenv("TYPOLITH_ONNX_PRECISION", raising=False)
+    (tmp_path / "auto_m.int8.onnx").unlink()
+    monkeypatch.setattr(ort, "get_available_providers", lambda: ["OpenVINOExecutionProvider", "CPUExecutionProvider"])
+    captured_calls.clear()
+    eng_ov = OnnxCtcOpticalEngine(model)
+    assert eng_ov.precision == "fp32"
+    assert Path(captured_calls[0][0]).resolve() == model.resolve()
+    del real_session_cls
+
+
+def test_meta_int8_model_path_traversal_rejected(tmp_path: Path) -> None:
+    evil = _build_matmul_model(tmp_path / "evil.onnx")
+    sub = tmp_path / "sub"
+    sub.mkdir()
+    model = _build_matmul_model(sub / "m.onnx", meta_extra={"int8_model": "../evil.onnx"})
+    meta = OnnxModelMeta.model_validate_json(model.with_name("m.typolith-model.json").read_text(encoding="utf-8"))
+
+    assert resolve_companion_int8_path(model, meta) is None
+    assert OnnxCtcOpticalEngine(model).precision == "fp32"
+
+    # Absolute path outside parent is also rejected
+    meta_abs = meta.model_copy(update={"int8_model": str(evil.resolve())})
+    assert resolve_companion_int8_path(model, meta_abs) is None
+
+    # Valid nested relative path inside model_path.parent is accepted
+    nested = sub / "nested" / "m.int8.onnx"
+    build_turbo_int8_model(model, nested, exclude_stem_head=False, include_conv=False)
+    meta_ok = meta.model_copy(update={"int8_model": "nested/m.int8.onnx"})
+    assert resolve_companion_int8_path(model, meta_ok) == nested.resolve()
+
+
+def test_shared_pool_reuse_across_recognize_lines(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from PIL import Image
+
+    from typolith.ir.models import TextLine
+
+    model = _build_dynamic_model(tmp_path / "pool.onnx")
+    eng = OnnxCtcOpticalEngine(model, power_mode="max")
+    # Ensure line_workers >= 2 even on 1-core CI runners
+    eng.line_workers = 4
+
+    img_path = tmp_path / "page.png"
+    Image.new("RGB", (200, 300), (255, 255, 255)).save(img_path)
+    lines = [
+        TextLine(
+            id=f"l{i}",
+            reading_order=i,
+            baseline=[(10, 20 + i * 20), (180, 20 + i * 20)],
+            polygon=[(10, 5 + i * 20), (180, 5 + i * 20), (180, 22 + i * 20), (10, 22 + i * 20)],
+        )
+        for i in range(10)
+    ]
+
+    seen_pools: list[tuple[int, Any]] = []
+    real_get_pool = optical._get_optical_pool
+
+    def spy_get_pool(max_workers: int) -> Any:
+        pool = real_get_pool(max_workers)
+        seen_pools.append((max_workers, pool))
+        return pool
+
+    monkeypatch.setattr(optical, "_get_optical_pool", spy_get_pool)
+
+    eng.recognize_lines(img_path, lines, detect_rubric=False)
+    first_call_pools = list(seen_pools)
+    assert len(first_call_pools) == 2  # prep_workers (4) and effective_workers (4)
+
+    seen_pools.clear()
+    eng.recognize_lines(img_path, lines, detect_rubric=False)
+    second_call_pools = list(seen_pools)
+    assert len(second_call_pools) == 2
+    assert second_call_pools[0][1] is first_call_pools[0][1]
+    assert second_call_pools[1][1] is first_call_pools[1][1]
+    assert not getattr(second_call_pools[0][1], "_shutdown", False)
+
+
+def test_cu_synodal_v3_meta_enables_auto_int8_cpu() -> None:
+    meta_path = Path(__file__).resolve().parents[1] / "models" / "cu_synodal_v3.typolith-model.json"
+    meta = OnnxModelMeta.model_validate_json(meta_path.read_text(encoding="utf-8"))
+    assert meta.auto_int8_cpu is True

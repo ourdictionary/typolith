@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import atexit
 import hashlib
 import importlib.util
 import json
@@ -31,6 +32,7 @@ from typolith.engines.decoder import (
     selective_ctc_decode,
 )
 from typolith.engines.geometry import detect_rubric_spans
+from typolith.engines.quantize import configure_ort_session_options, resolve_cached_int8_model
 from typolith.engines.preprocess import (
     DEFAULT_RESTORE_MODE,
     RestoreMode,
@@ -67,6 +69,8 @@ class OnnxModelMeta(BaseModel):
     temperature: float = Field(default=1.0, gt=0.0)
     preferred_batch_size: int | None = Field(default=None, ge=1)
     prefer_coreml: bool | None = None
+    int8_model: str | None = None
+    auto_int8_cpu: bool = False
 
 
 _COREML_UNFRIENDLY_OPS = frozenset(
@@ -126,6 +130,32 @@ def _resolve_coreml_mode() -> Literal["auto", "on", "off"]:
     if raw in {"1", "true", "on", "yes"}:
         return "on"
     return "auto"
+
+
+def _resolve_precision_mode() -> Literal["auto", "fp32", "int8"]:
+    """Resolve ONNX model precision mode from ``TYPOLITH_ONNX_PRECISION``."""
+    raw = os.environ.get("TYPOLITH_ONNX_PRECISION", "").strip().lower()
+    if raw in {"fp32", "float32"}:
+        return "fp32"
+    if raw in {"int8", "uint8", "quant"}:
+        return "int8"
+    return "auto"
+
+
+def resolve_companion_int8_path(model_path: Path, meta: OnnxModelMeta) -> Path | None:
+    """Locate a safe companion INT8 ONNX model beside ``model_path``."""
+    base_dir = model_path.parent.resolve()
+    rel = (meta.int8_model or "").strip()
+    if rel:
+        try:
+            cand = (base_dir / rel).resolve()
+        except (OSError, ValueError):
+            return None
+        if cand == base_dir or not cand.is_relative_to(base_dir):
+            return None
+        return cand if cand.is_file() else None
+    comp = model_path.with_name(f"{model_path.stem}.int8.onnx")
+    return comp if comp.is_file() else None
 
 
 def _resolve_coreml_batch_size() -> int:
@@ -257,7 +287,12 @@ def select_onnx_providers(available: list[str] | None = None) -> list[str]:
         import onnxruntime as ort
 
         available = list(ort.get_available_providers())
-    preferred = ["CUDAExecutionProvider", "DmlExecutionProvider", "CPUExecutionProvider"]
+    preferred = [
+        "CUDAExecutionProvider",
+        "DmlExecutionProvider",
+        "OpenVINOExecutionProvider",
+        "CPUExecutionProvider",
+    ]
     if _resolve_coreml_mode() == "on":
         preferred.insert(0, "CoreMLExecutionProvider")
     chosen = [p for p in preferred if p in available]
@@ -446,6 +481,34 @@ _OPTICAL_SESSION_CACHE_MAX = 4
 _COREML_BUCKET_CACHE: OrderedDict[tuple[Any, ...], tuple[Any, int, str, str]] = OrderedDict()
 _COREML_BUCKET_CACHE_LOCK = threading.Lock()
 _COREML_BUCKET_CACHE_MAX = 32
+
+_OPTICAL_POOLS: dict[int, ThreadPoolExecutor] = {}
+_OPTICAL_POOLS_LOCK = threading.Lock()
+
+
+def _get_optical_pool(max_workers: int) -> ThreadPoolExecutor:
+    """Return a shared bounded ThreadPoolExecutor keyed by ``max_workers``."""
+    workers = max(1, int(max_workers))
+    with _OPTICAL_POOLS_LOCK:
+        pool = _OPTICAL_POOLS.get(workers)
+        if pool is None or getattr(pool, "_shutdown", False):
+            pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix=f"typolith-opt-{workers}")
+            _OPTICAL_POOLS[workers] = pool
+        return pool
+
+
+def _shutdown_optical_pools() -> None:
+    with _OPTICAL_POOLS_LOCK:
+        pools = list(_OPTICAL_POOLS.values())
+        _OPTICAL_POOLS.clear()
+    for pool in pools:
+        try:
+            pool.shutdown(wait=False, cancel_futures=True)
+        except Exception:
+            pass
+
+
+atexit.register(_shutdown_optical_pools)
 
 
 def clear_optical_session_cache() -> None:
@@ -636,25 +699,54 @@ class OnnxCtcOpticalEngine:
         resolved_model = self.model_path.resolve()
         st = resolved_model.stat()
         self._model_stat = (str(resolved_model), st.st_mtime_ns, st.st_size)
-        cache_key = (
-            str(resolved_model),
-            st.st_mtime_ns,
-            st.st_size,
-            intra_threads,
-            inter_threads,
-            tuple(cpu_providers),
-        )
-        with _OPTICAL_SESSION_CACHE_LOCK:
-            session = _OPTICAL_SESSION_CACHE.get(cache_key)
-            if session is not None:
-                _OPTICAL_SESSION_CACHE.move_to_end(cache_key)
-        if session is None:
+
+        precision_mode = _resolve_precision_mode()
+        has_gpu_ep = any(p in cpu_providers for p in ("CUDAExecutionProvider", "DmlExecutionProvider"))
+        has_openvino = "OpenVINOExecutionProvider" in cpu_providers
+
+        active_model_path = resolved_model
+        self.precision: Literal["fp32", "int8"] = "fp32"
+        if not has_gpu_ep and precision_mode != "fp32":
+            comp = resolve_companion_int8_path(resolved_model, self.meta)
+            if comp is not None:
+                active_model_path = comp
+                self.precision = "int8"
+            elif precision_mode == "int8" or (
+                precision_mode == "auto"
+                and self.meta.auto_int8_cpu
+                and not has_gpu_ep
+                and not has_openvino
+            ):
+                try:
+                    cached_int8 = resolve_cached_int8_model(resolved_model)
+                except Exception:
+                    cached_int8 = None
+                if cached_int8 is not None:
+                    active_model_path = cached_int8
+                    self.precision = "int8"
+
+        eff_intra_threads = min(4, max(1, (os.cpu_count() or 4) // 2)) if has_gpu_ep else intra_threads
+
+        def _load_or_get_session(model_file: Path) -> Any:
+            model_resolved = model_file.resolve()
+            active_st = model_resolved.stat()
+            cache_key = (
+                str(model_resolved),
+                active_st.st_mtime_ns,
+                active_st.st_size,
+                eff_intra_threads,
+                inter_threads,
+                tuple(cpu_providers),
+            )
+            with _OPTICAL_SESSION_CACHE_LOCK:
+                cached_sess = _OPTICAL_SESSION_CACHE.get(cache_key)
+                if cached_sess is not None:
+                    _OPTICAL_SESSION_CACHE.move_to_end(cache_key)
+                    return cached_sess
             sess_options = ort.SessionOptions()
-            sess_options.intra_op_num_threads = intra_threads
-            sess_options.inter_op_num_threads = inter_threads
-            sess_options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+            configure_ort_session_options(sess_options, cpu_providers, eff_intra_threads, inter_threads)
             created = ort.InferenceSession(
-                str(resolved_model),
+                str(model_resolved),
                 sess_options=sess_options,
                 providers=cpu_providers,
             )
@@ -662,19 +754,28 @@ class OnnxCtcOpticalEngine:
                 existing = _OPTICAL_SESSION_CACHE.get(cache_key)
                 if existing is not None:
                     _OPTICAL_SESSION_CACHE.move_to_end(cache_key)
-                    session = existing
-                else:
-                    _OPTICAL_SESSION_CACHE[cache_key] = created
-                    while len(_OPTICAL_SESSION_CACHE) > _OPTICAL_SESSION_CACHE_MAX:
-                        _OPTICAL_SESSION_CACHE.popitem(last=False)
-                    session = created
+                    return existing
+                _OPTICAL_SESSION_CACHE[cache_key] = created
+                while len(_OPTICAL_SESSION_CACHE) > _OPTICAL_SESSION_CACHE_MAX:
+                    _OPTICAL_SESSION_CACHE.popitem(last=False)
+                return created
+
+        if active_model_path != resolved_model:
+            try:
+                session = _load_or_get_session(active_model_path)
+            except Exception:
+                active_model_path = resolved_model
+                self.precision = "fp32"
+                session = _load_or_get_session(resolved_model)
+        else:
+            session = _load_or_get_session(resolved_model)
+
         self.session = session
         self.input_name = self.session.get_inputs()[0].name
         self.output_name = self.session.get_outputs()[0].name
 
         coreml_mode = _resolve_coreml_mode()
         avail_providers = list(ort.get_available_providers())
-        has_gpu_ep = any(p in cpu_providers for p in ("CUDAExecutionProvider", "DmlExecutionProvider"))
         self._coreml_buckets = tuple(
             b
             for b in COREML_WIDTH_BUCKETS
@@ -1037,8 +1138,7 @@ class OnnxCtcOpticalEngine:
 
         prep_workers = min(4, self.line_workers) if (len(pending_items) >= 8 and self.line_workers > 1) else 1
         if prep_workers > 1:
-            with ThreadPoolExecutor(max_workers=prep_workers) as executor:
-                pending = list(executor.map(_prep_one, pending_items))
+            pending = list(_get_optical_pool(prep_workers).map(_prep_one, pending_items))
         else:
             pending = [_prep_one(item) for item in pending_items]
 
@@ -1176,9 +1276,8 @@ class OnnxCtcOpticalEngine:
         effective_workers = min(2, self.line_workers) if self._coreml_enabled else self.line_workers
         if effective_workers > 1 and len(pending) > 1:
             scheduled = sorted(pending, key=lambda item: (-int(item[2].shape[-1]), item[0]))
-            with ThreadPoolExecutor(max_workers=min(effective_workers, len(scheduled))) as executor:
-                for idx, updated in executor.map(_infer_one, scheduled):
-                    out[idx] = updated
+            for idx, updated in _get_optical_pool(effective_workers).map(_infer_one, scheduled):
+                out[idx] = updated
         else:
             for item in pending:
                 idx, updated = _infer_one(item)
@@ -1307,6 +1406,7 @@ def warm_up_optical_model(
     return {
         "ready": True,
         "model_id": engine.meta.model_id,
+        "precision": engine.precision,
         "providers": list(engine.providers),
         "coreml_enabled": bool(engine._coreml_enabled),
         "warmed_buckets": warmed,

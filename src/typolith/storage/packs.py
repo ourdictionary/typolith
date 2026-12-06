@@ -29,16 +29,17 @@ MAX_TOTAL_BYTES = 512 * 1024 * 1024
 PACK_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{1,63}$")
 
 MODEL_SUFFIX = ".onnx"
+INT8_MODEL_SUFFIX = ".int8.onnx"
 META_SUFFIX = ".typolith-model.json"
 CHARLM_SUFFIX = ".charlm.json.gz"
 CHARLM_BIN_SUFFIX = ".charlm.bin"
 
 ROLES = ("ocr_model", "ocr_meta", "charlm", "grapheme_palette", "style_rules", "export_css")
-# ``charlm_bin`` is an optional binary CharLM cache; kept out of ROLES so the
+# ``charlm_bin`` and ``ocr_model_int8`` are optional sidecar/quantized roles; kept out of ROLES so the
 # classic role set of typolith-pack/1.0 stays unchanged.
-ALL_ROLES = ROLES + ("charlm_bin",)
-MODEL_ROLES = ("ocr_model", "ocr_meta", "charlm", "charlm_bin")
-HINT_KEYS_FROM_META = ("temperature", "preferred_batch_size")
+ALL_ROLES = ROLES + ("charlm_bin", "ocr_model_int8")
+MODEL_ROLES = ("ocr_model", "ocr_model_int8", "ocr_meta", "charlm", "charlm_bin")
+HINT_KEYS_FROM_META = ("temperature", "preferred_batch_size", "auto_int8_cpu", "int8_model")
 FIXED_NAMES = {
     "grapheme_palette": "palette.json",
     "style_rules": "style_rules.json",
@@ -107,6 +108,7 @@ def _check_role_path(role: str, path: str) -> None:
             raise PackError(f"Model file must be models/<name>: {path!r}")
         suffix = {
             "ocr_model": MODEL_SUFFIX,
+            "ocr_model_int8": INT8_MODEL_SUFFIX,
             "ocr_meta": META_SUFFIX,
             "charlm": CHARLM_SUFFIX,
             "charlm_bin": CHARLM_BIN_SUFFIX,
@@ -289,6 +291,7 @@ def create_pack(
     script_profiles: list[str] | None = None,
     languages: list[str] | None = None,
     ocr_model: Path | None = None,
+    ocr_model_int8: Path | None = None,
     ocr_meta: Path | None = None,
     charlm: Path | None = None,
     grapheme_palette: dict | Path | None = None,
@@ -305,15 +308,23 @@ def create_pack(
         raise PackError("name and version are required")
 
     items: list[tuple[str, str, bytes]] = []  # (path, role, data)
+    meta_hints: dict[str, Any] = {}
     if ocr_model is not None:
         p, d = _model_file(ocr_model, MODEL_SUFFIX, "ocr_model")
         items.append((p, "ocr_model", d))
+    if ocr_model_int8 is not None:
+        p, d = _model_file(ocr_model_int8, INT8_MODEL_SUFFIX, "ocr_model_int8")
+        items.append((p, "ocr_model_int8", d))
     if ocr_meta is not None:
         p, d = _model_file(ocr_meta, META_SUFFIX, "ocr_meta")
         try:
-            json.loads(d.decode("utf-8"))
+            meta_obj = json.loads(d.decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError) as exc:
             raise PackError(f"ocr_meta is not valid JSON: {exc}") from exc
+        if isinstance(meta_obj, dict):
+            for hkey in ("auto_int8_cpu", "int8_model"):
+                if hkey in meta_obj and meta_obj[hkey] is not None:
+                    meta_hints[hkey] = meta_obj[hkey]
         items.append((p, "ocr_meta", d))
     if charlm is not None:
         p, d = _model_file(charlm, CHARLM_SUFFIX, "charlm")
@@ -357,8 +368,12 @@ def create_pack(
             {"path": p, "role": r, "sha256": _sha256_bytes(d), "bytes": len(d)} for p, r, d in items
         ],
     }
+    effective_hints: dict[str, Any] = dict(meta_hints)
     if runtime_hints:
-        manifest["runtime_hints"] = json.loads(json.dumps(runtime_hints))
+        effective_hints.update(runtime_hints)
+    if effective_hints:
+        _check_runtime_hints(effective_hints)
+        manifest["runtime_hints"] = json.loads(json.dumps(effective_hints))
     manifest_bytes = (json.dumps(manifest, ensure_ascii=False, indent=2, sort_keys=True) + "\n").encode("utf-8")
 
     out_path = Path(out_path)
@@ -596,9 +611,19 @@ def uninstall_pack(pack_id: str, models_dir: Path, packs_dir: Path) -> dict[str,
     if rec is None:
         raise PackError(f"Pack not installed: {pid}")
     removed: list[str] = []
-    for fname in rec.get("model_files", []):
-        if not isinstance(fname, str) or not _BASENAME_RE.match(fname):
-            continue
+    tracked_files: list[str] = [
+        fname
+        for fname in rec.get("model_files", [])
+        if isinstance(fname, str) and _BASENAME_RE.match(fname)
+    ]
+    for entry in (rec.get("manifest") or {}).get("files", []):
+        if isinstance(entry, dict) and entry.get("role") == "ocr_model_int8":
+            mpath = entry.get("path")
+            if isinstance(mpath, str) and mpath.startswith("models/"):
+                fname = mpath.split("/", 1)[1]
+                if _BASENAME_RE.match(fname) and fname not in tracked_files:
+                    tracked_files.append(fname)
+    for fname in tracked_files:
         target = models_dir / fname
         if target.is_file() or target.is_symlink():
             target.unlink()
@@ -633,6 +658,7 @@ def export_installed_model_as_pack(
     onnx = models_dir / f"{model_id}{MODEL_SUFFIX}"
     if not onnx.is_file():
         raise PackError(f"Installed model not found: {onnx.name}")
+    onnx_int8 = models_dir / f"{model_id}{INT8_MODEL_SUFFIX}"
     meta = models_dir / f"{model_id}{META_SUFFIX}"
     lm = models_dir / f"{model_id}{CHARLM_SUFFIX}"
     lm_bin = models_dir / f"{model_id}{CHARLM_BIN_SUFFIX}"
@@ -653,7 +679,10 @@ def export_installed_model_as_pack(
     hints: dict[str, Any] = {}
     for key in HINT_KEYS_FROM_META:
         val = meta_obj.get(key)
-        if isinstance(val, (int, float)) and not isinstance(val, bool) and val == val:
+        if key in ("auto_int8_cpu", "int8_model"):
+            if val is not None:
+                hints[key] = val
+        elif isinstance(val, (int, float)) and not isinstance(val, bool) and val == val:
             hints[key] = val
     hints.update(runtime_hints or {})
 
@@ -672,6 +701,7 @@ def export_installed_model_as_pack(
         script_profiles=profiles,
         languages=languages,
         ocr_model=onnx,
+        ocr_model_int8=onnx_int8 if onnx_int8.is_file() and not onnx_int8.is_symlink() else None,
         ocr_meta=meta if meta.is_file() else None,
         charlm=lm if lm.is_file() else None,
         charlm_bin=lm_bin if lm_bin.is_file() and not lm_bin.is_symlink() else None,

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib.util
 import os
+import threading
 from collections import OrderedDict
 from pathlib import Path
 from typing import Any, Literal
@@ -12,6 +13,7 @@ import numpy as np
 from PIL import Image
 
 from typolith.engines.optical import PowerMode, resolve_onnx_threads, select_onnx_providers
+from typolith.engines.quantize import configure_ort_session_options
 
 INPUT_MULTIPLE = 8
 DEFAULT_TILE_SIZE = 512
@@ -22,12 +24,14 @@ MODEL_FILENAMES: tuple[str, ...] = ("typolith_restore_v2.onnx", "typolith_restor
 RestorePowerMode = Literal["auto", "quiet", "normal", "max"]
 
 _MAX_CACHED_SESSIONS = 4
-_SESSION_CACHE: OrderedDict[tuple[str, PowerMode], Any] = OrderedDict()
+_SESSION_CACHE_LOCK = threading.Lock()
+_SESSION_CACHE: OrderedDict[tuple[str, int, int, PowerMode], Any] = OrderedDict()
 
 
 def clear_restore_session_cache() -> None:
     """Clear cached ONNX Runtime restoration sessions."""
-    _SESSION_CACHE.clear()
+    with _SESSION_CACHE_LOCK:
+        _SESSION_CACHE.clear()
 
 
 def resolve_default_restore_model_path(model_path: Path | str | None = None) -> Path | None:
@@ -62,24 +66,31 @@ def _normalize_power_mode(power_mode: RestorePowerMode) -> PowerMode:
 
 def _get_restore_session(model_path: Path, power_mode: RestorePowerMode) -> Any:
     effective_mode = _normalize_power_mode(power_mode)
-    resolved = str(model_path.resolve())
-    cache_key = (resolved, effective_mode)
-    cached = _SESSION_CACHE.get(cache_key)
-    if cached is not None:
-        _SESSION_CACHE.move_to_end(cache_key)
-        return cached
+    resolved_path = model_path.resolve()
+    resolved = str(resolved_path)
+    st = resolved_path.stat()
+    cache_key = (resolved, st.st_mtime_ns, st.st_size, effective_mode)
+    with _SESSION_CACHE_LOCK:
+        cached = _SESSION_CACHE.get(cache_key)
+        if cached is not None:
+            _SESSION_CACHE.move_to_end(cache_key)
+            return cached
 
     import onnxruntime as ort
 
     intra_threads, inter_threads = resolve_onnx_threads(effective_mode)
     sess_options = ort.SessionOptions()
-    sess_options.intra_op_num_threads = intra_threads
-    sess_options.inter_op_num_threads = inter_threads
     providers = select_onnx_providers(ort.get_available_providers())
+    configure_ort_session_options(sess_options, providers, intra_threads, inter_threads)
     session = ort.InferenceSession(resolved, sess_options=sess_options, providers=providers)
-    _SESSION_CACHE[cache_key] = session
-    while len(_SESSION_CACHE) > _MAX_CACHED_SESSIONS:
-        _SESSION_CACHE.popitem(last=False)
+    with _SESSION_CACHE_LOCK:
+        existing = _SESSION_CACHE.get(cache_key)
+        if existing is not None:
+            _SESSION_CACHE.move_to_end(cache_key)
+            return existing
+        _SESSION_CACHE[cache_key] = session
+        while len(_SESSION_CACHE) > _MAX_CACHED_SESSIONS:
+            _SESSION_CACHE.popitem(last=False)
     return session
 
 

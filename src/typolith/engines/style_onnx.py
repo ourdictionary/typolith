@@ -7,7 +7,9 @@ import json
 import math
 import os
 import re
+import threading
 import unicodedata
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
@@ -16,6 +18,7 @@ from PIL import Image
 
 from typolith.engines.optical import PowerMode, resolve_onnx_threads, select_onnx_providers
 from typolith.engines.preprocess import crop_masked_line
+from typolith.engines.quantize import configure_ort_session_options
 from typolith.ir.models import Page, TextLine
 
 IMG_H = 48
@@ -44,12 +47,14 @@ SCRIPT_TO_TYPOLITH_KIND: dict[str, str] = {
     "la": "latin",
 }
 
-_SESSION_CACHE: dict[tuple[str, PowerMode], tuple[Any, dict[str, Any]]] = {}
+_SESSION_CACHE_LOCK = threading.Lock()
+_SESSION_CACHE: dict[tuple[Any, ...], tuple[Any, dict[str, Any]]] = {}
 
 
 def clear_style_session_cache() -> None:
     """Clear cached ONNX Runtime sessions for Typolith-Style."""
-    _SESSION_CACHE.clear()
+    with _SESSION_CACHE_LOCK:
+        _SESSION_CACHE.clear()
 
 
 def _sigmoid(arr: np.ndarray) -> np.ndarray:
@@ -127,7 +132,8 @@ def preprocess_line_strip(
     resized = rgb_img.resize((new_w, target_height), Image.Resampling.BILINEAR)
     arr = np.asarray(resized, dtype=np.uint8)
 
-    bg_rgb = np.percentile(arr.reshape(-1, 3), 82.0, axis=0)
+    bg_sample = arr[::2, ::2] if (arr.shape[0] * arr.shape[1] > 4096) else arr
+    bg_rgb = np.percentile(bg_sample.reshape(-1, 3), 82.0, axis=0)
     bg_u8 = np.clip(np.rint(bg_rgb), 0, 255).astype(np.uint8)
 
     padded_w = max(32, ((new_w + width_multiple - 1) // width_multiple) * width_multiple)
@@ -754,6 +760,10 @@ class OnnxStyleEngine:
         self.script_classes = SCRIPT_CLASSES
         self.norm_mean = (0.5, 0.5, 0.5)
         self.norm_std = (0.5, 0.5, 0.5)
+        self.providers: list[str] = []
+        self._has_gpu_ep = False
+        self._dynamic_batch = False
+        self._batch_rejected = False
 
         if importlib.util.find_spec("onnxruntime") is None:
             if not allow_missing:
@@ -771,28 +781,50 @@ class OnnxStyleEngine:
         self.model_path = resolved.resolve()
         st = self.model_path.stat()
         cache_key = (str(self.model_path), st.st_mtime_ns, st.st_size, power_mode)
-        cached = _SESSION_CACHE.get(cache_key)
+        with _SESSION_CACHE_LOCK:
+            cached = _SESSION_CACHE.get(cache_key)
         if cached is not None:
             self.session, self.meta = cached
+            if hasattr(self.session, "get_providers"):
+                providers = list(self.session.get_providers())
+            else:
+                import onnxruntime as ort
+
+                providers = select_onnx_providers(ort.get_available_providers())
         else:
             import onnxruntime as ort
 
             intra_threads, inter_threads = resolve_onnx_threads(power_mode)
             sess_options = ort.SessionOptions()
-            sess_options.intra_op_num_threads = intra_threads
-            sess_options.inter_op_num_threads = inter_threads
             providers = select_onnx_providers(ort.get_available_providers())
-            session = ort.InferenceSession(
+            configure_ort_session_options(sess_options, providers, intra_threads, inter_threads)
+            created_session = ort.InferenceSession(
                 str(self.model_path),
                 sess_options=sess_options,
                 providers=providers,
             )
-            meta = _load_style_meta(self.model_path)
-            _SESSION_CACHE[cache_key] = (session, meta)
-            self.session, self.meta = session, meta
+            created_meta = _load_style_meta(self.model_path)
+            with _SESSION_CACHE_LOCK:
+                existing = _SESSION_CACHE.get(cache_key)
+                if existing is not None:
+                    self.session, self.meta = existing
+                    if hasattr(self.session, "get_providers"):
+                        providers = list(self.session.get_providers())
+                else:
+                    _SESSION_CACHE[cache_key] = (created_session, created_meta)
+                    self.session, self.meta = created_session, created_meta
 
-        self.input_name = self.session.get_inputs()[0].name
+        self.providers = list(providers)
+        self._has_gpu_ep = any(
+            p in self.providers for p in ("CUDAExecutionProvider", "DmlExecutionProvider")
+        )
+        inp_info = self.session.get_inputs()[0]
+        self.input_name = inp_info.name
         self.output_names = [o.name for o in self.session.get_outputs()]
+        inp_shape = list(getattr(inp_info, "shape", None) or [])
+        self._dynamic_batch = bool(inp_shape) and (
+            inp_shape[0] is None or isinstance(inp_shape[0], str)
+        )
         self.target_height = int(self.meta.get("input_height", IMG_H))
         self.width_multiple = int(self.meta.get("width_multiple", WIDTH_MULTIPLE))
         self.out_stride = int(self.meta.get("out_stride", OUT_STRIDE))
@@ -816,28 +848,86 @@ class OnnxStyleEngine:
         resolved = resolve_default_style_model_path(model_path)
         return resolved is not None and resolved.is_file()
 
-    def predict_line(
+    def _run_strip_single(self, tensor: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        raw_outputs = self.session.run(self.output_names, {self.input_name: tensor})
+        return (
+            np.asarray(raw_outputs[0][0], dtype=np.float32),
+            np.asarray(raw_outputs[1][0], dtype=np.float32),
+        )
+
+    def _run_strip_batch(
+        self,
+        items: list[tuple[np.ndarray, int, int, int, int]],
+        batch_size: int = 8,
+    ) -> list[tuple[np.ndarray, np.ndarray]]:
+        """Run width-sorted micro-batches on a dynamic-batch session; falls back to single strips."""
+        if not items:
+            return []
+        bs = max(1, int(batch_size))
+        if bs <= 1 or not self._dynamic_batch or self._batch_rejected or len(items) <= 1:
+            return [self._run_strip_single(it[0]) for it in items]
+
+        order = sorted(range(len(items)), key=lambda i: (-int(items[i][0].shape[3]), i))
+        results: list[tuple[np.ndarray, np.ndarray] | None] = [None] * len(items)
+        for start in range(0, len(order), bs):
+            idxs = order[start : start + bs]
+            if len(idxs) == 1 or self._batch_rejected:
+                for i in idxs:
+                    results[i] = self._run_strip_single(items[i][0])
+                continue
+
+            chunk_tensors = [items[i][0] for i in idxs]
+            orig_ws = [int(t.shape[3]) for t in chunk_tensors]
+            max_w = max(orig_ws)
+            c_dim = int(chunk_tensors[0].shape[1])
+            h_dim = int(chunk_tensors[0].shape[2])
+            batch_arr = np.empty((len(chunk_tensors), c_dim, h_dim, max_w), dtype=np.float32)
+            for k, (ten, ow) in enumerate(zip(chunk_tensors, orig_ws)):
+                batch_arr[k, :, :, :ow] = ten[0]
+                if ow < max_w:
+                    batch_arr[k, :, :, ow:] = ten[0, :, :, -1:]
+
+            try:
+                raw_outputs = self.session.run(self.output_names, {self.input_name: batch_arr})
+                if len(raw_outputs) < 2:
+                    raise ValueError("unexpected batched output count")
+                st_batch = np.asarray(raw_outputs[0], dtype=np.float32)
+                sc_batch = np.asarray(raw_outputs[1], dtype=np.float32)
+                if (
+                    st_batch.ndim != 3
+                    or sc_batch.ndim != 3
+                    or st_batch.shape[0] != len(chunk_tensors)
+                    or sc_batch.shape[0] != len(chunk_tensors)
+                    or st_batch.shape[2] != sc_batch.shape[2]
+                ):
+                    raise ValueError("unexpected batched output shape")
+            except Exception:
+                self._batch_rejected = True
+                for i in idxs:
+                    results[i] = self._run_strip_single(items[i][0])
+                continue
+
+            out_t = int(st_batch.shape[2])
+            for k, i in enumerate(idxs):
+                ow = orig_ws[k]
+                orig_t = max(1, min(out_t, int(round(ow * out_t / max_w)))) if ow < max_w else out_t
+                results[i] = (st_batch[k, :, :orig_t], sc_batch[k, :, :orig_t])
+
+        return [r for r in results if r is not None]
+
+    def _decode_and_filter_line(
         self,
         line: TextLine,
         crop: Image.Image,
+        style_logits: np.ndarray,
+        script_logits: np.ndarray,
         *,
+        new_w: int,
+        padded_w: int,
+        ink_left: int,
+        ink_right: int,
         script_profile: str | None = None,
     ) -> list[dict[str, Any]]:
-        """Run neural style & script prediction on a cropped RGB line image."""
-        if self.session is None or not line.text.strip():
-            return []
-
-        tensor, new_w, padded_w, ink_left, ink_right = preprocess_line_strip(
-            crop,
-            target_height=self.target_height,
-            width_multiple=self.width_multiple,
-            norm_mean=self.norm_mean,
-            norm_std=self.norm_std,
-        )
-        raw_outputs = self.session.run(self.output_names, {self.input_name: tensor})
-        style_logits = np.asarray(raw_outputs[0][0], dtype=np.float32)
-        script_logits = np.asarray(raw_outputs[1][0], dtype=np.float32)
-
         suggestions = decode_frame_predictions(
             style_logits,
             script_logits,
@@ -876,6 +966,37 @@ class OnnxStyleEngine:
             filtered.append(item)
         return filtered
 
+    def predict_line(
+        self,
+        line: TextLine,
+        crop: Image.Image,
+        *,
+        script_profile: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """Run neural style & script prediction on a cropped RGB line image."""
+        if self.session is None or not line.text.strip():
+            return []
+
+        tensor, new_w, padded_w, ink_left, ink_right = preprocess_line_strip(
+            crop,
+            target_height=self.target_height,
+            width_multiple=self.width_multiple,
+            norm_mean=self.norm_mean,
+            norm_std=self.norm_std,
+        )
+        style_logits, script_logits = self._run_strip_single(tensor)
+        return self._decode_and_filter_line(
+            line,
+            crop,
+            style_logits,
+            script_logits,
+            new_w=new_w,
+            padded_w=padded_w,
+            ink_left=ink_left,
+            ink_right=ink_right,
+            script_profile=script_profile,
+        )
+
     def classify_line_script(self, crop: Image.Image) -> dict[str, Any]:
         """Classify the dominant script of a line strip pre-OCR without requiring text."""
         if self.session is None:
@@ -887,8 +1008,7 @@ class OnnxStyleEngine:
             norm_mean=self.norm_mean,
             norm_std=self.norm_std,
         )
-        raw_outputs = self.session.run(self.output_names, {self.input_name: tensor})
-        script_logits = np.asarray(raw_outputs[1][0], dtype=np.float32)
+        _, script_logits = self._run_strip_single(tensor)
         return classify_script_logits(
             script_logits,
             new_w=new_w,
@@ -915,11 +1035,47 @@ class OnnxStyleEngine:
         else:
             rgb = page_image if page_image.mode == "RGB" else page_image.convert("RGB")
 
-        out: dict[str, dict[str, Any]] = {}
+        pending: list[tuple[TextLine, Image.Image]] = []
         for ln in lines:
             if ln.status == "verified" or not (ln.polygon or ln.baseline):
                 continue
-            crop = crop_masked_line(rgb, ln, pad_x=4)
+            pending.append((ln, crop_masked_line(rgb, ln, pad_x=4)))
+        if not pending:
+            return {}
+
+        out: dict[str, dict[str, Any]] = {}
+        if self._has_gpu_ep and self._dynamic_batch:
+            prep = [
+                preprocess_line_strip(
+                    crop,
+                    target_height=self.target_height,
+                    width_multiple=self.width_multiple,
+                    norm_mean=self.norm_mean,
+                    norm_std=self.norm_std,
+                )
+                for _, crop in pending
+            ]
+            batch_out = self._run_strip_batch(prep)
+            for (ln, _), (_, new_w, padded_w, _, _), (_, script_logits) in zip(pending, prep, batch_out):
+                out[ln.id] = classify_script_logits(
+                    script_logits,
+                    new_w=new_w,
+                    padded_w=padded_w,
+                    out_stride=self.out_stride,
+                    script_classes=self.script_classes,
+                )
+            return out
+
+        if len(pending) >= 4 and self.power_mode != "quiet":
+            max_workers = min(6, os.cpu_count() or 2, len(pending))
+            if max_workers > 1:
+                with ThreadPoolExecutor(max_workers=max_workers) as executor:
+                    results = list(executor.map(lambda item: self.classify_line_script(item[1]), pending))
+                for (ln, _), res in zip(pending, results):
+                    out[ln.id] = res
+                return out
+
+        for ln, crop in pending:
             out[ln.id] = self.classify_line_script(crop)
         return out
 
@@ -952,12 +1108,61 @@ class OnnxStyleEngine:
                 crop = crop_masked_line(rgb, ln, pad_x=4)
                 line_crops.append((ln, crop, _estimate_stroke_width(crop)))
 
+        if not line_crops:
+            return []
+
         valid_strokes = sorted(sw for _, _, sw in line_crops if sw > 0.0)
         page_med_stroke = valid_strokes[len(valid_strokes) // 2] if len(valid_strokes) >= 3 else 0.0
 
+        if self._has_gpu_ep and self._dynamic_batch:
+            prep = [
+                preprocess_line_strip(
+                    crop,
+                    target_height=self.target_height,
+                    width_multiple=self.width_multiple,
+                    norm_mean=self.norm_mean,
+                    norm_std=self.norm_std,
+                )
+                for _, crop, _ in line_crops
+            ]
+            batch_out = self._run_strip_batch(prep)
+            per_line_sugs = [
+                self._decode_and_filter_line(
+                    ln,
+                    crop,
+                    st_logits,
+                    sc_logits,
+                    new_w=new_w,
+                    padded_w=padded_w,
+                    ink_left=ink_left,
+                    ink_right=ink_right,
+                    script_profile=script_profile,
+                )
+                for (ln, crop, _), (_, new_w, padded_w, ink_left, ink_right), (st_logits, sc_logits) in zip(
+                    line_crops, prep, batch_out
+                )
+            ]
+        elif len(line_crops) >= 4 and self.power_mode != "quiet":
+            max_workers = min(6, os.cpu_count() or 2, len(line_crops))
+            if max_workers > 1:
+                with ThreadPoolExecutor(max_workers=max_workers) as executor:
+                    per_line_sugs = list(
+                        executor.map(
+                            lambda item: self.predict_line(item[0], item[1], script_profile=script_profile),
+                            line_crops,
+                        )
+                    )
+            else:
+                per_line_sugs = [
+                    self.predict_line(ln, crop, script_profile=script_profile) for ln, crop, _ in line_crops
+                ]
+        else:
+            per_line_sugs = [
+                self.predict_line(ln, crop, script_profile=script_profile) for ln, crop, _ in line_crops
+            ]
+
         suggestions: list[dict[str, Any]] = []
-        for ln, crop, line_sw in line_crops:
-            line_sugs = self.predict_line(ln, crop, script_profile=script_profile)
+        for (ln, crop, line_sw), line_sugs in zip(line_crops, per_line_sugs):
             if page_med_stroke <= 0.0:
                 suggestions.extend(line_sugs)
                 continue

@@ -14,6 +14,7 @@ from PIL import Image
 
 from typolith.engines.geometry import raise_polygon_top
 from typolith.engines.optical import PowerMode, resolve_onnx_threads, select_onnx_providers
+from typolith.engines.quantize import configure_ort_session_options
 from typolith.ir.models import TextLine, TextRegion
 
 OUT_STRIDE = 4
@@ -1051,11 +1052,13 @@ class OnnxLayoutEngine:
 
             intra_threads, inter_threads = resolve_onnx_threads(power_mode)
             sess_options = ort.SessionOptions()
-            sess_options.intra_op_num_threads = min(intra_threads, 4)
-            sess_options.inter_op_num_threads = inter_threads
-            if hasattr(ort, "GraphOptimizationLevel"):
-                sess_options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
             providers = select_onnx_providers(ort.get_available_providers())
+            configure_ort_session_options(
+                sess_options,
+                providers,
+                min(intra_threads, 4),
+                inter_threads,
+            )
             session = ort.InferenceSession(
                 str(self.model_path),
                 sess_options=sess_options,

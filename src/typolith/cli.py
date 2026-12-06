@@ -20,6 +20,11 @@ from typolith.api.app import create_app
 from typolith.engines.base import OpenAIVLMConfig
 from typolith.engines.export_onnx import export_kraken_to_onnx, quantize_onnx_model
 from typolith.engines.preprocess import DEFAULT_RESTORE_MODE
+from typolith.engines.quantize import (
+    benchmark_optical_model,
+    build_turbo_int8_model,
+    detect_hardware_profile,
+)
 from typolith.eval import (
     compare_models_ab,
     evaluate_against_reference,
@@ -463,6 +468,49 @@ def _cmd_quantize_onnx(args: argparse.Namespace) -> int:
     )
     size_mb = out_onnx.stat().st_size / (1024 * 1024)
     print(f"Quantized ONNX model ({size_mb:.2f} MB) to {out_onnx} and metadata to {meta_path}")
+    return 0
+
+
+def _cmd_optimize_model(args: argparse.Namespace) -> int:
+    src = Path(args.model)
+    out = Path(args.out) if args.out else src.with_name(f"{src.stem}.int8.onnx")
+    report = build_turbo_int8_model(
+        src,
+        out,
+        include_conv=not args.no_conv,
+    )
+    if args.json:
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+        return 0
+    src_mb = report["src_bytes"] / (1024 * 1024)
+    dst_mb = report["dst_bytes"] / (1024 * 1024)
+    print(
+        f"Optimized {src.name} -> {report['path']} "
+        f"({src_mb:.2f} MB -> {dst_mb:.2f} MB, {report['compression_ratio']}x, "
+        f"include_conv={report['include_conv']}, excluded={len(report['excluded_nodes'])})"
+    )
+    return 0
+
+
+def _cmd_bench(args: argparse.Namespace) -> int:
+    hw = detect_hardware_profile()
+    bench = benchmark_optical_model(
+        Path(args.model),
+        power_mode=args.power_mode,
+        num_lines=args.lines,
+    )
+    if args.json:
+        print(json.dumps({**bench, "hardware": hw}, ensure_ascii=False, indent=2))
+        return 0
+    print(
+        f"Benchmark {bench['model_id']} ({bench['precision']}, "
+        f"accelerator={bench['accelerator']}, power_mode={bench['power_mode']}, "
+        f"cpu={hw['cpu_count']}): "
+        f"{bench['ms_per_line']} ms/line | {bench['ms_per_page']} ms/page | "
+        f"{bench['pages_per_min']} pages/min | "
+        f"eta_1000_pages_min={bench['eta_1000_pages_min']} | "
+        f"eta_10000_pages_hours={bench['eta_10000_pages_hours']}"
+    )
     return 0
 
 
@@ -1093,6 +1141,7 @@ def _cmd_pack(args: argparse.Namespace) -> int:
                 script_profiles=args.script_profile or None,
                 languages=args.language or None,
                 ocr_model=Path(args.ocr_model) if args.ocr_model else None,
+                ocr_model_int8=Path(args.ocr_model_int8) if getattr(args, "ocr_model_int8", None) else None,
                 ocr_meta=Path(args.ocr_meta) if args.ocr_meta else None,
                 charlm=Path(args.charlm) if args.charlm else None,
                 grapheme_palette=Path(args.palette) if args.palette else None,
@@ -1475,6 +1524,44 @@ def build_parser() -> argparse.ArgumentParser:
     p_q.add_argument("--calib-method", choices=["minmax", "percentile", "entropy"], default="minmax", help="Static calibration range method (default: minmax)")
     p_q.add_argument("--quant-dtype", choices=["u8s8", "s8s8"], default="u8s8", help="Static quantization activation/weight types: u8s8 or s8s8 (default: u8s8)")
     p_q.set_defaults(func=_cmd_quantize_onnx)
+
+    p_opt = sub.add_parser(
+        "optimize-model",
+        help="Quantize an optical ONNX model to per-channel dynamic QUInt8 (preserving stem/head FP32)",
+    )
+    p_opt.add_argument("model", help="Source .onnx optical model path")
+    p_opt.add_argument(
+        "--out",
+        default=None,
+        help="Output INT8 .onnx path (default: <stem>.int8.onnx beside model)",
+    )
+    p_opt.add_argument(
+        "--no-conv",
+        action="store_true",
+        help="Skip Conv layers and quantize MatMul/Gemm layers only",
+    )
+    p_opt.add_argument("--json", action="store_true", help="Print full machine-readable JSON output")
+    p_opt.set_defaults(func=_cmd_optimize_model)
+
+    p_bench = sub.add_parser(
+        "bench",
+        help="Benchmark optical ONNX model throughput and print hardware profile metrics",
+    )
+    p_bench.add_argument("model", help="Optical .onnx model path")
+    p_bench.add_argument(
+        "--power-mode",
+        choices=["quiet", "normal", "max"],
+        default="normal",
+        help="Execution thread budget for ONNX optical OCR (default: normal)",
+    )
+    p_bench.add_argument(
+        "--lines",
+        type=int,
+        default=45,
+        help="Number of synthetic lines to benchmark (default: 45)",
+    )
+    p_bench.add_argument("--json", action="store_true", help="Print full machine-readable JSON output")
+    p_bench.set_defaults(func=_cmd_bench)
 
     p_ver = sub.add_parser("verify", help="Verify flagged or anomalous lines with an OpenAI-compatible VLM")
     p_ver.add_argument("project", help="Existing Typolith project directory")
@@ -1931,6 +2018,7 @@ def build_parser() -> argparse.ArgumentParser:
     pk_create.add_argument("--script-profile", action="append", default=None, help="Repeatable")
     pk_create.add_argument("--language", action="append", default=None, help="Repeatable")
     pk_create.add_argument("--ocr-model", default=None, help="ONNX optical model")
+    pk_create.add_argument("--ocr-model-int8", default=None, help="Optional INT8 quantized ONNX optical model (*.int8.onnx)")
     pk_create.add_argument("--ocr-meta", default=None, help="Model metadata JSON")
     pk_create.add_argument("--charlm", default=None, help="Character language model file")
     pk_create.add_argument("--palette", default=None, help="Grapheme palette JSON")
