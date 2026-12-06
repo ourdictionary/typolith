@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Any
 from lxml import etree
 
 from typolith.ir.models import ColorSpan, TextLine
+from typolith.proofread.dictionary import parse_dictionary_entries
 from typolith.proofread.structure import (
     build_book_vocabulary,
     build_dehyphenated_book,
@@ -333,6 +334,13 @@ def export_tei_lex0(
         script_profile=project.manifest.script_profile,
     )
     hw_by_line = {(h["page_id"], h["line_id"]): h for h in headwords}
+    parsed_dict = parse_dictionary_entries(
+        pages,
+        alphabet_profile=alphabet_profile,
+        script_profile=project.manifest.script_profile,
+        dehyphenate=dehyphenate,
+    )
+    parsed_by_line = {(e["page_id"], e["line_id"]): e for e in parsed_dict["entries"]}
 
     root, facsimile, body = _build_tei_root(
         project,
@@ -348,6 +356,7 @@ def export_tei_lex0(
 
     front_div: etree._Element | None = None
     cur_sense: etree._Element | None = None
+    skip_sense_flush = False
     entry_count = 0
     total_lines = 0
     last_pb_container: etree._Element | None = None
@@ -434,8 +443,9 @@ def export_tei_lex0(
                     continue
 
                 if pending:
-                    target = cur_sense if cur_sense is not None else _ensure_front()
-                    _flush_lines_slice(target, page.id, reg.id, reg.region_type, pending)
+                    if not skip_sense_flush:
+                        target = cur_sense if cur_sense is not None else _ensure_front()
+                        _flush_lines_slice(target, page.id, reg.id, reg.region_type, pending)
                     pending = []
 
                 entry_count += 1
@@ -464,27 +474,73 @@ def export_tei_lex0(
                     _slice_styles(ln.styles, pos, lemma_end),
                 )
 
-                sense_el = etree.SubElement(entry_el, _tei("sense"))
-                sense_el.set(f"{{{XML_NS}}}id", f"{entry_id}_s1")
-                cur_sense = sense_el
-                _emit_pb_if_needed(sense_el, page.id)
+                parsed_entry = parsed_by_line.get((page.id, ln.id))
+                if parsed_entry:
+                    for var_text in parsed_entry["variants"]:
+                        var_form = etree.SubElement(entry_el, _tei("form"), type="variant")
+                        var_orth = etree.SubElement(var_form, _tei("orth"))
+                        var_orth.text = str(var_text)
+                    if parsed_entry["grammar_labels"]:
+                        gram_grp = etree.SubElement(entry_el, _tei("gramGrp"))
+                        for lbl in parsed_entry["grammar_labels"]:
+                            gram_el = etree.SubElement(gram_grp, _tei("gram"))
+                            gram_el.text = str(lbl)
 
-                rest_text = norm_line[lemma_end:].lstrip()
-                if rest_text:
-                    rest_offset = len(norm_line) - len(rest_text)
-                    rest_line = TextLine(
-                        id=ln.id,
-                        reading_order=ln.reading_order,
-                        baseline=ln.baseline,
-                        polygon=ln.polygon,
-                        text=rest_text,
-                        styles=_slice_styles(ln.styles, rest_offset, len(norm_line)),
-                    )
-                    pending.append(rest_line)
+                multi_senses = parsed_entry["senses"] if parsed_entry and len(parsed_entry["senses"]) >= 2 else []
+                if multi_senses:
+                    skip_sense_flush = True
+                    for s_idx, s_item in enumerate(multi_senses, start=1):
+                        sense_el = etree.SubElement(
+                            entry_el,
+                            _tei("sense"),
+                            n=str(s_item["index"]),
+                        )
+                        sense_el.set(f"{{{XML_NS}}}id", f"{entry_id}_s{s_idx}")
+                        if s_idx == 1:
+                            _emit_pb_if_needed(sense_el, page.id)
+                            cur_sense = sense_el
+                        def_el = etree.SubElement(sense_el, _tei("def"))
+                        def_el.text = str(s_item["definition"])
+                        for cit_item in s_item["citations"]:
+                            cit_el = etree.SubElement(sense_el, _tei("cit"), type="example")
+                            if cit_item.get("quote"):
+                                q_el = etree.SubElement(cit_el, _tei("quote"))
+                                q_el.text = str(cit_item["quote"])
+                            if cit_item.get("source"):
+                                bibl_el = etree.SubElement(cit_el, _tei("bibl"))
+                                bibl_el.text = str(cit_item["source"])
+                else:
+                    skip_sense_flush = False
+                    sense_el = etree.SubElement(entry_el, _tei("sense"))
+                    sense_el.set(f"{{{XML_NS}}}id", f"{entry_id}_s1")
+                    cur_sense = sense_el
+                    _emit_pb_if_needed(sense_el, page.id)
+
+                    rest_text = norm_line[lemma_end:].lstrip()
+                    if rest_text:
+                        rest_offset = len(norm_line) - len(rest_text)
+                        rest_line = TextLine(
+                            id=ln.id,
+                            reading_order=ln.reading_order,
+                            baseline=ln.baseline,
+                            polygon=ln.polygon,
+                            text=rest_text,
+                            styles=_slice_styles(ln.styles, rest_offset, len(norm_line)),
+                        )
+                        pending.append(rest_line)
+
+                if parsed_entry:
+                    for xr_item in parsed_entry["cross_refs"]:
+                        xr_el = etree.SubElement(entry_el, _tei("xr"), type="related")
+                        lbl_el = etree.SubElement(xr_el, _tei("lbl"))
+                        lbl_el.text = str(xr_item["marker"])
+                        ref_el = etree.SubElement(xr_el, _tei("ref"))
+                        ref_el.text = str(xr_item["target"])
 
             if pending:
-                target = cur_sense if cur_sense is not None else _ensure_front()
-                _flush_lines_slice(target, page.id, reg.id, reg.region_type, pending)
+                if not skip_sense_flush:
+                    target = cur_sense if cur_sense is not None else _ensure_front()
+                    _flush_lines_slice(target, page.id, reg.id, reg.region_type, pending)
 
     _atomic_write_xml(root, out_path)
     return {"pages": len(pages), "lines": total_lines, "entries": entry_count}

@@ -8,6 +8,7 @@ import os
 import re
 import tempfile
 import time
+import unicodedata
 import zipfile
 from pathlib import Path
 from typing import Literal
@@ -46,6 +47,7 @@ from typolith.proofread import (
     learn_book_lexicon,
     link_book_notes,
     link_page_notes,
+    parse_project_dictionary,
     set_book_lm_enabled,
     train_book_char_lm,
 )
@@ -189,6 +191,8 @@ class ExportRequest(BaseModel):
         "alto",
         "tei",
         "tei-lex0",
+        "dict-json",
+        "dict-sqlite",
         "docx",
         "markdown",
         "pagexml",
@@ -662,6 +666,8 @@ def create_app(
             "alto": ("alto_export.zip", "application/zip"),
             "tei": ("document.tei.xml", "application/xml; charset=utf-8"),
             "tei-lex0": ("dictionary.lex0.tei.xml", "application/xml; charset=utf-8"),
+            "dict-json": ("dictionary.json", "application/json; charset=utf-8"),
+            "dict-sqlite": ("dictionary.sqlite", "application/x-sqlite3"),
             "docx": (
                 "document.docx",
                 "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
@@ -1167,6 +1173,50 @@ def create_app(
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=_exc_message(exc)) from exc
+
+    @app.get("/api/project/dictionary-entries")
+    def project_dictionary_entries_endpoint(
+        alphabet: str = Query(default="auto"),
+        dehyphenate: bool = Query(default=True),
+        q: str = Query(default=""),
+        limit: int = Query(default=200, ge=1, le=2000),
+    ) -> dict:
+        proj = _project()
+        try:
+            parsed = parse_project_dictionary(
+                proj,
+                alphabet_profile=alphabet,
+                dehyphenate=dehyphenate,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=_exc_message(exc)) from exc
+
+        def _fold(val: str) -> str:
+            decomp = unicodedata.normalize("NFKD", unicodedata.normalize("NFC", val))
+            return "".join(ch for ch in decomp if unicodedata.category(ch) != "Mn").lower()
+
+        entries = parsed["entries"]
+        q_norm = _fold(q.strip())
+        if q_norm:
+            filtered = [
+                e
+                for e in entries
+                if q_norm in e["normalized_headword"]
+                or any(q_norm in _fold(v) for v in e["variants"])
+                or q_norm in _fold(e["raw_text"])
+            ]
+        else:
+            filtered = entries
+
+        total_matched = len(filtered)
+        shown = filtered[:limit]
+        return {
+            **parsed,
+            "query": q,
+            "total_matched": total_matched,
+            "truncated": max(0, total_matched - len(shown)),
+            "entries": shown,
+        }
 
     @app.get("/api/pages/{page_id}/dehyphenated")
     def page_dehyphenated_endpoint(

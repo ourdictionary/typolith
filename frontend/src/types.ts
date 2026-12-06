@@ -435,6 +435,8 @@ export type ExportFormat =
   | "alto"
   | "tei"
   | "tei-lex0"
+  | "dict-json"
+  | "dict-sqlite"
   | "docx"
   | "markdown"
   | "pagexml"
@@ -900,4 +902,56 @@ export interface BookNoteLinksResponse {
     unmatched_callouts: number;
   };
   pages: PageNoteLinksResponse[];
+}
+
+export interface DictionaryEntryCitation {
+  quote: string;
+  source: string | null;
+}
+
+export interface DictionaryEntrySense {
+  index: string;
+  definition: string;
+  citations: DictionaryEntryCitation[];
+  raw_text: string;
+}
+
+export interface DictionaryEntryCrossRef {
+  marker: string;
+  target: string;
+}
+
+export interface DictionaryEntryItem {
+  id: string;
+  seq: number;
+  headword: string;
+  normalized_headword: string;
+  method: string;
+  variants: string[];
+  grammar_labels: string[];
+  senses: DictionaryEntrySense[];
+  cross_refs: DictionaryEntryCrossRef[];
+  is_cross_ref_only: boolean;
+  page_id: string;
+  end_page_id: string;
+  region_id: string;
+  line_id: string;
+  line_ids: Array<{ page_id: string; line_id: string }>;
+  raw_text: string;
+}
+
+export interface DictionaryEntriesResponse {
+  alphabet_profile: string;
+  pages_scanned: number;
+  total_entries: number;
+  with_variants: number;
+  with_grammar_labels: number;
+  with_multiple_senses: number;
+  with_citations: number;
+  with_cross_refs: number;
+  cross_ref_only_count: number;
+  query: string;
+  total_matched: number;
+  truncated: number;
+  entries: DictionaryEntryItem[];
 }

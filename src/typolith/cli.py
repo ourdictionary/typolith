@@ -10,6 +10,7 @@ import re
 import socket
 import sys
 import threading
+import unicodedata
 import webbrowser
 from pathlib import Path
 
@@ -39,6 +40,7 @@ from typolith.proofread import (
     get_book_lm_status,
     learn_book_lexicon,
     link_book_notes,
+    parse_project_dictionary,
     set_book_lm_enabled,
     train_book_char_lm,
 )
@@ -684,6 +686,14 @@ def _cmd_batch(args: argparse.Namespace) -> int:
         exports["tei_lex0"] = export_project(
             proj, "tei-lex0", Path(args.export_tei_lex0), dehyphenate=args.dehyphenate
         )
+    if args.export_dict_json:
+        exports["dict_json"] = export_project(
+            proj, "dict-json", Path(args.export_dict_json), dehyphenate=args.dehyphenate
+        )
+    if args.export_dict_sqlite:
+        exports["dict_sqlite"] = export_project(
+            proj, "dict-sqlite", Path(args.export_dict_sqlite), dehyphenate=args.dehyphenate
+        )
     if args.export_html_reader:
         exports["html_reader"] = export_project(
             proj, "html-reader", Path(args.export_html_reader), dehyphenate=args.dehyphenate
@@ -720,6 +730,65 @@ def _cmd_dict_audit(args: argparse.Namespace) -> int:
         proj, alphabet_profile=args.alphabet, limit_entries=args.limit
     )
     print(json.dumps(report, ensure_ascii=False, indent=2))
+    return 0
+
+
+def _cmd_dictionary(args: argparse.Namespace) -> int:
+    proj = TypolithProject.open_project(Path(args.project))
+    dehyphen = not args.no_dehyphenate
+    parsed = parse_project_dictionary(
+        proj,
+        alphabet_profile=args.alphabet,
+        dehyphenate=dehyphen,
+    )
+    extra_exports: dict[str, object] = {}
+    if args.out_json:
+        extra_exports["dict_json"] = export_project(
+            proj, "dict-json", Path(args.out_json), dehyphenate=dehyphen
+        )
+    if args.out_sqlite:
+        extra_exports["dict_sqlite"] = export_project(
+            proj, "dict-sqlite", Path(args.out_sqlite), dehyphenate=dehyphen
+        )
+
+    def _fold(val: str) -> str:
+        decomp = unicodedata.normalize("NFKD", unicodedata.normalize("NFC", val))
+        return "".join(ch for ch in decomp if unicodedata.category(ch) != "Mn").lower()
+
+    q_norm = _fold(args.query.strip())
+    entries = parsed["entries"]
+    if q_norm:
+        entries = [
+            e
+            for e in entries
+            if q_norm in e["normalized_headword"]
+            or any(q_norm in _fold(v) for v in e["variants"])
+            or q_norm in _fold(e["raw_text"])
+        ]
+    shown = entries[: args.limit]
+    if args.json:
+        payload = {
+            **parsed,
+            "query": args.query,
+            "total_matched": len(entries),
+            "truncated": max(0, len(entries) - len(shown)),
+            "entries": shown,
+            "exports": extra_exports,
+        }
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+    else:
+        print(
+            f"Dictionary entries: {parsed['total_entries']} "
+            f"(matched={len(entries)}, grammar={parsed['with_grammar_labels']}, "
+            f"multi_senses={parsed['with_multiple_senses']}, citations={parsed['with_citations']}, "
+            f"cross_refs={parsed['with_cross_refs']})"
+        )
+        for e in shown:
+            vars_s = f" [{', '.join(e['variants'])}]" if e["variants"] else ""
+            grams_s = f" ({' '.join(e['grammar_labels'])})" if e["grammar_labels"] else ""
+            print(f"  {e['id']} {e['headword']}{vars_s}{grams_s} @ {e['page_id']}:{e['line_id']}")
+        if len(entries) > len(shown):
+            print(f"  ... ({len(entries) - len(shown)} more entries omitted)")
     return 0
 
 
@@ -1189,7 +1258,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_ex.add_argument(
         "--format",
         required=True,
-        choices=["pdf", "reprint-pdf", "alto", "tei", "tei-lex0", "docx", "markdown", "pagexml", "html-reader", "train-bundle"],
+        choices=["pdf", "reprint-pdf", "alto", "tei", "tei-lex0", "dict-json", "dict-sqlite", "docx", "markdown", "pagexml", "html-reader", "train-bundle"],
         help="Target export format",
     )
     p_ex.add_argument("--out", required=True, help="Output file or directory path")
@@ -1290,6 +1359,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_bat.add_argument("--export-md", default=None, help="Optional Markdown output path")
     p_bat.add_argument("--export-tei", default=None, help="Optional TEI P5 XML output path")
     p_bat.add_argument("--export-tei-lex0", default=None, help="Optional TEI Lex-0 dictionary XML output path")
+    p_bat.add_argument("--export-dict-json", default=None, help="Optional structured dictionary JSON output path")
+    p_bat.add_argument("--export-dict-sqlite", default=None, help="Optional structured dictionary SQLite FTS5 output path")
     p_bat.add_argument("--export-html-reader", default=None, help="Optional Offline HTML Reader .zip output path")
     p_bat.add_argument(
         "--dehyphenate",
@@ -1321,6 +1392,29 @@ def build_parser() -> argparse.ArgumentParser:
         help="Maximum detected headwords and anomalies to include in JSON output",
     )
     p_da.set_defaults(func=_cmd_dict_audit)
+
+    p_dp = sub.add_parser(
+        "dictionary",
+        help="Parse dictionary entries (headwords, variants, grammar, senses, citations, cross-refs) and export JSON/SQLite",
+    )
+    p_dp.add_argument("project", help="Existing Typolith project directory")
+    p_dp.add_argument(
+        "--alphabet",
+        choices=list(VALID_ALPHABET_PROFILES),
+        default="auto",
+        help="Historical alphabet profile (default: auto)",
+    )
+    p_dp.add_argument(
+        "--no-dehyphenate",
+        action="store_true",
+        help="Do not join end-of-line hyphenations when building entry text",
+    )
+    p_dp.add_argument("--query", default="", help="Optional diacritic-insensitive filter query")
+    p_dp.add_argument("--limit", type=int, default=50, help="Maximum entries to print (default: 50)")
+    p_dp.add_argument("--json", action="store_true", help="Output structured JSON to stdout")
+    p_dp.add_argument("--out-json", default=None, help="Write structured dictionary JSON to file")
+    p_dp.add_argument("--out-sqlite", default=None, help="Write indexed dictionary SQLite FTS5 DB to file")
+    p_dp.set_defaults(func=_cmd_dictionary)
 
     p_ds = sub.add_parser(
         "detect-styles",

@@ -5004,6 +5004,49 @@ kbd {
   line-height: 1.6;
 }
 
+.struct-entries-search {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 8px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  background: var(--surface-panel);
+  flex: 1 1 200px;
+  max-width: 300px;
+}
+
+.struct-entries-search input {
+  border: none;
+  background: transparent;
+  color: inherit;
+  font-size: 13px;
+  width: 100%;
+  outline: none;
+}
+
+.struct-dict-card {
+  align-items: flex-start;
+}
+
+.struct-dict-head {
+  flex-wrap: wrap;
+}
+
+.struct-dict-senses {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  font-size: 12.5px;
+  line-height: 1.45;
+  margin-top: 3px;
+}
+
+.struct-dict-cits,
+.struct-dict-xrs {
+  font-size: 12px;
+}
+
 /* ---------------- Multi-Format Parallel Page View ---------------- */
 
 .preview-format-picker {

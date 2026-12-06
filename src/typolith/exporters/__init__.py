@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from .alto import build_alto_tree, export_alto
+from .dict_export import export_dictionary_json, export_dictionary_sqlite
 from .docx_export import export_docx
 from .html_reader import export_html_reader
 from .markdown import export_markdown, format_line_markdown
@@ -56,6 +57,14 @@ def export_project(
         return export_tei_xml(project, out_path=out_path, page_ids=page_ids, dehyphenate=dehyphenate)
     if key in {"tei-lex0", "lex0"}:
         return export_tei_lex0(project, out_path=out_path, page_ids=page_ids, dehyphenate=dehyphenate)
+    if key in {"dict-json", "dictionary-json"}:
+        return export_dictionary_json(
+            project, out_path=out_path, page_ids=page_ids, dehyphenate=dehyphenate
+        )
+    if key in {"dict-sqlite", "dictionary-sqlite", "sqlite"}:
+        return export_dictionary_sqlite(
+            project, out_path=out_path, page_ids=page_ids, dehyphenate=dehyphenate
+        )
     if key in {"html-reader", "html", "reader"}:
         return export_html_reader(project, out_path=out_path, page_ids=page_ids, dehyphenate=dehyphenate)
     if key == "docx":
@@ -81,6 +90,8 @@ __all__ = [
     "build_alto_tree",
     "build_page_preview",
     "export_alto",
+    "export_dictionary_json",
+    "export_dictionary_sqlite",
     "export_docx",
     "export_html_reader",
     "export_markdown",

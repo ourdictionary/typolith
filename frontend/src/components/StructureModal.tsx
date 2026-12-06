@@ -2,9 +2,12 @@ import {
   AlertTriangle,
   BookA,
   BookMarked,
+  BookOpen,
   CheckCircle2,
   Columns2,
+  Download,
   RefreshCw,
+  Search,
   Sparkles,
   StickyNote,
   WrapText,
@@ -23,6 +26,7 @@ import type {
   DetectStylesResponse,
   DictionaryAlphabetProfile,
   DictionaryAuditResponse,
+  DictionaryEntriesResponse,
   LangCode,
   PageNoteLinksResponse,
   SplitSpreadsResponse,
@@ -30,7 +34,7 @@ import type {
 import { CustomSelect, type SelectOption } from "./CustomSelect";
 import { ModalFrame } from "./Modals";
 
-type StructureTab = "alphabet" | "dehyphen" | "styles" | "lexicon" | "spreads" | "notes";
+type StructureTab = "alphabet" | "entries" | "dehyphen" | "styles" | "lexicon" | "spreads" | "notes";
 
 interface StructureModalProps {
   t: Messages;
@@ -55,6 +59,9 @@ export function StructureModal({
   const [alphabet, setAlphabet] = useState<DictionaryAlphabetProfile>("auto");
   const [showAllHeadwords, setShowAllHeadwords] = useState(false);
   const [auditData, setAuditData] = useState<DictionaryAuditResponse | null>(null);
+  const [entriesQuery, setEntriesQuery] = useState("");
+  const [entriesData, setEntriesData] = useState<DictionaryEntriesResponse | null>(null);
+  const [dictExportBusy, setDictExportBusy] = useState(false);
   const [dehyphData, setDehypData] = useState<DehyphenatedPageResponse | null>(null);
   const [analyzeVisual, setAnalyzeVisual] = useState(true);
   const [useBookGrammar, setUseBookGrammar] = useState(true);
@@ -102,6 +109,60 @@ export function StructureModal({
       setLoading(false);
     }
   }, [lang]);
+
+  const loadEntries = useCallback(
+    async (profile: DictionaryAlphabetProfile, query: string) => {
+      setLoading(true);
+      setError(null);
+      try {
+        const res = await fetch(
+          apiUrl(
+            `/api/project/dictionary-entries?alphabet=${encodeURIComponent(profile)}&dehyphenate=true&q=${encodeURIComponent(query)}&limit=150`
+          )
+        );
+        if (!res.ok) throw await extractApiError(res, lang, "structure");
+        setEntriesData((await res.json()) as DictionaryEntriesResponse);
+      } catch (err) {
+        setError(formatUserError(err, lang, "structure"));
+      } finally {
+        setLoading(false);
+      }
+    },
+    [lang]
+  );
+
+  const downloadDictionaryExport = useCallback(
+    async (fmt: "dict-json" | "dict-sqlite") => {
+      setDictExportBusy(true);
+      setError(null);
+      try {
+        const res = await fetch(apiUrl("/api/export"), {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ format: fmt, dehyphenate: true }),
+        });
+        if (!res.ok) throw await extractApiError(res, lang, "export");
+        const blob = await res.blob();
+        const disp = res.headers.get("Content-Disposition") ?? "";
+        const match = /filename="([^"]+)"/.exec(disp);
+        const filename =
+          match?.[1] ?? (fmt === "dict-json" ? "dictionary.json" : "dictionary.sqlite");
+        const url = URL.createObjectURL(blob);
+        const anchor = document.createElement("a");
+        anchor.href = url;
+        anchor.download = filename;
+        document.body.appendChild(anchor);
+        anchor.click();
+        anchor.remove();
+        URL.revokeObjectURL(url);
+      } catch (err) {
+        setError(formatUserError(err, lang, "export"));
+      } finally {
+        setDictExportBusy(false);
+      }
+    },
+    [lang]
+  );
 
   const loadDehyphen = useCallback(async (pageId: string) => {
     setLoading(true);
@@ -356,6 +417,8 @@ export function StructureModal({
   useEffect(() => {
     if (tab === "alphabet") {
       void loadAudit(alphabet);
+    } else if (tab === "entries") {
+      void loadEntries(alphabet, entriesQuery);
     } else if (tab === "dehyphen" && activePageId) {
       void loadDehyphen(activePageId);
     } else if (tab === "lexicon") {
@@ -365,7 +428,18 @@ export function StructureModal({
     } else if (tab === "notes" && activePageId) {
       void loadNoteLinks(activePageId);
     }
-  }, [tab, alphabet, activePageId, loadAudit, loadDehyphen, loadLexicon, loadSpreads, loadNoteLinks]);
+  }, [
+    tab,
+    alphabet,
+    entriesQuery,
+    activePageId,
+    loadAudit,
+    loadEntries,
+    loadDehyphen,
+    loadLexicon,
+    loadSpreads,
+    loadNoteLinks,
+  ]);
 
   return (
     <ModalFrame title={t.structureTitle} subtitle={t.structureSub} onClose={onClose} wide>
@@ -379,6 +453,16 @@ export function StructureModal({
         >
           <BookA size={14} />
           <span>{t.structTabAlphabet}</span>
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={tab === "entries"}
+          className={tab === "entries" ? "filter-pill active" : "filter-pill"}
+          onClick={() => setTab("entries")}
+        >
+          <BookOpen size={14} />
+          <span>{t.structTabEntries}</span>
         </button>
         <button
           type="button"
@@ -539,6 +623,154 @@ export function StructureModal({
                   ))
                 )}
               </div>
+            </>
+          )}
+        </div>
+      )}
+
+      {tab === "entries" && (
+        <div className="struct-panel">
+          <div className="struct-toolbar">
+            <label className="struct-select-wrap">
+              <span>{t.structAlphaLabel}</span>
+              <CustomSelect
+                size="sm"
+                value={alphabet}
+                options={alphabetOptions}
+                onChange={setAlphabet}
+                ariaLabel={t.structAlphaLabel}
+              />
+            </label>
+            <div className="struct-entries-search">
+              <Search size={14} />
+              <input
+                type="search"
+                value={entriesQuery}
+                placeholder={t.structEntriesSearch}
+                onChange={(e) => setEntriesQuery(e.target.value)}
+              />
+            </div>
+            <div className="struct-actions">
+              <button
+                type="button"
+                className="tb-btn"
+                disabled={dictExportBusy}
+                onClick={() => void downloadDictionaryExport("dict-json")}
+              >
+                <Download size={14} />
+                <span>{t.structEntriesExportJson}</span>
+              </button>
+              <button
+                type="button"
+                className="tb-btn"
+                disabled={dictExportBusy}
+                onClick={() => void downloadDictionaryExport("dict-sqlite")}
+              >
+                <Download size={14} />
+                <span>{t.structEntriesExportSqlite}</span>
+              </button>
+            </div>
+          </div>
+
+          {entriesData && (
+            <>
+              <div className="struct-kpis">
+                <span className="struct-kpi">
+                  <strong>{entriesData.total_entries}</strong> {t.structHeadwordsLabel}
+                </span>
+                <span className="struct-kpi">
+                  <strong>{entriesData.with_grammar_labels}</strong> {t.structEntriesGrammarKpi}
+                </span>
+                <span className="struct-kpi ok">
+                  <strong>{entriesData.with_multiple_senses}</strong> {t.structEntriesMultiSenseKpi}
+                </span>
+                <span className="struct-kpi ok">
+                  <strong>{entriesData.with_citations}</strong> {t.structEntriesCitationsKpi}
+                </span>
+                <span className="struct-kpi">
+                  <strong>{entriesData.with_cross_refs}</strong> {t.structEntriesCrossRefKpi}
+                </span>
+              </div>
+
+              {entriesData.entries.length === 0 ? (
+                <div className="struct-ok-box">{t.structEntriesEmpty}</div>
+              ) : (
+                <div className="struct-list">
+                  {entriesData.entries.map((entry) => (
+                    <div key={entry.id} className="struct-row struct-dict-card">
+                      <div className="struct-row-main">
+                        <div className="struct-row-title struct-dict-head">
+                          <strong className="archival-text">{entry.headword}</strong>
+                          {entry.variants.length > 0 && (
+                            <span className="muted archival-text">
+                              ({entry.variants.join(", ")})
+                            </span>
+                          )}
+                          {entry.grammar_labels.map((lbl, li) => (
+                            <span key={`${entry.id}-g-${li}`} className="cluster-reason-tag">
+                              {lbl}
+                            </span>
+                          ))}
+                          {entry.is_cross_ref_only && (
+                            <span className="cluster-reason-tag">
+                              {t.structEntriesCrossRefTag}
+                            </span>
+                          )}
+                          <span className="muted mono-num">
+                            {entry.page_id === entry.end_page_id
+                              ? entry.page_id
+                              : `${entry.page_id}–${entry.end_page_id}`}
+                          </span>
+                        </div>
+                        <div className="struct-dict-senses">
+                          {entry.senses.map((sense, si) => (
+                            <div key={`${entry.id}-s-${si}`} className="struct-dict-sense">
+                              {entry.senses.length > 1 && (
+                                <strong className="mono-num">{sense.index}.</strong>
+                              )}{" "}
+                              <span className="archival-text">{sense.definition}</span>
+                              {sense.citations.length > 0 && (
+                                <span className="struct-dict-cits muted archival-text">
+                                  {" "}
+                                  [
+                                  {sense.citations
+                                    .map((c) =>
+                                      c.source
+                                        ? c.quote
+                                          ? `«${c.quote}» (${c.source})`
+                                          : c.source
+                                        : `«${c.quote}»`
+                                    )
+                                    .join("; ")}
+                                  ]
+                                </span>
+                              )}
+                            </div>
+                          ))}
+                          {entry.cross_refs.length > 0 && (
+                            <div className="struct-dict-xrs muted archival-text">
+                              →{" "}
+                              {entry.cross_refs
+                                .map((xr) => `${xr.marker} ${xr.target}`)
+                                .join(" · ")}
+                            </div>
+                          )}
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        className="mini-link-btn"
+                        onClick={() => {
+                          onJumpLine(entry.page_id, entry.line_id);
+                          onClose();
+                        }}
+                      >
+                        {t.accuracyJumpBtn}
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
             </>
           )}
         </div>

@@ -21,6 +21,10 @@ from typolith.proofread.clusters import (
     tokenize_words,
     word_skeleton,
 )
+from typolith.proofread.dictionary import (
+    parse_dictionary_entries,
+    parse_project_dictionary,
+)
 from typolith.proofread.links import (
     link_book_notes,
     link_page_notes,
@@ -78,6 +82,8 @@ __all__ = [
     "link_book_notes",
     "link_page_notes",
     "load_active_book_lm",
+    "parse_dictionary_entries",
+    "parse_project_dictionary",
     "reconstruct_table_region",
     "resolve_alphabet_profile",
     "set_book_lm_enabled",

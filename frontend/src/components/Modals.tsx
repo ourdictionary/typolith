@@ -278,9 +278,25 @@ const EXPORT_CARDS: Array<{
     id: "tei-lex0",
     title: "TEI Lex-0",
     ext: ".lex0.tei.xml",
-    descRu: "Структурированный XML словаря (<entry>/<form>/<orth>/<sense>) и зоны.",
-    descEn: "Structured dictionary TEI Lex-0 XML (<entry>/<form>/<orth>/<sense>) with zones.",
+    descRu: "Структурированный XML словаря (<entry>/<form>/<gramGrp>/<sense>) и зоны.",
+    descEn: "Structured dictionary TEI Lex-0 XML (<entry>/<form>/<gramGrp>/<sense>) with zones.",
     Icon: BookOpen,
+  },
+  {
+    id: "dict-json",
+    title: "Dictionary JSON",
+    ext: ".json",
+    descRu: "Разобранные статьи словаря: леммы, пометы, значения, цитаты и отсылки.",
+    descEn: "Parsed dictionary entries JSON: lemmas, labels, senses, citations, and cross-refs.",
+    Icon: FileCode2,
+  },
+  {
+    id: "dict-sqlite",
+    title: "Dictionary SQLite",
+    ext: ".sqlite",
+    descRu: "База SQLite с полнотекстовым индексом FTS5 по статьям и цитатам.",
+    descEn: "Indexed SQLite database with FTS5 full-text search across entries and citations.",
+    Icon: FileSpreadsheet,
   },
   {
     id: "docx",
@@ -466,6 +482,8 @@ export function ExportModal({
         selected === "docx" ||
         selected === "tei" ||
         selected === "tei-lex0" ||
+        selected === "dict-json" ||
+        selected === "dict-sqlite" ||
         selected === "html-reader") && (
         <label className="checkbox-field">
           <input
@@ -497,6 +515,8 @@ export function ExportModal({
                     selected === "docx" ||
                     selected === "tei" ||
                     selected === "tei-lex0" ||
+                    selected === "dict-json" ||
+                    selected === "dict-sqlite" ||
                     selected === "html-reader"
                   ? { dehyphenate }
                   : undefined
