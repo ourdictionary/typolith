@@ -8,6 +8,11 @@ import numpy as np
 
 from typolith.engines.layout_onnx import (
     PAGE_FRAME_CHANNEL_IDX,
+    REGION_CLASSES,
+    _assign_lines_reading_order,
+    _detect_vertical_separators,
+    _split_wide_or_multi_row_component,
+    _stitch_collinear_baselines,
     resolve_default_layout_model_path,
     vectorize_layout,
 )
@@ -232,3 +237,105 @@ def test_vectorize_layout_filters_weak_tiny_dust_speck() -> None:
     )
     assert len(out["lines"]) == 1
     assert out["lines"][0]["y_med"] > 40
+
+
+def test_detect_vertical_separators_bridges_small_gaps_without_specks() -> None:
+    gh, gw = 100, 60
+    sep = np.zeros((gh, gw), dtype=np.float32)
+    # Dashed/fragmented vertical column separator around x=30 with 3px gaps <= max_vgap (5)
+    sep[15:24, 30] = 0.70
+    sep[27:36, 30] = 0.72
+    sep[39:49, 30] = 0.68
+    # Two unrelated distant noise specks at x=10 separated by 40 rows (must NOT bridge)
+    sep[10:12, 10] = 0.80
+    sep[52:54, 10] = 0.80
+
+    barrier, vert_boxes = _detect_vertical_separators(sep, gh, gw)
+    assert len(vert_boxes) == 1
+    vx0, vy0, vx1, vy1 = vert_boxes[0]
+    assert 29 <= vx0 <= 30 and 30 <= vx1 <= 31
+    assert vy0 <= 15 and vy1 >= 48
+    assert bool(barrier[30, 30])
+    assert not bool(barrier[10, 10])
+
+
+def test_stitch_collinear_baselines_blocks_asymmetric_endpoints_and_sep() -> None:
+    gh, gw = 30, 60
+    barrier = np.zeros((gh, gw), dtype=bool)
+    p_start = np.zeros((gh, gw), dtype=np.float32)
+    p_end = np.zeros((gh, gw), dtype=np.float32)
+    p_sep = np.zeros((gh, gw), dtype=np.float32)
+
+    # Case 1: Asymmetric strong end (0.85) + weak start (0.30) across a 3px gap at y=10
+    p_end[10, 24] = 0.85
+    p_start[10, 28] = 0.30
+    items_asym = [
+        {"grid_pts": [(5.0, 10.5), (24.0, 10.5)], "region_type": "paragraph", "x0": 5.0, "x1": 25.0, "y_med": 10.0, "rubric_votes": 0.0, "rubric_count": 10, "base_score": 0.9},
+        {"grid_pts": [(28.0, 10.5), (50.0, 10.5)], "region_type": "paragraph", "x0": 28.0, "x1": 51.0, "y_med": 10.0, "rubric_votes": 0.0, "rubric_count": 10, "base_score": 0.9},
+    ]
+    res_asym = _stitch_collinear_baselines(items_asym, barrier, p_start, p_end, p_sep=p_sep)
+    assert len(res_asym) == 2
+
+    # Case 2: Separator response >= 0.30 inside the gap blocks stitching even with low endpoints
+    p_end2 = np.zeros((gh, gw), dtype=np.float32)
+    p_start2 = np.zeros((gh, gw), dtype=np.float32)
+    p_sep[20, 26] = 0.38
+    items_sep = [
+        {"grid_pts": [(5.0, 20.5), (24.0, 20.5)], "region_type": "paragraph", "x0": 5.0, "x1": 25.0, "y_med": 20.0, "rubric_votes": 0.0, "rubric_count": 10, "base_score": 0.9},
+        {"grid_pts": [(28.0, 20.5), (50.0, 20.5)], "region_type": "paragraph", "x0": 28.0, "x1": 51.0, "y_med": 20.0, "rubric_votes": 0.0, "rubric_count": 10, "base_score": 0.9},
+    ]
+    res_sep = _stitch_collinear_baselines(items_sep, barrier, p_start2, p_end2, p_sep=p_sep)
+    assert len(res_sep) == 2
+
+
+def test_split_wide_component_splits_on_separator_plus_single_endpoint() -> None:
+    gh, gw = 30, 80
+    p_base = np.zeros((gh, gw), dtype=np.float32)
+    p_start = np.zeros((gh, gw), dtype=np.float32)
+    p_end = np.zeros((gh, gw), dtype=np.float32)
+    p_sep = np.zeros((gh, gw), dtype=np.float32)
+
+    p_base[14, 10:70] = 0.88
+    p_sep[14, 40] = 0.55
+    p_start[14, 42] = 0.72  # single-sided endpoint + local sep signal
+    ys, xs = np.nonzero(p_base >= 0.40)
+
+    parts = _split_wide_or_multi_row_component(ys, xs, p_base, p_start, p_end, p_sep=p_sep)
+    assert len(parts) == 2
+
+
+def test_assign_lines_reading_order_uses_majority_vote_region_type() -> None:
+    def _mk_line(lid: str, rtype: str, y: int) -> dict:
+        return {
+            "id": lid,
+            "region_type": rtype,
+            "baseline": [(50, y), (450, y)],
+            "polygon": [(50, y - 16), (450, y - 16), (450, y + 6), (50, y + 6)],
+            "roof_pts": [16.0, 16.0],
+            "desc_pts": [6.0, 6.0],
+            "roof_avg": 16.0,
+            "desc_avg": 6.0,
+            "x0": 50,
+            "x1": 450,
+            "x_mid": 250.0,
+            "y_med": float(y),
+            "rubric_ratio": 0.0,
+        }
+
+    # First line is a stray 'heading', followed by 4 'table' lines -> group must become 'table'
+    lines = [
+        _mk_line("l1", "heading", 100),
+        _mk_line("l2", "table", 140),
+        _mk_line("l3", "table", 180),
+        _mk_line("l4", "table", 220),
+        _mk_line("l5", "table", 260),
+    ]
+    _, _, regs = _assign_lines_reading_order(lines, page_w=500, page_h=600, vert_seps_orig=[])
+    assert len(regs) == 1
+    assert regs[0]["region_type"] == "table"
+
+
+def test_bundled_default_layout_model_resolves_to_v3(monkeypatch) -> None:
+    monkeypatch.delenv("TYPOLITH_LAYOUT_MODEL", raising=False)
+    resolved = resolve_default_layout_model_path()
+    assert resolved is not None and resolved.name == "typolith_layout_v3.onnx"

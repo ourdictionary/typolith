@@ -1,0 +1,77 @@
+{
+  "model_id": "typolith-layout-v3",
+  "arch": "mobilenetv3_large_fpn_v32",
+  "format": "onnx",
+  "in_channels": 3,
+  "color_space": "RGB",
+  "norm_mean": [
+    0.5,
+    0.5,
+    0.5
+  ],
+  "norm_std": [
+    0.5,
+    0.5,
+    0.5
+  ],
+  "max_side": 1280,
+  "input_multiple": 32,
+  "out_stride": 4,
+  "geom_scale_px": 64.0,
+  "line_channels": [
+    "baseline",
+    "line_start",
+    "line_end",
+    "line_body"
+  ],
+  "geom_channels": [
+    "roof_up",
+    "desc_down"
+  ],
+  "region_classes": [
+    "paragraph",
+    "heading",
+    "header",
+    "page-number",
+    "marginalia",
+    "footnote",
+    "drop-capital",
+    "ornament",
+    "table",
+    "separator"
+  ],
+  "region_channels": [
+    "paragraph",
+    "heading",
+    "header",
+    "page-number",
+    "marginalia",
+    "footnote",
+    "drop-capital",
+    "ornament",
+    "table",
+    "separator",
+    "rubric",
+    "page_frame"
+  ],
+  "extra": {
+    "onnx": {
+      "arch": "mobilenetv3_large_fpn_v32",
+      "epoch": 18,
+      "params": 3062642,
+      "onnx_fp32": "mobilenetv3_large_fpn_v32.onnx",
+      "fp32_mb": 11.69,
+      "op_count": 246,
+      "has_expand": false,
+      "raw_max_abs_diff": 0.000906,
+      "raw_mean_abs_diff": 3.854e-05,
+      "prob_or_geom_max_abs_diff": 0.000178,
+      "prob_or_geom_mean_abs_diff": 1.19e-06,
+      "per_head_raw_max": {
+        "line_logits": 0.000565,
+        "geom_pred": 6.3e-05,
+        "region_logits": 0.000906
+      }
+    }
+  }
+}

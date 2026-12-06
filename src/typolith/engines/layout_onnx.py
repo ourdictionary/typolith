@@ -6,6 +6,7 @@ import importlib.util
 import json
 import math
 import os
+from collections import Counter
 from pathlib import Path
 from typing import Any
 
@@ -297,14 +298,31 @@ def _detect_vertical_separators(
     grid_w: int,
     min_height_frac: float = 0.18,
 ) -> tuple[np.ndarray, list[tuple[int, int, int, int]]]:
-    sep_mask = sep_probs >= 0.40
-    labels, n_cc = connected_components_2d(sep_mask)
+    vert_raw = sep_probs >= 0.36
+    vert_col = vert_raw.copy()
+    max_vgap = max(4, int(round(grid_h * 0.05)))
+    for x in range(grid_w):
+        ys = np.flatnonzero(vert_raw[:, x])
+        if len(ys) == 0:
+            continue
+        for k in range(len(ys) - 1):
+            if ys[k + 1] - ys[k] <= max_vgap:
+                vert_col[ys[k] : ys[k + 1] + 1, x] = True
+        near_col = vert_raw[:, max(0, x - 1) : min(grid_w, x + 2)].any(axis=1)
+        for y0 in ys.tolist():
+            hi = min(grid_h, y0 + max_vgap + 1)
+            ys_near = np.flatnonzero(near_col[y0 + 1 : hi])
+            if len(ys_near) > 0:
+                y1 = y0 + 1 + int(ys_near[-1])
+                vert_col[y0 : y1 + 1, x] = True
+
+    v_labels, v_n_cc = connected_components_2d(vert_col)
     vert_boxes: list[tuple[int, int, int, int]] = []
-    barrier = np.zeros_like(sep_mask, dtype=bool)
+    barrier = np.zeros_like(vert_raw, dtype=bool)
     min_h = max(6, int(round(grid_h * min_height_frac)))
 
-    for cid in range(1, n_cc + 1):
-        ys, xs = np.nonzero(labels == cid)
+    for cid in range(1, v_n_cc + 1):
+        ys, xs = np.nonzero(v_labels == cid)
         if len(ys) == 0:
             continue
         x0, x1 = int(xs.min()), int(xs.max())
@@ -312,9 +330,23 @@ def _detect_vertical_separators(
         bw = x1 - x0 + 1
         bh = y1 - y0 + 1
         if bh >= min_h and bh > bw * 2.5:
-            vert_boxes.append((x0, y0, x1, y1))
-            barrier[y0 : y1 + 1, max(0, x0 - 1) : min(grid_w, x1 + 2)] = True
-        elif bw >= max(8, int(round(grid_w * 0.15))) and bw > bh * 2.5:
+            active_rows = int((sep_probs[y0 : y1 + 1, x0 : x1 + 1].max(axis=1) >= 0.30).sum())
+            if active_rows >= max(6, int(round(0.45 * bh))):
+                vert_boxes.append((x0, y0, x1, y1))
+                barrier[y0 : y1 + 1, max(0, x0 - 1) : min(grid_w, x1 + 2)] = True
+
+    sep_mask = sep_probs >= 0.40
+    h_labels, h_n_cc = connected_components_2d(sep_mask)
+    min_w = max(8, int(round(grid_w * 0.15)))
+    for cid in range(1, h_n_cc + 1):
+        ys, xs = np.nonzero(h_labels == cid)
+        if len(ys) == 0:
+            continue
+        x0, x1 = int(xs.min()), int(xs.max())
+        y0, y1 = int(ys.min()), int(ys.max())
+        bw = x1 - x0 + 1
+        bh = y1 - y0 + 1
+        if bw >= min_w and bw > bh * 2.5:
             barrier[max(0, y0) : min(grid_h, y1 + 1), x0 : x1 + 1] = True
     return barrier, vert_boxes
 
@@ -325,6 +357,7 @@ def _split_wide_or_multi_row_component(
     p_base: np.ndarray | None = None,
     p_start: np.ndarray | None = None,
     p_end: np.ndarray | None = None,
+    p_sep: np.ndarray | None = None,
 ) -> list[tuple[np.ndarray, np.ndarray]]:
     x_min, x_max = int(xs.min()), int(xs.max())
     y_min, y_max = int(ys.min()), int(ys.max())
@@ -341,9 +374,12 @@ def _split_wide_or_multi_row_component(
                 continue
             col_ys = ys[col_m]
             b_val = float(p_base[col_ys, x].max())
-            e_near = float(p_end[y_lo:y_hi, max(0, x - 2) : x + 1].max())
-            s_near = float(p_start[y_lo:y_hi, x : min(gw, x + 3)].max())
-            if e_near >= 0.55 and s_near >= 0.55 and b_val < 0.65:
+            e_near = float(p_end[y_lo:y_hi, max(0, x - 3) : x + 1].max())
+            s_near = float(p_start[y_lo:y_hi, x : min(gw, x + 4)].max())
+            sep_near = float(p_sep[y_lo:y_hi, max(0, x - 1) : min(gw, x + 2)].max()) if p_sep is not None else 0.0
+            if (e_near >= 0.55 and s_near >= 0.55 and b_val < 0.70) or (
+                sep_near >= 0.45 and (e_near >= 0.35 or s_near >= 0.35)
+            ):
                 if not cut_xs or (x - cut_xs[-1]) >= 8:
                     cut_xs.append(x)
         if cut_xs:
@@ -353,7 +389,7 @@ def _split_wide_or_multi_row_component(
                 sel = (xs > prev_x) & (xs < cx)
                 if int(sel.sum()) >= 2:
                     parts.extend(
-                        _split_wide_or_multi_row_component(ys[sel], xs[sel], p_base, p_start, p_end)
+                        _split_wide_or_multi_row_component(ys[sel], xs[sel], p_base, p_start, p_end, p_sep)
                     )
                 prev_x = cx
             if parts:
@@ -410,6 +446,7 @@ def _stitch_collinear_baselines(
     barrier_grid: np.ndarray,
     p_start: np.ndarray,
     p_end: np.ndarray,
+    p_sep: np.ndarray | None = None,
 ) -> list[dict[str, Any]]:
     if len(items) < 2:
         return items
@@ -444,12 +481,20 @@ def _stitch_collinear_baselines(
                     if gx1 >= gx0 and np.any(barrier_grid[max(0, gy - 1) : min(gh, gy + 2), gx0 : gx1 + 1]):
                         continue
                     end_peak = float(
-                        p_end[max(0, gy - 1) : min(gh, gy + 2), max(0, gx0 - 1) : min(gw, gx0 + 2)].max()
+                        p_end[max(0, gy - 2) : min(gh, gy + 3), max(0, gx0 - 3) : min(gw, gx0 + 2)].max()
                     )
                     start_peak = float(
-                        p_start[max(0, gy - 1) : min(gh, gy + 2), max(0, gx1 - 1) : min(gw, gx1 + 2)].max()
+                        p_start[max(0, gy - 2) : min(gh, gy + 3), max(0, gx1 - 1) : min(gw, gx1 + 4)].max()
                     )
-                    if end_peak >= 0.60 and start_peak >= 0.60:
+                    if end_peak >= 0.45 and start_peak >= 0.45:
+                        continue
+                    if max(end_peak, start_peak) >= 0.68 and min(end_peak, start_peak) >= 0.25:
+                        continue
+                    if (
+                        p_sep is not None
+                        and gx1 >= gx0
+                        and float(p_sep[max(0, gy - 1) : min(gh, gy + 2), gx0 : gx1 + 1].max()) >= 0.30
+                    ):
                         continue
                     cur = {
                         **cur,
@@ -695,7 +740,10 @@ def _assign_lines_reading_order(
             pts_all = [pt for ln in group_lines for pt in ln["polygon"]]
             xs_r = [p[0] for p in pts_all]
             ys_r = [p[1] for p in pts_all]
-            rtype = default_type or group_lines[0]["region_type"]
+            if default_type is not None:
+                rtype = default_type
+            else:
+                rtype = Counter(ln["region_type"] for ln in group_lines).most_common(1)[0][0]
             regions_out.append(
                 {
                     "id": f"r{reg_counter}",
@@ -839,7 +887,7 @@ def vectorize_layout(
         ys, xs = np.nonzero(labels == cid)
         if len(ys) < 2:
             continue
-        sub_ccs = _split_wide_or_multi_row_component(ys, xs, p_base, p_start, p_end)
+        sub_ccs = _split_wide_or_multi_row_component(ys, xs, p_base, p_start, p_end, p_sep=sep_probs)
         for sys_, sxs_ in sub_ccs:
             gw_cc = int(sxs_.max()) - int(sxs_.min()) + 1
             if gw_cc < 2:
@@ -875,6 +923,7 @@ def vectorize_layout(
         barrier_grid=barrier,
         p_start=p_start,
         p_end=p_end,
+        p_sep=sep_probs,
     )
 
     pre_lines: list[dict[str, Any]] = []
