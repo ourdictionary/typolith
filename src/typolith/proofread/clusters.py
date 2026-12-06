@@ -12,7 +12,7 @@ from typolith.proofread.structure import _should_join_hyphen
 if TYPE_CHECKING:
     from typolith.storage.project import TypolithProject
 
-VALID_CLUSTER_FILTERS = ("suspect", "typos", "variants", "low_conf", "rare", "all")
+VALID_CLUSTER_FILTERS = ("suspect", "typos", "variants", "low_conf", "rare", "disputed", "all")
 
 _OCR_CONFUSION_PAIRS: tuple[tuple[str, str], ...] = (
     ("б", "в"),
@@ -812,5 +812,285 @@ def apply_word_cluster_batch(
         "lines_changed": lines_changed,
         "occurrences_replaced": occurrences_replaced,
         "skipped_verified": skipped_verified,
+        "stats": project.index.get_stats(),
+    }
+
+
+def estimate_word_crop_box(
+    line: Any,
+    start_char: int,
+    end_char: int,
+    *,
+    page_width: int,
+    page_height: int,
+    pad_x: int = 8,
+    pad_y: int = 4,
+) -> tuple[int, int, int, int] | None:
+    """Estimate exact page-coordinate crop box `[x0, y0, x1, y1]` for a token span on `line`."""
+    pts = list(getattr(line, "polygon", None) or getattr(line, "baseline", None) or [])
+    if not pts or page_width <= 0 or page_height <= 0:
+        return None
+    xs = [int(p[0]) for p in pts]
+    ys = [int(p[1]) for p in pts]
+    lx0, lx1 = min(xs), max(xs)
+    ly0, ly1 = min(ys), max(ys)
+    if lx1 <= lx0:
+        lx1 = min(page_width, lx0 + 16)
+    if ly1 <= ly0:
+        ly1 = min(page_height, ly0 + 16)
+
+    text = str(getattr(line, "text", "") or "")
+    n_ch = max(1, len(text))
+    s_idx = max(0, min(n_ch - 1, int(start_char)))
+    e_idx = max(s_idx + 1, min(n_ch, int(end_char)))
+
+    char_pos = getattr(line, "char_positions", None)
+    if isinstance(char_pos, list) and len(char_pos) == len(text) and len(text) > 0:
+        span_w = max(1.0, float(lx1 - lx0))
+        step_half = 0.5 / float(n_ch)
+        f0 = max(0.0, float(char_pos[s_idx]) - step_half)
+        f1 = min(1.0, float(char_pos[e_idx - 1]) + step_half)
+        wx0 = int(round(lx0 + f0 * span_w))
+        wx1 = int(round(lx0 + max(f0 + 0.02, f1) * span_w))
+    else:
+        span_w = max(1.0, float(lx1 - lx0))
+        wx0 = int(round(lx0 + (float(s_idx) / float(n_ch)) * span_w))
+        wx1 = int(round(lx0 + (float(e_idx) / float(n_ch)) * span_w))
+
+    x0 = max(0, wx0 - max(0, int(pad_x)))
+    x1 = min(int(page_width), max(x0 + 8, wx1 + max(0, int(pad_x))))
+    y0 = max(0, ly0 - max(0, int(pad_y)))
+    y1 = min(int(page_height), max(y0 + 8, ly1 + max(0, int(pad_y))))
+    return (x0, y0, x1, y1)
+
+
+def build_disputed_proofread_cards(
+    project: TypolithProject,
+    *,
+    max_cards: int = 50,
+    max_occurrences_per_card: int = 24,
+) -> dict[str, Any]:
+    """Group uncertain / disputed word forms book-wide into visual review cards with crop boxes."""
+    word_counts: Counter[str] = Counter()
+    verified_counts: Counter[str] = Counter()
+    skel_to_words: dict[str, set[str]] = defaultdict(set)
+    occurrences_by_word: dict[str, list[dict[str, Any]]] = defaultdict(list)
+
+    for pid in project.manifest.pages:
+        page = project.get_page(pid)
+        for reg in sorted(page.regions, key=lambda r: r.reading_order):
+            for ln in sorted(reg.lines, key=lambda item: item.reading_order):
+                if not ln.text:
+                    continue
+                is_flagged = ln.status in ("disagree", "low_conf")
+                edit_words = {
+                    str(ed.replacement)
+                    for ed in (ln.lexical_edits or [])
+                    if getattr(ed, "replacement", "")
+                }
+                for tok, start, end in tokenize_words(ln.text):
+                    word_counts[tok] += 1
+                    skel = word_skeleton(tok)
+                    if skel and not skel.isdigit():
+                        skel_to_words[skel].add(tok)
+                    if ln.status == "verified":
+                        verified_counts[tok] += 1
+                    if is_flagged or tok in edit_words or ln.status == "verified":
+                        box = estimate_word_crop_box(
+                            ln,
+                            start,
+                            end,
+                            page_width=page.width,
+                            page_height=page.height,
+                        )
+                        occurrences_by_word[tok].append(
+                            {
+                                "page_id": page.id,
+                                "page_index": page.index,
+                                "line_id": ln.id,
+                                "text": ln.text,
+                                "conf": ln.conf,
+                                "status": ln.status,
+                                "start": start,
+                                "end": end,
+                                "crop_box": list(box) if box is not None else None,
+                                "crop_url": f"/api/pages/{page.id}/lines/{ln.id}/crop.png",
+                            }
+                        )
+
+    # Also include low-frequency unflagged variants close to a strong canonical spelling
+    unflagged_variants: set[str] = set()
+    for skel, ws in skel_to_words.items():
+        if len(ws) < 2:
+            continue
+        strongest = max(ws, key=lambda w: (verified_counts[w] > 0, word_counts[w], w))
+        for w in ws:
+            if w != strongest and word_counts[w] <= 3 and word_counts[strongest] >= max(3, word_counts[w] * 2):
+                unflagged_variants.add(w)
+    if unflagged_variants:
+        for pid in project.manifest.pages:
+            page = project.get_page(pid)
+            for reg in sorted(page.regions, key=lambda r: r.reading_order):
+                for ln in sorted(reg.lines, key=lambda item: item.reading_order):
+                    if not ln.text or ln.status in ("disagree", "low_conf", "verified"):
+                        continue
+                    for tok, start, end in tokenize_words(ln.text):
+                        if tok not in unflagged_variants:
+                            continue
+                        box = estimate_word_crop_box(
+                            ln,
+                            start,
+                            end,
+                            page_width=page.width,
+                            page_height=page.height,
+                        )
+                        occurrences_by_word[tok].append(
+                            {
+                                "page_id": page.id,
+                                "page_index": page.index,
+                                "line_id": ln.id,
+                                "text": ln.text,
+                                "conf": ln.conf,
+                                "status": ln.status,
+                                "start": start,
+                                "end": end,
+                                "crop_box": list(box) if box is not None else None,
+                                "crop_url": f"/api/pages/{page.id}/lines/{ln.id}/crop.png",
+                            }
+                        )
+
+    cards: list[dict[str, Any]] = []
+    omitted_occurrences = 0
+    for word, occs in occurrences_by_word.items():
+        flagged_cnt = sum(1 for o in occs if o["status"] in ("disagree", "low_conf"))
+        if flagged_cnt == 0 and word not in unflagged_variants:
+            continue
+        ver_cnt = sum(1 for o in occs if o["status"] == "verified")
+        skel = word_skeleton(word)
+        cands = [
+            other
+            for other in skel_to_words.get(skel, ())
+            if other != word and (word_counts[other] > word_counts[word] or verified_counts[other] > 0)
+        ]
+        suggested = (
+            max(cands, key=lambda w: (verified_counts[w] > 0, word_counts[w], w))
+            if cands
+            else None
+        )
+        occs_sorted = sorted(
+            occs,
+            key=lambda o: (
+                0 if o["status"] == "disagree" else (1 if o["status"] == "low_conf" else 2),
+                int(o["page_index"]),
+                o["line_id"],
+            ),
+        )
+        shown_occs = occs_sorted[: max(1, int(max_occurrences_per_card))]
+        omitted_occurrences += max(0, len(occs_sorted) - len(shown_occs))
+        cards.append(
+            {
+                "cluster_id": f"card:{word}",
+                "word": word,
+                "suggested": suggested,
+                "occurrences_count": len(occs_sorted),
+                "flagged_count": flagged_cnt,
+                "verified_count": ver_cnt,
+                "shown_occurrences": len(shown_occs),
+                "occurrences": shown_occs,
+            }
+        )
+
+    cards.sort(key=lambda c: (-c["flagged_count"], -c["occurrences_count"], c["word"]))
+    cap = max(1, int(max_cards))
+    shown_cards = cards[:cap]
+    return {
+        "total_cards": len(cards),
+        "shown_cards": len(shown_cards),
+        "omitted_cards": max(0, len(cards) - len(shown_cards)),
+        "omitted_occurrences": omitted_occurrences,
+        "cards": shown_cards,
+    }
+
+
+def apply_disputed_card_fix(
+    project: TypolithProject,
+    *,
+    target_word: str,
+    replacement: str,
+    occurrences: list[dict[str, Any]] | None = None,
+    mark_verified: bool = True,
+    include_verified: bool = False,
+) -> dict[str, Any]:
+    """Apply correction from a disputed-word card preserving original optical hypotheses."""
+    if not target_word:
+        raise ValueError("target_word cannot be empty")
+    norm_repl = unicodedata.normalize("NFC", replacement)
+
+    targets_by_page: dict[str, set[str]] | None = None
+    if occurrences is not None:
+        targets_by_page = {}
+        known_pages = set(project.manifest.pages)
+        for item in occurrences:
+            pid = str(item.get("page_id") or "")
+            lid = str(item.get("line_id") or "")
+            if not pid or not lid:
+                continue
+            if pid not in known_pages:
+                raise KeyError(f"Unknown page_id: {pid}")
+            targets_by_page.setdefault(pid, set()).add(lid)
+
+    page_ids = list(targets_by_page.keys()) if targets_by_page is not None else list(project.manifest.pages)
+    pages_touched = 0
+    updated_lines = 0
+    skipped_lines = 0
+    verified_lines = 0
+
+    for pid in page_ids:
+        page = project.get_page(pid)
+        allow_lines = targets_by_page[pid] if targets_by_page is not None else None
+        page_dirty = False
+        for reg in page.regions:
+            for ln in reg.lines:
+                if allow_lines is not None and ln.id not in allow_lines:
+                    continue
+                if ln.status == "verified" and not include_verified:
+                    skipped_lines += 1
+                    continue
+                new_text, cnt, new_styles = _replace_whole_word(
+                    ln.text, target_word, norm_repl, ln.styles
+                )
+                if cnt == 0:
+                    skipped_lines += 1
+                    continue
+                if not any(h.source == "optical" for h in ln.hypotheses):
+                    ln.hypotheses.append(
+                        Hypothesis(
+                            source="optical",
+                            text=unicodedata.normalize("NFC", ln.text),
+                            conf=ln.conf,
+                            model_id=None,
+                        )
+                    )
+                ln.hypotheses = [h for h in ln.hypotheses if h.source != "manual"] + [
+                    Hypothesis(source="manual", text=new_text, conf=1.0, model_id=None)
+                ]
+                ln.text = new_text
+                ln.styles = new_styles
+                if mark_verified:
+                    ln.status = "verified"
+                    verified_lines += 1
+                updated_lines += 1
+                page_dirty = True
+        if page_dirty:
+            project.save_page(page)
+            pages_touched += 1
+
+    return {
+        "target_word": target_word,
+        "replacement": norm_repl,
+        "updated_lines": updated_lines,
+        "pages_touched": pages_touched,
+        "skipped_lines": skipped_lines,
+        "verified_lines": verified_lines,
         "stats": project.index.get_stats(),
     }

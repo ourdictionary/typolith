@@ -33,7 +33,10 @@ from typolith.engines.cascade_12in1 import (
     decode_ctc_word_metrics,
     extract_center_span,
     generate_micro_tta_views,
+    measure_crop_contrast,
+    needs_edge_expansion,
     recrop_word_window,
+    select_best_dual_view,
     word_structural_penalty,
 )
 from typolith.engines.decoder import (
@@ -1291,6 +1294,7 @@ class OnnxCtcOpticalEngine:
         doc_prior: DocumentLexiconPrior | None,
         enable_lexical_checker: bool,
         lexicon_override: CompactLexicon | None,
+        fast_draft: bool = False,
     ) -> list[TextLine]:
         """Run full 12-in-1 v2 cascade: parallel Student||Skeptic -> Word-Window Teacher+AED -> Mondrian CRC."""
         stu = self._student_engine
@@ -1348,6 +1352,8 @@ class OnnxCtcOpticalEngine:
         stratum_b_spans = 0
         crc_flagged_spans = 0
         crc_flagged_lines = 0
+        edge_expanded_spans = 0
+        dual_view_restored_wins = 0
 
         for orig_idx, orig_line in pending_items:
             base_crop = crops_by_id[orig_line.id]
@@ -1373,6 +1379,17 @@ class OnnxCtcOpticalEngine:
             spans = align_tier1_words(stu_dec, skep_dec)
             if not spans:
                 escalated_lines += 1
+                if fast_draft:
+                    draft_txt = stu_dec["text"] or skep_dec["text"]
+                    draft_conf = float(stu_dec["mean_conf"] or skep_dec["mean_conf"] or 0.0)
+                    upd_draft = orig_line.model_copy(deep=True)
+                    _upsert_optical_hypothesis(upd_draft, text=draft_txt, conf=draft_conf, model_id=stu.meta.model_id)
+                    upd_draft.text = draft_txt
+                    upd_draft.conf = round(max(0.0, min(1.0, draft_conf)), 4)
+                    upd_draft.status = "disagree" if draft_txt else "low_conf"
+                    out[orig_idx] = upd_draft
+                    crc_flagged_lines += 1
+                    continue
                 t_x_span = _compute_tensor_content_span(base_crop.size[0], base_crop.size[1], self.meta)
                 t_ten = self._prepare_tensor(
                     base_crop,
@@ -1435,10 +1452,28 @@ class OnnxCtcOpticalEngine:
 
                 stratum_b_spans += 1
                 line_escalated = True
+                if fast_draft:
+                    line_crc_flagged = True
+                    crc_flagged_spans += 1
+                    st_txt = str(sp["stu_text"] or "").strip()
+                    sk_txt = str(sp["skep_text"] or "").strip()
+                    if st_txt and (not sk_txt or float(sp["stu_cc"]) >= float(sp["skep_cc"])):
+                        pred_words.append(st_txt)
+                        span_confs.append(float(sp["stu_cc"]))
+                    else:
+                        pred_words.append(sk_txt or st_txt)
+                        span_confs.append(float(sp["skep_cc"]))
+                    continue
+
                 left_sp = spans[si - 1] if si > 0 else None
                 right_sp = spans[si + 1] if si + 1 < len(spans) else None
                 f_lo = left_sp["frame_lo"] if left_sp is not None else sp["frame_lo"]
                 f_hi = right_sp["frame_hi"] if right_sp is not None else sp["frame_hi"]
+
+                exp_l, exp_r = needs_edge_expansion(si, len(spans), sp)
+                exp_t = 8 if word_structural_penalty(sp["stu_text"] or sp["skep_text"]) > 0 else 0
+                if exp_l or exp_r or exp_t:
+                    edge_expanded_spans += 1
 
                 win_crop = recrop_word_window(
                     rgb_img,
@@ -1449,6 +1484,9 @@ class OnnxCtcOpticalEngine:
                     total_frames,
                     stu_x_span,
                     num_spans=len(spans),
+                    expand_left_px=16 if exp_l else 0,
+                    expand_right_px=16 if exp_r else 0,
+                    expand_top_px=exp_t,
                 )
                 win_ten = self._prepare_tensor(
                     win_crop,
@@ -1470,6 +1508,35 @@ class OnnxCtcOpticalEngine:
                     temperature=float(self.meta.temperature),
                     with_beam=True,
                 )
+
+                if restore_scan == "off" and measure_crop_contrast(win_crop) < 90.0:
+                    alt_ten = self._prepare_tensor(
+                        win_crop,
+                        rubric_preprocess=effective_rubric_preprocess,
+                        normalize_dark=normalize_dark,
+                        restore_scan="restore",
+                    )
+                    alt_lg_raw, alt_enc = self._run_teacher_with_enc(alt_ten)
+                    alt_lg = (
+                        self._book_adapter.adapt_logits(alt_enc, alt_lg_raw)
+                        if (self._book_adapter is not None and alt_enc is not None)
+                        else alt_lg_raw
+                    )
+                    alt_dec = decode_ctc_word_metrics(
+                        alt_lg,
+                        self.meta.alphabet,
+                        blank_index=self.meta.blank_index,
+                        normalize_unicode=self.meta.normalize_unicode,
+                        temperature=float(self.meta.temperature),
+                        with_beam=True,
+                    )
+                    chosen_dec, view_src = select_best_dual_view(tea_w_dec, alt_dec)
+                    if view_src == "restored":
+                        tea_w_dec = chosen_dec
+                        tea_w_lg_raw = alt_lg_raw
+                        tea_w_lg = alt_lg
+                        tea_w_enc = alt_enc
+                        dual_view_restored_wins += 1
 
                 if not disable_tta and tea_w_dec["min_char_conf"] < 0.90:
                     tta_views = generate_micro_tta_views(win_crop)
@@ -1703,6 +1770,9 @@ class OnnxCtcOpticalEngine:
             "stratum_b_spans": stratum_b_spans,
             "crc_flagged_spans": crc_flagged_spans,
             "crc_flagged_lines": crc_flagged_lines,
+            "edge_expanded_spans": edge_expanded_spans,
+            "dual_view_restored_wins": dual_view_restored_wins,
+            "fast_draft": int(bool(fast_draft)),
             "book_adapter_frames": int(adapter_stats["total_frames"]) if adapter_stats is not None else 0,
             "book_adapter_ready": int(bool(adapter_stats["ready"])) if adapter_stats is not None else 0,
         }
@@ -2188,6 +2258,8 @@ class OnnxCtcOpticalEngine:
         lexicon_override: CompactLexicon | None = None,
         precomputed_crops: dict[str, Image.Image] | None = None,
         _track_blank_ambiguity: bool = False,
+        fast_draft: bool = False,
+        only_line_ids: set[str] | None = None,
     ) -> list[TextLine]:
         rgb_img, rgb_np = _load_page_rgb(image_path, page_image)
         min_char_confs: dict[str, float] = {}
@@ -2205,7 +2277,7 @@ class OnnxCtcOpticalEngine:
         out: list[TextLine | None] = [None] * len(lines)
         pending_items: list[tuple[int, TextLine]] = []
         for idx, line in enumerate(lines):
-            if line.status == "verified":
+            if line.status == "verified" or (only_line_ids is not None and line.id not in only_line_ids):
                 out[idx] = line
             else:
                 pending_items.append((idx, line))
@@ -2240,6 +2312,7 @@ class OnnxCtcOpticalEngine:
                 doc_prior=doc_prior,
                 enable_lexical_checker=enable_lexical_checker,
                 lexicon_override=lexicon_override,
+                fast_draft=fast_draft,
             )
 
         if self._student_engine is not None and pending_items:

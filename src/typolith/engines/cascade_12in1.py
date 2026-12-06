@@ -462,6 +462,68 @@ def extract_center_span(
     return fallback_center
 
 
+def measure_crop_contrast(img: Image.Image) -> float:
+    """Measure luminance spread (p95 - p05) of a crop to detect faded/low-contrast lines."""
+    gray = np.asarray(img.convert("L"), dtype=np.float32)
+    if gray.size == 0:
+        return 0.0
+    p05, p95 = np.percentile(gray, [5.0, 95.0])
+    return float(max(0.0, float(p95) - float(p05)))
+
+
+def needs_edge_expansion(
+    span_idx: int,
+    num_spans: int,
+    span: dict[str, Any],
+) -> tuple[bool, bool]:
+    """Return ``(expand_left, expand_right)`` when an edge word shows clipping risk."""
+    if num_spans <= 0 or span_idx < 0 or span_idx >= num_spans:
+        return (False, False)
+    is_left = span_idx == 0
+    is_right = span_idx == (num_spans - 1)
+    if not (is_left or is_right):
+        return (False, False)
+    uncertain = (
+        not bool(span.get("agree", True))
+        or min(float(span.get("stu_cc", 1.0)), float(span.get("skep_cc", 1.0))) < 0.85
+        or float(span.get("b_amb", 0.0)) > 0.35
+    )
+    if not uncertain:
+        return (False, False)
+    return (is_left, is_right)
+
+
+def select_best_dual_view(
+    raw_dec: dict[str, Any],
+    alt_dec: dict[str, Any],
+    *,
+    min_conf_gain: float = 0.03,
+) -> tuple[dict[str, Any], str]:
+    """Choose between raw and restored CTC decodes using structural sanity and confidence."""
+    raw_txt = str(raw_dec.get("text") or "")
+    alt_txt = str(alt_dec.get("text") or "")
+    if not alt_txt:
+        return raw_dec, "raw"
+    if not raw_txt:
+        return alt_dec, "restored"
+
+    raw_pen = word_structural_penalty(raw_txt)
+    alt_pen = word_structural_penalty(alt_txt)
+    raw_min = float(raw_dec.get("min_char_conf", 0.0))
+    alt_min = float(alt_dec.get("min_char_conf", 0.0))
+    raw_mean = float(raw_dec.get("mean_conf", 0.0))
+    alt_mean = float(alt_dec.get("mean_conf", 0.0))
+
+    if alt_pen < raw_pen and alt_min >= raw_min - 0.02:
+        return alt_dec, "restored"
+    if alt_pen <= raw_pen:
+        if alt_min >= raw_min + float(min_conf_gain):
+            return alt_dec, "restored"
+        if alt_min >= raw_min and alt_mean >= raw_mean + float(min_conf_gain):
+            return alt_dec, "restored"
+    return raw_dec, "raw"
+
+
 def recrop_word_window(
     rgb_img: Image.Image,
     line: TextLine,
@@ -475,6 +537,9 @@ def recrop_word_window(
     pad_top_px: int = 8,
     pad_side_px: int = 12,
     crop_pad_x: int = 4,
+    expand_left_px: int = 0,
+    expand_right_px: int = 0,
+    expand_top_px: int = 0,
 ) -> Image.Image:
     """Extract a boundary-clip-aware +/-1 neighbor word window directly from page or line PNG."""
     cw, ch = base_crop.size
@@ -515,7 +580,9 @@ def recrop_word_window(
             else:
                 rx0 = max(0, line_x0 + px0_crop)
                 rx1 = min(pw, max(rx0 + 16, line_x0 + px1_crop))
-            ry0 = max(0, line_y0 - max(0, pad_top_px))
+            rx0 = max(0, rx0 - max(0, int(expand_left_px)))
+            rx1 = min(pw, max(rx0 + 16, rx1 + max(0, int(expand_right_px))))
+            ry0 = max(0, line_y0 - max(0, pad_top_px) - max(0, int(expand_top_px)))
             ry1 = min(ph, line_y1 + 2)
             if rx1 > rx0 and ry1 > ry0:
                 return rgb_img.crop((rx0, ry0, rx1, ry1))

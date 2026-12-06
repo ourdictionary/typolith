@@ -65,6 +65,7 @@ ALL_ROLES = ROLES + (
     "ocr_arbiter_meta",
     "conformal_gate",
     "lexicon",
+    "domain_profile",
 )
 MODEL_ROLES = (
     "ocr_model",
@@ -122,6 +123,7 @@ FIXED_NAMES = {
     "grapheme_palette": "palette.json",
     "style_rules": "style_rules.json",
     "export_css": "export.css",
+    "domain_profile": "domain_profile.json",
 }
 _ZIP_DATE = (1980, 1, 1, 0, 0, 0)
 _CHUNK = 65536
@@ -381,6 +383,7 @@ def create_pack(
     grapheme_palette: dict | Path | None = None,
     style_rules: dict | Path | None = None,
     export_css: str | Path | None = None,
+    domain_profile: dict | Path | None = None,
     charlm_bin: Path | None = None,
     runtime_hints: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
@@ -464,6 +467,8 @@ def create_pack(
         items.append(("palette.json", "grapheme_palette", _as_bytes_json(grapheme_palette, "grapheme_palette")))
     if style_rules is not None:
         items.append(("style_rules.json", "style_rules", _as_bytes_json(style_rules, "style_rules")))
+    if domain_profile is not None:
+        items.append(("domain_profile.json", "domain_profile", _as_bytes_json(domain_profile, "domain_profile")))
     if export_css is not None:
         if isinstance(export_css, Path):
             css = export_css.read_bytes()

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import sqlite3
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from typolith.ir.models import Page
 from typolith.storage.pagexml import read_page_xml
@@ -63,10 +63,25 @@ class ProjectIndex:
                     line_id UNINDEXED,
                     text
                 );
+
+                CREATE VIRTUAL TABLE IF NOT EXISTS lines_norm_fts USING fts5(
+                    page_id UNINDEXED,
+                    line_id UNINDEXED,
+                    norm_text
+                );
                 """
             )
 
-    def upsert_page(self, page: Page, xml_mtime: float = 0.0) -> None:
+    def upsert_page(
+        self,
+        page: Page,
+        xml_mtime: float = 0.0,
+        *,
+        script_profile: str = "cu-synodal",
+        domain_profile: dict[str, Any] | None = None,
+    ) -> None:
+        from typolith.proofread.domain_profile import normalize_for_search
+
         all_lines = []
         seq = 0
         for reg in sorted(page.regions, key=lambda r: r.reading_order):
@@ -76,6 +91,11 @@ class ProjectIndex:
 
         flagged_cnt = sum(1 for _, _, ln in all_lines if ln.status in ("low_conf", "disagree"))
         verified_cnt = sum(1 for _, _, ln in all_lines if ln.status == "verified")
+        norm_prof = domain_profile if domain_profile is not None else script_profile
+        from typolith.proofread.domain_profile import (
+            find_matched_diplomatic_spans,
+            normalize_for_search,
+        )
 
         with self._connect() as conn:
             conn.execute(
@@ -108,6 +128,7 @@ class ProjectIndex:
             )
             conn.execute("DELETE FROM lines WHERE page_id = ?", (page.id,))
             conn.execute("DELETE FROM lines_fts WHERE page_id = ?", (page.id,))
+            conn.execute("DELETE FROM lines_norm_fts WHERE page_id = ?", (page.id,))
             if all_lines:
                 conn.executemany(
                     """
@@ -123,11 +144,26 @@ class ProjectIndex:
                     "INSERT INTO lines_fts (page_id, line_id, text) VALUES (?, ?, ?)",
                     [(page.id, ln.id, ln.text) for _, _, ln in all_lines],
                 )
+                conn.executemany(
+                    "INSERT INTO lines_norm_fts (page_id, line_id, norm_text) VALUES (?, ?, ?)",
+                    [
+                        (page.id, ln.id, normalize_for_search(ln.text, norm_prof))
+                        for _, _, ln in all_lines
+                    ],
+                )
 
-    def rebuild_from_xml(self, page_dir: Path, page_ids: list[str]) -> dict[str, int]:
+    def rebuild_from_xml(
+        self,
+        page_dir: Path,
+        page_ids: list[str],
+        *,
+        script_profile: str = "cu-synodal",
+        domain_profile: dict[str, Any] | None = None,
+    ) -> dict[str, int]:
         """Drop cached tables and rebuild strictly from canonical PAGE XML files."""
         with self._connect() as conn:
             conn.execute("DELETE FROM lines_fts")
+            conn.execute("DELETE FROM lines_norm_fts")
             conn.execute("DELETE FROM lines")
             conn.execute("DELETE FROM pages")
 
@@ -138,7 +174,12 @@ class ProjectIndex:
             if not xml_path.is_file():
                 continue
             page = read_page_xml(xml_path, page_id=page_id, index=idx)
-            self.upsert_page(page, xml_mtime=xml_path.stat().st_mtime)
+            self.upsert_page(
+                page,
+                xml_mtime=xml_path.stat().st_mtime,
+                script_profile=script_profile,
+                domain_profile=domain_profile,
+            )
             pages_indexed += 1
             lines_indexed += sum(len(reg.lines) for reg in page.regions)
         return {"pages": pages_indexed, "lines": lines_indexed}
@@ -187,39 +228,106 @@ class ProjectIndex:
         status: str | None = None,
         limit: int = 100,
         offset: int = 0,
+        *,
+        mode: Literal["diplomatic", "modern", "both"] = "diplomatic",
+        script_profile: str = "cu-synodal",
+        domain_profile: dict[str, Any] | None = None,
     ) -> list[dict[str, Any]]:
         q = query.strip()
-        if q:
-            # Escape double quotes in simple token search while preserving Unicode characters
-            tokens = [f'"{tok.replace(chr(34), "")}"' for tok in q.split() if tok.strip()]
-            fts_expr = " ".join(tokens) if tokens else '""'
+        if not q:
+            sql = """
+                SELECT page_id, line_id, page_index, reading_order, text, conf, status
+                FROM lines
+            """
+            params: list[Any] = []
+            if status:
+                sql += " WHERE status = ?"
+                params.append(status)
+            sql += " ORDER BY page_index ASC, reading_order ASC LIMIT ? OFFSET ?"
+            params.extend([limit, offset])
+            with self._connect() as conn:
+                rows = conn.execute(sql, params).fetchall()
+            return [dict(r) for r in rows]
+
+        norm_prof = domain_profile if domain_profile is not None else script_profile
+        from typolith.proofread.domain_profile import (
+            find_matched_diplomatic_spans,
+            normalize_for_search,
+        )
+
+        def _fts_expr(raw_text: str) -> str:
+            tokens = [f'"{tok.replace(chr(34), "")}"' for tok in raw_text.split() if tok.strip()]
+            return " ".join(tokens) if tokens else '""'
+
+        def _query_raw(q_expr: str, max_rows: int, row_offset: int) -> list[dict[str, Any]]:
             sql = """
                 SELECT l.page_id, l.line_id, l.page_index, l.reading_order, l.text, l.conf, l.status
                 FROM lines_fts f
                 JOIN lines l ON l.page_id = f.page_id AND l.line_id = f.line_id
                 WHERE lines_fts MATCH ?
             """
-            params: list[Any] = [fts_expr]
+            q_params: list[Any] = [q_expr]
             if status:
                 sql += " AND l.status = ?"
-                params.append(status)
+                q_params.append(status)
             sql += " ORDER BY l.page_index ASC, l.reading_order ASC LIMIT ? OFFSET ?"
-            params.extend([limit, offset])
-        else:
-            sql = """
-                SELECT page_id, line_id, page_index, reading_order, text, conf, status
-                FROM lines
-            """
-            params = []
-            if status:
-                sql += " WHERE status = ?"
-                params.append(status)
-            sql += " ORDER BY page_index ASC, reading_order ASC LIMIT ? OFFSET ?"
-            params.extend([limit, offset])
+            q_params.extend([max_rows, row_offset])
+            with self._connect() as conn:
+                return [dict(r) for r in conn.execute(sql, q_params).fetchall()]
 
-        with self._connect() as conn:
-            rows = conn.execute(sql, params).fetchall()
-        return [dict(r) for r in rows]
+        def _query_norm(norm_text: str, max_rows: int, row_offset: int) -> list[dict[str, Any]]:
+            if not norm_text:
+                return []
+            sql = """
+                SELECT l.page_id, l.line_id, l.page_index, l.reading_order, l.text, l.conf, l.status
+                FROM lines_norm_fts f
+                JOIN lines l ON l.page_id = f.page_id AND l.line_id = f.line_id
+                WHERE lines_norm_fts MATCH ?
+            """
+            q_params: list[Any] = [_fts_expr(norm_text)]
+            if status:
+                sql += " AND l.status = ?"
+                q_params.append(status)
+            sql += " ORDER BY l.page_index ASC, l.reading_order ASC LIMIT ? OFFSET ?"
+            q_params.extend([max_rows, row_offset])
+            with self._connect() as conn:
+                return [dict(r) for r in conn.execute(sql, q_params).fetchall()]
+
+        if mode == "diplomatic":
+            return _query_raw(_fts_expr(q), limit, offset)
+
+        norm_q = normalize_for_search(q, norm_prof)
+        if mode == "modern":
+            items = _query_norm(norm_q, limit, offset)
+            for item in items:
+                item["match_layer"] = "modern"
+                item["matched_spans"] = find_matched_diplomatic_spans(item["text"], q, norm_prof)
+            return items
+
+        # mode == "both": combine exact diplomatic hits and modern normalized hits cleanly
+        cap = max(limit + offset, 200)
+        raw_hits = _query_raw(_fts_expr(q), cap, 0)
+        norm_hits = _query_norm(norm_q, cap, 0)
+        merged: list[dict[str, Any]] = []
+        seen: set[tuple[str, str]] = set()
+        for item in raw_hits:
+            key = (str(item["page_id"]), str(item["line_id"]))
+            if key in seen:
+                continue
+            seen.add(key)
+            item["match_layer"] = "diplomatic"
+            item["matched_spans"] = find_matched_diplomatic_spans(item["text"], q, norm_prof)
+            merged.append(item)
+        for item in norm_hits:
+            key = (str(item["page_id"]), str(item["line_id"]))
+            if key in seen:
+                continue
+            seen.add(key)
+            item["match_layer"] = "modern"
+            item["matched_spans"] = find_matched_diplomatic_spans(item["text"], q, norm_prof)
+            merged.append(item)
+        merged.sort(key=lambda r: (int(r["page_index"]), int(r["reading_order"])))
+        return merged[offset : offset + limit]
 
     def next_flagged_line(
         self,

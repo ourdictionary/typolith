@@ -61,7 +61,14 @@ from typolith.proofread import (
     train_book_char_lm,
 )
 from typolith.proofread.collab import merge_quire_into_project, split_project_into_quires
-from typolith.proofread.factory import audit_project_quality, render_quality_audit_html
+from typolith.proofread.clusters import apply_disputed_card_fix, build_disputed_proofread_cards
+from typolith.proofread.domain_profile import lint_project_orthography, load_domain_profile
+from typolith.proofread.factory import (
+    audit_project_quality,
+    build_book_quality_passport,
+    render_quality_audit_html,
+)
+from typolith.proofread.flywheel import export_hard_corrections_dataset
 from typolith.storage.packs import (
     PackError,
     export_installed_model_as_pack,
@@ -197,6 +204,39 @@ class RecognizeRequest(BaseModel):
     auto_route_scripts: bool = False
     script_models: dict[str, str] | None = None
     route_min_conf: float = 0.65
+
+
+class DisputedCardOccurrenceRef(BaseModel):
+    page_id: str
+    line_id: str
+
+
+class DisputedCardApplyRequest(BaseModel):
+    target_word: str
+    replacement: str
+    occurrences: list[DisputedCardOccurrenceRef] | None = None
+    mark_verified: bool = True
+    include_verified: bool = False
+
+
+class RecognizeTwoPassRequest(BaseModel):
+    page_ids: list[str] | None = None
+    model_path: str | None = None
+    backend: str = "auto"
+    low_conf_threshold: float = 0.85
+    detect_rubric: bool = True
+    rubric_preprocess: Literal["auto", "off", "cinnabar"] = "auto"
+    normalize_dark: bool = False
+    restore_scan: RestoreMode = DEFAULT_RESTORE_MODE
+    power_mode: Literal["quiet", "normal", "max"] = "normal"
+    use_book_lm: bool = True
+
+
+class ExportCorrectionsDatasetRequest(BaseModel):
+    only_changed: bool = True
+    include_images: bool = True
+    anonymize_ids: bool = True
+    dry_run: bool = False
 
 
 class RecommendPackRequest(BaseModel):
@@ -409,6 +449,39 @@ class BatchProcessRequest(BaseModel):
     auto_route_scripts: bool = False
     script_models: dict[str, str] | None = None
     route_min_conf: float = 0.65
+
+
+class DisputedCardOccurrenceRef(BaseModel):
+    page_id: str
+    line_id: str
+
+
+class DisputedCardApplyRequest(BaseModel):
+    target_word: str
+    replacement: str
+    occurrences: list[DisputedCardOccurrenceRef] | None = None
+    mark_verified: bool = True
+    include_verified: bool = False
+
+
+class RecognizeTwoPassRequest(BaseModel):
+    page_ids: list[str] | None = None
+    model_path: str | None = None
+    backend: str = "auto"
+    low_conf_threshold: float = 0.85
+    detect_rubric: bool = True
+    rubric_preprocess: Literal["auto", "off", "cinnabar"] = "auto"
+    normalize_dark: bool = False
+    restore_scan: RestoreMode = DEFAULT_RESTORE_MODE
+    power_mode: Literal["quiet", "normal", "max"] = "normal"
+    use_book_lm: bool = True
+
+
+class ExportCorrectionsDatasetRequest(BaseModel):
+    only_changed: bool = True
+    include_images: bool = True
+    anonymize_ids: bool = True
+    dry_run: bool = False
 
 
 _MODEL_VERSION_RE = re.compile(r"_v(\d+)(?:\D|$)")
@@ -1061,41 +1134,6 @@ def create_app(
             payload["style_engine"] = style_engine
         return payload
 
-    @app.post("/api/pages/{page_id}/recommend-pack")
-    def recommend_page_pack_endpoint(
-        page_id: str,
-        body: RecommendPackRequest | None = None,
-    ) -> dict:
-        proj = _project()
-        try:
-            max_lines = body.max_sample_lines if body is not None else 20
-            pmode = body.power_mode if body is not None else "normal"
-            return proj.recommend_pack_for_page(
-                page_id,
-                max_sample_lines=max_lines,
-                power_mode=pmode,
-            )
-        except (KeyError, FileNotFoundError) as exc:
-            raise HTTPException(status_code=404, detail=_exc_message(exc)) from exc
-        except (ValueError, RuntimeError) as exc:
-            raise HTTPException(status_code=400, detail=_exc_message(exc)) from exc
-
-    @app.post("/api/project/recommend-pack")
-    def recommend_project_pack_endpoint(body: RecommendPackRequest | None = None) -> dict:
-        proj = _project()
-        try:
-            req = body or RecommendPackRequest()
-            return proj.recommend_pack_for_pages(
-                page_ids=req.page_ids,
-                max_pages=req.max_pages,
-                max_sample_lines=req.max_sample_lines,
-                power_mode=req.power_mode,
-            )
-        except (KeyError, FileNotFoundError) as exc:
-            raise HTTPException(status_code=404, detail=_exc_message(exc)) from exc
-        except (ValueError, RuntimeError) as exc:
-            raise HTTPException(status_code=400, detail=_exc_message(exc)) from exc
-
     @app.post("/api/project/batch-process")
     def batch_process_endpoint(body: BatchProcessRequest) -> dict:
         t0 = time.monotonic()
@@ -1297,6 +1335,130 @@ def create_app(
         if proj.last_routing_report is not None:
             batch_payload["routing"] = proj.last_routing_report
         return batch_payload
+
+    @app.get("/api/project/disputed-cards")
+    def project_disputed_cards_endpoint(
+        max_cards: int = Query(default=50, ge=1, le=500),
+        max_occurrences: int = Query(default=24, ge=1, le=200),
+    ) -> dict:
+        proj = _project()
+        return build_disputed_proofread_cards(
+            proj,
+            max_cards=max_cards,
+            max_occurrences_per_card=max_occurrences,
+        )
+
+    @app.post("/api/project/disputed-cards/apply")
+    def apply_disputed_card_endpoint(body: DisputedCardApplyRequest) -> dict:
+        proj = _project()
+        occs = (
+            [{"page_id": item.page_id, "line_id": item.line_id} for item in body.occurrences]
+            if body.occurrences is not None
+            else None
+        )
+        try:
+            return apply_disputed_card_fix(
+                proj,
+                target_word=body.target_word,
+                replacement=body.replacement,
+                occurrences=occs,
+                mark_verified=body.mark_verified,
+                include_verified=body.include_verified,
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=_exc_message(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=_exc_message(exc)) from exc
+
+    @app.post("/api/project/recognize-two-pass")
+    def recognize_two_pass_endpoint(body: RecognizeTwoPassRequest | None = None) -> dict:
+        proj = _project()
+        req = body or RecognizeTwoPassRequest()
+        try:
+            resolved_model = _resolve_installed_model(req.model_path or "")
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=_exc_message(exc)) from exc
+        try:
+            return proj.recognize_book_two_pass(
+                page_ids=req.page_ids,
+                model_path=resolved_model,
+                backend=req.backend,
+                low_conf_threshold=req.low_conf_threshold,
+                detect_rubric=req.detect_rubric,
+                rubric_preprocess=req.rubric_preprocess,
+                normalize_dark=req.normalize_dark,
+                restore_scan=req.restore_scan,
+                power_mode=req.power_mode,
+                use_book_lm=req.use_book_lm,
+            )
+        except (KeyError, FileNotFoundError) as exc:
+            raise HTTPException(status_code=404, detail=_exc_message(exc)) from exc
+        except (ValueError, RuntimeError) as exc:
+            raise HTTPException(status_code=400, detail=_exc_message(exc)) from exc
+
+    @app.get("/api/project/domain-profile")
+    def project_domain_profile_endpoint(pack_dir: str | None = Query(default=None)) -> dict:
+        proj = _project()
+        return load_domain_profile(
+            proj.manifest.script_profile,
+            pack_dir=Path(pack_dir) if pack_dir else None,
+        )
+
+    @app.get("/api/project/orthography-lint")
+    def project_orthography_lint_endpoint(
+        max_issues: int = Query(default=300, ge=1, le=2000),
+        pack_dir: str | None = Query(default=None),
+    ) -> dict:
+        proj = _project()
+        return lint_project_orthography(
+            proj,
+            pack_dir=Path(pack_dir) if pack_dir else None,
+            max_issues=max_issues,
+        )
+
+    @app.get("/api/project/dual-layer-text")
+    def project_dual_layer_text_endpoint(pack_dir: str | None = Query(default=None)) -> dict:
+        proj = _project()
+        return proj.export_dual_layer_text(pack_dir=Path(pack_dir) if pack_dir else None)
+
+    @app.get("/api/project/quality-passport")
+    def project_quality_passport_endpoint(
+        worst_lines_limit: int = Query(default=30, ge=1, le=500),
+    ) -> dict:
+        proj = _project()
+        return build_book_quality_passport(proj, worst_lines_limit=worst_lines_limit)
+
+    @app.post("/api/project/export-corrections-dataset")
+    def export_corrections_dataset_endpoint(
+        body: ExportCorrectionsDatasetRequest | None = None,
+    ) -> Response:
+        proj = _project()
+        req = body or ExportCorrectionsDatasetRequest()
+        if req.dry_run:
+            summary = export_hard_corrections_dataset(
+                proj,
+                only_changed=req.only_changed,
+                include_images=req.include_images,
+                anonymize_ids=req.anonymize_ids,
+                dry_run=True,
+            )
+            return JSONResponse(content=summary)
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            zip_path = Path(tmp_dir) / "typolith_corrections.zip"
+            export_hard_corrections_dataset(
+                proj,
+                zip_path,
+                only_changed=req.only_changed,
+                include_images=req.include_images,
+                anonymize_ids=req.anonymize_ids,
+                dry_run=False,
+            )
+            data = zip_path.read_bytes()
+        return Response(
+            content=data,
+            media_type="application/zip",
+            headers={"Content-Disposition": 'attachment; filename="typolith_corrections.zip"'},
+        )
 
     @app.get("/api/project/qa")
     def project_qa_endpoint(max_issues: int = Query(default=300, ge=1, le=2000)) -> dict:
@@ -2050,12 +2212,20 @@ def create_app(
     def search_lines(
         q: str = Query(default=""),
         status: str | None = Query(default=None),
+        mode: Literal["diplomatic", "modern", "both"] = Query(default="both"),
         limit: int = Query(default=100, ge=1, le=500),
         offset: int = Query(default=0, ge=0),
     ) -> dict:
         proj = _project()
-        items = proj.index.search_lines(query=q, status=status, limit=limit, offset=offset)
-        return {"items": items, "count": len(items)}
+        items = proj.index.search_lines(
+            query=q,
+            status=status,
+            limit=limit,
+            offset=offset,
+            mode=mode,
+            script_profile=proj.manifest.script_profile,
+        )
+        return {"items": items, "count": len(items), "mode": mode}
 
     @app.get("/api/next-flagged")
     def next_flagged(

@@ -763,3 +763,137 @@ def run_factory_batch(
     )
     _atomic_write_text(report_html_path, render_quality_audit_html(batch_report))
     return batch_report
+
+
+def build_book_quality_passport(
+    project: TypolithProject,
+    *,
+    worst_lines_limit: int = 30,
+) -> dict[str, Any]:
+    """Summarize book-wide green/yellow/red traffic-light zones and worst lines for review."""
+    pages_summary: list[dict[str, Any]] = []
+    worst_lines: list[dict[str, Any]] = []
+
+    green_pages = 0
+    yellow_pages = 0
+    red_pages = 0
+    unprocessed_pages = 0
+
+    total_lines = 0
+    flagged_lines = 0
+    disagree_lines = 0
+    verified_lines = 0
+    acc_sum = 0.0
+
+    for pid in project.manifest.pages:
+        page = project.get_page(pid)
+        all_lines = [
+            ln
+            for reg in sorted(page.regions, key=lambda r: r.reading_order)
+            for ln in sorted(reg.lines, key=lambda item: item.reading_order)
+        ]
+        n_lines = len(all_lines)
+        total_lines += n_lines
+
+        p_dis = sum(1 for ln in all_lines if ln.status == "disagree")
+        p_low = sum(1 for ln in all_lines if ln.status == "low_conf")
+        p_flag = p_dis + p_low
+        p_ver = sum(1 for ln in all_lines if ln.status == "verified")
+        flagged_lines += p_flag
+        disagree_lines += p_dis
+        verified_lines += p_ver
+
+        confs = [float(ln.conf) for ln in all_lines if ln.conf is not None]
+        mean_conf = round(sum(confs) / len(confs), 4) if confs else None
+
+        if n_lines == 0:
+            zone = "unprocessed"
+            unprocessed_pages += 1
+            est_acc = None
+            flagged_ratio = 0.0
+        else:
+            flagged_ratio = round(p_flag / float(n_lines), 4)
+            p_scores: list[float] = []
+            for ln in all_lines:
+                if ln.status == "verified":
+                    p_scores.append(1.0)
+                elif not ln.text.strip():
+                    p_scores.append(0.0)
+                elif ln.conf is not None:
+                    sc = max(0.0, min(1.0, float(ln.conf)))
+                    if ln.status == "disagree":
+                        sc = min(sc, 0.65)
+                    p_scores.append(sc)
+                else:
+                    p_scores.append(0.65 if ln.status in ("disagree", "low_conf") else 0.90)
+            acc_sum += sum(p_scores)
+            est_acc = round(100.0 * sum(p_scores) / float(n_lines), 2)
+
+            if p_dis >= 2 or flagged_ratio >= 0.15 or (mean_conf is not None and mean_conf < 0.85):
+                zone = "red"
+                red_pages += 1
+            elif p_flag > 0 or (mean_conf is not None and mean_conf < 0.95):
+                zone = "yellow"
+                yellow_pages += 1
+            else:
+                zone = "green"
+                green_pages += 1
+
+        pages_summary.append(
+            {
+                "page_id": page.id,
+                "page_index": page.index,
+                "zone": zone,
+                "line_count": n_lines,
+                "flagged_count": p_flag,
+                "disagree_count": p_dis,
+                "low_conf_count": p_low,
+                "verified_count": p_ver,
+                "mean_conf": mean_conf,
+                "flagged_ratio": flagged_ratio,
+                "estimated_accuracy_pct": est_acc,
+            }
+        )
+
+        for ln in all_lines:
+            if ln.status in ("disagree", "low_conf"):
+                worst_lines.append(
+                    {
+                        "page_id": page.id,
+                        "page_index": page.index,
+                        "line_id": ln.id,
+                        "status": ln.status,
+                        "conf": ln.conf,
+                        "text": ln.text,
+                        "zone": zone,
+                    }
+                )
+
+    worst_lines.sort(
+        key=lambda x: (
+            0 if x["status"] == "disagree" else 1,
+            float(x["conf"]) if x["conf"] is not None else 0.0,
+            int(x["page_index"]),
+            x["line_id"],
+        )
+    )
+    cap = max(1, int(worst_lines_limit))
+    shown_worst = worst_lines[:cap]
+    return {
+        "project": project.manifest.name,
+        "script_profile": project.manifest.script_profile,
+        "total_pages": len(pages_summary),
+        "green_pages": green_pages,
+        "yellow_pages": yellow_pages,
+        "red_pages": red_pages,
+        "unprocessed_pages": unprocessed_pages,
+        "total_lines": total_lines,
+        "flagged_lines": flagged_lines,
+        "disagree_lines": disagree_lines,
+        "verified_lines": verified_lines,
+        "estimated_accuracy_pct": round(100.0 * acc_sum / float(total_lines), 2) if total_lines > 0 else 0.0,
+        "pages": pages_summary,
+        "worst_lines": shown_worst,
+        "total_flagged_lines": len(worst_lines),
+        "omitted_worst_lines": max(0, len(worst_lines) - len(shown_worst)),
+    }

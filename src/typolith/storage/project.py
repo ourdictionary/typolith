@@ -348,7 +348,11 @@ class TypolithProject:
         write_page_xml(page, xml_path)
         manifest.pages.append(page_id)
         self._write_manifest(manifest)
-        self.index.upsert_page(page, xml_mtime=xml_path.stat().st_mtime)
+        self.index.upsert_page(
+            page,
+            xml_mtime=xml_path.stat().st_mtime,
+            script_profile=manifest.script_profile,
+        )
         return page
 
     @staticmethod
@@ -925,7 +929,11 @@ class TypolithProject:
         page.index = manifest.pages.index(page.id)
         xml_path = self.page_xml_dir / f"{page.id}.xml"
         write_page_xml(page, xml_path)
-        self.index.upsert_page(page, xml_mtime=xml_path.stat().st_mtime)
+        self.index.upsert_page(
+            page,
+            xml_mtime=xml_path.stat().st_mtime,
+            script_profile=manifest.script_profile,
+        )
         return page
 
     @_locked
@@ -1018,7 +1026,11 @@ class TypolithProject:
             return buf.getvalue()
 
     def reindex(self) -> dict[str, int]:
-        return self.index.rebuild_from_xml(self.page_xml_dir, self.manifest.pages)
+        return self.index.rebuild_from_xml(
+            self.page_xml_dir,
+            self.manifest.pages,
+            script_profile=self.manifest.script_profile,
+        )
 
     def segment_page(
         self,
@@ -1433,6 +1445,226 @@ class TypolithProject:
             region.lines = [by_id.get(line.id, line) for line in region.lines]
 
         return self._commit_ocr_result(page, xml_mtime_before, snapshot), engine_label
+
+    def recognize_book_two_pass(
+        self,
+        page_ids: list[str] | None = None,
+        *,
+        model_path: Path,
+        backend: str = "auto",
+        low_conf_threshold: float = 0.85,
+        detect_rubric: bool = True,
+        rubric_preprocess: Literal["auto", "off", "cinnabar"] = "auto",
+        normalize_dark: bool = False,
+        restore_scan: Literal["off", "auto", "restore", "neural"] | None = None,
+        power_mode: Literal["quiet", "normal", "max"] = "normal",
+        use_book_lm: bool = True,
+    ) -> dict[str, Any]:
+        """Run 2-pass book recognition: Pass 1 fast draft builds full-book prior -> Pass 2 refines only flagged lines."""
+        import time
+
+        from typolith.engines.decoder import BlendedCharLM
+        from typolith.engines.lex_checker import DocumentLexiconPrior
+        from typolith.engines.optical import load_optical_engine
+        from typolith.engines.preprocess import DEFAULT_RESTORE_MODE
+        from typolith.proofread.book_adapt import load_active_book_lm
+
+        t0 = time.monotonic()
+        eff_restore = DEFAULT_RESTORE_MODE if restore_scan is None else restore_scan
+        target_ids = list(page_ids) if page_ids is not None else list(self.manifest.pages)
+        primary_path = Path(model_path)
+        engine = load_optical_engine(model_path=primary_path, backend=backend, power_mode=power_mode)
+        supports_fast_draft = _accepts_kwarg(engine.recognize_lines, "fast_draft")
+        supports_only_ids = _accepts_kwarg(engine.recognize_lines, "only_line_ids")
+        supports_doc_prior = _accepts_kwarg(engine.recognize_lines, "doc_prior")
+        supports_page_img = _accepts_kwarg(engine.recognize_lines, "page_image")
+
+        active_book_lm = load_active_book_lm(self) if use_book_lm else None
+        extra_lm: dict[str, Any] = {}
+        if active_book_lm is not None and _accepts_kwarg(engine.recognize_lines, "char_lm_override"):
+            book_lm, book_weight = active_book_lm
+            base_lm = getattr(engine, "char_lm", None)
+            extra_lm["char_lm_override"] = (
+                BlendedCharLM(base_lm, book_lm, book_weight) if base_lm is not None else book_lm
+            )
+
+        # Pass 1: fast draft across all segmented pages
+        pass1_pages = 0
+        pass1_lines = 0
+        for pid in target_ids:
+            pg = self.get_page(pid)
+            lines = [ln for reg in pg.regions for ln in reg.lines]
+            if not lines:
+                continue
+            pass1_pages += 1
+            pass1_lines += len(lines)
+            xml_mtime_before = self._xml_mtime(pid)
+            snapshot = _line_snapshot(pg)
+            p_restore = eff_restore
+            enh_info = self.page_enhance_info(pid)
+            if enh_info["enhanced"] and p_restore == "neural" and enh_info.get("mode") == "deep":
+                p_restore = "off"
+            kw: dict[str, Any] = {**extra_lm}
+            if p_restore != "off":
+                kw["restore_scan"] = p_restore
+            if supports_fast_draft:
+                kw["fast_draft"] = True
+            recognized = engine.recognize_lines(
+                image_path=self.effective_page_image_path(pid),
+                lines=lines,
+                low_conf_threshold=low_conf_threshold,
+                detect_rubric=detect_rubric,
+                rubric_preprocess=rubric_preprocess,
+                normalize_dark=normalize_dark,
+                **kw,
+            )
+            by_id = {ln.id: ln for ln in recognized}
+            for reg in pg.regions:
+                reg.lines = [by_id.get(ln.id, ln) for ln in reg.lines]
+            self._commit_ocr_result(pg, xml_mtime_before, snapshot)
+
+        # Build whole-book lexicon prior from every page after Pass 1 (verified + confident ok lines)
+        full_doc_prior = DocumentLexiconPrior()
+        for existing_pid in self.manifest.pages:
+            try:
+                ex_pg = self.get_page(existing_pid)
+                full_doc_prior.observe_page(ex_pg)
+                for reg in ex_pg.regions:
+                    for ln in reg.lines:
+                        if ln.status == "ok" and ln.text and ln.conf is not None:
+                            full_doc_prior.observe_line(
+                                ln.text,
+                                float(ln.conf),
+                                float(ln.conf),
+                                verified=False,
+                            )
+            except Exception:
+                continue
+        book_vocab_terms = int(len(getattr(full_doc_prior, "_counts", {})))
+
+        self._warm_start_book_adapter(engine)
+
+        # Pass 2: target ONLY pages/lines that still need heavy arbitration
+        pass2_pages_touched = 0
+        pass2_lines_refined = 0
+        lines_resolved = 0
+        still_flagged = 0
+
+        for pid in target_ids:
+            pg = self.get_page(pid)
+            all_lines = [ln for reg in pg.regions for ln in reg.lines]
+            flagged_ids = {ln.id for ln in all_lines if ln.status in ("disagree", "low_conf")}
+            if not flagged_ids:
+                continue
+            pass2_pages_touched += 1
+            pass2_lines_refined += len(flagged_ids)
+            xml_mtime_before = self._xml_mtime(pid)
+            snapshot = _line_snapshot(pg)
+            p_restore = eff_restore
+            enh_info = self.page_enhance_info(pid)
+            if enh_info["enhanced"] and p_restore == "neural" and enh_info.get("mode") == "deep":
+                p_restore = "off"
+            kw = {**extra_lm}
+            if p_restore != "off":
+                kw["restore_scan"] = p_restore
+            if supports_doc_prior:
+                kw["doc_prior"] = full_doc_prior
+            if supports_fast_draft:
+                kw["fast_draft"] = False
+            if supports_page_img:
+                with Image.open(self.effective_page_image_path(pid)) as im:
+                    rgb = im.convert("RGB")
+                    rgb.load()
+                kw["page_image"] = rgb
+
+            if supports_only_ids:
+                kw["only_line_ids"] = flagged_ids
+                target_input = all_lines
+            else:
+                target_input = [ln for ln in all_lines if ln.id in flagged_ids]
+
+            refined = engine.recognize_lines(
+                image_path=self.effective_page_image_path(pid),
+                lines=target_input,
+                low_conf_threshold=low_conf_threshold,
+                detect_rubric=detect_rubric,
+                rubric_preprocess=rubric_preprocess,
+                normalize_dark=normalize_dark,
+                **kw,
+            )
+            by_id = {ln.id: ln for ln in refined}
+            for reg in pg.regions:
+                new_reg_lines: list[TextLine] = []
+                for old_ln in reg.lines:
+                    if old_ln.id in flagged_ids and old_ln.id in by_id:
+                        upd_ln = by_id[old_ln.id]
+                        if upd_ln.status in ("ok", "verified"):
+                            lines_resolved += 1
+                        else:
+                            still_flagged += 1
+                        new_reg_lines.append(upd_ln)
+                    else:
+                        new_reg_lines.append(old_ln)
+                reg.lines = new_reg_lines
+            self._commit_ocr_result(pg, xml_mtime_before, snapshot)
+
+        return {
+            "pass1_pages": pass1_pages,
+            "pass1_lines": pass1_lines,
+            "book_vocab_terms": book_vocab_terms,
+            "pass2_pages_touched": pass2_pages_touched,
+            "pass2_lines_refined": pass2_lines_refined,
+            "lines_resolved": lines_resolved,
+            "still_flagged": still_flagged,
+            "elapsed_s": round(time.monotonic() - t0, 3),
+        }
+
+    def export_dual_layer_text(self, *, pack_dir: Path | None = None) -> dict[str, Any]:
+        """Export paired diplomatic text and normalized modern search text per line and page."""
+        from typolith.proofread.domain_profile import load_domain_profile, normalize_for_search
+
+        profile = load_domain_profile(self.manifest.script_profile, pack_dir=pack_dir)
+        pages_out: list[dict[str, Any]] = []
+        dip_blocks: list[str] = []
+        norm_blocks: list[str] = []
+
+        for pid in self.manifest.pages:
+            pg = self.get_page(pid)
+            lines_out: list[dict[str, Any]] = []
+            page_dip: list[str] = []
+            page_norm: list[str] = []
+            for reg in sorted(pg.regions, key=lambda r: r.reading_order):
+                for ln in sorted(reg.lines, key=lambda item: item.reading_order):
+                    raw_txt = ln.text or ""
+                    norm_txt = normalize_for_search(raw_txt, profile)
+                    lines_out.append(
+                        {
+                            "line_id": ln.id,
+                            "text": raw_txt,
+                            "normalized_text": norm_txt,
+                            "polygon": ln.polygon,
+                            "status": ln.status,
+                            "conf": ln.conf,
+                        }
+                    )
+                    if raw_txt:
+                        page_dip.append(raw_txt)
+                    if norm_txt:
+                        page_norm.append(norm_txt)
+            pages_out.append({"page_id": pg.id, "index": pg.index, "lines": lines_out})
+            if page_dip:
+                dip_blocks.append("\n".join(page_dip))
+            if page_norm:
+                norm_blocks.append("\n".join(page_norm))
+
+        return {
+            "project": self.manifest.name,
+            "script_profile": self.manifest.script_profile,
+            "domain_profile_id": profile["id"],
+            "pages": pages_out,
+            "diplomatic_text": "\n\n".join(dip_blocks),
+            "normalized_text": "\n\n".join(norm_blocks),
+        }
 
     def segment_and_recognize_pages(
         self,
