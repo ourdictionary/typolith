@@ -33,9 +33,15 @@ from typolith.proofread import (
     apply_book_lexicon,
     apply_word_cluster_batch,
     audit_dictionary_order,
+    collate_witnesses,
     delete_book_char_lm,
     detect_page_styles,
+    export_collation_html,
+    export_collation_json,
+    export_collation_tei_app,
     extract_book_tables,
+    extract_witness_from_path,
+    extract_witness_from_project,
     format_table_markdown,
     get_book_lm_status,
     learn_book_lexicon,
@@ -792,6 +798,59 @@ def _cmd_dictionary(args: argparse.Namespace) -> int:
     return 0
 
 
+def _parse_witness_spec(spec: str, fallback_idx: int) -> tuple[str, Path]:
+    if "=" in spec:
+        sig, path_str = spec.split("=", 1)
+        clean_sig = sig.strip()
+        if not clean_sig:
+            raise ValueError(f"Empty witness siglum in spec: {spec!r}")
+        return clean_sig, Path(path_str.strip())
+    default_sig = chr(ord("A") + fallback_idx) if fallback_idx < 26 else f"W{fallback_idx + 1}"
+    return default_sig, Path(spec.strip())
+
+
+def _cmd_collate(args: argparse.Namespace) -> int:
+    witnesses_data: list[dict] = []
+    if args.project:
+        proj = TypolithProject.open_project(Path(args.project))
+        witnesses_data.append(
+            extract_witness_from_project(proj, siglum="A", label=proj.manifest.name or "Base")
+        )
+    elif args.base:
+        witnesses_data.append(extract_witness_from_path(Path(args.base), siglum="A"))
+    else:
+        raise SystemExit("Either --project or --base must be provided for collation")
+
+    for idx, spec in enumerate(args.witness, start=1):
+        sig, w_path = _parse_witness_spec(spec, idx)
+        witnesses_data.append(extract_witness_from_path(w_path, siglum=sig))
+
+    report = collate_witnesses(
+        witnesses_data,
+        base_siglum="A",
+        mode=args.mode,
+        conf_threshold=args.conf_threshold,
+    )
+    if args.out_tei:
+        Path(args.out_tei).write_text(export_collation_tei_app(report), encoding="utf-8")
+    if args.out_html:
+        Path(args.out_html).write_text(export_collation_html(report), encoding="utf-8")
+    if args.out_json:
+        Path(args.out_json).write_text(export_collation_json(report), encoding="utf-8")
+
+    if args.json:
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+    else:
+        print(
+            f"Collation ({report['mode']}): {report['witness_count']} witnesses, "
+            f"{report['total_segments']} segments, agreement={report['agreement_pct']}%, "
+            f"variants={report['variant_count']}, omissions={report['omission_count']}, "
+            f"additions={report['addition_count']}, lacunae={report['lacuna_count']}, "
+            f"repairs={report['fill_suggestions_count']}"
+        )
+    return 0
+
+
 def _cmd_detect_styles(args: argparse.Namespace) -> int:
     proj = TypolithProject.open_project(Path(args.project))
     report = detect_page_styles(
@@ -1415,6 +1474,36 @@ def build_parser() -> argparse.ArgumentParser:
     p_dp.add_argument("--out-json", default=None, help="Write structured dictionary JSON to file")
     p_dp.add_argument("--out-sqlite", default=None, help="Write indexed dictionary SQLite FTS5 DB to file")
     p_dp.set_defaults(func=_cmd_dictionary)
+
+    p_col = sub.add_parser(
+        "collate",
+        help="Collate multiple editions or witnesses and export TEI P5 apparatus / HTML / JSON",
+    )
+    p_col.add_argument("--project", default=None, help="Base Typolith project directory (siglum A)")
+    p_col.add_argument("--base", default=None, help="Alternative base witness path (.txt, .xml, or project dir)")
+    p_col.add_argument(
+        "--witness",
+        action="append",
+        required=True,
+        help="Other witness as SIGLUM=PATH (or PATH), repeatable",
+    )
+    p_col.add_argument(
+        "--mode",
+        choices=["orthographic", "diplomatic"],
+        default="orthographic",
+        help="Alignment normalization mode (default: orthographic)",
+    )
+    p_col.add_argument(
+        "--conf-threshold",
+        type=float,
+        default=0.72,
+        help="OCR confidence threshold below which cross-witness repair suggestions trigger",
+    )
+    p_col.add_argument("--out-tei", default=None, help="Write TEI P5 Critical Apparatus XML")
+    p_col.add_argument("--out-html", default=None, help="Write standalone HTML collation table")
+    p_col.add_argument("--out-json", default=None, help="Write JSON collation report")
+    p_col.add_argument("--json", action="store_true", help="Print JSON report to stdout")
+    p_col.set_defaults(func=_cmd_collate)
 
     p_ds = sub.add_parser(
         "detect-styles",

@@ -6,10 +6,14 @@ import {
   CheckCircle2,
   Columns2,
   Download,
+  GitCompareArrows,
+  Plus,
   RefreshCw,
   Search,
   Sparkles,
   StickyNote,
+  Trash2,
+  Upload,
   WrapText,
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useState } from "react";
@@ -22,6 +26,9 @@ import type {
   BookLexiconResponse,
   BookLmStatus,
   BookNoteLinksResponse,
+  CollationMode,
+  CollationResponse,
+  CollationWitnessInput,
   DehyphenatedPageResponse,
   DetectStylesResponse,
   DictionaryAlphabetProfile,
@@ -34,7 +41,15 @@ import type {
 import { CustomSelect, type SelectOption } from "./CustomSelect";
 import { ModalFrame } from "./Modals";
 
-type StructureTab = "alphabet" | "entries" | "dehyphen" | "styles" | "lexicon" | "spreads" | "notes";
+type StructureTab =
+  | "alphabet"
+  | "entries"
+  | "dehyphen"
+  | "styles"
+  | "lexicon"
+  | "spreads"
+  | "notes"
+  | "collate";
 
 interface StructureModalProps {
   t: Messages;
@@ -79,8 +94,23 @@ export function StructureModal({
   const [spreadApplyResult, setSpreadApplyResult] = useState<SplitSpreadsResponse | null>(null);
   const [noteLinksData, setNoteLinksData] = useState<PageNoteLinksResponse | null>(null);
   const [bookNotesData, setBookNotesData] = useState<BookNoteLinksResponse | null>(null);
+  const [collateMode, setCollateMode] = useState<CollationMode>("orthographic");
+  const [collateWitnesses, setCollateWitnesses] = useState<CollationWitnessInput[]>([
+    { siglum: "B", label: "Witness B", text: "" },
+  ]);
+  const [collateData, setCollateData] = useState<CollationResponse | null>(null);
+  const [collateShowAll, setCollateShowAll] = useState(false);
+  const [collateExportBusy, setCollateExportBusy] = useState(false);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  const collateModeOptions = useMemo<Array<SelectOption<CollationMode>>>(
+    () => [
+      { value: "orthographic", label: t.structCollateModeOrtho },
+      { value: "diplomatic", label: t.structCollateModeDiplo },
+    ],
+    [t]
+  );
 
   const alphabetOptions = useMemo<Array<SelectOption<DictionaryAlphabetProfile>>>(
     () => [
@@ -410,6 +440,92 @@ export function StructureModal({
     [lang]
   );
 
+  const runCollation = useCallback(async () => {
+    setLoading(true);
+    setError(null);
+    try {
+      const res = await fetch(apiUrl("/api/project/collate"), {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          witnesses: collateWitnesses,
+          mode: collateMode,
+          include_current_project: true,
+          export_format: "json",
+        }),
+      });
+      if (!res.ok) throw await extractApiError(res, lang, "structure");
+      setCollateData((await res.json()) as CollationResponse);
+    } catch (err) {
+      setError(formatUserError(err, lang, "structure"));
+    } finally {
+      setLoading(false);
+    }
+  }, [collateWitnesses, collateMode, lang]);
+
+  const downloadCollationExport = useCallback(
+    async (fmt: "tei" | "html") => {
+      setCollateExportBusy(true);
+      setError(null);
+      try {
+        const res = await fetch(apiUrl("/api/project/collate"), {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            witnesses: collateWitnesses,
+            mode: collateMode,
+            include_current_project: true,
+            export_format: fmt,
+          }),
+        });
+        if (!res.ok) throw await extractApiError(res, lang, "export");
+        const blob = await res.blob();
+        const disp = res.headers.get("Content-Disposition") ?? "";
+        const match = /filename="([^"]+)"/.exec(disp);
+        const filename =
+          match?.[1] ?? (fmt === "tei" ? "collation.apparatus.tei.xml" : "collation.html");
+        const url = URL.createObjectURL(blob);
+        const anchor = document.createElement("a");
+        anchor.href = url;
+        anchor.download = filename;
+        document.body.appendChild(anchor);
+        anchor.click();
+        anchor.remove();
+        URL.revokeObjectURL(url);
+      } catch (err) {
+        setError(formatUserError(err, lang, "export"));
+      } finally {
+        setCollateExportBusy(false);
+      }
+    },
+    [collateWitnesses, collateMode, lang]
+  );
+
+  const handleLoadWitnessFile = useCallback(
+    async (idx: number, file: File) => {
+      const raw = await file.text();
+      let extracted = raw;
+      if (file.name.toLowerCase().endsWith(".xml")) {
+        try {
+          const doc = new DOMParser().parseFromString(raw, "application/xml");
+          const unis = Array.from(doc.getElementsByTagName("Unicode"))
+            .map((el) => el.textContent?.trim() ?? "")
+            .filter(Boolean);
+          if (unis.length > 0) {
+            extracted = unis.join("\n");
+          }
+        } catch {
+          // Keep raw content if XML parse fails
+        }
+      }
+      const stem = file.name.replace(/\.[^.]+$/, "");
+      setCollateWitnesses((prev) =>
+        prev.map((w, i) => (i === idx ? { ...w, label: w.label || stem, text: extracted } : w))
+      );
+    },
+    []
+  );
+
   useEffect(() => {
     setOnlyAmbiguous(false);
   }, [activePageId]);
@@ -513,6 +629,16 @@ export function StructureModal({
         >
           <StickyNote size={14} />
           <span>{t.structTabNotes}</span>
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={tab === "collate"}
+          className={tab === "collate" ? "filter-pill active" : "filter-pill"}
+          onClick={() => setTab("collate")}
+        >
+          <GitCompareArrows size={14} />
+          <span>{t.structTabCollate}</span>
         </button>
       </div>
 
@@ -1432,6 +1558,249 @@ export function StructureModal({
               )}
             </>
           ) : null}
+        </div>
+      )}
+
+      {tab === "collate" && (
+        <div className="struct-panel">
+          <div className="struct-toolbar">
+            <label className="struct-select-wrap">
+              <span>{t.structCollateModeLabel}</span>
+              <CustomSelect
+                size="sm"
+                value={collateMode}
+                options={collateModeOptions}
+                onChange={setCollateMode}
+                ariaLabel={t.structCollateModeLabel}
+              />
+            </label>
+            <div className="struct-actions">
+              <button
+                type="button"
+                className="tb-btn"
+                disabled={collateWitnesses.length >= 7}
+                onClick={() => {
+                  const nextChar = String.fromCharCode(66 + collateWitnesses.length);
+                  setCollateWitnesses((prev) => [
+                    ...prev,
+                    { siglum: nextChar, label: `Witness ${nextChar}`, text: "" },
+                  ]);
+                }}
+              >
+                <Plus size={14} />
+                <span>{t.structCollateAddWitBtn}</span>
+              </button>
+              <button
+                type="button"
+                className="tb-btn primary"
+                disabled={loading}
+                onClick={() => void runCollation()}
+              >
+                <GitCompareArrows size={14} />
+                <span>{t.structCollateRunBtn}</span>
+              </button>
+            </div>
+          </div>
+
+          <div className="struct-list">
+            {collateWitnesses.map((w, idx) => (
+              <div key={idx} className="struct-row" style={{ flexDirection: "column", alignItems: "stretch", gap: 8 }}>
+                <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+                  <input
+                    type="text"
+                    value={w.siglum}
+                    placeholder={t.structCollateSiglumPlaceholder}
+                    style={{ width: 90 }}
+                    onChange={(e) => {
+                      const v = e.target.value;
+                      setCollateWitnesses((prev) =>
+                        prev.map((item, i) => (i === idx ? { ...item, siglum: v } : item))
+                      );
+                    }}
+                  />
+                  <input
+                    type="text"
+                    value={w.label}
+                    placeholder={t.structCollateLabelPlaceholder}
+                    style={{ flex: 1, minWidth: 160 }}
+                    onChange={(e) => {
+                      const v = e.target.value;
+                      setCollateWitnesses((prev) =>
+                        prev.map((item, i) => (i === idx ? { ...item, label: v } : item))
+                      );
+                    }}
+                  />
+                  <label className="tb-btn" style={{ cursor: "pointer" }}>
+                    <Upload size={14} />
+                    <span>{t.structCollateLoadFileBtn}</span>
+                    <input
+                      type="file"
+                      accept=".txt,.xml"
+                      style={{ display: "none" }}
+                      onChange={(e) => {
+                        const f = e.target.files?.[0];
+                        if (f) void handleLoadWitnessFile(idx, f);
+                        e.target.value = "";
+                      }}
+                    />
+                  </label>
+                  {collateWitnesses.length > 1 && (
+                    <button
+                      type="button"
+                      className="tb-btn"
+                      aria-label={t.structCollateRemoveBtn}
+                      onClick={() =>
+                        setCollateWitnesses((prev) => prev.filter((_, i) => i !== idx))
+                      }
+                    >
+                      <Trash2 size={14} />
+                    </button>
+                  )}
+                </div>
+                <textarea
+                  rows={3}
+                  value={w.text}
+                  placeholder={t.structCollateTextPlaceholder}
+                  style={{ width: "100%", fontFamily: "inherit" }}
+                  onChange={(e) => {
+                    const v = e.target.value;
+                    setCollateWitnesses((prev) =>
+                      prev.map((item, i) => (i === idx ? { ...item, text: v } : item))
+                    );
+                  }}
+                />
+              </div>
+            ))}
+          </div>
+
+          {collateData && (
+            <>
+              <div className="struct-toolbar">
+                <div className="struct-kpis">
+                  <span className="struct-kpi ok">
+                    <strong>{collateData.agreement_pct}%</strong> {t.structCollateAgreementKpi}
+                  </span>
+                  <span className={collateData.variant_count > 0 ? "struct-kpi warn" : "struct-kpi"}>
+                    <strong>{collateData.variant_count}</strong> {t.structCollateVariantsKpi}
+                  </span>
+                  <span className="struct-kpi">
+                    <strong>{collateData.omission_count}</strong> {t.structCollateOmissionsKpi}
+                  </span>
+                  <span className="struct-kpi">
+                    <strong>{collateData.addition_count}</strong> {t.structCollateAdditionsKpi}
+                  </span>
+                  <span className={collateData.lacuna_count > 0 ? "struct-kpi warn" : "struct-kpi"}>
+                    <strong>{collateData.lacuna_count}</strong> {t.structCollateLacunaeKpi}
+                  </span>
+                </div>
+                <div className="struct-actions">
+                  <button
+                    type="button"
+                    className="tb-btn"
+                    disabled={collateExportBusy}
+                    onClick={() => void downloadCollationExport("tei")}
+                  >
+                    <Download size={14} />
+                    <span>{t.structCollateExportTei}</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="tb-btn"
+                    disabled={collateExportBusy}
+                    onClick={() => void downloadCollationExport("html")}
+                  >
+                    <Download size={14} />
+                    <span>{t.structCollateExportHtml}</span>
+                  </button>
+                </div>
+              </div>
+
+              {collateData.fill_suggestions.length > 0 && (
+                <div className="struct-list">
+                  <div className="muted">{t.structCollateRepairsTitle}</div>
+                  {collateData.fill_suggestions.map((s, si) => (
+                    <div key={`${s.segment_index}-${si}`} className="struct-row warn">
+                      <div className="struct-row-main">
+                        <div className="struct-row-title">
+                          <span className="cluster-reason-tag">{s.reason}</span>
+                          <span className="archival-text">
+                            {s.base_reading || "∅"} → <strong>{s.suggested_reading}</strong>
+                          </span>
+                          <span className="muted mono-num">
+                            [{s.supporting_witnesses.join(", ")}]
+                          </span>
+                        </div>
+                      </div>
+                      {s.page_id && s.line_id && (
+                        <button
+                          type="button"
+                          className="mini-link-btn"
+                          onClick={() => {
+                            onJumpLine(s.page_id!, s.line_id!);
+                            onClose();
+                          }}
+                        >
+                          {t.accuracyJumpBtn}
+                        </button>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              <label className="checkbox-field">
+                <input
+                  type="checkbox"
+                  checked={collateShowAll}
+                  onChange={(e) => setCollateShowAll(e.target.checked)}
+                />
+                <span>{t.structCollateShowAllSegs}</span>
+              </label>
+
+              {collateData.segments.filter((s) => collateShowAll || s.kind !== "invariant").length === 0 ? (
+                <div className="struct-ok-box">
+                  <CheckCircle2 size={18} />
+                  <span>{t.structCollateNoDiffs}</span>
+                </div>
+              ) : (
+                <div className="struct-list">
+                  {collateData.segments
+                    .filter((s) => collateShowAll || s.kind !== "invariant")
+                    .slice(0, 200)
+                    .map((seg) => (
+                      <div
+                        key={seg.index}
+                        className={seg.kind === "invariant" ? "struct-row" : "struct-row warn"}
+                      >
+                        <div className="struct-row-main">
+                          <div className="struct-row-title" style={{ flexWrap: "wrap" }}>
+                            <span className="mono-num">#{seg.index + 1}</span>
+                            <span className="cluster-reason-tag">{seg.kind}</span>
+                            {collateData.witnesses.map((w) => (
+                              <span key={w.siglum} className="archival-text">
+                                <strong>{w.siglum}:</strong> {seg.readings[w.siglum] || "∅"}
+                              </span>
+                            ))}
+                          </div>
+                        </div>
+                        {seg.base_ref?.page_id && seg.base_ref?.line_id && (
+                          <button
+                            type="button"
+                            className="mini-link-btn"
+                            onClick={() => {
+                              onJumpLine(seg.base_ref!.page_id!, seg.base_ref!.line_id!);
+                              onClose();
+                            }}
+                          >
+                            {t.accuracyJumpBtn}
+                          </button>
+                        )}
+                      </div>
+                    ))}
+                </div>
+              )}
+            </>
+          )}
         </div>
       )}
 

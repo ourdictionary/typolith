@@ -39,10 +39,15 @@ from typolith.proofread import (
     audit_dictionary_order,
     build_book_vocabulary,
     build_dehyphenated_page,
+    collate_witnesses,
     delete_book_char_lm,
     detect_page_styles,
+    export_collation_html,
+    export_collation_tei_app,
     extract_book_tables,
     extract_page_tables,
+    extract_witness_from_project,
+    extract_witness_from_text,
     get_book_lm_status,
     learn_book_lexicon,
     link_book_notes,
@@ -312,6 +317,21 @@ class BookLmTrainRequest(BaseModel):
 
 class BookLmToggleRequest(BaseModel):
     enabled: bool
+
+
+class CollateWitnessRequest(BaseModel):
+    siglum: str
+    label: str = ""
+    text: str
+
+
+class CollateRequest(BaseModel):
+    witnesses: list[CollateWitnessRequest] = Field(default_factory=list)
+    mode: Literal["orthographic", "diplomatic"] = "orthographic"
+    conf_threshold: float = Field(default=0.72, ge=0.0, le=1.0)
+    include_current_project: bool = True
+    base_siglum: str | None = None
+    export_format: Literal["json", "tei", "html"] = "json"
 
 
 class BatchProcessRequest(BaseModel):
@@ -1217,6 +1237,58 @@ def create_app(
             "truncated": max(0, total_matched - len(shown)),
             "entries": shown,
         }
+
+    @app.post("/api/project/collate")
+    def project_collate_endpoint(req: CollateRequest) -> Response:
+        proj = _project()
+        witnesses_data: list[dict] = []
+        if req.include_current_project:
+            witnesses_data.append(
+                extract_witness_from_project(
+                    proj,
+                    siglum="A",
+                    label=proj.manifest.name or "Base",
+                    dehyphenate=True,
+                )
+            )
+        try:
+            for item in req.witnesses:
+                sig = item.siglum.strip()
+                if not sig:
+                    raise ValueError("Witness siglum cannot be empty")
+                witnesses_data.append(
+                    extract_witness_from_text(
+                        item.text,
+                        siglum=sig,
+                        label=item.label,
+                    )
+                )
+            report = collate_witnesses(
+                witnesses_data,
+                base_siglum=req.base_siglum,
+                mode=req.mode,
+                conf_threshold=req.conf_threshold,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=_exc_message(exc)) from exc
+
+        if req.export_format == "tei":
+            xml_body = export_collation_tei_app(report)
+            return Response(
+                content=xml_body.encode("utf-8"),
+                media_type="application/xml; charset=utf-8",
+                headers={
+                    "Content-Disposition": 'attachment; filename="collation.apparatus.tei.xml"'
+                },
+            )
+        if req.export_format == "html":
+            html_body = export_collation_html(report)
+            return Response(
+                content=html_body.encode("utf-8"),
+                media_type="text/html; charset=utf-8",
+                headers={"Content-Disposition": 'attachment; filename="collation.html"'},
+            )
+        return JSONResponse(content=report)
 
     @app.get("/api/pages/{page_id}/dehyphenated")
     def page_dehyphenated_endpoint(

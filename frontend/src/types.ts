@@ -955,3 +955,64 @@ export interface DictionaryEntriesResponse {
   truncated: number;
   entries: DictionaryEntryItem[];
 }
+
+export type CollationMode = "orthographic" | "diplomatic";
+
+export interface CollationWitnessInput {
+  siglum: string;
+  label: string;
+  text: string;
+}
+
+export interface CollationWitnessSummary {
+  siglum: string;
+  xml_id: string;
+  label: string;
+  is_base: boolean;
+  token_count: number;
+  agreement_pct: number;
+  variant_count: number;
+  omission_count: number;
+  addition_count: number;
+}
+
+export interface CollationSegment {
+  index: number;
+  kind: "invariant" | "variant" | "omission" | "addition" | "lacuna";
+  readings: Record<string, string>;
+  base_ref: {
+    page_id: string | null;
+    line_id: string | null;
+    confidence: number | null;
+  } | null;
+  diff_witnesses: string[];
+}
+
+export interface CollationFillSuggestion {
+  segment_index: number;
+  base_reading: string;
+  base_confidence: number | null;
+  suggested_reading: string;
+  supporting_witnesses: string[];
+  page_id: string | null;
+  line_id: string | null;
+  reason: "lacuna" | "low_confidence" | "missing_in_base";
+}
+
+export interface CollationResponse {
+  witness_count: number;
+  base_siglum: string;
+  mode: CollationMode;
+  conf_threshold: number;
+  total_segments: number;
+  invariant_count: number;
+  variant_count: number;
+  omission_count: number;
+  addition_count: number;
+  lacuna_count: number;
+  agreement_pct: number;
+  fill_suggestions_count: number;
+  witnesses: CollationWitnessSummary[];
+  fill_suggestions: CollationFillSuggestion[];
+  segments: CollationSegment[];
+}
