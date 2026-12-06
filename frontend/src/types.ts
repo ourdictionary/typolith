@@ -14,6 +14,7 @@ export type RestoreScanMode = "off" | "auto" | "restore" | "neural";
 export type RubricPreprocessMode = "auto" | "off" | "cinnabar";
 export type ScanEnhanceMode = "light" | "deep" | "off";
 export type ScanScope = "current" | "selected" | "all";
+export type SearchMode = "both" | "diplomatic" | "modern";
 export type CanvasImageView = "auto" | "original" | "enhanced";
 export type ScanQualityIssue = "dark" | "uneven_light" | "bleedthrough";
 
@@ -141,6 +142,12 @@ export interface ProjectInfo {
   root: string;
 }
 
+export interface SearchMatchedSpan {
+  start: number;
+  end: number;
+  word: string;
+}
+
 export interface SearchHit {
   page_id: string;
   line_id: string;
@@ -149,6 +156,8 @@ export interface SearchHit {
   text: string;
   conf: number | null;
   status: LineStatus;
+  match_layer?: "diplomatic" | "modern" | "both";
+  matched_spans?: SearchMatchedSpan[];
 }
 
 export interface RegistryFileSpec {
@@ -276,6 +285,17 @@ export interface BatchResponse {
 export type BatchScope = "all" | "unverified" | "selected" | "range";
 export type BatchSteps = "segment_and_ocr" | "segment_only" | "ocr_only";
 
+export interface TwoPassSummary {
+  pass1_pages: number;
+  pass1_lines: number;
+  book_vocab_terms: number;
+  pass2_pages_touched: number;
+  pass2_lines_refined: number;
+  lines_resolved: number;
+  still_flagged: number;
+  elapsed_s: number;
+}
+
 export interface BatchProcessResult {
   scope: BatchScope;
   steps: BatchSteps;
@@ -290,6 +310,7 @@ export interface BatchProcessResult {
   elapsed_sec: number;
   stats: ProjectStats;
   routing?: ScriptRoutingReport | null;
+  two_pass?: TwoPassSummary | null;
 }
 
 export interface VerifyReport {
@@ -368,7 +389,145 @@ export interface QaReport {
   truncated: number;
 }
 
-export type WordClusterFilter = "typos" | "suspect" | "variants" | "low_conf" | "rare" | "all";
+export type WordClusterFilter = "disputed" | "typos" | "suspect" | "variants" | "low_conf" | "rare" | "all";
+
+export interface DisputedCardOccurrence {
+  page_id: string;
+  page_index: number;
+  line_id: string;
+  text: string;
+  conf: number | null;
+  status: LineStatus;
+  start: number;
+  end: number;
+  crop_box: number[] | null;
+  crop_url: string;
+}
+
+export interface DisputedCardItem {
+  cluster_id: string;
+  word: string;
+  suggested: string | null;
+  occurrences_count: number;
+  flagged_count: number;
+  verified_count: number;
+  shown_occurrences: number;
+  occurrences: DisputedCardOccurrence[];
+}
+
+export interface DisputedCardsResponse {
+  total_cards: number;
+  shown_cards: number;
+  omitted_cards: number;
+  omitted_occurrences: number;
+  cards: DisputedCardItem[];
+}
+
+export interface DisputedCardApplyResponse {
+  target_word: string;
+  replacement: string;
+  updated_lines: number;
+  verified_lines: number;
+  skipped_verified: number;
+  stats: ProjectStats;
+}
+
+export interface DomainProfilePaletteChar {
+  char: string;
+  label?: string;
+}
+
+export interface DomainProfilePaletteGroup {
+  group: string;
+  chars: DomainProfilePaletteChar[];
+}
+
+export interface DomainProfileResponse {
+  id: string;
+  name: string;
+  strip_final_hard_sign?: boolean;
+  palette?: DomainProfilePaletteGroup[];
+}
+
+export interface OrthographyIssue {
+  page_id: string;
+  page_index: number;
+  line_id: string;
+  line_status: LineStatus;
+  line_text: string;
+  offset: number;
+  length: number;
+  word: string;
+  rule: string;
+  severity: "error" | "warning" | "info";
+  message: string;
+  suggestion: string | null;
+}
+
+export interface OrthographyLintResponse {
+  profile_id: string;
+  profile_name: string;
+  total_issues: number;
+  shown_issues: number;
+  omitted_issues: number;
+  by_rule: Record<string, number>;
+  issues: OrthographyIssue[];
+}
+
+export type QualityZone = "green" | "yellow" | "red" | "unprocessed";
+
+export interface QualityPassportPage {
+  page_id: string;
+  page_index: number;
+  zone: QualityZone;
+  line_count: number;
+  flagged_count: number;
+  disagree_count: number;
+  low_conf_count: number;
+  verified_count: number;
+  mean_conf: number | null;
+  flagged_ratio: number;
+  estimated_accuracy_pct: number;
+}
+
+export interface QualityPassportWorstLine {
+  page_id: string;
+  page_index: number;
+  line_id: string;
+  status: LineStatus;
+  conf: number | null;
+  text: string;
+  zone: QualityZone;
+}
+
+export interface QualityPassportResponse {
+  project: string;
+  script_profile: string;
+  total_pages: number;
+  green_pages: number;
+  yellow_pages: number;
+  red_pages: number;
+  unprocessed_pages: number;
+  total_lines: number;
+  flagged_lines: number;
+  disagree_lines: number;
+  verified_lines: number;
+  estimated_accuracy_pct: number;
+  pages: QualityPassportPage[];
+  worst_lines: QualityPassportWorstLine[];
+  total_flagged_lines: number;
+  omitted_worst_lines: number;
+}
+
+export interface CorrectionsDatasetDryRun {
+  ok: boolean;
+  dry_run: boolean;
+  manifest: {
+    exported_samples: number;
+    scanned_verified_lines: number;
+    skipped_unchanged_lines: number;
+  };
+}
 
 export type WordClusterReason =
   | "mixed_script"
@@ -453,6 +612,7 @@ export type ExportFormat =
   | "docx"
   | "epub3"
   | "markdown"
+  | "dual-layer"
   | "pagexml"
   | "html-reader"
   | "train-bundle";

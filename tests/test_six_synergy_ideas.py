@@ -308,6 +308,32 @@ def test_idea3_two_pass_book_recognition_refines_only_flagged_with_full_prior(
     assert p1_ln.text == "Святитель пришелъ"
     assert p1_ln.status == "ok"
 
+    # Verify /api/project/batch-process also executes two_pass mode end-to-end
+    p1_reset = proj.get_page(p1)
+    p1_reset.regions[0].lines[0].text = ""
+    p1_reset.regions[0].lines[0].status = "ok"
+    p1_reset.regions[0].lines[0].conf = None
+    proj.save_page(p1_reset)
+
+    client = TestClient(create_app(proj.root))
+    r_batch = client.post(
+        "/api/project/batch-process",
+        json={
+            "scope": "all",
+            "steps": "ocr_only",
+            "model_path": str(fake_model),
+            "restore_scan": "off",
+            "detect_styles": False,
+            "two_pass": True,
+        },
+    )
+    assert r_batch.status_code == 200
+    b_body = r_batch.json()
+    assert b_body["engine"] == "two-pass"
+    assert b_body["two_pass"]["pass1_pages"] == 3
+    assert b_body["two_pass"]["lines_resolved"] == 1
+    assert proj.get_page(p1).regions[0].lines[0].text == "Святитель пришелъ"
+
 
 # ---------------------------------------------------------------------------
 # Idea 4: Smart pack domain_profile (pack ZIP + palettes + epoch linter)
@@ -416,6 +442,13 @@ def test_idea5_modern_search_over_historical_books_and_dual_layer_export(tmp_pat
     assert "лѣсъ" in r_dual["diplomatic_text"]
     assert "лес" in r_dual["normalized_text"]
     assert "бог" in r_dual["normalized_text"]
+
+    r_exp = client.post("/api/export", json={"format": "dual-layer"})
+    assert r_exp.status_code == 200
+    exp_text = r_exp.content.decode("utf-8")
+    assert "[Оригинал / Original]" in exp_text
+    assert "[Современный слой / Modern]" in exp_text
+    assert "лѣсъ" in exp_text and "лес" in exp_text
 
 
 # ---------------------------------------------------------------------------

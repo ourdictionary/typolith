@@ -59,6 +59,7 @@ import type {
   ScanScope,
   ScriptProfile,
   SearchHit,
+  SearchMode,
   SegmentResponse,
   TextLine,
   ThemeMode,
@@ -252,6 +253,7 @@ export default function App() {
   const [stripHeight, setStripHeight] = useState(265);
 
   const [query, setQuery] = useState("");
+  const [searchMode, setSearchMode] = useState<SearchMode>("both");
   const [searchHits, setSearchHits] = useState<SearchHit[]>([]);
   const [historyStack, setHistoryStack] = useState(() => createUndoRedoStack());
 
@@ -355,13 +357,13 @@ export default function App() {
       return;
     }
     const timer = window.setTimeout(() => {
-      fetch(apiUrl(`/api/search?q=${encodeURIComponent(query)}&limit=60`))
+      fetch(apiUrl(`/api/search?q=${encodeURIComponent(query)}&mode=${encodeURIComponent(searchMode)}&limit=60`))
         .then((res) => res.json())
         .then((data: { items: SearchHit[] }) => setSearchHits(data.items))
         .catch(() => setSearchHits([]));
     }, 160);
     return () => window.clearTimeout(timer);
-  }, [query]);
+  }, [query, searchMode]);
 
   const pageLines = useMemo<TextLine[]>(
     () => (activePage ? activePage.regions.flatMap((r) => r.lines) : []),
@@ -2141,11 +2143,13 @@ export default function App() {
             activePageId={activePageId}
             selectedPageIds={selectedPageIds}
             query={query}
+            searchMode={searchMode}
             searchHits={searchHits}
             collapsed={sidebarCollapsed}
             imageVersion={imageVersion}
             t={t}
             onChangeQuery={setQuery}
+            onChangeSearchMode={setSearchMode}
             onSelectPage={(pid) => setActivePageId(pid)}
             onToggleSelectPage={handleToggleSelectPage}
             onSelectAllPages={(ids) => setSelectedPageIds(ids)}

@@ -29,15 +29,18 @@ import { extractApiError, formatUserError } from "../errors";
 import type { Messages } from "../i18n";
 import { apiUrl } from "../platform";
 import type {
+  CorrectionsDatasetDryRun,
   EnginesInfo,
   ExportFormat,
   FontPreset,
   LangCode,
   ModelInstallJob,
+  OrthographyLintResponse,
   PowerMode,
   ProjectInfo,
   QaIssueKind,
   QaReport,
+  QualityPassportResponse,
   RegistryModelEntry,
   ReplaceResponse,
   ReprintPaper,
@@ -323,6 +326,14 @@ const EXPORT_CARDS: Array<{
     Icon: FileSpreadsheet,
   },
   {
+    id: "dual-layer",
+    title: "Двухслойный текст",
+    ext: ".txt",
+    descRu: "Парный текст по страницам: оригинал со знаками + современный слой.",
+    descEn: "Paired page-by-page text: original script alongside modern normalized text.",
+    Icon: FileText,
+  },
+  {
     id: "html-reader",
     title: "Offline HTML Reader",
     ext: ".zip",
@@ -407,9 +418,21 @@ export function ExportModal({
     <ModalFrame title={t.exportTitle} subtitle={t.exportSub} onClose={onClose} wide>
       <div className="export-grid">
         {EXPORT_CARDS.map(({ id, title, ext, descRu, descEn, Icon }) => {
-          const cardTitle = id === "epub3" ? t.exportEpub3Label : title;
+          const cardTitle =
+            id === "epub3"
+              ? t.exportEpub3Label
+              : id === "dual-layer"
+                ? t.exportDualLayerLabel
+                : title;
           const cardExt = id === "epub3" ? t.exportEpub3Badge : ext;
-          const cardDesc = id === "epub3" ? t.exportEpub3Desc : isRu ? descRu : descEn;
+          const cardDesc =
+            id === "epub3"
+              ? t.exportEpub3Desc
+              : id === "dual-layer"
+                ? t.exportDualLayerDesc
+                : isRu
+                  ? descRu
+                  : descEn;
           return (
             <button
               key={id}
@@ -650,6 +673,8 @@ interface TrainModalProps {
 export function TrainModal({ t, busy, onDownloadBundle, onClose }: TrainModalProps) {
   const [onlyVerified, setOnlyVerified] = useState(true);
   const [preview, setPreview] = useState<TrainPreview | null>(null);
+  const [flywheelDryRun, setFlywheelDryRun] = useState<CorrectionsDatasetDryRun | null>(null);
+  const [flywheelDownloading, setFlywheelDownloading] = useState(false);
 
   useEffect(() => {
     fetch(apiUrl(`/api/train-preview?only_verified=${onlyVerified}&val_ratio=0.15`))
@@ -657,6 +682,50 @@ export function TrainModal({ t, busy, onDownloadBundle, onClose }: TrainModalPro
       .then((data: TrainPreview) => setPreview(data))
       .catch(() => setPreview(null));
   }, [onlyVerified]);
+
+  useEffect(() => {
+    fetch(apiUrl("/api/project/export-corrections-dataset"), {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        only_changed: true,
+        include_images: true,
+        anonymize_ids: true,
+        dry_run: true,
+      }),
+    })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data: CorrectionsDatasetDryRun | null) => setFlywheelDryRun(data))
+      .catch(() => setFlywheelDryRun(null));
+  }, []);
+
+  async function handleDownloadFlywheelZip() {
+    setFlywheelDownloading(true);
+    try {
+      const res = await fetch(apiUrl("/api/project/export-corrections-dataset"), {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          only_changed: true,
+          include_images: true,
+          anonymize_ids: true,
+          dry_run: false,
+        }),
+      });
+      if (!res.ok) return;
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = "typolith_corrections.zip";
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+    } finally {
+      setFlywheelDownloading(false);
+    }
+  }
 
   return (
     <ModalFrame title={t.trainTitle} subtitle={t.trainSub} onClose={onClose}>
@@ -750,6 +819,39 @@ export function TrainModal({ t, busy, onDownloadBundle, onClose }: TrainModalPro
       {preview?.warning === "no_eligible_lines" && (
         <div className="warn-box">{t.trainNoLinesWarn}</div>
       )}
+
+      <div className="flywheel-box">
+        <div className="flywheel-head">
+          <div>
+            <strong>{t.trainFlywheelTitle}</strong>
+            <p className="muted flywheel-desc">{t.trainFlywheelDesc}</p>
+          </div>
+          <button
+            type="button"
+            className="tb-btn"
+            disabled={
+              flywheelDownloading ||
+              !flywheelDryRun ||
+              flywheelDryRun.manifest.exported_samples === 0
+            }
+            onClick={() => void handleDownloadFlywheelZip()}
+          >
+            {flywheelDownloading ? (
+              <Loader2 size={14} className="spin" />
+            ) : (
+              <Download size={14} />
+            )}
+            <span>{t.trainFlywheelBtn}</span>
+          </button>
+        </div>
+        {flywheelDryRun && (
+          <div className="mono-num flywheel-meta">
+            {flywheelDryRun.manifest.exported_samples > 0
+              ? `${flywheelDryRun.manifest.exported_samples} ${t.trainFlywheelReady}`
+              : t.trainFlywheelNone}
+          </div>
+        )}
+      </div>
 
       <div className="modal-actions-row">
         <button type="button" className="tb-btn" onClick={onClose}>
@@ -1588,6 +1690,10 @@ interface QaModalProps {
 }
 
 export function QaModal({ t, onJumpIssue, onClose }: QaModalProps) {
+  const [tab, setTab] = useState<"passport" | "orthography" | "technical">("passport");
+  const [passport, setPassport] = useState<QualityPassportResponse | null>(null);
+  const [ortho, setOrtho] = useState<OrthographyLintResponse | null>(null);
+  const [orthoRuleFilter, setOrthoRuleFilter] = useState<string>("all");
   const [report, setReport] = useState<QaReport | null>(null);
   const [kindFilter, setKindFilter] = useState<QaIssueKind | "all">("all");
   const [loading, setLoading] = useState(false);
@@ -1595,11 +1701,14 @@ export function QaModal({ t, onJumpIssue, onClose }: QaModalProps) {
   async function runScan() {
     setLoading(true);
     try {
-      const res = await fetch(apiUrl("/api/project/qa?max_issues=300"));
-      if (res.ok) {
-        const data = (await res.json()) as QaReport;
-        setReport(data);
-      }
+      const [qaRes, passRes, orthoRes] = await Promise.all([
+        fetch(apiUrl("/api/project/qa?max_issues=300")),
+        fetch(apiUrl("/api/project/quality-passport?worst_lines_limit=40")),
+        fetch(apiUrl("/api/project/orthography-lint?max_issues=300")),
+      ]);
+      if (qaRes.ok) setReport((await qaRes.json()) as QaReport);
+      if (passRes.ok) setPassport((await passRes.json()) as QualityPassportResponse);
+      if (orthoRes.ok) setOrtho((await orthoRes.json()) as OrthographyLintResponse);
     } finally {
       setLoading(false);
     }
@@ -1624,8 +1733,30 @@ export function QaModal({ t, onJumpIssue, onClose }: QaModalProps) {
     }
   };
 
+  const orthoRuleLabel = (rule: string): string => {
+    switch (rule) {
+      case "mixed_script_lookalike":
+        return t.orthoRuleMixedScript;
+      case "broken_diacritic":
+        return t.orthoRuleBrokenDiacritic;
+      case "prereform_i_before_vowel":
+        return t.orthoRulePrereformI;
+      case "prereform_missing_hard_sign":
+        return t.orthoRulePrereformHardSign;
+      case "cu_modern_letter_leak":
+        return t.orthoRuleCuModern;
+      case "cu_double_titlo":
+        return t.orthoRuleCuDoubleTitlo;
+      default:
+        return rule;
+    }
+  };
+
   const visibleIssues =
     report?.issues.filter((item) => kindFilter === "all" || item.kind === kindFilter) ?? [];
+
+  const visibleOrthoIssues =
+    ortho?.issues.filter((item) => orthoRuleFilter === "all" || item.rule === orthoRuleFilter) ?? [];
 
   const kindsOrder: QaIssueKind[] = [
     "latin_homoglyph",
@@ -1637,7 +1768,193 @@ export function QaModal({ t, onJumpIssue, onClose }: QaModalProps) {
 
   return (
     <ModalFrame title={t.qaModalTitle} subtitle={t.qaModalSub} onClose={onClose} wide>
-      {report && (
+      <div className="segmented-control accuracy-tabs" role="tablist" aria-label={t.qaModalTitle}>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={tab === "passport"}
+          className={tab === "passport" ? "seg-btn active" : "seg-btn"}
+          onClick={() => setTab("passport")}
+        >
+          {t.qaTabPassport}
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={tab === "orthography"}
+          className={tab === "orthography" ? "seg-btn active" : "seg-btn"}
+          onClick={() => setTab("orthography")}
+        >
+          {t.qaTabOrthography}
+          {ortho ? ` (${ortho.total_issues})` : ""}
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={tab === "technical"}
+          className={tab === "technical" ? "seg-btn active" : "seg-btn"}
+          onClick={() => setTab("technical")}
+        >
+          {t.qaTabTechnical}
+          {report ? ` (${report.summary.total})` : ""}
+        </button>
+      </div>
+
+      {tab === "passport" && passport && (
+        <>
+          <div className="passport-traffic-grid">
+            <div className="metric-box passport-kpi-green">
+              <span className="metric-label">{t.passportGreenLabel}</span>
+              <strong className="mono-num">{passport.green_pages}</strong>
+            </div>
+            <div className="metric-box passport-kpi-yellow">
+              <span className="metric-label">{t.passportYellowLabel}</span>
+              <strong className="mono-num">{passport.yellow_pages}</strong>
+            </div>
+            <div className="metric-box passport-kpi-red">
+              <span className="metric-label">{t.passportRedLabel}</span>
+              <strong className="mono-num">{passport.red_pages}</strong>
+            </div>
+            <div className="metric-box">
+              <span className="metric-label">{t.passportAccuracyLabel}</span>
+              <strong className="mono-num">{passport.estimated_accuracy_pct.toFixed(1)}%</strong>
+            </div>
+          </div>
+
+          {passport.unprocessed_pages > 0 && (
+            <div className="muted mono-num" style={{ fontSize: 12, marginBottom: 6 }}>
+              {t.passportUnprocessedNote}: {passport.unprocessed_pages}
+            </div>
+          )}
+
+          {passport.pages.length > 0 && (
+            <div className="passport-section">
+              <div className="accuracy-section-title">{t.passportPagesMapTitle}</div>
+              <div className="passport-pages-strip">
+                {passport.pages.map((pg) => (
+                  <button
+                    key={pg.page_id}
+                    type="button"
+                    className={`passport-page-chip zone-${pg.zone} mono-num`}
+                    title={`${pg.page_id} · ${pg.estimated_accuracy_pct.toFixed(1)}% · ${t.flaggedCount}: ${pg.flagged_count}`}
+                    onClick={() => {
+                      onJumpIssue(pg.page_id, null);
+                      onClose();
+                    }}
+                  >
+                    {pg.page_id}
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+
+          <div className="accuracy-section-title">{t.passportWorstLinesTitle}</div>
+          {passport.worst_lines.length === 0 ? (
+            <div className="coverage-ok-note">
+              <ShieldCheck size={16} />
+              <span>{t.passportEmptyLines}</span>
+            </div>
+          ) : (
+            <div className="qa-list">
+              {passport.worst_lines.map((wl) => (
+                <button
+                  key={`${wl.page_id}-${wl.line_id}`}
+                  type="button"
+                  className="qa-row"
+                  onClick={() => {
+                    onJumpIssue(wl.page_id, wl.line_id);
+                    onClose();
+                  }}
+                >
+                  <div className="qa-row-top">
+                    <span className={`qa-severity-dot qa-severity-${wl.status === "disagree" ? "error" : "warning"}`} />
+                    <span className="mono-num qa-loc">
+                      {wl.page_id} · {wl.line_id}
+                    </span>
+                    <span className={`status-pill status-${wl.status}`}>{wl.status}</span>
+                    {wl.conf !== null && (
+                      <span className="mono-num muted">{(wl.conf * 100).toFixed(0)}%</span>
+                    )}
+                  </div>
+                  {wl.text && <div className="qa-snippet archival-text">{wl.text}</div>}
+                </button>
+              ))}
+            </div>
+          )}
+        </>
+      )}
+
+      {tab === "orthography" && ortho && (
+        <>
+          <div className="qa-summary-bar">
+            <span className="mono-num muted">
+              {t.orthoProfileLabel}: <strong>{ortho.profile_name}</strong>
+            </span>
+            <strong className="mono-num">
+              {ortho.total_issues} {t.flaggedCount}
+            </strong>
+          </div>
+
+          {ortho.total_issues === 0 ? (
+            <div className="coverage-ok-note">
+              <ShieldCheck size={16} />
+              <span>{t.orthoNoIssues}</span>
+            </div>
+          ) : (
+            <>
+              <div className="qa-filter-row">
+                <button
+                  type="button"
+                  className={orthoRuleFilter === "all" ? "filter-pill active" : "filter-pill"}
+                  onClick={() => setOrthoRuleFilter("all")}
+                >
+                  {t.orthoAllRules} ({ortho.total_issues})
+                </button>
+                {Object.entries(ortho.by_rule).map(([ruleKey, cnt]) => (
+                  <button
+                    key={ruleKey}
+                    type="button"
+                    className={orthoRuleFilter === ruleKey ? "filter-pill active" : "filter-pill"}
+                    onClick={() => setOrthoRuleFilter(ruleKey)}
+                  >
+                    {orthoRuleLabel(ruleKey)} ({cnt})
+                  </button>
+                ))}
+              </div>
+
+              <div className="qa-list">
+                {visibleOrthoIssues.map((iss, idx) => (
+                  <button
+                    key={`${iss.page_id}-${iss.line_id}-${iss.offset}-${idx}`}
+                    type="button"
+                    className="qa-row"
+                    onClick={() => {
+                      onJumpIssue(iss.page_id, iss.line_id);
+                      onClose();
+                    }}
+                  >
+                    <div className="qa-row-top">
+                      <span className={`qa-severity-dot qa-severity-${iss.severity}`} />
+                      <span className="mono-num qa-loc">
+                        {iss.page_id} · {iss.line_id}
+                      </span>
+                      <span className="qa-kind-tag">{orthoRuleLabel(iss.rule)}</span>
+                      <span className="qa-detail">
+                        {iss.word}
+                        {iss.suggestion ? ` → ${iss.suggestion}` : ""}
+                      </span>
+                    </div>
+                    <div className="qa-snippet archival-text">{iss.line_text}</div>
+                  </button>
+                ))}
+              </div>
+            </>
+          )}
+        </>
+      )}
+
+      {tab === "technical" && report && (
         <>
           <div className="qa-summary-bar">
             <span className="mono-num muted">

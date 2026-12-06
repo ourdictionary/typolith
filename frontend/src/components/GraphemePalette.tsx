@@ -1,5 +1,7 @@
-import { useEffect, useState } from "react";
-import type { LangCode } from "../types";
+import { useEffect, useMemo, useState } from "react";
+import { getMessages } from "../i18n";
+import { apiUrl } from "../platform";
+import type { DomainProfileResponse, LangCode } from "../types";
 
 type GlyphIconKind =
   | "titlo"
@@ -244,17 +246,57 @@ interface GraphemePaletteProps {
 
 export function GraphemePalette({ scriptProfile, lang = "en", onInsert }: GraphemePaletteProps) {
   const [activeTab, setActiveTab] = useState<string>(() => defaultTabForProfile(scriptProfile));
+  const [profileItems, setProfileItems] = useState<GraphemeItem[]>([]);
+  const t = useMemo(() => getMessages(lang), [lang]);
 
   useEffect(() => {
     setActiveTab(defaultTabForProfile(scriptProfile));
   }, [scriptProfile]);
 
-  const items = PALETTE_GROUPS[activeTab] ?? [];
+  useEffect(() => {
+    let cancelled = false;
+    fetch(apiUrl("/api/project/domain-profile"))
+      .then((res) => (res.ok ? res.json() : null))
+      .then((prof: DomainProfileResponse | null) => {
+        if (cancelled || !prof?.palette?.length) {
+          if (!cancelled) setProfileItems([]);
+          return;
+        }
+        const seen = new Set<string>();
+        const merged: GraphemeItem[] = [];
+        for (const grp of prof.palette) {
+          for (const ch of grp.chars ?? []) {
+            if (!ch.char || seen.has(ch.char)) continue;
+            seen.add(ch.char);
+            merged.push({
+              label: ch.char,
+              insert: ch.char,
+              title: ch.label || ch.char,
+              titleEn: ch.label || ch.char,
+            });
+          }
+        }
+        setProfileItems(merged);
+      })
+      .catch(() => {
+        if (!cancelled) setProfileItems([]);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [scriptProfile]);
+
+  const tabs = useMemo(
+    () => (profileItems.length > 0 ? [...TABS, "__profile__"] : TABS),
+    [profileItems.length]
+  );
+
+  const items = activeTab === "__profile__" ? profileItems : (PALETTE_GROUPS[activeTab] ?? []);
 
   return (
     <div className="grapheme-palette">
       <div className="palette-tabs">
-        {TABS.map((tab) => (
+        {tabs.map((tab) => (
           <button
             key={tab}
             type="button"
@@ -262,7 +304,11 @@ export function GraphemePalette({ scriptProfile, lang = "en", onInsert }: Graphe
             onMouseDown={(e) => e.preventDefault()}
             onClick={() => setActiveTab(tab)}
           >
-            {lang === "en" ? (TAB_LABELS_EN[tab] ?? tab) : tab}
+            {tab === "__profile__"
+              ? t.paletteProfileTab
+              : lang === "en"
+                ? (TAB_LABELS_EN[tab] ?? tab)
+                : tab}
           </button>
         ))}
       </div>

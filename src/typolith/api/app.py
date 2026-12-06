@@ -204,6 +204,7 @@ class RecognizeRequest(BaseModel):
     auto_route_scripts: bool = False
     script_models: dict[str, str] | None = None
     route_min_conf: float = 0.65
+    two_pass: bool = False
 
 
 class DisputedCardOccurrenceRef(BaseModel):
@@ -270,6 +271,7 @@ class ExportRequest(BaseModel):
         "dict-sqlite",
         "docx",
         "markdown",
+        "dual-layer",
         "pagexml",
         "html-reader",
         "train-bundle",
@@ -449,6 +451,7 @@ class BatchProcessRequest(BaseModel):
     auto_route_scripts: bool = False
     script_models: dict[str, str] | None = None
     route_min_conf: float = 0.65
+    two_pass: bool = False
 
 
 class DisputedCardOccurrenceRef(BaseModel):
@@ -906,6 +909,7 @@ def create_app(
                 "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
             ),
             "markdown": ("document.md", "text/markdown; charset=utf-8"),
+            "dual-layer": ("document_dual_layer.txt", "text/plain; charset=utf-8"),
             "pagexml": ("pagexml_bundle.zip", "application/zip"),
             "html-reader": ("offline_reader.zip", "application/zip"),
             "train-bundle": ("typolith-train-bundle.zip", "application/zip"),
@@ -1199,9 +1203,62 @@ def create_app(
         used_engine = (
             body.layout_backend if body.steps == "segment_only" else body.ocr_backend
         )
+        two_pass_report: dict | None = None
+
+        use_two_pass = (
+            bool(body.two_pass)
+            and body.steps in ("segment_and_ocr", "ocr_only")
+            and len(run_ids) >= 2
+            and not body.auto_route_scripts
+            and not body.script_models
+        )
 
         if run_ids:
-            if body.steps == "segment_and_ocr":
+            if use_two_pass:
+                if body.steps == "segment_and_ocr":
+                    for pid in run_ids:
+                        try:
+                            page, _seg_eng = proj.segment_page(
+                                page_id=pid,
+                                backend=body.layout_backend,
+                                raise_top_px=body.raise_top_px,
+                                auto_raise_top=body.auto_raise_top,
+                                overwrite_verified=body.overwrite_verified,
+                            )
+                        except (KeyError, FileNotFoundError) as exc:
+                            raise HTTPException(status_code=404, detail=_exc_message(exc)) from exc
+                        except (ValueError, RuntimeError) as exc:
+                            raise HTTPException(status_code=400, detail=_exc_message(exc)) from exc
+                ocr_target_ids: list[str] = []
+                for pid in run_ids:
+                    pg = proj.get_page(pid)
+                    if any(r.lines for r in pg.regions):
+                        ocr_target_ids.append(pid)
+                    else:
+                        skipped_empty.append(pid)
+                if ocr_target_ids:
+                    try:
+                        two_pass_report = proj.recognize_book_two_pass(
+                            page_ids=ocr_target_ids,
+                            model_path=Path(str(body.model_path)),
+                            backend=body.ocr_backend,
+                            low_conf_threshold=body.low_conf_threshold,
+                            detect_rubric=body.detect_rubric,
+                            rubric_preprocess=body.rubric_preprocess,
+                            normalize_dark=body.normalize_dark,
+                            restore_scan=body.restore_scan,
+                            power_mode=body.power_mode,
+                        )
+                    except (KeyError, FileNotFoundError) as exc:
+                        raise HTTPException(status_code=404, detail=_exc_message(exc)) from exc
+                    except (ValueError, RuntimeError) as exc:
+                        raise HTTPException(status_code=400, detail=_exc_message(exc)) from exc
+                    used_engine = "two-pass"
+                    processed_pages = ocr_target_ids
+                    for pid in ocr_target_ids:
+                        pg = proj.get_page(pid)
+                        total_lines += sum(len(r.lines) for r in pg.regions)
+            elif body.steps == "segment_and_ocr":
                 try:
                     results = proj.segment_and_recognize_pages(
                         run_ids,
@@ -1334,6 +1391,8 @@ def create_app(
         }
         if proj.last_routing_report is not None:
             batch_payload["routing"] = proj.last_routing_report
+        if two_pass_report is not None:
+            batch_payload["two_pass"] = two_pass_report
         return batch_payload
 
     @app.get("/api/project/disputed-cards")

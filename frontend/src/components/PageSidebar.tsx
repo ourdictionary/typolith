@@ -14,21 +14,47 @@ import {
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { Messages } from "../i18n";
 import { pageThumbUrl } from "../platform";
-import type { PageSummary, SearchHit } from "../types";
+import type { PageSummary, SearchHit, SearchMatchedSpan, SearchMode } from "../types";
 
 type PageFilter = "all" | "flagged" | "done";
 type SidebarView = "thumbs" | "list";
+
+function renderHighlightedHitText(text: string, spans?: SearchMatchedSpan[]): React.ReactNode {
+  if (!spans || spans.length === 0) return text;
+  const sorted = [...spans].sort((a, b) => a.start - b.start);
+  const parts: React.ReactNode[] = [];
+  let cursor = 0;
+  for (let i = 0; i < sorted.length; i += 1) {
+    const sp = sorted[i];
+    if (sp.start < cursor || sp.end <= sp.start || sp.end > text.length) continue;
+    if (sp.start > cursor) {
+      parts.push(<span key={`t-${i}`}>{text.slice(cursor, sp.start)}</span>);
+    }
+    parts.push(
+      <mark key={`m-${i}`} className="search-hit-mark">
+        {text.slice(sp.start, sp.end)}
+      </mark>
+    );
+    cursor = sp.end;
+  }
+  if (cursor < text.length) {
+    parts.push(<span key="tail">{text.slice(cursor)}</span>);
+  }
+  return parts.length > 0 ? parts : text;
+}
 
 interface PageSidebarProps {
   pages: PageSummary[];
   activePageId: string | null;
   selectedPageIds: string[];
   query: string;
+  searchMode: SearchMode;
   searchHits: SearchHit[];
   collapsed: boolean;
   imageVersion?: number;
   t: Messages;
   onChangeQuery: (q: string) => void;
+  onChangeSearchMode: (m: SearchMode) => void;
   onSelectPage: (pageId: string) => void;
   onToggleSelectPage: (pageId: string, shiftKey: boolean, visibleOrder: string[]) => void;
   onSelectAllPages: (pageIds: string[]) => void;
@@ -48,11 +74,13 @@ export function PageSidebar({
   activePageId,
   selectedPageIds,
   query,
+  searchMode,
   searchHits,
   collapsed,
   imageVersion = 0,
   t,
   onChangeQuery,
+  onChangeSearchMode,
   onSelectPage,
   onToggleSelectPage,
   onSelectAllPages,
@@ -171,6 +199,28 @@ export function PageSidebar({
             placeholder={t.searchPlaceholder}
           />
         </div>
+        {query.trim() && (
+          <div className="search-mode-bar" role="radiogroup" aria-label={t.searchPlaceholder}>
+            {(
+              [
+                { id: "both", label: t.searchModeAll },
+                { id: "diplomatic", label: t.searchModeDiplomatic },
+                { id: "modern", label: t.searchModeModern },
+              ] as const
+            ).map((opt) => (
+              <button
+                key={opt.id}
+                type="button"
+                role="radio"
+                aria-checked={searchMode === opt.id}
+                className={searchMode === opt.id ? "filter-pill active" : "filter-pill"}
+                onClick={() => onChangeSearchMode(opt.id)}
+              >
+                {opt.label}
+              </button>
+            ))}
+          </div>
+        )}
       </div>
 
       {!query.trim() && (
@@ -258,8 +308,13 @@ export function PageSidebar({
                 <span className="mono-num">{hit.page_id}</span>
                 <span className={`status-dot status-${hit.status}`} />
                 <span className="mono-num muted">{hit.line_id}</span>
+                {hit.match_layer === "modern" && (
+                  <span className="search-layer-pill">{t.searchModernBadge}</span>
+                )}
               </div>
-              <div className="nav-hit-text archival-text">{hit.text}</div>
+              <div className="nav-hit-text archival-text">
+                {renderHighlightedHitText(hit.text, hit.matched_spans)}
+              </div>
             </li>
           ))}
         </ul>

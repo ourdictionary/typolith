@@ -4,6 +4,10 @@ import { extractApiError, formatUserError } from "../errors";
 import type { Messages } from "../i18n";
 import { apiUrl } from "../platform";
 import type {
+  DisputedCardApplyResponse,
+  DisputedCardItem,
+  DisputedCardOccurrence,
+  DisputedCardsResponse,
   LangCode,
   WordClusterApplyResponse,
   WordClusterBatchApplyResponse,
@@ -23,7 +27,7 @@ interface WordClustersModalProps {
   onClose: () => void;
 }
 
-function occKey(occ: WordClusterOccurrence): string {
+function occKey(occ: WordClusterOccurrence | DisputedCardOccurrence): string {
   return `${occ.page_id}::${occ.line_id}`;
 }
 
@@ -37,22 +41,58 @@ export function WordClustersModal({
   const [filterMode, setFilterMode] = useState<WordClusterFilter>("suspect");
   const [query, setQuery] = useState("");
   const [data, setData] = useState<WordClustersResponse | null>(null);
+  const [disputedData, setDisputedData] = useState<DisputedCardsResponse | null>(null);
   const [loading, setLoading] = useState(false);
   const [applying, setApplying] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [selectedWord, setSelectedWord] = useState<string | null>(null);
   const [replacement, setReplacement] = useState("");
   const [includeVerified, setIncludeVerified] = useState(false);
+  const [markVerifiedDisputed, setMarkVerifiedDisputed] = useState(true);
   const [selectedOccKeys, setSelectedOccKeys] = useState<Set<string>>(() => new Set());
   const [lastResult, setLastResult] = useState<
     WordClusterApplyResponse | WordClusterBatchApplyResponse | null
   >(null);
+
+  const loadDisputedCards = useCallback(
+    async (keepWord?: string | null) => {
+      try {
+        const res = await fetch(
+          apiUrl("/api/project/disputed-cards?max_cards=100&max_occurrences=30")
+        );
+        if (!res.ok) return null;
+        const payload = (await res.json()) as DisputedCardsResponse;
+        setDisputedData(payload);
+        if (filterMode === "disputed") {
+          const preferred =
+            (keepWord && payload.cards.find((c) => c.word === keepWord)) ||
+            payload.cards[0] ||
+            null;
+          if (preferred) {
+            setSelectedWord(preferred.word);
+            setReplacement(preferred.suggested ?? preferred.word);
+          } else {
+            setSelectedWord(null);
+            setReplacement("");
+          }
+        }
+        return payload;
+      } catch {
+        return null;
+      }
+    },
+    [filterMode]
+  );
 
   const loadClusters = useCallback(
     async (mode: WordClusterFilter, search: string, keepWord?: string | null) => {
       setLoading(true);
       setError(null);
       try {
+        if (mode === "disputed") {
+          await loadDisputedCards(keepWord);
+          return;
+        }
         const params = new URLSearchParams({
           filter: mode,
           q: search,
@@ -83,8 +123,12 @@ export function WordClustersModal({
         setLoading(false);
       }
     },
-    [lang]
+    [lang, loadDisputedCards]
   );
+
+  useEffect(() => {
+    void loadDisputedCards(null);
+  }, []);
 
   useEffect(() => {
     const timer = window.setTimeout(() => {
@@ -94,27 +138,57 @@ export function WordClustersModal({
   }, [filterMode, query, loadClusters]);
 
   const activeCluster: WordClusterItem | null = useMemo(() => {
-    if (!data || !selectedWord) return null;
+    if (filterMode === "disputed" || !data || !selectedWord) return null;
     return data.clusters.find((c) => c.word === selectedWord) ?? data.clusters[0] ?? null;
-  }, [data, selectedWord]);
+  }, [filterMode, data, selectedWord]);
+
+  const filteredDisputedCards = useMemo<DisputedCardItem[]>(() => {
+    if (!disputedData) return [];
+    const q = query.trim().toLowerCase();
+    if (!q) return disputedData.cards;
+    return disputedData.cards.filter(
+      (c) =>
+        c.word.toLowerCase().includes(q) ||
+        (c.suggested ?? "").toLowerCase().includes(q)
+    );
+  }, [disputedData, query]);
+
+  const activeDisputedCard: DisputedCardItem | null = useMemo(() => {
+    if (filterMode !== "disputed") return null;
+    if (selectedWord) {
+      const hit = filteredDisputedCards.find((c) => c.word === selectedWord);
+      if (hit) return hit;
+    }
+    return filteredDisputedCards[0] ?? null;
+  }, [filterMode, filteredDisputedCards, selectedWord]);
 
   useEffect(() => {
-    if (!activeCluster) {
+    const occSource =
+      filterMode === "disputed"
+        ? activeDisputedCard?.occurrences
+        : activeCluster?.occurrences;
+    if (!occSource) {
       setSelectedOccKeys(new Set());
       return;
     }
     const next = new Set<string>();
-    for (const occ of activeCluster.occurrences) {
+    for (const occ of occSource) {
       if (occ.status !== "verified" || includeVerified) {
         next.add(occKey(occ));
       }
     }
     setSelectedOccKeys(next);
-  }, [activeCluster, includeVerified]);
+  }, [filterMode, activeCluster, activeDisputedCard, includeVerified]);
 
   const selectCluster = (cluster: WordClusterItem) => {
     setSelectedWord(cluster.word);
     setReplacement(cluster.suggested_fix ?? cluster.word);
+    setLastResult(null);
+  };
+
+  const selectDisputedCard = (card: DisputedCardItem) => {
+    setSelectedWord(card.word);
+    setReplacement(card.suggested ?? card.word);
     setLastResult(null);
   };
 
@@ -133,7 +207,7 @@ export function WordClustersModal({
     }
   };
 
-  const toggleOcc = (occ: WordClusterOccurrence) => {
+  const toggleOcc = (occ: WordClusterOccurrence | DisputedCardOccurrence) => {
     if (occ.status === "verified" && !includeVerified) return;
     const key = occKey(occ);
     setSelectedOccKeys((prev) => {
@@ -145,17 +219,68 @@ export function WordClustersModal({
   };
 
   const selectableOccs = useMemo(() => {
-    if (!activeCluster) return [];
-    return activeCluster.occurrences.filter(
+    const occSource =
+      filterMode === "disputed"
+        ? activeDisputedCard?.occurrences
+        : activeCluster?.occurrences;
+    if (!occSource) return [];
+    return occSource.filter(
       (occ) => occ.status !== "verified" || includeVerified
     );
-  }, [activeCluster, includeVerified]);
+  }, [filterMode, activeCluster, activeDisputedCard, includeVerified]);
 
   const toggleAllOccs = () => {
     if (selectedOccKeys.size >= selectableOccs.length) {
       setSelectedOccKeys(new Set());
     } else {
       setSelectedOccKeys(new Set(selectableOccs.map((occ) => occKey(occ))));
+    }
+  };
+
+  const handleApplyDisputed = async () => {
+    if (!activeDisputedCard || applying) return;
+    const targetsMap = new Map<string, { page_id: string; line_id: string }>();
+    for (const occ of activeDisputedCard.occurrences) {
+      if (selectedOccKeys.has(occKey(occ))) {
+        targetsMap.set(occKey(occ), { page_id: occ.page_id, line_id: occ.line_id });
+      }
+    }
+    if (targetsMap.size === 0) return;
+
+    setApplying(true);
+    setError(null);
+    try {
+      const res = await fetch(apiUrl("/api/project/disputed-cards/apply"), {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          target_word: activeDisputedCard.word,
+          replacement,
+          occurrences: Array.from(targetsMap.values()),
+          include_verified: includeVerified,
+          mark_verified: markVerifiedDisputed,
+        }),
+      });
+      if (!res.ok) {
+        throw await extractApiError(res, lang, "clusters");
+      }
+      const applied = (await res.json()) as DisputedCardApplyResponse;
+      const synthetic: WordClusterApplyResponse = {
+        word: activeDisputedCard.word,
+        replacement,
+        pages_changed: applied.updated_lines > 0 ? 1 : 0,
+        lines_changed: applied.updated_lines,
+        occurrences_replaced: applied.updated_lines,
+        skipped_verified: applied.skipped_verified,
+        stats: applied.stats,
+      };
+      setLastResult(synthetic);
+      await onAfterApply(synthetic);
+      await loadDisputedCards(null);
+    } catch (err) {
+      setError(formatUserError(err, lang, "clusters"));
+    } finally {
+      setApplying(false);
     }
   };
 
@@ -255,6 +380,7 @@ export function WordClustersModal({
   };
 
   const filters: Array<{ id: WordClusterFilter; label: string; count?: number }> = [
+    { id: "disputed", label: t.clustersFilterDisputed, count: disputedData?.total_cards },
     { id: "typos", label: t.clustersFilterTypos, count: data?.typo_words },
     { id: "suspect", label: t.clustersFilterSuspect, count: data?.suspect_words },
     { id: "variants", label: t.clustersFilterVariants, count: data?.variant_words },
@@ -338,10 +464,43 @@ export function WordClustersModal({
 
         <div className="clusters-layout">
           <div className="clusters-list">
-            {loading && !data ? (
+            {loading && !data && filterMode !== "disputed" ? (
               <div className="clusters-empty">
                 <Loader2 size={18} className="spin" />
               </div>
+            ) : filterMode === "disputed" ? (
+              filteredDisputedCards.length === 0 ? (
+                <div className="clusters-empty muted">{t.clustersDisputedEmpty}</div>
+              ) : (
+                filteredDisputedCards.map((card) => {
+                  const isActive = activeDisputedCard?.word === card.word;
+                  return (
+                    <button
+                      key={card.cluster_id}
+                      type="button"
+                      className={isActive ? "cluster-item active" : "cluster-item"}
+                      onClick={() => selectDisputedCard(card)}
+                    >
+                      <div className="cluster-item-top">
+                        <span className="cluster-word-text">{card.word}</span>
+                        <span className="cluster-count-badge mono-num">
+                          ×{card.occurrences_count}
+                        </span>
+                      </div>
+                      <div className="cluster-item-meta">
+                        <span className="cluster-reason-tag reason-low_conf">
+                          {t.flaggedCount}: {card.flagged_count}
+                        </span>
+                        {card.suggested && (
+                          <span className="cluster-suggestion-chip">
+                            → {card.suggested}
+                          </span>
+                        )}
+                      </div>
+                    </button>
+                  );
+                })
+              )
             ) : !data || data.clusters.length === 0 ? (
               <div className="clusters-empty muted">{t.clustersEmpty}</div>
             ) : (
@@ -380,7 +539,170 @@ export function WordClustersModal({
           </div>
 
           <div className="clusters-detail">
-            {!activeCluster ? (
+            {filterMode === "disputed" ? (
+              !activeDisputedCard ? (
+                <div className="clusters-empty muted">{t.clustersSelectHint}</div>
+              ) : (
+                <>
+                  <div className="cluster-fix-bar">
+                    <div className="cluster-fix-header">
+                      <div>
+                        <strong className="cluster-detail-word">{activeDisputedCard.word}</strong>
+                        <span className="muted mono-num">
+                          {" "}
+                          · ×{activeDisputedCard.occurrences_count} ({t.flaggedCount}:{" "}
+                          {activeDisputedCard.flagged_count})
+                        </span>
+                      </div>
+                      {activeDisputedCard.suggested && (
+                        <button
+                          type="button"
+                          className="btn-soft-accent"
+                          onClick={() => setReplacement(activeDisputedCard.suggested ?? "")}
+                        >
+                          <Sparkles size={14} />
+                          <span>
+                            {t.clustersSuggestedCard}: {activeDisputedCard.suggested}
+                          </span>
+                        </button>
+                      )}
+                    </div>
+
+                    <div className="cluster-fix-controls">
+                      <label className="cluster-replace-input">
+                        <span>{t.replaceWith}</span>
+                        <input
+                          type="text"
+                          value={replacement}
+                          onChange={(e) => setReplacement(e.target.value)}
+                        />
+                      </label>
+                      <button
+                        type="button"
+                        className="btn-primary"
+                        disabled={
+                          applying ||
+                          selectedOccKeys.size === 0 ||
+                          !replacement.trim()
+                        }
+                        onClick={() => void handleApplyDisputed()}
+                      >
+                        {applying ? (
+                          <Loader2 size={14} className="spin" />
+                        ) : (
+                          <Check size={14} />
+                        )}
+                        <span>
+                          {t.clustersApplySelected} ({selectedOccKeys.size})
+                        </span>
+                      </button>
+                    </div>
+
+                    <div className="cluster-fix-options">
+                      <label className="check-row">
+                        <input
+                          type="checkbox"
+                          checked={markVerifiedDisputed}
+                          onChange={(e) => setMarkVerifiedDisputed(e.target.checked)}
+                        />
+                        <span>{t.clustersMarkVerified}</span>
+                      </label>
+                      <label className="check-row">
+                        <input
+                          type="checkbox"
+                          checked={includeVerified}
+                          onChange={(e) => setIncludeVerified(e.target.checked)}
+                        />
+                        <span>{t.replaceIncludeVerified}</span>
+                      </label>
+                      <button
+                        type="button"
+                        className="mini-link-btn"
+                        onClick={toggleAllOccs}
+                      >
+                        {selectedOccKeys.size >= selectableOccs.length ? (
+                          <>
+                            <Square size={13} />
+                            <span>{t.clustersDeselectAll}</span>
+                          </>
+                        ) : (
+                          <>
+                            <CheckSquare size={13} />
+                            <span>{t.clustersSelectAll}</span>
+                          </>
+                        )}
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="cluster-occ-list">
+                    {activeDisputedCard.occurrences.map((occ) => {
+                      const key = occKey(occ);
+                      const isVerifiedLocked = occ.status === "verified" && !includeVerified;
+                      const checked = selectedOccKeys.has(key);
+                      const before = occ.text.slice(0, occ.start);
+                      const match = occ.text.slice(occ.start, occ.end);
+                      const after = occ.text.slice(occ.end);
+                      return (
+                        <div
+                          key={`${key}-${occ.start}`}
+                          className={checked ? "cluster-occ-card selected" : "cluster-occ-card"}
+                        >
+                          <div className="cluster-occ-head">
+                            <label className="check-row">
+                              <input
+                                type="checkbox"
+                                checked={checked}
+                                disabled={isVerifiedLocked}
+                                onChange={() => toggleOcc(occ)}
+                              />
+                              <span className="mono-num">
+                                {occ.page_id} · {occ.line_id}
+                              </span>
+                            </label>
+                            <div className="cluster-occ-badges">
+                              {occ.conf !== null && (
+                                <span className="mono-num muted">
+                                  {(occ.conf * 100).toFixed(0)}%
+                                </span>
+                              )}
+                              <span className={`status-pill status-${occ.status}`}>
+                                {occ.status}
+                              </span>
+                              <button
+                                type="button"
+                                className="mini-link-btn"
+                                onClick={() => {
+                                  onJumpLine(occ.page_id, occ.line_id);
+                                  onClose();
+                                }}
+                              >
+                                {t.clustersOpenLine}
+                              </button>
+                            </div>
+                          </div>
+
+                          <img
+                            className="cluster-occ-crop"
+                            src={apiUrl(
+                              `/api/pages/${encodeURIComponent(occ.page_id)}/lines/${encodeURIComponent(occ.line_id)}/crop?pad=6`
+                            )}
+                            alt={occ.line_id}
+                            loading="lazy"
+                          />
+
+                          <div className="cluster-occ-text">
+                            {before}
+                            <mark className="cluster-mark">{match}</mark>
+                            {after}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </>
+              )
+            ) : !activeCluster ? (
               <div className="clusters-empty muted">{t.clustersSelectHint}</div>
             ) : (
               <>

@@ -1,4 +1,4 @@
-import { CheckCircle2, Layers, Loader2 } from "lucide-react";
+import { CheckCircle2, ChevronDown, Layers, Loader2, Settings2 } from "lucide-react";
 import { useMemo, useState } from "react";
 import { extractApiError, formatUserError } from "../errors";
 import type { Messages } from "../i18n";
@@ -57,8 +57,10 @@ export function BatchModal({
   const [powerMode, setPowerMode] = useState<PowerMode>(defaultPowerMode);
   const [restoreScan, setRestoreScan] = useState<RestoreScanMode>(defaultRestoreScan);
   const [detectStyles, setDetectStyles] = useState(true);
+  const [twoPass, setTwoPass] = useState(totalPages > 1);
   const [autoRouteScripts, setAutoRouteScripts] = useState(defaultAutoRouteScripts);
   const [overwriteVerified, setOverwriteVerified] = useState(false);
+  const [showAdvanced, setShowAdvanced] = useState(false);
 
   const [running, setRunning] = useState(false);
   const [errMsg, setErrMsg] = useState<string | null>(null);
@@ -173,6 +175,7 @@ export function BatchModal({
           restore_scan: restoreScan,
           power_mode: powerMode,
           detect_styles: detectStyles,
+          two_pass: needsOcr ? twoPass : false,
           auto_route_scripts: needsOcr ? autoRouteScripts : false,
         }),
       });
@@ -227,60 +230,32 @@ export function BatchModal({
         </label>
       )}
 
-      {needsLayout && (
+      {needsOcr && (
         <label className="field">
-          <span>{t.segmentEngineLabel}</span>
-          <CustomSelect
-            size="md"
-            value={layoutBackend}
-            options={layoutOptions}
-            onChange={setLayoutBackend}
-            ariaLabel={t.segmentEngineLabel}
-          />
+          <span>{t.batchModelLabel}</span>
+          {modelOptions.length > 0 ? (
+            <CustomSelect
+              size="md"
+              value={modelPath}
+              options={modelOptions}
+              onChange={setModelPath}
+              ariaLabel={t.batchModelLabel}
+            />
+          ) : (
+            <div className="selected-files-note">{t.noLocalModels}</div>
+          )}
         </label>
       )}
 
-      {needsOcr && (
-        <>
-          <label className="field">
-            <span>{t.batchModelLabel}</span>
-            {modelOptions.length > 0 ? (
-              <CustomSelect
-                size="md"
-                value={modelPath}
-                options={modelOptions}
-                onChange={setModelPath}
-                ariaLabel={t.batchModelLabel}
-              />
-            ) : (
-              <div className="selected-files-note">{t.noLocalModels}</div>
-            )}
-          </label>
-
-          <div className="form-grid-2">
-            <label className="field">
-              <span>{t.powerModeShortLabel}</span>
-              <CustomSelect
-                size="md"
-                value={powerMode}
-                options={powerOptions}
-                onChange={setPowerMode}
-                ariaLabel={t.powerModeShortLabel}
-              />
-            </label>
-
-            <label className="field">
-              <span>{t.restoreScanLabel}</span>
-              <CustomSelect
-                size="md"
-                value={restoreScan}
-                options={restoreOptions}
-                onChange={setRestoreScan}
-                ariaLabel={t.restoreScanLabel}
-              />
-            </label>
-          </div>
-        </>
+      {needsOcr && totalPages > 1 && (
+        <label className="checkbox-field">
+          <input
+            type="checkbox"
+            checked={twoPass}
+            onChange={(e) => setTwoPass(e.target.checked)}
+          />
+          <span>{t.batchTwoPassLabel}</span>
+        </label>
       )}
 
       <div className="form-grid-2">
@@ -292,28 +267,90 @@ export function BatchModal({
           />
           <span>{t.batchDetectStyles}</span>
         </label>
-
-        {needsLayout && (
-          <label className="checkbox-field">
-            <input
-              type="checkbox"
-              checked={overwriteVerified}
-              onChange={(e) => setOverwriteVerified(e.target.checked)}
-            />
-            <span>{t.batchOverwriteVerified}</span>
-          </label>
-        )}
       </div>
 
-      {needsOcr && engines?.style_model_available && (engines?.local_models?.length ?? 0) >= 2 && (
-        <label className="checkbox-field">
-          <input
-            type="checkbox"
-            checked={autoRouteScripts}
-            onChange={(e) => setAutoRouteScripts(e.target.checked)}
-          />
-          <span>{t.batchAutoRouteScripts}</span>
-        </label>
+      <button
+        type="button"
+        className="collapsible-adv-btn"
+        aria-expanded={showAdvanced}
+        onClick={() => setShowAdvanced((v) => !v)}
+      >
+        <span className="collapsible-adv-title">
+          <Settings2 size={13} />
+          <span>{t.advancedSettingsBtn}</span>
+        </span>
+        <ChevronDown
+          size={13}
+          style={{
+            transform: showAdvanced ? "rotate(180deg)" : undefined,
+            transition: "transform 140ms ease",
+          }}
+        />
+      </button>
+
+      {showAdvanced && (
+        <div className="collapsible-adv-body">
+          {needsLayout && (
+            <label className="field">
+              <span>{t.segmentEngineLabel}</span>
+              <CustomSelect
+                size="md"
+                value={layoutBackend}
+                options={layoutOptions}
+                onChange={setLayoutBackend}
+                ariaLabel={t.segmentEngineLabel}
+              />
+            </label>
+          )}
+
+          {needsOcr && (
+            <div className="form-grid-2">
+              <label className="field">
+                <span>{t.powerModeShortLabel}</span>
+                <CustomSelect
+                  size="md"
+                  value={powerMode}
+                  options={powerOptions}
+                  onChange={setPowerMode}
+                  ariaLabel={t.powerModeShortLabel}
+                />
+              </label>
+
+              <label className="field">
+                <span>{t.restoreScanLabel}</span>
+                <CustomSelect
+                  size="md"
+                  value={restoreScan}
+                  options={restoreOptions}
+                  onChange={setRestoreScan}
+                  ariaLabel={t.restoreScanLabel}
+                />
+              </label>
+            </div>
+          )}
+
+          {needsLayout && (
+            <label className="checkbox-field">
+              <input
+                type="checkbox"
+                checked={overwriteVerified}
+                onChange={(e) => setOverwriteVerified(e.target.checked)}
+              />
+              <span>{t.batchOverwriteVerified}</span>
+            </label>
+          )}
+
+          {needsOcr && engines?.style_model_available && (engines?.local_models?.length ?? 0) >= 2 && (
+            <label className="checkbox-field">
+              <input
+                type="checkbox"
+                checked={autoRouteScripts}
+                onChange={(e) => setAutoRouteScripts(e.target.checked)}
+              />
+              <span>{t.batchAutoRouteScripts}</span>
+            </label>
+          )}
+        </div>
       )}
 
       {errMsg && <div className="selected-files-note" style={{ color: "var(--color-danger, #c62828)" }}>{errMsg}</div>}
@@ -340,6 +377,13 @@ export function BatchModal({
                 .filter(([, cnt]) => cnt > 0)
                 .map(([sc, cnt]) => `${sc}: ${cnt}`)
                 .join(", ")}
+            </span>
+          )}
+          {result.two_pass && (
+            <span>
+              · {t.batchTwoPassSummary} {result.two_pass.lines_resolved}/{result.two_pass.pass2_lines_refined} (
+              {Math.max(0, result.two_pass.pass1_pages - result.two_pass.pass2_pages_touched)}{" "}
+              {t.batchTwoPassSkippedPages})
             </span>
           )}
           <span>· {result.elapsed_sec} {t.batchElapsedSec}</span>

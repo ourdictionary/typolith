@@ -5675,3 +5675,159 @@ kbd {
   font-size: 12px;
   margin-top: 2px;
 }
+
+/* ---------------- Compact Grouping & Synergy Controls ---------------- */
+
+.collapsible-adv-btn {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 6px 8px;
+  margin-top: 6px;
+  border-radius: 7px;
+  border: 1px solid var(--border-subtle);
+  background: var(--surface-subtle);
+  color: var(--ink-secondary);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.collapsible-adv-btn:hover {
+  color: var(--ink-primary);
+  border-color: var(--border-strong, var(--border-subtle));
+}
+
+.collapsible-adv-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.collapsible-adv-body {
+  margin-top: 6px;
+  padding: 8px;
+  border-radius: 8px;
+  border: 1px solid var(--border-subtle);
+  background: var(--surface-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.search-mode-bar {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  margin-top: 6px;
+}
+
+.search-mode-bar .filter-pill {
+  flex: 1;
+  text-align: center;
+  justify-content: center;
+  padding: 3px 6px;
+  font-size: 11px;
+}
+
+.search-layer-pill {
+  margin-left: auto;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 600;
+  background: var(--accent-soft);
+  color: var(--accent);
+  border: 1px solid var(--btn-accent-soft-border);
+}
+
+.search-hit-mark {
+  background: rgba(217, 119, 6, 0.24);
+  color: inherit;
+  border-radius: 3px;
+  padding: 0 2px;
+}
+
+.passport-traffic-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+  margin-bottom: 12px;
+}
+
+.passport-kpi-green strong {
+  color: var(--ok, #16a34a);
+}
+
+.passport-kpi-yellow strong {
+  color: var(--warning, #d97706);
+}
+
+.passport-kpi-red strong {
+  color: var(--color-danger, #c62828);
+}
+
+.passport-section {
+  margin-bottom: 12px;
+}
+
+.passport-pages-strip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 6px;
+}
+
+.passport-page-chip {
+  padding: 4px 8px;
+  border-radius: 6px;
+  font-size: 11.5px;
+  font-weight: 600;
+  border: 1px solid var(--border-subtle);
+  background: var(--surface-subtle);
+  color: var(--ink-primary);
+  cursor: pointer;
+}
+
+.passport-page-chip.zone-green {
+  border-color: rgba(22, 163, 74, 0.45);
+  background: rgba(22, 163, 74, 0.12);
+}
+
+.passport-page-chip.zone-yellow {
+  border-color: rgba(217, 119, 6, 0.48);
+  background: rgba(217, 119, 6, 0.14);
+}
+
+.passport-page-chip.zone-red {
+  border-color: rgba(198, 40, 40, 0.48);
+  background: rgba(198, 40, 40, 0.14);
+}
+
+.flywheel-box {
+  margin-top: 12px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--border-subtle);
+  background: var(--surface-subtle);
+}
+
+.flywheel-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.flywheel-desc {
+  margin: 4px 0 0;
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.flywheel-meta {
+  margin-top: 6px;
+  font-size: 12px;
+  color: var(--accent);
+}

@@ -74,6 +74,8 @@ def export_project(
         return export_epub3(project, out_path=out_path, page_ids=page_ids, dehyphenate=dehyphenate)
     if key in {"md", "markdown"}:
         return export_markdown(project, out_md=out_path, page_ids=page_ids, dehyphenate=dehyphenate)
+    if key in {"dual-layer", "dual_layer"}:
+        return export_dual_layer(project, out_path=out_path, page_ids=page_ids)
     if key in {"pagexml", "page-xml", "page"}:
         return export_pagexml_bundle(project, out_path=out_path, page_ids=page_ids)
     if key in {"train-bundle", "train"}:
@@ -88,6 +90,50 @@ def export_project(
     raise ValueError(f"Unsupported export format: {fmt!r}")
 
 
+def export_dual_layer(
+    project: TypolithProject,
+    *,
+    out_path: Path,
+    page_ids: list[str] | None = None,
+) -> dict[str, Any]:
+    """Write paired diplomatic and normalized modern-search text per page to a UTF-8 file."""
+    data = project.export_dual_layer_text()
+    wanted = set(page_ids) if page_ids else None
+    blocks: list[str] = []
+    pages_written = 0
+    lines_written = 0
+    for pg in data.get("pages", []):
+        pid = str(pg.get("page_id", ""))
+        if wanted is not None and pid not in wanted:
+            continue
+        lines = pg.get("lines", [])
+        dip_lines = [str(ln.get("text") or "") for ln in lines if str(ln.get("text") or "").strip()]
+        norm_lines = [
+            str(ln.get("normalized_text") or "")
+            for ln in lines
+            if str(ln.get("normalized_text") or "").strip()
+        ]
+        pages_written += 1
+        lines_written += len(lines)
+        blocks.append(
+            f"=== {pid} ===\n"
+            f"[Оригинал / Original]\n"
+            + ("\n".join(dip_lines) if dip_lines else "")
+            + "\n\n[Современный слой / Modern]\n"
+            + ("\n".join(norm_lines) if norm_lines else "")
+        )
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text("\n\n".join(blocks) + ("\n" if blocks else ""), encoding="utf-8")
+    return {
+        "format": "dual-layer",
+        "domain_profile_id": data.get("domain_profile_id"),
+        "pages": pages_written,
+        "lines": lines_written,
+        "out_path": str(out_path),
+    }
+
+
 __all__ = [
     "SUPPORTED_PREVIEW_FORMATS",
     "build_alto_tree",
@@ -96,6 +142,7 @@ __all__ = [
     "export_dictionary_json",
     "export_dictionary_sqlite",
     "export_docx",
+    "export_dual_layer",
     "export_epub3",
     "export_html_reader",
     "export_markdown",
