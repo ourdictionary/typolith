@@ -405,11 +405,26 @@ def test_idea4_smart_pack_domain_profile_and_epoch_lint(tmp_path: Path) -> None:
     still_bad = {iss["rule"] for iss in lint_text_for_profile("история дом", "pre-1918")}
     assert still_bad == {"prereform_i_before_vowel", "prereform_missing_hard_sign"}
 
-    # Church Slavonic linter catches modern ё/э and double titlo
+    # Church Slavonic linter catches modern ё/э and double titlo, while allowing valid compounds
     cu_issues = lint_text_for_profile("тёплый б\u0483г\u0483ъ", "cu-synodal")
     cu_rules = {iss["rule"] for iss in cu_issues}
     assert "cu_modern_letter_leak" in cu_rules
     assert "cu_double_titlo" in cu_rules
+
+    for prof_id in ("cu-synodal", "cu-prenikon"):
+        assert lint_text_for_profile("бг҃омт҃рь бг҃обл҃года́тнаѧ бг҃одх҃нове́нныи", prof_id) == []
+        for bad_tok in ("б\u0483г\u0483ъ", "б\u0483\u0483гъ", "б\u0483г\u0483м\u0483"):
+            bad_rules = {iss["rule"] for iss in lint_text_for_profile(bad_tok, prof_id)}
+            assert "cu_double_titlo" in bad_rules
+
+    # Pre-Nikon & HSBM palettes include corpus-calibrated historical and Polish characters
+    prenikon_prof = load_domain_profile("cu-prenikon")
+    prenikon_chars = {c["char"] for g in prenikon_prof["palette"] for c in g["chars"]}
+    assert {"ꙗ", "ѥ", "ꙁ", "ᲂу"}.issubset(prenikon_chars)
+
+    hsbm_prof = load_domain_profile("belarusian-hist")
+    hsbm_chars = {c["char"] for g in hsbm_prof["palette"] for c in g["chars"]}
+    assert {"ꙗ", "ꙋ", "ł", "◊"}.issubset(hsbm_chars)
 
     proj = TypolithProject.create_project(tmp_path / "proj4", name="LintBook", script_profile="ru-prereform")
     _add_page(proj, tmp_path, "lp1", [_make_line("l1", "история cлово")])
@@ -435,9 +450,17 @@ def test_idea5_modern_search_over_historical_books_and_dual_layer_export(tmp_pat
         ],
     )
 
-    # Confirm exact normalization and diplomatic span matching
+    # Confirm exact normalization and diplomatic span matching (including digraph оу/ᲂу and HSBM/Pre-Nikon letters)
     assert "лес" in normalize_for_search("лѣсъ", "cu-synodal")
     assert "бог" in normalize_for_search("Бг̃ъ", "cu-synodal")
+    assert "убо" in normalize_for_search("ᲂу҆́бѡ", "cu-prenikon")
+    assert "учителю" in normalize_for_search("оу҆чи́телю", "cu-prenikon")
+    assert "язык" in normalize_for_search("ꙗзы́къ", "cu-prenikon")
+    assert "поучение" in normalize_for_search("поучение", "cu-prenikon")
+    assert "slowo" in normalize_for_search("słowo", "belarusian-hist")
+    assert "krol" in normalize_for_search("król", "belarusian-hist")
+    assert "яко" in normalize_for_search("ꙗко", "belarusian-hist")
+    assert "князя" in normalize_for_search("кн҃зя", "belarusian-hist")
     spans = find_matched_diplomatic_spans("Бг̃ъ нашъ и цр̃ь славы.", "бог царь", "cu-synodal")
     assert [s["word"] for s in spans] == ["Бг̃ъ", "цр̃ь"]
 

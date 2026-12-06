@@ -39,6 +39,19 @@ _SHARED_CYRILLIC_MAP: dict[str, str] = {
     "ё": "е",
     "ґ": "г",
     "є": "е",
+    "ꙗ": "я",
+    "ѥ": "е",
+    "ꙁ": "з",
+    "ꙃ": "з",
+    "ꙅ": "з",
+    "ᲂ": "о",
+    "ꙑ": "ы",
+    "ꙏ": "о",
+    "ꙓ": "е",
+    "ꙕ": "ю",
+    "ꙙ": "я",
+    "ꙛ": "ю",
+    "ꙝ": "я",
 }
 
 _CU_ABBREVIATIONS: dict[str, str] = {
@@ -111,6 +124,7 @@ BUILTIN_DOMAIN_PROFILES: dict[str, dict[str, Any]] = {
         "name": "Церковнославянская синодальная печать",
         "strip_final_hard_sign": True,
         "char_map": dict(_SHARED_CYRILLIC_MAP),
+        "digraph_map": {"оу": "у"},
         "abbreviations": dict(_CU_ABBREVIATIONS),
         "palette": [
             {
@@ -151,6 +165,7 @@ BUILTIN_DOMAIN_PROFILES: dict[str, dict[str, Any]] = {
         "name": "Старопечатная / дониконовская кириллица",
         "strip_final_hard_sign": True,
         "char_map": dict(_SHARED_CYRILLIC_MAP),
+        "digraph_map": {"оу": "у"},
         "abbreviations": dict(_CU_ABBREVIATIONS),
         "palette": [
             {
@@ -163,10 +178,14 @@ BUILTIN_DOMAIN_PROFILES: dict[str, dict[str, Any]] = {
                     {"char": "ѫ", "label": "ѫ (юс большой)"},
                     {"char": "ѩ", "label": "ѩ (юс малый йотированный)"},
                     {"char": "ѭ", "label": "ѭ (юс большой йотированный)"},
+                    {"char": "ꙗ", "label": "ꙗ (я йотированное)"},
+                    {"char": "ѥ", "label": "ѥ (е йотированное)"},
+                    {"char": "ꙁ", "label": "ꙁ (земля)"},
                     {"char": "ѡ", "label": "ѡ (омега)"},
                     {"char": "ѿ", "label": "ѿ (от)"},
                     {"char": "ꙋ", "label": "ꙋ (ук)"},
                     {"char": "ѹ", "label": "ѹ (диграф ук)"},
+                    {"char": "ᲂу", "label": "ᲂу (ук составной)"},
                     {"char": "ѕ", "label": "ѕ (зело)"},
                     {"char": "ѯ", "label": "ѯ (кси)"},
                     {"char": "ѱ", "label": "ѱ (пси)"},
@@ -232,22 +251,69 @@ BUILTIN_DOMAIN_PROFILES: dict[str, dict[str, Any]] = {
         "char_map": {
             **_SHARED_CYRILLIC_MAP,
             "ў": "у",
+            "ł": "l",
+            "ą": "a",
+            "ę": "e",
+            "ć": "c",
+            "ń": "n",
+            "ó": "o",
+            "ś": "s",
+            "ź": "z",
+            "ż": "z",
         },
-        "abbreviations": dict(_CU_ABBREVIATIONS),
+        "digraph_map": {"оу": "у"},
+        "abbreviations": {
+            **_CU_ABBREVIATIONS,
+            "гсд": "господь",
+            "гсда": "господа",
+            "гсду": "господу",
+            "кнз": "князь",
+            "кнзя": "князя",
+            "црквь": "церковь",
+            "цркви": "церкви",
+            "хрст": "христос",
+            "хрста": "христа",
+            "млстивыи": "милостивый",
+        },
         "palette": [
             {
                 "group": "Словарные и старобелорусские литеры",
                 "chars": [
-                    {"char": "ѣ", "label": "ѣ (ять)"},
                     {"char": "і", "label": "і"},
                     {"char": "ў", "label": "ў (у неслоговое)"},
+                    {"char": "ꙗ", "label": "ꙗ (я йотированное)"},
+                    {"char": "ѧ", "label": "ѧ (юс малый)"},
+                    {"char": "ꙋ", "label": "ꙋ (ук)"},
+                    {"char": "ѣ", "label": "ѣ (ять)"},
+                    {"char": "ѡ", "label": "ѡ (омега)"},
+                    {"char": "ѿ", "label": "ѿ (от)"},
+                    {"char": "ѳ", "label": "ѳ (фита)"},
+                    {"char": "ѕ", "label": "ѕ (зело)"},
+                    {"char": "ѯ", "label": "ѯ (кси)"},
                     {"char": "ґ", "label": "ґ"},
                     {"char": "є", "label": "є"},
-                    {"char": "ѧ", "label": "ѧ"},
-                    {"char": "ѫ", "label": "ѫ"},
+                    {"char": "ѫ", "label": "ѫ (юс большой)"},
+                    {"char": "\u0483", "label": "◌҃ (титло)"},
                     {"char": "\u0301", "label": "◌́ (ударение)"},
                 ],
-            }
+            },
+            {
+                "group": "Польские и редакционные знаки",
+                "chars": [
+                    {"char": "ł", "label": "ł"},
+                    {"char": "Ł", "label": "Ł"},
+                    {"char": "ą", "label": "ą"},
+                    {"char": "ę", "label": "ę"},
+                    {"char": "ó", "label": "ó"},
+                    {"char": "ż", "label": "ż"},
+                    {"char": "ś", "label": "ś"},
+                    {"char": "ć", "label": "ć"},
+                    {"char": "ń", "label": "ń"},
+                    {"char": "ź", "label": "ź"},
+                    {"char": "◊", "label": "◊ (словарный ромб)"},
+                    {"char": "’", "label": "’ (апостроф)"},
+                ],
+            },
         ],
         "custom_rules": [],
     },
@@ -318,6 +384,22 @@ _LATIN_LOOKALIKE_RE = re.compile(r"[aeopcxiyAEOPCXMTHBK]")
 _ROMAN_NUMERAL_RE = re.compile(r"^[IVXLCDM]+$")
 
 
+def _has_invalid_double_titlo(tok: str) -> bool:
+    """Return True when multiple titlos in a token stack, lead, or sit on adjacent base letters."""
+    titlo_positions: list[int] = []
+    base_idx = -1
+    for ch in tok:
+        if _is_word_base(ch):
+            base_idx += 1
+        elif ch == "\u0483":
+            titlo_positions.append(base_idx)
+    if len(titlo_positions) < 2:
+        return False
+    if len(titlo_positions) >= 3 or any(b < 0 for b in titlo_positions):
+        return True
+    return (titlo_positions[1] - titlo_positions[0]) <= 1
+
+
 def _is_roman_numeral_inflection(tok: str) -> bool:
     """Return True for valid Roman numerals with Cyrillic inflection suffix like `XVII-мъ` or `XIX-го`."""
     if "-" not in tok:
@@ -379,6 +461,10 @@ def load_domain_profile(
                 profile["char_map"].update(
                     {str(k): str(v) for k, v in overlay["char_map"].items() if k}
                 )
+            if isinstance(overlay.get("digraph_map"), dict):
+                profile.setdefault("digraph_map", {}).update(
+                    {str(k).lower(): str(v).lower() for k, v in overlay["digraph_map"].items() if k and v}
+                )
             if isinstance(overlay.get("abbreviations"), dict):
                 profile["abbreviations"].update(
                     {str(k).lower(): str(v).lower() for k, v in overlay["abbreviations"].items() if k and v}
@@ -412,6 +498,7 @@ def normalize_token_for_search(token: str, profile: dict[str, Any] | str | None)
     """Normalize a single diplomatic token into searchable modern form(s)."""
     prof = _as_profile_dict(profile)
     char_map: dict[str, str] = prof.get("char_map") or {}
+    digraph_map: dict[str, str] = prof.get("digraph_map") or {}
     abbr_map: dict[str, str] = prof.get("abbreviations") or {}
     strip_hard = bool(prof.get("strip_final_hard_sign", False))
 
@@ -433,7 +520,20 @@ def normalize_token_for_search(token: str, profile: dict[str, Any] | str | None)
     if base != stripped:
         variants.append(base)
 
-    for probe in (stripped, base):
+    base_probes = [p for p in (stripped, base) if p]
+    if digraph_map:
+        for probe in list(base_probes):
+            folded = probe
+            for src, dst in digraph_map.items():
+                if src and src in folded:
+                    folded = folded.replace(src, dst)
+            if folded and folded != probe:
+                if folded not in variants:
+                    variants.append(folded)
+                if folded not in base_probes:
+                    base_probes.append(folded)
+
+    for probe in base_probes:
         expanded = abbr_map.get(probe)
         if expanded and expanded not in variants:
             variants.append(expanded)
@@ -592,7 +692,7 @@ def lint_text_for_profile(
                         "suggestion": None,
                     }
                 )
-            if tok.count("\u0483") >= 2:
+            if _has_invalid_double_titlo(tok):
                 issues.append(
                     {
                         "offset": start,
