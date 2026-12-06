@@ -619,6 +619,43 @@ _READER_INDEX_HTML = """<!doctype html>
 """
 
 
+def _normalize_line_with_styles(text: str, styles: list[Any]) -> tuple[str, list[dict[str, Any]]]:
+    """NFC-normalize text and remap ColorSpan code-point offsets onto the normalized string."""
+    nfc_text = unicodedata.normalize("NFC", text)
+    if text == nfc_text or not styles:
+        return nfc_text, [sp.model_dump() for sp in styles]
+
+    n_raw = len(text)
+    n_nfc = len(nfc_text)
+    # pos[i] = length of the NFC form of the first i raw characters.
+    pos = [0] * (n_raw + 1)
+    for i in range(1, n_raw + 1):
+        pos[i] = len(unicodedata.normalize("NFC", text[:i]))
+
+    def map_start(i: int) -> int:
+        i = max(0, min(n_raw, i))
+        if i < n_raw and unicodedata.combining(text[i]):
+            # A span starting on a combining mark begins at the composed character.
+            return max(0, min(n_nfc, pos[i] - 1))
+        return max(0, min(n_nfc, pos[i]))
+
+    def map_end(i: int) -> int:
+        i = max(0, min(n_raw, i))
+        return max(0, min(n_nfc, pos[i]))
+
+    out: list[dict[str, Any]] = []
+    for sp in styles:
+        start = map_start(sp.offset)
+        end = max(start, map_end(sp.offset + sp.length))
+        if end <= start:
+            continue
+        item = sp.model_dump()
+        item["offset"] = start
+        item["length"] = end - start
+        out.append(item)
+    return nfc_text, out
+
+
 def export_html_reader(
     project: TypolithProject,
     out_path: Path,
@@ -665,15 +702,16 @@ def export_html_reader(
         for reg in sorted(page.regions, key=lambda r: r.reading_order):
             for ln in sorted(reg.lines, key=lambda item: item.reading_order):
                 total_lines += 1
+                nfc_text, styles_payload = _normalize_line_with_styles(ln.text, ln.styles)
                 lines_payload.append(
                     {
                         "id": ln.id,
                         "region_id": reg.id,
                         "region_type": reg.region_type,
                         "reading_order": ln.reading_order,
-                        "text": unicodedata.normalize("NFC", ln.text),
+                        "text": nfc_text,
                         "polygon": ln.polygon or ln.baseline,
-                        "styles": [sp.model_dump() for sp in ln.styles],
+                        "styles": styles_payload,
                         "status": ln.status,
                     }
                 )

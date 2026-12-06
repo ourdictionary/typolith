@@ -1373,8 +1373,10 @@ export default function App() {
         }
         const blob = await res.blob();
         const disp = res.headers.get("Content-Disposition") ?? "";
-        const match = /filename="([^"]+)"/.exec(disp);
-        const filename = match?.[1] ?? `typolith_export_${fmt}`;
+        const match = /filename="?([^";\r\n]+)"?/.exec(disp);
+        const fallbackFilename =
+          fmt === "epub3" ? "document.epub" : `typolith_export_${fmt}`;
+        const filename = match?.[1] ?? fallbackFilename;
         const url = URL.createObjectURL(blob);
         const anchor = document.createElement("a");
         anchor.href = url;

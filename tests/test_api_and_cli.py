@@ -74,7 +74,7 @@ def test_api_routes_and_line_crop(tmp_path: Path) -> None:
     assert "attachment;" in dl_md.headers["content-disposition"]
     assert "Выверенная строка" in dl_md.text
 
-    pdf_out = tmp_path / "api_export.pdf"
+    pdf_out = proj_dir / "exports" / "api_export.pdf"
     file_pdf = client.post("/api/export", json={"format": "pdf", "out_path": str(pdf_out)})
     assert file_pdf.status_code == 200
     assert pdf_out.is_file()

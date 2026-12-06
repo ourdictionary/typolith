@@ -307,6 +307,14 @@ const EXPORT_CARDS: Array<{
     Icon: BookOpen,
   },
   {
+    id: "epub3",
+    title: "EPUB 3.3",
+    ext: ".epub",
+    descRu: "Электронная книга с разбивкой по главам, встроенными шрифтами, киноварью и сносками.",
+    descEn: "Reflowable e-book with chapters, embedded historical fonts, rubrication, and footnotes.",
+    Icon: BookOpen,
+  },
+  {
     id: "markdown",
     title: "Markdown",
     ext: ".md",
@@ -398,21 +406,26 @@ export function ExportModal({
   return (
     <ModalFrame title={t.exportTitle} subtitle={t.exportSub} onClose={onClose} wide>
       <div className="export-grid">
-        {EXPORT_CARDS.map(({ id, title, ext, descRu, descEn, Icon }) => (
-          <button
-            key={id}
-            type="button"
-            className={selected === id ? "export-card active" : "export-card"}
-            onClick={() => setSelected(id)}
-          >
-            <div className="export-card-top">
-              <Icon size={17} />
-              <strong>{title}</strong>
-              <span className="export-ext mono-num">{ext}</span>
-            </div>
-            <p>{isRu ? descRu : descEn}</p>
-          </button>
-        ))}
+        {EXPORT_CARDS.map(({ id, title, ext, descRu, descEn, Icon }) => {
+          const cardTitle = id === "epub3" ? t.exportEpub3Label : title;
+          const cardExt = id === "epub3" ? t.exportEpub3Badge : ext;
+          const cardDesc = id === "epub3" ? t.exportEpub3Desc : isRu ? descRu : descEn;
+          return (
+            <button
+              key={id}
+              type="button"
+              className={selected === id ? "export-card active" : "export-card"}
+              onClick={() => setSelected(id)}
+            >
+              <div className="export-card-top">
+                <Icon size={17} />
+                <strong>{cardTitle}</strong>
+                <span className="export-ext mono-num">{cardExt}</span>
+              </div>
+              <p>{cardDesc}</p>
+            </button>
+          );
+        })}
       </div>
 
       <label className="field">
@@ -480,6 +493,7 @@ export function ExportModal({
 
       {(selected === "markdown" ||
         selected === "docx" ||
+        selected === "epub3" ||
         selected === "tei" ||
         selected === "tei-lex0" ||
         selected === "dict-json" ||
@@ -513,6 +527,7 @@ export function ExportModal({
                 ? { paper, includeOrnaments }
                 : selected === "markdown" ||
                     selected === "docx" ||
+                    selected === "epub3" ||
                     selected === "tei" ||
                     selected === "tei-lex0" ||
                     selected === "dict-json" ||

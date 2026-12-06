@@ -45,6 +45,14 @@ _VALID_REGION_TYPES: set[str] = {
 _VALID_SPAN_KINDS: set[str] = {"rubric", "bold", "italic", "cs", "spaced", "greek", "latin", "superscript"}
 
 
+_ILLEGAL_XML_CHARS_RE = re.compile(r"[\x00-\x08\x0B\x0C\x0E-\x1F\x7F-\x84\x86-\x9F]")
+
+
+def _sanitize_xml_text(text: str) -> str:
+    """Strip characters that are illegal or discouraged in XML 1.0 documents."""
+    return _ILLEGAL_XML_CHARS_RE.sub("", text)
+
+
 def _tag(name: str) -> str:
     return f"{{{PAGE_NS}}}{name}"
 
@@ -146,7 +154,7 @@ def write_page_xml(page: Page, path: Path) -> None:
     page_el = etree.SubElement(
         root,
         _tag("Page"),
-        imageFilename=page.image_filename,
+        imageFilename=_sanitize_xml_text(page.image_filename),
         imageWidth=str(page.width),
         imageHeight=str(page.height),
         custom=_format_custom_attr([("typolith_page_status", {"state": page.status})]),
@@ -155,13 +163,13 @@ def write_page_xml(page: Page, path: Path) -> None:
     regions = sorted(page.regions, key=lambda r: r.reading_order)
     if regions:
         ro_el = etree.SubElement(page_el, _tag("ReadingOrder"))
-        og_el = etree.SubElement(ro_el, _tag("OrderedGroup"), id=f"ro_{page.id}")
+        og_el = etree.SubElement(ro_el, _tag("OrderedGroup"), id=_sanitize_xml_text(f"ro_{page.id}"))
         for idx, region in enumerate(regions):
             etree.SubElement(
                 og_el,
                 _tag("RegionRefIndexed"),
                 index=str(idx),
-                regionRef=region.id,
+                regionRef=_sanitize_xml_text(region.id),
             )
 
     for region in regions:
@@ -169,8 +177,8 @@ def write_page_xml(page: Page, path: Path) -> None:
         reg_el = etree.SubElement(
             page_el,
             _tag("TextRegion"),
-            id=region.id,
-            type=region.region_type,
+            id=_sanitize_xml_text(region.id),
+            type=_sanitize_xml_text(region.region_type),
             custom=reg_custom,
         )
         if region.polygon:
@@ -180,8 +188,8 @@ def write_page_xml(page: Page, path: Path) -> None:
             tl_el = etree.SubElement(
                 reg_el,
                 _tag("TextLine"),
-                id=line.id,
-                custom=_encode_line_custom(line),
+                id=_sanitize_xml_text(line.id),
+                custom=_sanitize_xml_text(_encode_line_custom(line)),
             )
             if line.polygon:
                 etree.SubElement(tl_el, _tag("Coords"), points=_encode_points(line.polygon))
@@ -196,11 +204,11 @@ def write_page_xml(page: Page, path: Path) -> None:
                 if hyp.source != "active" or hyp.model_id:
                     comment_parts = [f"source={hyp.source}"]
                     if hyp.model_id:
-                        comment_parts.append(f"model={hyp.model_id}")
-                    te_attrs["comments"] = ";".join(comment_parts)
+                        comment_parts.append(f"model={_sanitize_xml_text(hyp.model_id)}")
+                    te_attrs["comments"] = _sanitize_xml_text(";".join(comment_parts))
                 te_el = etree.SubElement(tl_el, _tag("TextEquiv"), **te_attrs)
                 u_el = etree.SubElement(te_el, _tag("Unicode"))
-                u_el.text = unicodedata.normalize("NFC", hyp.text)
+                u_el.text = _sanitize_xml_text(unicodedata.normalize("NFC", hyp.text))
 
     xml_bytes = etree.tostring(
         root,

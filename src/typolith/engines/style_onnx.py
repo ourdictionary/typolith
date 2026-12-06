@@ -769,7 +769,8 @@ class OnnxStyleEngine:
             return
 
         self.model_path = resolved.resolve()
-        cache_key = (str(self.model_path), power_mode)
+        st = self.model_path.stat()
+        cache_key = (str(self.model_path), st.st_mtime_ns, st.st_size, power_mode)
         cached = _SESSION_CACHE.get(cache_key)
         if cached is not None:
             self.session, self.meta = cached

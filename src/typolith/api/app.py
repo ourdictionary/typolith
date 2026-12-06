@@ -16,9 +16,11 @@ from typing import Literal
 from fastapi import FastAPI, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
+from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from typolith import __version__
 from typolith.engines.base import OpenAIVLMConfig
@@ -56,7 +58,22 @@ from typolith.proofread import (
     set_book_lm_enabled,
     train_book_char_lm,
 )
+from typolith.proofread.collab import merge_quire_into_project, split_project_into_quires
+from typolith.proofread.factory import audit_project_quality, render_quality_audit_html
+from typolith.storage.packs import (
+    PackError,
+    export_installed_model_as_pack,
+    install_pack,
+    list_installed_packs,
+    uninstall_pack,
+)
 from typolith.storage.project import TypolithProject, parse_page_range
+
+MAX_UPLOAD_BYTES = 512 * 1024 * 1024
+MAX_ZIP_ENTRIES = 64
+MAX_ZIP_UNCOMPRESSED_BYTES = 512 * 1024 * 1024
+_LOCAL_ORIGIN_RE = re.compile(r"^https?://(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$")
+_MUTATING_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
 
 
 class ProjectUpdateRequest(BaseModel):
@@ -203,6 +220,8 @@ class ExportRequest(BaseModel):
         "pagexml",
         "html-reader",
         "train-bundle",
+        "epub3",
+        "epub",
     ]
     out_path: str | None = None
     page_ids: list[str] | None = None
@@ -211,6 +230,27 @@ class ExportRequest(BaseModel):
     paper: Literal["white", "warm"] = "white"
     include_ornaments: bool = True
     dehyphenate: bool = False
+
+
+class PackExportRequest(BaseModel):
+    model_id_or_path: str
+    pack_id: str | None = None
+    scope: Literal["shared", "project"] | None = None
+    version: str = "1.0.0"
+    title: str | None = None
+    description: str = ""
+
+
+class QuireSplitRequest(BaseModel):
+    pages_per_quire: int = Field(default=20, ge=1, le=10000)
+    editors: list[str] | None = None
+    out_dir: str = "quires"
+
+
+class QuireMergeRequest(BaseModel):
+    quire_path: str
+    editor: str = "reviewer"
+    prefer_incoming_on_conflict: bool = False
 
 
 class PageSnapshotRequest(BaseModel):
@@ -418,12 +458,42 @@ def create_app(
     frontend_dist: Path | None = None,
     shared_models_dir: Path | None = None,
     model_installer: ModelInstaller | None = None,
+    allow_external_paths: bool = False,
 ) -> FastAPI:
-    """Create FastAPI instance bound to a local Typolith project directory."""
+    """Create FastAPI instance bound to a local Typolith project directory.
+
+    ``allow_external_paths`` (or env ``TYPOLITH_ALLOW_EXTERNAL_PATHS=1``) lets
+    export/merge endpoints touch paths outside the project directory.
+    """
+    allow_external_paths = bool(allow_external_paths) or os.environ.get("TYPOLITH_ALLOW_EXTERNAL_PATHS") == "1"
     resolved_dir = (
         project_dir
         or Path(os.environ.get("TYPOLITH_PROJECT", ".")).resolve()
     )
+    project_root_real = Path(resolved_dir).resolve()
+
+    def _confine_path(raw: str, what: str) -> Path:
+        cand = Path(raw)
+        if not cand.is_absolute():
+            cand = project_root_real / cand
+        if not allow_external_paths and not cand.resolve().is_relative_to(project_root_real):
+            raise HTTPException(
+                status_code=400,
+                detail=f"{what} must be inside the project directory",
+            )
+        return cand
+
+    async def _read_capped(f: UploadFile, budget: list[int]) -> bytes:
+        chunks: list[bytes] = []
+        while True:
+            chunk = await f.read(1024 * 1024)
+            if not chunk:
+                break
+            budget[0] += len(chunk)
+            if budget[0] > MAX_UPLOAD_BYTES:
+                raise HTTPException(status_code=413, detail="Upload exceeds 512 MiB limit")
+            chunks.append(chunk)
+        return b"".join(chunks)
     repo_models_dir = (
         shared_models_dir
         if shared_models_dir is not None
@@ -544,6 +614,23 @@ def create_app(
         allow_credentials=True,
         allow_methods=["*"],
         allow_headers=["*"],
+    )
+
+    @app.middleware("http")
+    async def reject_cross_site_mutations(request: Request, call_next) -> Response:
+        if request.method in _MUTATING_METHODS:
+            origin = request.headers.get("origin")
+            site = (request.headers.get("sec-fetch-site") or "").lower()
+            if (origin is not None and not _LOCAL_ORIGIN_RE.match(origin)) or site == "cross-site":
+                return JSONResponse(
+                    status_code=403,
+                    content={"detail": "Cross-site request rejected", "code": "cross_site_forbidden"},
+                )
+        return await call_next(request)
+
+    app.add_middleware(
+        TrustedHostMiddleware,
+        allowed_hosts=["127.0.0.1", "localhost", "[::1]", "testserver", "*.localhost"],
     )
 
     @app.middleware("http")
@@ -696,11 +783,15 @@ def create_app(
             "pagexml": ("pagexml_bundle.zip", "application/zip"),
             "html-reader": ("offline_reader.zip", "application/zip"),
             "train-bundle": ("typolith-train-bundle.zip", "application/zip"),
+            "epub3": ("document.epub", "application/epub+zip"),
+            "epub": ("document.epub", "application/epub+zip"),
         }
         default_name, media_type = ext_map[fmt]
+        if fmt == "epub":
+            fmt = "epub3"
 
         if body.out_path:
-            out_file = Path(body.out_path)
+            out_file = _confine_path(body.out_path, "out_path")
             try:
                 summary = export_project(
                     proj,
@@ -1897,11 +1988,13 @@ def create_app(
     ) -> dict:
         proj = _project()
         payloads: list[tuple[str, bytes]] = []
+        budget = [0]
         for f in files:
-            data = await f.read()
+            data = await _read_capped(f, budget)
             payloads.append((f.filename or "upload.bin", data))
         try:
-            pages = proj.import_uploaded_files(
+            pages = await run_in_threadpool(
+                proj.import_uploaded_files,
                 payloads,
                 dpi=dpi,
                 mark_verified=mark_verified,
@@ -1944,90 +2037,120 @@ def create_app(
     async def upload_model_files(
         files: list[UploadFile] = File(...),
         scope: Literal["shared", "project"] = Form(default="shared"),
+        overwrite: bool = Form(default=False),
     ) -> dict:
+        budget = [0]
+        raws: list[tuple[str, bytes]] = []
+        for f in files:
+            raws.append((f.filename or "", await _read_capped(f, budget)))
+
         allowed_model_suffixes = (".onnx", ".safetensors", ".mlmodel")
         sidecar_suffix = ".typolith-model.json"
-        staged: dict[str, bytes] = {}
-
-        for f in files:
-            raw = await f.read()
-            fname = Path((f.filename or "").replace("\\", "/")).name
-            if not fname or fname.startswith("."):
-                continue
-            low = fname.lower()
-            if low.endswith(".zip"):
-                try:
-                    with zipfile.ZipFile(io.BytesIO(raw)) as zf:
-                        for info in zf.infolist():
-                            if info.is_dir():
-                                continue
-                            norm_name = info.filename.replace("\\", "/")
-                            parts = [p for p in norm_name.split("/") if p]
-                            if not parts or "__MACOSX" in parts:
-                                continue
-                            base = parts[-1]
-                            if not base or base.startswith(".") or base in {".", ".."}:
-                                continue
-                            base_low = base.lower()
-                            if base_low.endswith(allowed_model_suffixes) or base_low.endswith(sidecar_suffix):
-                                staged[base] = zf.read(info)
-                except zipfile.BadZipFile as exc:
-                    raise HTTPException(status_code=400, detail="Invalid ZIP archive") from exc
-            elif low.endswith(allowed_model_suffixes) or low.endswith(sidecar_suffix):
-                staged[fname] = raw
-            else:
-                raise HTTPException(
-                    status_code=400,
-                    detail=(
-                        f"Unsupported model file '{fname}'. "
-                        "Select .onnx + .typolith-model.json, a .zip archive, .safetensors, or .mlmodel."
-                    ),
-                )
-
-        if not staged:
-            raise HTTPException(
-                status_code=400,
-                detail="No supported model files found (.onnx + .typolith-model.json, .zip, .safetensors, .mlmodel)",
-            )
-
         target_dir = repo_models_dir if scope == "shared" else proj_models_dir
 
-        for name, data in staged.items():
-            if name.lower().endswith(sidecar_suffix):
-                try:
-                    OnnxModelMeta.model_validate_json(data.decode("utf-8"))
-                except (UnicodeDecodeError, ValueError) as exc:
+        def _stage_and_write() -> list[str]:
+            staged: dict[str, bytes] = {}
+            staged_bytes = 0
+            for filename, raw in raws:
+                fname = Path(filename.replace("\\", "/")).name
+                if not fname or fname.startswith("."):
+                    continue
+                low = fname.lower()
+                if low.endswith(".zip"):
+                    try:
+                        with zipfile.ZipFile(io.BytesIO(raw)) as zf:
+                            infos = zf.infolist()
+                            if len(infos) > MAX_ZIP_ENTRIES:
+                                raise HTTPException(
+                                    status_code=400,
+                                    detail=f"ZIP archive has too many entries (max {MAX_ZIP_ENTRIES})",
+                                )
+                            if sum(i.file_size for i in infos) > MAX_ZIP_UNCOMPRESSED_BYTES:
+                                raise HTTPException(
+                                    status_code=413, detail="ZIP uncompressed size exceeds 512 MiB limit"
+                                )
+                            for info in infos:
+                                if info.is_dir():
+                                    continue
+                                norm_name = info.filename.replace("\\", "/")
+                                parts = [p for p in norm_name.split("/") if p]
+                                if not parts or "__MACOSX" in parts:
+                                    continue
+                                base = parts[-1]
+                                if not base or base.startswith(".") or base in {".", ".."}:
+                                    continue
+                                base_low = base.lower()
+                                if base_low.endswith(allowed_model_suffixes) or base_low.endswith(sidecar_suffix):
+                                    staged_bytes += info.file_size
+                                    if staged_bytes > MAX_ZIP_UNCOMPRESSED_BYTES:
+                                        raise HTTPException(
+                                            status_code=413, detail="Staged model files exceed 512 MiB limit"
+                                        )
+                                    staged[base] = zf.read(info)
+                    except zipfile.BadZipFile as exc:
+                        raise HTTPException(status_code=400, detail="Invalid ZIP archive") from exc
+                elif low.endswith(allowed_model_suffixes) or low.endswith(sidecar_suffix):
+                    staged[fname] = raw
+                else:
                     raise HTTPException(
                         status_code=400,
-                        detail=f"Invalid model metadata '{name}': {exc}",
-                    ) from exc
-
-        for name in staged:
-            if name.lower().endswith(".onnx"):
-                stem = Path(name).stem
-                cand1 = f"{stem}{sidecar_suffix}"
-                cand2 = f"{name}{sidecar_suffix}"
-                has_sidecar = (
-                    cand1 in staged
-                    or cand2 in staged
-                    or (target_dir / cand1).is_file()
-                    or (target_dir / cand2).is_file()
-                )
-                if not has_sidecar:
-                    raise HTTPException(
-                        status_code=400,
-                        detail=f"ONNX model '{name}' requires sidecar '{cand1}'. Select both files together.",
+                        detail=(
+                            f"Unsupported model file '{fname}'. "
+                            "Select .onnx + .typolith-model.json, a .zip archive, .safetensors, or .mlmodel."
+                        ),
                     )
 
-        target_dir.mkdir(parents=True, exist_ok=True)
-        for name, data in staged.items():
-            if name.lower().endswith(sidecar_suffix):
-                (target_dir / name).write_bytes(data)
-        for name, data in staged.items():
-            if not name.lower().endswith(sidecar_suffix):
-                (target_dir / name).write_bytes(data)
+            if not staged:
+                raise HTTPException(
+                    status_code=400,
+                    detail="No supported model files found (.onnx + .typolith-model.json, .zip, .safetensors, .mlmodel)",
+                )
 
-        saved_files = sorted(staged.keys())
+            for name, data in staged.items():
+                if name.lower().endswith(sidecar_suffix):
+                    try:
+                        OnnxModelMeta.model_validate_json(data.decode("utf-8"))
+                    except (UnicodeDecodeError, ValueError) as exc:
+                        raise HTTPException(
+                            status_code=400,
+                            detail=f"Invalid model metadata '{name}': {exc}",
+                        ) from exc
+
+            for name in staged:
+                if name.lower().endswith(".onnx"):
+                    stem = Path(name).stem
+                    cand1 = f"{stem}{sidecar_suffix}"
+                    cand2 = f"{name}{sidecar_suffix}"
+                    has_sidecar = (
+                        cand1 in staged
+                        or cand2 in staged
+                        or (target_dir / cand1).is_file()
+                        or (target_dir / cand2).is_file()
+                    )
+                    if not has_sidecar:
+                        raise HTTPException(
+                            status_code=400,
+                            detail=f"ONNX model '{name}' requires sidecar '{cand1}'. Select both files together.",
+                        )
+
+            if not overwrite:
+                existing = sorted(n for n in staged if (target_dir / n).exists())
+                if existing:
+                    raise HTTPException(
+                        status_code=409,
+                        detail=f"Model files already exist: {', '.join(existing)}. Pass overwrite=true to replace.",
+                    )
+
+            target_dir.mkdir(parents=True, exist_ok=True)
+            for name, data in staged.items():
+                if name.lower().endswith(sidecar_suffix):
+                    (target_dir / name).write_bytes(data)
+            for name, data in staged.items():
+                if not name.lower().endswith(sidecar_suffix):
+                    (target_dir / name).write_bytes(data)
+            return sorted(staged.keys())
+
+        saved_files = await run_in_threadpool(_stage_and_write)
         uploaded = [
             str((target_dir / name).resolve())
             for name in saved_files
@@ -2066,6 +2189,139 @@ def create_app(
             payload["local_models"] = local_models
             payload["registry"] = registry.model_dump()
         return payload
+
+    # ---------------------------------------------------------------- packs
+
+    def _scope_dirs(scope: str) -> tuple[Path, Path]:
+        mdir = repo_models_dir if scope == "shared" else proj_models_dir
+        return mdir, mdir / "packs"
+
+    @app.get("/api/packs")
+    def list_packs_endpoint() -> dict:
+        out: list[dict] = []
+        for scope in ("project", "shared"):
+            _, pdir = _scope_dirs(scope)
+            for rec in list_installed_packs(pdir):
+                out.append({**rec, "scope": scope})
+        return {"packs": out}
+
+    @app.post("/api/packs/install")
+    async def install_pack_endpoint(
+        file: UploadFile = File(...),
+        scope: Literal["shared", "project"] = Form(default="shared"),
+        overwrite: bool = Form(default=False),
+    ) -> dict:
+        data = await _read_capped(file, [0])
+        mdir, pdir = _scope_dirs(scope)
+
+        def _do() -> dict:
+            with tempfile.TemporaryDirectory() as td:
+                tmp = Path(td) / "upload.typolith-pack"
+                tmp.write_bytes(data)
+                return install_pack(tmp, mdir, pdir, overwrite=overwrite)
+
+        try:
+            rec = await run_in_threadpool(_do)
+        except PackError as exc:
+            msg = _exc_message(exc)
+            code = 409 if "already" in msg.lower() or "exists" in msg.lower() else 400
+            raise HTTPException(status_code=code, detail=msg) from exc
+        return {"installed": rec, "scope": scope, "local_models": _discover_local_models()}
+
+    @app.post("/api/packs/export")
+    def export_pack_endpoint(body: PackExportRequest) -> Response:
+        raw = body.model_id_or_path.strip()
+        if not raw:
+            raise HTTPException(status_code=400, detail="model_id_or_path is required")
+        model_id = Path(raw).stem if ("/" in raw or "\\" in raw or raw.lower().endswith(".onnx")) else raw
+        if "/" in raw or "\\" in raw:
+            mdir = _resolve_installed_model(raw).parent
+        else:
+            scopes = [body.scope] if body.scope else ["project", "shared"]
+            mdir = None
+            for sc in scopes:
+                cand_dir, _ = _scope_dirs(sc)
+                if (cand_dir / f"{model_id}.onnx").is_file():
+                    mdir = cand_dir
+                    break
+            if mdir is None:
+                raise HTTPException(status_code=404, detail=f"Installed model '{model_id}' not found")
+        with tempfile.TemporaryDirectory() as td:
+            out_file = Path(td) / "export.typolith-pack"
+            try:
+                manifest = export_installed_model_as_pack(
+                    model_id,
+                    mdir,
+                    out_file,
+                    name=body.title,
+                    version=body.version,
+                    description=body.description,
+                )
+            except PackError as exc:
+                raise HTTPException(status_code=400, detail=_exc_message(exc)) from exc
+            except FileNotFoundError as exc:
+                raise HTTPException(status_code=404, detail=_exc_message(exc)) from exc
+            payload = out_file.read_bytes()
+        fname_id = re.sub(r"[^A-Za-z0-9._-]+", "-", body.pack_id or manifest["id"]).strip("-") or manifest["id"]
+        return Response(
+            content=payload,
+            media_type="application/octet-stream",
+            headers={"Content-Disposition": f'attachment; filename="{fname_id}.typolith-pack"'},
+        )
+
+    @app.delete("/api/packs/{pack_id}")
+    def uninstall_pack_endpoint(
+        pack_id: str,
+        scope: Literal["shared", "project"] = Query(default="shared"),
+    ) -> dict:
+        mdir, pdir = _scope_dirs(scope)
+        try:
+            res = uninstall_pack(pack_id, mdir, pdir)
+        except PackError as exc:
+            msg = _exc_message(exc)
+            raise HTTPException(status_code=404 if "not installed" in msg.lower() else 400, detail=msg) from exc
+        return {"uninstalled": res, "scope": scope, "local_models": _discover_local_models()}
+
+    # ------------------------------------------------- quality audit, quires
+
+    @app.get("/api/project/quality-audit", response_model=None)
+    def quality_audit_endpoint(format: Literal["json", "html"] = Query(default="json")):
+        proj = _project()
+        report = audit_project_quality(proj)
+        if format == "html":
+            return HTMLResponse(render_quality_audit_html(report))
+        return report
+
+    @app.post("/api/project/quires/split")
+    def quires_split_endpoint(body: QuireSplitRequest) -> dict:
+        proj = _project()
+        out_root = _confine_path(body.out_dir, "out_dir")
+        if not body.out_dir.strip():
+            raise HTTPException(status_code=400, detail="out_dir is required")
+        try:
+            res = split_project_into_quires(proj, out_root, quire_size=body.pages_per_quire)
+        except (ValueError, KeyError) as exc:
+            raise HTTPException(status_code=400, detail=_exc_message(exc)) from exc
+        if body.editors:
+            for i, q in enumerate(res.get("quires", [])):
+                q["editor"] = body.editors[i % len(body.editors)]
+        return res
+
+    @app.post("/api/project/quires/merge")
+    def quires_merge_endpoint(body: QuireMergeRequest) -> dict:
+        proj = _project()
+        quire_dir = _confine_path(body.quire_path, "quire_path")
+        try:
+            return merge_quire_into_project(
+                proj,
+                quire_dir,
+                editor=body.editor,
+                strategy="theirs" if body.prefer_incoming_on_conflict else "three-way",
+            )
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=_exc_message(exc)) from exc
+        except (ValueError, KeyError) as exc:
+            raise HTTPException(status_code=400, detail=_exc_message(exc)) from exc
 
     candidates: list[Path] = []
     if frontend_dist is not None:

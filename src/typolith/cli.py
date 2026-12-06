@@ -50,6 +50,9 @@ from typolith.proofread import (
     set_book_lm_enabled,
     train_book_char_lm,
 )
+from typolith.proofread.collab import merge_quire_into_project, split_project_into_quires
+from typolith.proofread.factory import audit_project_quality, render_quality_audit_html, run_factory_batch
+from typolith.storage import packs as _packs
 from typolith.storage.project import TypolithProject, parse_page_range
 from typolith.train.metrics import compute_cer
 
@@ -704,6 +707,10 @@ def _cmd_batch(args: argparse.Namespace) -> int:
         exports["html_reader"] = export_project(
             proj, "html-reader", Path(args.export_html_reader), dehyphenate=args.dehyphenate
         )
+    if getattr(args, "export_epub3", None):
+        exports["epub3"] = export_project(
+            proj, "epub3", Path(args.export_epub3), dehyphenate=args.dehyphenate
+        )
 
     print(
         json.dumps(
@@ -1061,6 +1068,173 @@ def _cmd_accuracy_compare(args: argparse.Namespace) -> int:
     return 0
 
 
+def _print_json(obj: object) -> None:
+    print(json.dumps(obj, ensure_ascii=False, indent=2, default=str))
+
+
+def _pack_dirs(args: argparse.Namespace) -> tuple[Path, Path]:
+    models_dir = Path(args.models_dir)
+    packs_dir = Path(args.packs_dir) if getattr(args, "packs_dir", None) else models_dir / "packs"
+    return models_dir, packs_dir
+
+
+def _cmd_pack(args: argparse.Namespace) -> int:
+    action = args.pack_action
+    try:
+        if action == "create":
+            manifest = _packs.create_pack(
+                Path(args.out),
+                pack_id=args.id,
+                name=args.name,
+                version=args.version,
+                description=args.description,
+                author=args.author,
+                license_str=args.license,
+                script_profiles=args.script_profile or None,
+                languages=args.language or None,
+                ocr_model=Path(args.ocr_model) if args.ocr_model else None,
+                ocr_meta=Path(args.ocr_meta) if args.ocr_meta else None,
+                charlm=Path(args.charlm) if args.charlm else None,
+                grapheme_palette=Path(args.palette) if args.palette else None,
+                style_rules=Path(args.style_rules) if args.style_rules else None,
+                export_css=Path(args.export_css) if args.export_css else None,
+            )
+            _print_json({"created": str(args.out), "manifest": manifest})
+        elif action == "inspect":
+            _print_json(_packs.inspect_pack(Path(args.pack)))
+        elif action == "verify":
+            report = _packs.verify_pack(Path(args.pack))
+            _print_json(report)
+            return 0 if report["ok"] else 1
+        elif action == "install":
+            models_dir, packs_dir = _pack_dirs(args)
+            rec = _packs.install_pack(Path(args.pack), models_dir, packs_dir, overwrite=args.overwrite)
+            _print_json({"installed": rec})
+        elif action == "list":
+            _, packs_dir = _pack_dirs(args)
+            _print_json({"packs": _packs.list_installed_packs(packs_dir)})
+        elif action == "uninstall":
+            models_dir, packs_dir = _pack_dirs(args)
+            _print_json({"uninstalled": _packs.uninstall_pack(args.pack_id, models_dir, packs_dir)})
+        elif action == "export":
+            models_dir = Path(args.models_dir)
+            manifest = _packs.export_installed_model_as_pack(
+                args.model_id,
+                models_dir,
+                Path(args.out),
+                name=args.name,
+                version=args.version,
+                author=args.author,
+                license_str=args.license,
+                description=args.description,
+            )
+            _print_json({"exported": str(args.out), "manifest": manifest})
+        else:  # pragma: no cover - argparse enforces choices
+            raise ValueError(f"Unknown pack action: {action}")
+    except _packs.PackError as exc:
+        print(f"Pack error: {exc}", file=sys.stderr)
+        return 1
+    return 0
+
+
+def _cmd_audit(args: argparse.Namespace) -> int:
+    proj = TypolithProject.open_project(Path(args.project))
+    report = audit_project_quality(proj, low_conf_threshold=args.low_conf_threshold)
+    if args.out_html:
+        out_html = Path(args.out_html)
+        out_html.parent.mkdir(parents=True, exist_ok=True)
+        out_html.write_text(render_quality_audit_html(report), encoding="utf-8")
+    if args.json:
+        _print_json(report)
+    else:
+        keys = ("total_pages", "verified_pages", "total_lines", "verified_lines", "low_conf_lines")
+        for k in keys:
+            if k in report:
+                print(f"{k}: {report[k]}")
+        if args.out_html:
+            print(f"HTML report: {args.out_html}")
+        if not any(k in report for k in keys):
+            _print_json(report)
+    return 0
+
+
+def _cmd_factory(args: argparse.Namespace) -> int:
+    process_fn = None
+    if args.model or args.backend:
+        layout_backend = args.backend or "auto"
+
+        def process_fn(proj: TypolithProject) -> None:  # noqa: F811
+            todo = [
+                pid
+                for pid in proj.manifest.pages
+                if not any(r.lines for r in proj.get_page(pid).regions)
+            ]
+            done: list[str] = []
+            if todo:
+                if args.model:
+                    results = proj.segment_and_recognize_pages(
+                        todo,
+                        layout_backend=layout_backend,
+                        model_path=Path(args.model),
+                        ocr_backend="auto",
+                    )
+                    done = [pg.id for pg, _ in results]
+                else:
+                    for pid in todo:
+                        pg, _ = proj.segment_page(pid, backend=layout_backend)
+                        done.append(pg.id)
+            if args.detect_styles:
+                for pid in done:
+                    if any(r.lines for r in proj.get_page(pid).regions):
+                        detect_page_styles(proj, page_id=pid, analyze_visual=True, apply=True)
+
+    report = run_factory_batch(
+        [Path(p) for p in args.inputs],
+        Path(args.out_dir),
+        script_profile=args.script_profile,
+        process_fn=process_fn,
+        resume=args.resume,
+        low_conf_threshold=args.low_conf_threshold,
+    )
+    if args.json:
+        _print_json(report)
+    else:
+        vols = report.get("volumes", {})
+        print(f"Factory batch finished: {len(vols)} volume(s) in {args.out_dir}")
+        print(f"Report: {Path(args.out_dir) / 'factory_report.html'}")
+    return 0
+
+
+def _cmd_quire_split(args: argparse.Namespace) -> int:
+    proj = TypolithProject.open_project(Path(args.project))
+    res = split_project_into_quires(proj, Path(args.out), quire_size=args.pages_per_quire)
+    if args.editors:
+        names = [e.strip() for e in args.editors.split(",") if e.strip()]
+        if names:
+            for i, q in enumerate(res.get("quires", [])):
+                q["editor"] = names[i % len(names)]
+    if args.json:
+        _print_json(res)
+    else:
+        print(f"Split into {res['quire_count']} quire(s) in {res['out_dir']}")
+        for q in res["quires"]:
+            who = f" -> {q['editor']}" if q.get("editor") else ""
+            print(f"  {q['quire_id']}: {q['page_count']} page(s){who}")
+    return 0
+
+
+def _cmd_quire_merge(args: argparse.Namespace) -> int:
+    proj = TypolithProject.open_project(Path(args.project))
+    res = merge_quire_into_project(
+        proj,
+        Path(args.quire),
+        editor=args.editor,
+        strategy="theirs" if args.prefer_incoming else "three-way",
+    )
+    _print_json(res)
+    return 0
+
+
 def _cmd_serve(args: argparse.Namespace) -> int:
     project_path = Path(args.project).resolve()
     if not (project_path / "project.typolith.json").is_file():
@@ -1317,7 +1491,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_ex.add_argument(
         "--format",
         required=True,
-        choices=["pdf", "reprint-pdf", "alto", "tei", "tei-lex0", "dict-json", "dict-sqlite", "docx", "markdown", "pagexml", "html-reader", "train-bundle"],
+        choices=["pdf", "reprint-pdf", "alto", "tei", "tei-lex0", "dict-json", "dict-sqlite", "docx", "markdown", "pagexml", "html-reader", "train-bundle", "epub3"],
         help="Target export format",
     )
     p_ex.add_argument("--out", required=True, help="Output file or directory path")
@@ -1421,6 +1595,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_bat.add_argument("--export-dict-json", default=None, help="Optional structured dictionary JSON output path")
     p_bat.add_argument("--export-dict-sqlite", default=None, help="Optional structured dictionary SQLite FTS5 output path")
     p_bat.add_argument("--export-html-reader", default=None, help="Optional Offline HTML Reader .zip output path")
+    p_bat.add_argument("--export-epub3", default=None, help="Optional EPUB 3.3 output path")
     p_bat.add_argument(
         "--dehyphenate",
         action="store_true",
@@ -1736,6 +1911,105 @@ def build_parser() -> argparse.ArgumentParser:
     p_acc_cmp.add_argument("--max-show", type=int, default=20, help="Maximum lines to print in console output")
     _add_accuracy_common_flags(p_acc_cmp)
     p_acc_cmp.set_defaults(func=_cmd_accuracy_compare)
+
+    p_pk = sub.add_parser("pack", help="Create, inspect, verify, install, list, uninstall, or export .typolith-pack bundles")
+    pk_sub = p_pk.add_subparsers(dest="pack_action", required=True)
+
+    def _models_flags(sp: argparse.ArgumentParser, packs: bool = True) -> None:
+        sp.add_argument("--models-dir", default="models", help="Models directory (default: ./models)")
+        if packs:
+            sp.add_argument("--packs-dir", default=None, help="Pack records directory (default: <models-dir>/packs)")
+
+    pk_create = pk_sub.add_parser("create", help="Build a pack from model/palette/style files")
+    pk_create.add_argument("out", help="Output .typolith-pack path")
+    pk_create.add_argument("--id", required=True, help="Pack id (lowercase letters, digits, . _ -)")
+    pk_create.add_argument("--name", required=True, help="Human-readable pack name")
+    pk_create.add_argument("--version", default="1.0.0")
+    pk_create.add_argument("--description", default="")
+    pk_create.add_argument("--author", default="")
+    pk_create.add_argument("--license", default="CC-BY-4.0")
+    pk_create.add_argument("--script-profile", action="append", default=None, help="Repeatable")
+    pk_create.add_argument("--language", action="append", default=None, help="Repeatable")
+    pk_create.add_argument("--ocr-model", default=None, help="ONNX optical model")
+    pk_create.add_argument("--ocr-meta", default=None, help="Model metadata JSON")
+    pk_create.add_argument("--charlm", default=None, help="Character language model file")
+    pk_create.add_argument("--palette", default=None, help="Grapheme palette JSON")
+    pk_create.add_argument("--style-rules", default=None, help="Style rules JSON")
+    pk_create.add_argument("--export-css", default=None, help="Export CSS file")
+    pk_create.set_defaults(func=_cmd_pack)
+
+    pk_inspect = pk_sub.add_parser("inspect", help="Print the verified manifest")
+    pk_inspect.add_argument("pack", help=".typolith-pack file")
+    pk_inspect.set_defaults(func=_cmd_pack)
+
+    pk_verify = pk_sub.add_parser("verify", help="Verify hashes; exit code 1 on failure")
+    pk_verify.add_argument("pack", help=".typolith-pack file")
+    pk_verify.set_defaults(func=_cmd_pack)
+
+    pk_install = pk_sub.add_parser("install", help="Install a verified pack")
+    pk_install.add_argument("pack", help=".typolith-pack file")
+    pk_install.add_argument("--overwrite", action="store_true", help="Replace an already installed pack")
+    _models_flags(pk_install)
+    pk_install.set_defaults(func=_cmd_pack)
+
+    pk_list = pk_sub.add_parser("list", help="List installed packs")
+    _models_flags(pk_list)
+    pk_list.set_defaults(func=_cmd_pack)
+
+    pk_un = pk_sub.add_parser("uninstall", help="Remove an installed pack and its model files")
+    pk_un.add_argument("pack_id", help="Installed pack id")
+    _models_flags(pk_un)
+    pk_un.set_defaults(func=_cmd_pack)
+
+    pk_ex = pk_sub.add_parser("export", help="Package an installed model (<models-dir>/<model_id>.onnx) as a pack")
+    pk_ex.add_argument("model_id", help="Model id (file stem)")
+    pk_ex.add_argument("--out", required=True, help="Output .typolith-pack path")
+    pk_ex.add_argument("--name", default=None)
+    pk_ex.add_argument("--version", default="1.0.0")
+    pk_ex.add_argument("--description", default="")
+    pk_ex.add_argument("--author", default="")
+    pk_ex.add_argument("--license", default="")
+    _models_flags(pk_ex, packs=False)
+    pk_ex.set_defaults(func=_cmd_pack)
+
+    p_au = sub.add_parser("audit", help="Book-wide quality audit (metrics, flagged ranges, review queue)")
+    p_au.add_argument("project", help="Existing Typolith project directory")
+    p_au.add_argument("--out-html", default=None, help="Write a standalone HTML report to this path")
+    p_au.add_argument("--json", action="store_true", help="Print the full report as JSON")
+    p_au.add_argument("--low-conf-threshold", type=float, default=0.78, help="Low-confidence threshold (default: 0.78)")
+    p_au.set_defaults(func=_cmd_audit)
+
+    p_fa = sub.add_parser(
+        "factory",
+        help="Process many volumes (project folders or image folders) with resumable checkpoints and a batch report",
+    )
+    p_fa.add_argument("inputs", nargs="+", help="One or more existing projects or image folders")
+    p_fa.add_argument("--out-dir", required=True, help="Output root (projects/, factory_state.json, factory_report.*)")
+    p_fa.add_argument("--model", default=None, help="Optical model path; enables segment+OCR of pages without lines")
+    p_fa.add_argument("--backend", default=None, choices=["auto", "onnx-layout", "projection", "blla"], help="Layout backend; given alone, only segments")
+    p_fa.add_argument("--script-profile", default="cu-synodal", help="Script profile for newly created projects")
+    p_fa.add_argument("--low-conf-threshold", type=float, default=0.78)
+    p_fa.add_argument("--detect-styles", action="store_true", help="Detect inline styles after processing")
+    p_fa.add_argument("--resume", dest="resume", action="store_true", default=True, help="Skip finished volumes (default)")
+    p_fa.add_argument("--no-resume", dest="resume", action="store_false", help="Reprocess all volumes")
+    p_fa.add_argument("--json", action="store_true", help="Print the full batch report as JSON")
+    p_fa.set_defaults(func=_cmd_factory)
+
+    p_qs = sub.add_parser("quire-split", help="Split a project into quire packages for parallel editing")
+    p_qs.add_argument("project", help="Existing Typolith project directory")
+    p_qs.add_argument("--out", required=True, help="Output directory for quires")
+    p_qs.add_argument("--pages-per-quire", type=int, default=20)
+    p_qs.add_argument("--editors", default=None, help="Comma-separated editor names assigned round-robin")
+    p_qs.add_argument("--json", action="store_true")
+    p_qs.set_defaults(func=_cmd_quire_split)
+
+    p_qm = sub.add_parser("quire-merge", help="Three-way merge an edited quire back into the project")
+    p_qm.add_argument("project", help="Existing Typolith project directory")
+    p_qm.add_argument("quire", help="Edited quire directory (contains quire.json)")
+    p_qm.add_argument("--editor", default="reviewer")
+    p_qm.add_argument("--prefer-incoming", action="store_true", help="Take the quire's text on conflict")
+    p_qm.add_argument("--json", action="store_true", help="Accepted for symmetry; output is always JSON")
+    p_qm.set_defaults(func=_cmd_quire_merge)
 
     return ap
 

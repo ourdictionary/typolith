@@ -438,6 +438,7 @@ export type ExportFormat =
   | "dict-json"
   | "dict-sqlite"
   | "docx"
+  | "epub3"
   | "markdown"
   | "pagexml"
   | "html-reader"

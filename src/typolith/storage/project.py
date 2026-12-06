@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 import inspect
 import io
 import json
@@ -11,14 +12,15 @@ import re
 import statistics
 import subprocess
 import tempfile
+import threading
 import time
 import unicodedata
 import zipfile
 from collections import Counter
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal, Mapping
+from typing import TYPE_CHECKING, Any, Callable, Literal, Mapping, TypeVar
 
-from PIL import Image, ImageDraw
+from PIL import Image, ImageDraw, ImageSequence
 
 from typolith.ir.models import (
     ColorSpan,
@@ -66,6 +68,55 @@ _CYRILLIC_RE_MIN = 0x0400
 _STUB_SAFE_RE = re.compile(r"^[\dIVXLCDMivxlcdm.,;:—–\-()\[\]·]+$")
 _WORD_TOKEN_RE = re.compile(r"[^\s.,;:!?—–\-()\[\]\"'«»„“·/\\]+")
 _WS_COLLAPSE_RE = re.compile(r"\s+")
+
+
+_F = TypeVar("_F", bound=Callable[..., Any])
+
+_PROJECT_LOCKS: dict[Path, threading.RLock] = {}
+_PROJECT_LOCKS_GUARD = threading.Lock()
+
+_ZIP_MAX_ENTRIES = 5000
+_ZIP_MAX_TOTAL_BYTES = 2 * 1024**3
+_ZIP_CHUNK = 64 * 1024
+
+
+def _project_lock(root: Path) -> threading.RLock:
+    """Return the process-wide re-entrant lock shared by every handle on the same project root."""
+    key = root.resolve()
+    with _PROJECT_LOCKS_GUARD:
+        lock = _PROJECT_LOCKS.get(key)
+        if lock is None:
+            lock = threading.RLock()
+            _PROJECT_LOCKS[key] = lock
+        return lock
+
+
+def _locked(fn: _F) -> _F:
+    """Run a TypolithProject method while holding the per-project re-entrant lock."""
+
+    @functools.wraps(fn)
+    def wrapper(self: Any, *args: Any, **kwargs: Any) -> Any:
+        with self._lock:
+            return fn(self, *args, **kwargs)
+
+    return wrapper  # type: ignore[return-value]
+
+
+def _natural_sort_key(s: str) -> list[tuple[int, int | str]]:
+    """Sort key so that `scan_2` precedes `scan_10`."""
+    return [(0, int(tok)) if tok.isdigit() else (1, tok.lower()) for tok in re.split(r"(\d+)", s)]
+
+
+def _line_snapshot(page: Page) -> dict[str, tuple[Any, ...]]:
+    return {
+        ln.id: (
+            ln.text,
+            ln.status,
+            tuple((s.offset, s.length, s.color, s.kind) for s in ln.styles),
+        )
+        for r in page.regions
+        for ln in r.lines
+    }
 
 
 def _is_cyrillic_char(ch: str) -> bool:
@@ -125,15 +176,32 @@ def _extract_zip_safely(zip_path: Path, dst_dir: Path) -> None:
     """Extract a ZIP archive into dst_dir after verifying against zip-slip path traversal."""
     dst_resolved = dst_dir.resolve()
     with zipfile.ZipFile(zip_path, "r") as zf:
-        for member in zf.infolist():
-            member_path = (dst_resolved / member.filename).resolve()
+        members = zf.infolist()
+        if len(members) > _ZIP_MAX_ENTRIES:
+            raise ValueError(f"ZIP archive has too many entries ({len(members)} > {_ZIP_MAX_ENTRIES})")
+        total_written = 0
+        for member in members:
+            name = member.filename
+            if not name or "\x00" in name or name.startswith(("/", "\\")) or re.match(r"^[A-Za-z]:", name):
+                raise ValueError(f"Unsafe path in ZIP archive: {name!r}")
+            if (member.external_attr >> 16) & 0o170000 == 0o120000:
+                raise ValueError(f"Symbolic link in ZIP archive is not allowed: {name}")
+            member_path = (dst_resolved / name).resolve()
             if member_path != dst_resolved and not str(member_path).startswith(str(dst_resolved) + os.sep):
-                raise ValueError(f"Unsafe path in ZIP archive: {member.filename}")
+                raise ValueError(f"Unsafe path in ZIP archive: {name}")
             if member.is_dir():
                 member_path.mkdir(parents=True, exist_ok=True)
-            else:
-                member_path.parent.mkdir(parents=True, exist_ok=True)
-                member_path.write_bytes(zf.read(member.filename))
+                continue
+            member_path.parent.mkdir(parents=True, exist_ok=True)
+            with zf.open(member, "r") as src_fh, open(member_path, "wb") as out_fh:
+                while True:
+                    chunk = src_fh.read(_ZIP_CHUNK)
+                    if not chunk:
+                        break
+                    total_written += len(chunk)
+                    if total_written > _ZIP_MAX_TOTAL_BYTES:
+                        raise ValueError("ZIP archive exceeds the maximum uncompressed size limit")
+                    out_fh.write(chunk)
 
 
 def compute_alphabet_coverage(
@@ -185,6 +253,7 @@ class TypolithProject:
         self.page_xml_dir = self.root / "page"
         self.db_path = self.root / "project.typolith.db"
         self._manifest: ProjectManifest | None = None
+        self._lock = _project_lock(self.root)
         self.index = ProjectIndex(self.db_path)
         self.last_arbitration_report: dict[str, Any] | None = None
         self.last_routing_report: dict[str, Any] | None = None
@@ -234,10 +303,11 @@ class TypolithProject:
         return self._manifest
 
     def _write_manifest(self, manifest: ProjectManifest) -> None:
-        tmp = self.manifest_path.with_name(f".{self.manifest_path.name}.tmp")
-        tmp.write_text(manifest.model_dump_json(indent=2) + "\n", encoding="utf-8")
-        os.replace(tmp, self.manifest_path)
-        self._manifest = manifest
+        with self._lock:
+            tmp = self.manifest_path.with_name(f".{self.manifest_path.name}.tmp")
+            tmp.write_text(manifest.model_dump_json(indent=2) + "\n", encoding="utf-8")
+            os.replace(tmp, self.manifest_path)
+            self._manifest = manifest
 
     def _next_page_number(self) -> int:
         existing = self.manifest.pages
@@ -280,11 +350,27 @@ class TypolithProject:
         self.index.upsert_page(page, xml_mtime=xml_path.stat().st_mtime)
         return page
 
-    def _register_image(self, img_path: Path) -> Page:
+    @staticmethod
+    def _load_rgb_frames(img_path: Path) -> list[Image.Image]:
+        """Load every frame of an image (multi-page TIFF aware) as fully decoded RGB images."""
+        frames: list[Image.Image] = []
         with Image.open(img_path) as im:
-            rgb = im.convert("RGB")
-            rgb.load()
-        return self._register_pil_image(rgb)
+            if getattr(im, "n_frames", 1) > 1:
+                for frame in ImageSequence.Iterator(im):
+                    rgb = frame.convert("RGB")
+                    rgb.load()
+                    frames.append(rgb)
+            else:
+                rgb = im.convert("RGB")
+                rgb.load()
+                frames.append(rgb)
+        return frames
+
+    def _register_image(self, img_path: Path) -> Page:
+        return self._register_images(img_path)[0]
+
+    def _register_images(self, img_path: Path) -> list[Page]:
+        return [self._register_pil_image(rgb) for rgb in self._load_rgb_frames(img_path)]
 
     def _register_image_maybe_split(
         self,
@@ -294,25 +380,25 @@ class TypolithProject:
         reading_direction: Literal["ltr", "rtl"] = "ltr",
         min_aspect: float = 1.25,
     ) -> list[Page]:
-        with Image.open(img_path) as im:
-            rgb = im.convert("RGB")
-            rgb.load()
+        frames = self._load_rgb_frames(img_path)
         if split_spreads:
             from typolith.engines.spread import detect_spread_gutter, split_spread_image
-
-            det = detect_spread_gutter(rgb, min_aspect=min_aspect)
-            if det.is_spread:
-                first_img, second_img, _ = split_spread_image(
-                    rgb,
-                    split_x=det.split_x,
-                    reading_direction=reading_direction,
-                    min_aspect=min_aspect,
-                )
-                return [
-                    self._register_pil_image(first_img),
-                    self._register_pil_image(second_img),
-                ]
-        return [self._register_pil_image(rgb)]
+        pages: list[Page] = []
+        for rgb in frames:
+            if split_spreads:
+                det = detect_spread_gutter(rgb, min_aspect=min_aspect)
+                if det.is_spread:
+                    first_img, second_img, _ = split_spread_image(
+                        rgb,
+                        split_x=det.split_x,
+                        reading_direction=reading_direction,
+                        min_aspect=min_aspect,
+                    )
+                    pages.append(self._register_pil_image(first_img))
+                    pages.append(self._register_pil_image(second_img))
+                    continue
+            pages.append(self._register_pil_image(rgb))
+        return pages
 
     def import_source(
         self,
@@ -341,7 +427,7 @@ class TypolithProject:
                     return self.import_pagexml_bundle(src, mark_verified=mark_verified)
                 except ValueError:
                     pass
-            for child in sorted(src.iterdir()):
+            for child in sorted(src.iterdir(), key=lambda p: _natural_sort_key(p.name)):
                 if child.is_file() and child.suffix.lower() in _IMAGE_EXTS:
                     imported.extend(
                         self._register_image_maybe_split(
@@ -370,7 +456,10 @@ class TypolithProject:
                 with tempfile.TemporaryDirectory() as td:
                     td_path = Path(td)
                     _extract_zip_safely(src, td_path)
-                    for img_p in sorted(td_path.rglob("*")):
+                    for img_p in sorted(
+                        td_path.rglob("*"),
+                        key=lambda p: _natural_sort_key(str(p.relative_to(td_path))),
+                    ):
                         if (
                             img_p.is_file()
                             and not img_p.name.startswith(".")
@@ -391,12 +480,16 @@ class TypolithProject:
         if suffix == ".pdf":
             with tempfile.TemporaryDirectory() as td:
                 prefix = Path(td) / "page"
-                subprocess.run(
-                    ["pdftoppm", "-png", "-r", str(dpi), str(src), str(prefix)],
-                    check=True,
-                    capture_output=True,
-                )
-                for png_path in sorted(Path(td).glob("page-*.png")):
+                try:
+                    subprocess.run(
+                        ["pdftoppm", "-png", "-r", str(dpi), str(src), str(prefix)],
+                        check=True,
+                        capture_output=True,
+                        timeout=300,
+                    )
+                except subprocess.TimeoutExpired as exc:
+                    raise RuntimeError(f"pdftoppm timed out after 300 s while rasterizing {src.name}") from exc
+                for png_path in sorted(Path(td).glob("page-*.png"), key=lambda p: _natural_sort_key(p.name)):
                     imported.extend(
                         self._register_image_maybe_split(
                             png_path,
@@ -407,20 +500,30 @@ class TypolithProject:
             return imported
 
         if suffix == ".djvu":
-            res = subprocess.run(
-                ["djvused", "-e", "n", str(src)],
-                check=True,
-                capture_output=True,
-                text=True,
-            )
+            try:
+                res = subprocess.run(
+                    ["djvused", "-e", "n", str(src)],
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                    timeout=60,
+                )
+            except subprocess.TimeoutExpired as exc:
+                raise RuntimeError(f"djvused timed out after 60 s while reading {src.name}") from exc
             n_pages = int(res.stdout.strip())
             with tempfile.TemporaryDirectory() as td:
                 for p_num in range(1, n_pages + 1):
-                    ppm = subprocess.run(
-                        ["ddjvu", "-format=ppm", f"-page={p_num}", str(src)],
-                        check=True,
-                        capture_output=True,
-                    ).stdout
+                    try:
+                        ppm = subprocess.run(
+                            ["ddjvu", "-format=ppm", f"-page={p_num}", str(src)],
+                            check=True,
+                            capture_output=True,
+                            timeout=120,
+                        ).stdout
+                    except subprocess.TimeoutExpired as exc:
+                        raise RuntimeError(
+                            f"ddjvu timed out after 120 s on page {p_num} of {src.name}"
+                        ) from exc
                     tmp_png = Path(td) / f"p{p_num:04d}.png"
                     with Image.open(io.BytesIO(ppm)) as im:
                         im.convert("RGB").save(tmp_png, format="PNG")
@@ -577,6 +680,7 @@ class TypolithProject:
         info = self.page_enhance_info(page_id)
         return {**info, **quality}
 
+    @_locked
     def split_spreads(
         self,
         page_ids: list[str] | None = None,
@@ -590,7 +694,7 @@ class TypolithProject:
         overwrite_verified: bool = False,
     ) -> dict[str, Any]:
         """Detect and split 2-page spread scans into separate logical pages while backing up originals."""
-        from typolith.engines.spread import detect_spread_gutter, split_spread_image
+        from typolith.engines.spread import detect_spread_gutter
 
         known = set(self.manifest.pages)
         if page_ids is not None:
@@ -640,6 +744,9 @@ class TypolithProject:
         used_ids = set(manifest_pages)
         backup_dir = self.root / ".spread_originals"
         explicit_split_x = split_x if (split_x is not None and len(targets) == 1) else None
+        created_files: list[Path] = []
+        obsolete_files: list[Path] = []
+        parents_to_clear: list[str] = []
 
         def _alloc_child_ids(parent_id: str) -> tuple[str, str]:
             id_a = f"{parent_id}a"
@@ -665,6 +772,84 @@ class TypolithProject:
             used_ids.add(second_id)
             return first_id, second_id
 
+        try:
+            self._split_spread_candidates(
+                candidates,
+                force=force,
+                overwrite_verified=overwrite_verified,
+                explicit_split_x=explicit_split_x,
+                overlap_px=overlap_px,
+                reading_direction=reading_direction,
+                min_aspect=min_aspect,
+                manifest_pages=manifest_pages,
+                alloc_child_ids=_alloc_child_ids,
+                backup_dir=backup_dir,
+                split_pages=split_pages,
+                created_pages=created_pages,
+                skipped_pages=skipped_pages,
+                created_files=created_files,
+                obsolete_files=obsolete_files,
+                parents_to_clear=parents_to_clear,
+            )
+            if split_pages:
+                new_manifest = self.manifest.model_copy(deep=True)
+                new_manifest.pages = manifest_pages
+                self._write_manifest(new_manifest)
+        except BaseException:
+            for created in created_files:
+                try:
+                    created.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            raise
+
+        if split_pages:
+            for parent_id in parents_to_clear:
+                try:
+                    self.clear_page_enhancement(parent_id)
+                except (OSError, KeyError, FileNotFoundError):
+                    pass
+            for obsolete in obsolete_files:
+                try:
+                    obsolete.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            self.reindex()
+
+        return {
+            "dry_run": False,
+            "candidates": candidates,
+            "detected_count": detected_count,
+            "split_pages": split_pages,
+            "created_pages": created_pages,
+            "skipped_pages": skipped_pages,
+            "stats": self.index.get_stats(),
+        }
+
+    def _split_spread_candidates(
+        self,
+        candidates: list[dict[str, Any]],
+        *,
+        force: bool,
+        overwrite_verified: bool,
+        explicit_split_x: int | None,
+        overlap_px: int,
+        reading_direction: Literal["ltr", "rtl"],
+        min_aspect: float,
+        manifest_pages: list[str],
+        alloc_child_ids: Callable[[str], tuple[str, str]],
+        backup_dir: Path,
+        split_pages: list[str],
+        created_pages: list[str],
+        skipped_pages: list[dict[str, str]],
+        created_files: list[Path],
+        obsolete_files: list[Path],
+        parents_to_clear: list[str],
+    ) -> None:
+        """Write all child images/XML for the given candidates; the caller commits or rolls back."""
+        from typolith.engines.spread import split_spread_image
+
+        _alloc_child_ids = alloc_child_ids
         for cand in candidates:
             pid = str(cand["page_id"])
             if not (bool(cand["is_spread"]) or force):
@@ -699,6 +884,7 @@ class TypolithProject:
             for child_id, child_img in ((id_a, first_img), (id_b, second_img)):
                 child_png = self.pages_dir / f"{child_id}.png"
                 tmp_png = child_png.with_name(f".{child_png.name}.tmp")
+                created_files.append(child_png)
                 child_img.save(tmp_png, format="PNG", optimize=True)
                 os.replace(tmp_png, child_png)
 
@@ -711,34 +897,14 @@ class TypolithProject:
                     regions=[],
                     status="new",
                 )
-                write_page_xml(child_page, self.page_xml_dir / f"{child_id}.xml")
+                child_xml = self.page_xml_dir / f"{child_id}.xml"
+                created_files.append(child_xml)
+                write_page_xml(child_page, child_xml)
 
-            self.clear_page_enhancement(pid)
-            old_xml = self.page_xml_dir / f"{pid}.xml"
-            for obsolete in (orig_path, old_xml):
-                if obsolete.is_file():
-                    try:
-                        obsolete.unlink()
-                    except OSError:
-                        pass
+            parents_to_clear.append(pid)
+            obsolete_files.extend([orig_path, self.page_xml_dir / f"{pid}.xml"])
             split_pages.append(pid)
             created_pages.extend([id_a, id_b])
-
-        if split_pages:
-            new_manifest = self.manifest.model_copy(deep=True)
-            new_manifest.pages = manifest_pages
-            self._write_manifest(new_manifest)
-            self.reindex()
-
-        return {
-            "dry_run": False,
-            "candidates": candidates,
-            "detected_count": detected_count,
-            "split_pages": split_pages,
-            "created_pages": created_pages,
-            "skipped_pages": skipped_pages,
-            "stats": self.index.get_stats(),
-        }
 
     def get_page(self, page_id: str) -> Page:
         manifest = self.manifest
@@ -749,6 +915,7 @@ class TypolithProject:
             raise FileNotFoundError(f"Missing PAGE XML file: {xml_path}")
         return read_page_xml(xml_path, page_id=page_id, index=manifest.pages.index(page_id))
 
+    @_locked
     def save_page(self, page: Page) -> Page:
         manifest = self.manifest
         if page.id not in manifest.pages:
@@ -760,6 +927,7 @@ class TypolithProject:
         self.index.upsert_page(page, xml_mtime=xml_path.stat().st_mtime)
         return page
 
+    @_locked
     def update_line(
         self,
         page_id: str,
@@ -897,6 +1065,34 @@ class TypolithProject:
             default_model_path=default_model_path,
         )
 
+    def _xml_mtime(self, page_id: str) -> int:
+        xml_path = self.page_xml_dir / f"{page_id}.xml"
+        return xml_path.stat().st_mtime_ns if xml_path.is_file() else 0
+
+    def _commit_ocr_result(
+        self,
+        page: Page,
+        xml_mtime_before: int,
+        snapshot: dict[str, tuple[Any, ...]],
+    ) -> Page:
+        """Save OCR output, keeping lines that were verified or edited on disk during inference."""
+        with self._lock:
+            if self._xml_mtime(page.id) > xml_mtime_before:
+                disk_page = self.get_page(page.id)
+                fresh = {ln.id: ln for r in page.regions for ln in r.lines}
+                disk_snap = _line_snapshot(disk_page)
+                for region in disk_page.regions:
+                    merged: list[TextLine] = []
+                    for dline in region.lines:
+                        new_line = fresh.get(dline.id)
+                        concurrent = dline.status == "verified" or disk_snap[dline.id] != snapshot.get(dline.id)
+                        merged.append(dline if (concurrent or new_line is None) else new_line)
+                    region.lines = merged
+                page = disk_page
+            all_verified = all(ln.status == "verified" for r in page.regions for ln in r.lines)
+            page.status = "verified" if all_verified else "ocr"
+            return self.save_page(page)
+
     def recognize_page(
         self,
         page_id: str,
@@ -930,6 +1126,8 @@ class TypolithProject:
 
         eff_restore = DEFAULT_RESTORE_MODE if restore_scan is None else restore_scan
         page = self.get_page(page_id)
+        xml_mtime_before = self._xml_mtime(page_id)
+        snapshot = _line_snapshot(page)
         lines = [line for region in page.regions for line in region.lines]
         if not lines:
             raise ValueError(f"Page {page_id} has no segmented lines; run segment first")
@@ -1063,13 +1261,7 @@ class TypolithProject:
         for region in page.regions:
             region.lines = [by_id.get(line.id, line) for line in region.lines]
 
-        all_verified = all(
-            line.status == "verified"
-            for region in page.regions
-            for line in region.lines
-        )
-        page.status = "verified" if all_verified else "ocr"
-        return self.save_page(page), engine_label
+        return self._commit_ocr_result(page, xml_mtime_before, snapshot), engine_label
 
     def segment_and_recognize_pages(
         self,
@@ -1149,6 +1341,8 @@ class TypolithProject:
         )
 
         pages = [self.get_page(pid) for pid in page_ids]
+        mtimes_before = {pg.id: self._xml_mtime(pg.id) for pg in pages}
+        snapshots_before = {pg.id: _line_snapshot(pg) for pg in pages}
         for page in pages:
             has_verified = any(
                 line.status == "verified"
@@ -1182,13 +1376,32 @@ class TypolithProject:
                 )
             return page, rgb_img, regions
 
+        def _guard_concurrent_edits(page: Page) -> None:
+            """Refuse to overwrite a page that was verified or edited while it was being processed."""
+            if overwrite_verified:
+                return
+            with self._lock:
+                if self._xml_mtime(page.id) <= mtimes_before[page.id]:
+                    return
+                disk_page = self.get_page(page.id)
+                if any(ln.status == "verified" for r in disk_page.regions for ln in r.lines):
+                    raise ValueError(
+                        f"Page {page.id} was verified concurrently; pass overwrite_verified=True to replace it"
+                    )
+                if _line_snapshot(disk_page) != snapshots_before[page.id]:
+                    raise ValueError(
+                        f"Page {page.id} was edited concurrently; pass overwrite_verified=True to replace it"
+                    )
+
         def _finish_page(page: Page, rgb_img: Image.Image, regions: list[TextRegion]) -> tuple[Page, str]:
             page.regions = regions
             lines = [line for region in page.regions for line in region.lines]
             if not lines:
                 page.status = "segmented"
                 base_opt = optical_engine.name if optical_engine is not None else "routed"
-                return self.save_page(page), f"{layout_engine.name}+{base_opt}"
+                with self._lock:
+                    _guard_concurrent_edits(page)
+                    return self.save_page(page), f"{layout_engine.name}+{base_opt}"
 
             page_restore = eff_restore
             enh_info = self.page_enhance_info(page.id)
@@ -1255,7 +1468,9 @@ class TypolithProject:
                 for line in region.lines
             )
             page.status = "verified" if all_verified else "ocr"
-            return self.save_page(page), f"{layout_engine.name}+{opt_label}"
+            with self._lock:
+                _guard_concurrent_edits(page)
+                return self.save_page(page), f"{layout_engine.name}+{opt_label}"
 
         results: list[tuple[Page, str]] = []
         self.last_routing_report = None
@@ -1288,6 +1503,8 @@ class TypolithProject:
         from typolith.engines.vlm import OpenAIVLMVerifier
 
         page = self.get_page(page_id)
+        xml_mtime_before = self._xml_mtime(page_id)
+        snapshot = _line_snapshot(page)
         lines = [line for region in page.regions for line in region.lines]
         if not lines:
             raise ValueError(f"Page {page_id} has no lines; run segment/ocr first")
@@ -1303,14 +1520,9 @@ class TypolithProject:
         for region in page.regions:
             region.lines = [by_id.get(line.id, line) for line in region.lines]
 
-        all_verified = all(
-            line.status == "verified"
-            for region in page.regions
-            for line in region.lines
-        )
-        page.status = "verified" if all_verified else "ocr"
-        return self.save_page(page), dict(verifier.last_report)
+        return self._commit_ocr_result(page, xml_mtime_before, snapshot), dict(verifier.last_report)
 
+    @_locked
     def update_manifest(
         self,
         name: str | None = None,

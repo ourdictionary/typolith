@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 import tempfile
 import unicodedata
 from pathlib import Path
@@ -26,6 +27,16 @@ TEI_NS = "http://www.tei-c.org/ns/1.0"
 XML_NS = "http://www.w3.org/XML/1998/namespace"
 _CANONICAL_SPAN_ORDER = ("rubric", "bold", "italic", "spaced", "superscript", "cs", "greek", "latin")
 _CANONICAL_RANK = {kind: idx for idx, kind in enumerate(_CANONICAL_SPAN_ORDER)}
+
+
+_XML_ILLEGAL_RE = re.compile(
+    r"[\x00-\x08\x0B\x0C\x0E-\x1F\x7F-\x84\x86-\x9F\ud800-\udfff\ufffe\uffff]"
+)
+
+
+def _xs(val: object) -> str:
+    """Strip characters that are illegal in XML 1.0 (dirty OCR control chars)."""
+    return _XML_ILLEGAL_RE.sub("", str(val))
 
 
 def _tei(name: str) -> str:
@@ -70,7 +81,7 @@ def _append_styled_segments(
     after_el: etree._Element | None = None,
 ) -> etree._Element | None:
     """Append styled text with safe splitting across overlapping ``ColorSpan`` ranges."""
-    norm_text = unicodedata.normalize("NFC", text)
+    norm_text = _xs(unicodedata.normalize("NFC", text))
     if not norm_text:
         return after_el
 
@@ -155,10 +166,10 @@ def _build_tei_root(
     file_desc = etree.SubElement(header, _tei("fileDesc"))
     title_stmt = etree.SubElement(file_desc, _tei("titleStmt"))
     title_el = etree.SubElement(title_stmt, _tei("title"))
-    title_el.text = project.manifest.name
+    title_el.text = _xs(project.manifest.name)
     pub_stmt = etree.SubElement(file_desc, _tei("publicationStmt"))
     pub_p = etree.SubElement(pub_stmt, _tei("p"))
-    pub_p.text = f"Exported by Typolith (script_profile={project.manifest.script_profile})."
+    pub_p.text = _xs(f"Exported by Typolith (script_profile={project.manifest.script_profile}).")
     src_desc = etree.SubElement(file_desc, _tei("sourceDesc"))
     src_p = etree.SubElement(src_desc, _tei("p"))
     src_p.text = f"Pages: {page_count}"
@@ -167,7 +178,7 @@ def _build_tei_root(
         enc_desc = etree.SubElement(header, _tei("encodingDesc"))
         proj_desc = etree.SubElement(enc_desc, _tei("projectDesc"))
         proj_p = etree.SubElement(proj_desc, _tei("p"))
-        proj_p.text = encoding_note
+        proj_p.text = _xs(encoding_note)
 
     facsimile = etree.SubElement(root, _tei("facsimile"))
     text_el = etree.SubElement(root, _tei("text"))
@@ -176,7 +187,7 @@ def _build_tei_root(
 
 
 def _add_page_surface_zones(facsimile: etree._Element, page: Any) -> str:
-    facs_page_id = f"facs_{page.id}"
+    facs_page_id = _xs(f"facs_{page.id}")
     surface = etree.SubElement(
         facsimile,
         _tei("surface"),
@@ -186,11 +197,11 @@ def _add_page_surface_zones(facsimile: etree._Element, page: Any) -> str:
         lry=str(page.height),
     )
     surface.set(f"{{{XML_NS}}}id", facs_page_id)
-    etree.SubElement(surface, _tei("graphic"), url=f"pages/{page.image_filename}")
+    etree.SubElement(surface, _tei("graphic"), url=_xs(f"pages/{page.image_filename}"))
 
     for region in sorted(page.regions, key=lambda r: r.reading_order):
         for line in sorted(region.lines, key=lambda ln: ln.reading_order):
-            zone_id = f"facs_{page.id}_{line.id}"
+            zone_id = _xs(f"facs_{page.id}_{line.id}")
             pts = line.polygon or line.baseline
             if pts:
                 zone = etree.SubElement(
@@ -238,8 +249,8 @@ def export_tei_xml(
     for page in pages:
         facs_page_id = _add_page_surface_zones(facsimile, page)
 
-        div = etree.SubElement(body, _tei("div"), type="page", n=page.id)
-        etree.SubElement(div, _tei("pb"), n=page.id, facs=f"#{facs_page_id}")
+        div = etree.SubElement(body, _tei("div"), type="page", n=_xs(page.id))
+        etree.SubElement(div, _tei("pb"), n=_xs(page.id), facs=f"#{facs_page_id}")
 
         has_notes = any(r.region_type in {"footnote", "marginalia"} for r in page.regions)
         fn_by_reg: dict[str, dict[str, Any]] = {}
@@ -257,7 +268,7 @@ def export_tei_xml(
             if region.region_type == "table":
                 tbl = reconstruct_table_region(region, page_id=page.id)
                 if tbl["rows_count"] > 0:
-                    tbl_el = etree.SubElement(div, _tei("table"), n=region.id)
+                    tbl_el = etree.SubElement(div, _tei("table"), n=_xs(region.id))
                     for row_item in tbl["rows"]:
                         row_role = "label" if row_item["is_header"] else "data"
                         row_el = etree.SubElement(tbl_el, _tei("row"), role=row_role)
@@ -266,25 +277,25 @@ def export_tei_xml(
                             if int(cell.get("colspan") or 1) > 1:
                                 cell_attrs["cols"] = str(int(cell["colspan"]))
                             cell_el = etree.SubElement(row_el, _tei("cell"), **cell_attrs)
-                            cell_el.text = str(cell.get("text") or "")
+                            cell_el.text = _xs(cell.get("text") or "")
                     continue
             if region.region_type == "footnote":
                 fn_info = fn_by_reg.get(region.id)
-                note_attrs: dict[str, str] = {"place": "foot", "n": region.id}
+                note_attrs: dict[str, str] = {"place": "foot", "n": _xs(region.id)}
                 if fn_info and fn_info.get("marker"):
-                    note_attrs["n"] = str(fn_info["marker"])
+                    note_attrs["n"] = _xs(fn_info["marker"])
                 if fn_info and fn_info.get("anchor_line_id"):
-                    note_attrs["corresp"] = f"#facs_{page.id}_{fn_info['anchor_line_id']}"
+                    note_attrs["corresp"] = _xs(f"#facs_{page.id}_{fn_info['anchor_line_id']}")
                 ab = etree.SubElement(div, _tei("note"), **note_attrs)
             elif region.region_type == "marginalia":
                 mg_info = mg_by_reg.get(region.id)
                 side = str(mg_info["side"]) if mg_info else "left"
-                note_attrs = {"place": f"margin-{side}", "n": region.id}
+                note_attrs = {"place": f"margin-{_xs(side)}", "n": _xs(region.id)}
                 if mg_info and mg_info.get("anchor_line_id"):
-                    note_attrs["corresp"] = f"#facs_{page.id}_{mg_info['anchor_line_id']}"
+                    note_attrs["corresp"] = _xs(f"#facs_{page.id}_{mg_info['anchor_line_id']}")
                 ab = etree.SubElement(div, _tei("note"), **note_attrs)
             else:
-                ab = etree.SubElement(div, _tei("ab"), type=region.region_type, n=region.id)
+                ab = etree.SubElement(div, _tei("ab"), type=_xs(region.region_type), n=_xs(region.id))
 
             if dehyphenate:
                 joined = dehyph_by_page_reg.get((page.id, region.id))
@@ -298,8 +309,8 @@ def export_tei_xml(
             else:
                 prev_el: etree._Element | None = None
                 for line in sorted_lines:
-                    zone_id = f"facs_{page.id}_{line.id}"
-                    lb_attrs = {"n": line.id}
+                    zone_id = _xs(f"facs_{page.id}_{line.id}")
+                    lb_attrs = {"n": _xs(line.id)}
                     if line.polygon or line.baseline:
                         lb_attrs["facs"] = f"#{zone_id}"
                     lb = etree.Element(_tei("lb"), **lb_attrs)
@@ -372,7 +383,7 @@ def export_tei_lex0(
         nonlocal last_pb_container, last_pb_page_id
         if last_pb_container is container and last_pb_page_id == page_id:
             return None
-        pb = etree.SubElement(container, _tei("pb"), n=page_id, facs=f"#facs_{page_id}")
+        pb = etree.SubElement(container, _tei("pb"), n=_xs(page_id), facs=_xs(f"#facs_{page_id}"))
         last_pb_container = container
         last_pb_page_id = page_id
         return pb
@@ -402,12 +413,12 @@ def export_tei_lex0(
                     [ColorSpan(**sp) for sp in joined["styles"]],
                 )
         else:
-            block = etree.SubElement(container, _tei("ab"), type=reg_type, n=reg_id) if container is front_div else container
+            block = etree.SubElement(container, _tei("ab"), type=_xs(reg_type), n=_xs(reg_id)) if container is front_div else container
             prev_el: etree._Element | None = block[-1] if len(block) > 0 else None
             for ln in lines_slice:
                 if not unicodedata.normalize("NFC", ln.text).strip():
                     continue
-                lb = etree.Element(_tei("lb"), n=ln.id, facs=f"#facs_{page_id}_{ln.id}")
+                lb = etree.Element(_tei("lb"), n=_xs(ln.id), facs=_xs(f"#facs_{page_id}_{ln.id}"))
                 if prev_el is None:
                     block.append(lb)
                 else:
@@ -432,7 +443,7 @@ def export_tei_lex0(
                 )
                 if fw_text:
                     fw = etree.SubElement(target, _tei("fw"), type=fw_type)
-                    fw.text = fw_text
+                    fw.text = _xs(fw_text)
                 continue
 
             pending: list[TextLine] = []
@@ -450,8 +461,8 @@ def export_tei_lex0(
 
                 entry_count += 1
                 entry_id = f"entry_{entry_count:04d}"
-                norm_line = unicodedata.normalize("NFC", ln.text)
-                hw_text = unicodedata.normalize("NFC", str(hw["headword"]))
+                norm_line = _xs(unicodedata.normalize("NFC", ln.text))
+                hw_text = _xs(unicodedata.normalize("NFC", str(hw["headword"])))
                 lstrip_len = len(norm_line) - len(norm_line.lstrip())
                 pos = norm_line.find(hw_text, lstrip_len)
                 if pos < 0:
@@ -462,7 +473,7 @@ def export_tei_lex0(
                     body,
                     _tei("entry"),
                     n=hw_text,
-                    facs=f"#facs_{page.id}_{ln.id}",
+                    facs=_xs(f"#facs_{page.id}_{ln.id}"),
                 )
                 entry_el.set(f"{{{XML_NS}}}id", entry_id)
 
@@ -479,12 +490,12 @@ def export_tei_lex0(
                     for var_text in parsed_entry["variants"]:
                         var_form = etree.SubElement(entry_el, _tei("form"), type="variant")
                         var_orth = etree.SubElement(var_form, _tei("orth"))
-                        var_orth.text = str(var_text)
+                        var_orth.text = _xs(var_text)
                     if parsed_entry["grammar_labels"]:
                         gram_grp = etree.SubElement(entry_el, _tei("gramGrp"))
                         for lbl in parsed_entry["grammar_labels"]:
                             gram_el = etree.SubElement(gram_grp, _tei("gram"))
-                            gram_el.text = str(lbl)
+                            gram_el.text = _xs(lbl)
 
                 multi_senses = parsed_entry["senses"] if parsed_entry and len(parsed_entry["senses"]) >= 2 else []
                 if multi_senses:
@@ -493,22 +504,22 @@ def export_tei_lex0(
                         sense_el = etree.SubElement(
                             entry_el,
                             _tei("sense"),
-                            n=str(s_item["index"]),
+                            n=_xs(s_item["index"]),
                         )
                         sense_el.set(f"{{{XML_NS}}}id", f"{entry_id}_s{s_idx}")
                         if s_idx == 1:
                             _emit_pb_if_needed(sense_el, page.id)
                             cur_sense = sense_el
                         def_el = etree.SubElement(sense_el, _tei("def"))
-                        def_el.text = str(s_item["definition"])
+                        def_el.text = _xs(s_item["definition"])
                         for cit_item in s_item["citations"]:
                             cit_el = etree.SubElement(sense_el, _tei("cit"), type="example")
                             if cit_item.get("quote"):
                                 q_el = etree.SubElement(cit_el, _tei("quote"))
-                                q_el.text = str(cit_item["quote"])
+                                q_el.text = _xs(cit_item["quote"])
                             if cit_item.get("source"):
                                 bibl_el = etree.SubElement(cit_el, _tei("bibl"))
-                                bibl_el.text = str(cit_item["source"])
+                                bibl_el.text = _xs(cit_item["source"])
                 else:
                     skip_sense_flush = False
                     sense_el = etree.SubElement(entry_el, _tei("sense"))
@@ -533,9 +544,9 @@ def export_tei_lex0(
                     for xr_item in parsed_entry["cross_refs"]:
                         xr_el = etree.SubElement(entry_el, _tei("xr"), type="related")
                         lbl_el = etree.SubElement(xr_el, _tei("lbl"))
-                        lbl_el.text = str(xr_item["marker"])
+                        lbl_el.text = _xs(xr_item["marker"])
                         ref_el = etree.SubElement(xr_el, _tei("ref"))
-                        ref_el.text = str(xr_item["target"])
+                        ref_el.text = _xs(xr_item["target"])
 
             if pending:
                 if not skip_sense_flush:

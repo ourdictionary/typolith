@@ -131,7 +131,7 @@ def _split_grapheme_clusters(text: str) -> list[str]:
         return []
     clusters: list[str] = []
     for ch in text:
-        if clusters and unicodedata.category(ch) == "Mn":
+        if clusters and unicodedata.category(ch) in {"Mn", "Me"}:
             clusters[-1] += ch
         else:
             clusters.append(ch)
