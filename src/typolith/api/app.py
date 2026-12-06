@@ -30,6 +30,7 @@ from typolith.engines.preprocess import DEFAULT_RESTORE_MODE, RestoreMode
 from typolith.engines.quantize import detect_hardware_profile
 from typolith.engines.registry import ModelInstaller, load_model_registry
 from typolith.engines.restore_onnx import resolve_default_restore_model_path
+from typolith.engines.router import is_companion_optical_artifact
 from typolith.engines.style_onnx import resolve_default_style_model_path
 from typolith.eval import compare_models_ab, evaluate_against_reference, evaluate_verified_lines
 from typolith.exporters import build_page_preview, export_project
@@ -196,6 +197,13 @@ class RecognizeRequest(BaseModel):
     auto_route_scripts: bool = False
     script_models: dict[str, str] | None = None
     route_min_conf: float = 0.65
+
+
+class RecommendPackRequest(BaseModel):
+    page_ids: list[str] | None = None
+    max_pages: int = Field(default=5, ge=1, le=20)
+    max_sample_lines: int = Field(default=24, ge=1, le=120)
+    power_mode: Literal["quiet", "normal", "max"] = "normal"
 
 
 class EnhancePageRequest(BaseModel):
@@ -509,16 +517,13 @@ def create_app(
     def _is_auxiliary_onnx(path: Path) -> bool:
         if path.suffix.lower() != ".onnx":
             return False
-        low_name = path.name.lower()
-        if low_name.endswith((".student.onnx", ".int8.onnx")):
+        if is_companion_optical_artifact(path):
             return True
         if (
             path.with_name(f"{path.stem}.typolith-model.json").is_file()
             or path.with_suffix(path.suffix + ".typolith-model.json").is_file()
         ):
             return False
-        if path.name.startswith(("typolith_layout_", "typolith_restore_", "typolith_style_")):
-            return True
         meta_json = path.with_suffix(".meta.json")
         if meta_json.is_file():
             try:
@@ -754,6 +759,41 @@ def create_app(
             payload["styles_applied"] = styles_applied
             payload["style_engine"] = style_engine
         return payload
+
+    @app.post("/api/pages/{page_id}/recommend-pack")
+    def recommend_page_pack_endpoint(
+        page_id: str,
+        body: RecommendPackRequest | None = None,
+    ) -> dict:
+        proj = _project()
+        try:
+            max_lines = body.max_sample_lines if body is not None else 20
+            pmode = body.power_mode if body is not None else "normal"
+            return proj.recommend_pack_for_page(
+                page_id,
+                max_sample_lines=max_lines,
+                power_mode=pmode,
+            )
+        except (KeyError, FileNotFoundError) as exc:
+            raise HTTPException(status_code=404, detail=_exc_message(exc)) from exc
+        except (ValueError, RuntimeError) as exc:
+            raise HTTPException(status_code=400, detail=_exc_message(exc)) from exc
+
+    @app.post("/api/project/recommend-pack")
+    def recommend_project_pack_endpoint(body: RecommendPackRequest | None = None) -> dict:
+        proj = _project()
+        try:
+            req = body or RecommendPackRequest()
+            return proj.recommend_pack_for_pages(
+                page_ids=req.page_ids,
+                max_pages=req.max_pages,
+                max_sample_lines=req.max_sample_lines,
+                power_mode=req.power_mode,
+            )
+        except (KeyError, FileNotFoundError) as exc:
+            raise HTTPException(status_code=404, detail=_exc_message(exc)) from exc
+        except (ValueError, RuntimeError) as exc:
+            raise HTTPException(status_code=400, detail=_exc_message(exc)) from exc
 
     @app.post("/api/pages/{page_id}/verify")
     def verify_page_endpoint(page_id: str, body: VerifyRequest) -> dict:
@@ -1020,6 +1060,41 @@ def create_app(
             payload["styles_applied"] = styles_applied
             payload["style_engine"] = style_engine
         return payload
+
+    @app.post("/api/pages/{page_id}/recommend-pack")
+    def recommend_page_pack_endpoint(
+        page_id: str,
+        body: RecommendPackRequest | None = None,
+    ) -> dict:
+        proj = _project()
+        try:
+            max_lines = body.max_sample_lines if body is not None else 20
+            pmode = body.power_mode if body is not None else "normal"
+            return proj.recommend_pack_for_page(
+                page_id,
+                max_sample_lines=max_lines,
+                power_mode=pmode,
+            )
+        except (KeyError, FileNotFoundError) as exc:
+            raise HTTPException(status_code=404, detail=_exc_message(exc)) from exc
+        except (ValueError, RuntimeError) as exc:
+            raise HTTPException(status_code=400, detail=_exc_message(exc)) from exc
+
+    @app.post("/api/project/recommend-pack")
+    def recommend_project_pack_endpoint(body: RecommendPackRequest | None = None) -> dict:
+        proj = _project()
+        try:
+            req = body or RecommendPackRequest()
+            return proj.recommend_pack_for_pages(
+                page_ids=req.page_ids,
+                max_pages=req.max_pages,
+                max_sample_lines=req.max_sample_lines,
+                power_mode=req.power_mode,
+            )
+        except (KeyError, FileNotFoundError) as exc:
+            raise HTTPException(status_code=404, detail=_exc_message(exc)) from exc
+        except (ValueError, RuntimeError) as exc:
+            raise HTTPException(status_code=400, detail=_exc_message(exc)) from exc
 
     @app.post("/api/project/batch-process")
     def batch_process_endpoint(body: BatchProcessRequest) -> dict:

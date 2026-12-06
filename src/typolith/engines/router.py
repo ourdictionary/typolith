@@ -55,6 +55,7 @@ SCRIPT_KEY_ALIASES: dict[str, str] = {
 COMPANION_MODEL_SUFFIXES: tuple[str, ...] = (
     ".student.onnx",
     ".student_bigru.onnx",
+    ".skeptic.onnx",
     ".skeptic_conv.onnx",
     ".aed.onnx",
     ".int8.onnx",
@@ -266,71 +267,15 @@ def build_main_and_auxiliary_script_map(
     return out
 
 
-def recommend_pack_for_lines(
-    image_path: Path,
-    lines: list[TextLine],
+def _score_and_select_packs(
+    conf_counts: Counter[str],
     local_models: list[str],
     *,
     registry: Any | None = None,
     preferred_family: str | None = None,
-    style_model_path: Path | None = None,
-    power_mode: PowerMode = "normal",
-    page_image: Image.Image | None = None,
-    max_sample_lines: int = 20,
-    min_script_conf: float = 0.65,
     min_secondary_share: float = 0.12,
 ) -> dict[str, Any]:
-    """Inspect initial page lines to recommend a primary installed pack and auxiliary bilingual packs."""
-    candidates = [ln for ln in lines if ln.polygon or ln.baseline]
-    if max_sample_lines > 0 and len(candidates) > max_sample_lines:
-        n_cand = len(candidates)
-        idxs = [int(i * n_cand / max_sample_lines) for i in range(max_sample_lines)]
-        sampled = [candidates[idx] for idx in idxs]
-    else:
-        sampled = list(candidates)
-    omitted_lines = max(0, len(lines) - len(sampled))
-
-    style_engine = OnnxStyleEngine(
-        model_path=style_model_path,
-        power_mode=power_mode,
-        allow_missing=True,
-    )
-    if not style_engine.available:
-        return {
-            "available": False,
-            "reason": "style_model_unavailable",
-            "sampled_lines": 0,
-            "omitted_lines": len(lines),
-        }
-    if not sampled:
-        return {
-            "available": False,
-            "reason": "no_lines",
-            "sampled_lines": 0,
-            "omitted_lines": omitted_lines,
-        }
-
-    rgb_img, _ = _load_page_rgb(image_path, page_image)
-    preds = style_engine.classify_page_scripts(sampled, rgb_img)
-
-    conf_counts: Counter[str] = Counter()
-    for ln in sampled:
-        pred = preds.get(ln.id, {"script": "other", "confidence": 0.0})
-        sc = str(pred.get("script", "other")).strip().lower()
-        conf = float(pred.get("confidence", 0.0))
-        if sc in SCRIPT_KEY_ALIASES and conf >= float(min_script_conf):
-            conf_counts[normalize_script_key(sc)] += 1
-
     total_conf = int(sum(conf_counts.values()))
-    if total_conf == 0:
-        return {
-            "available": False,
-            "reason": "low_confidence",
-            "sampled_lines": len(sampled),
-            "omitted_lines": omitted_lines,
-            "confident_lines": 0,
-        }
-
     reg_map = _registry_profile_by_filename(registry)
     models_by_script: dict[str, list[Path]] = {}
     models_by_family: dict[str, list[Path]] = {}
@@ -411,9 +356,6 @@ def recommend_pack_for_lines(
         )
 
     return {
-        "available": True,
-        "sampled_lines": len(sampled),
-        "omitted_lines": omitted_lines,
         "confident_lines": total_conf,
         "script_counts": dict(sorted(conf_counts.items())),
         "primary_script": primary_script,
@@ -422,6 +364,191 @@ def recommend_pack_for_lines(
         "missing_primary_pack": missing_primary_pack,
         "auxiliary_packs": auxiliary_packs,
         "suggested_mode": "main_plus_auxiliary" if auxiliary_packs else "single_pack",
+    }
+
+
+def _sample_even_lines(lines: list[TextLine], max_lines: int) -> list[TextLine]:
+    candidates = [ln for ln in lines if ln.polygon or ln.baseline]
+    if max_lines > 0 and len(candidates) > max_lines:
+        n_cand = len(candidates)
+        return [candidates[int(i * n_cand / max_lines)] for i in range(max_lines)]
+    return list(candidates)
+
+
+def recommend_pack_for_lines(
+    image_path: Path,
+    lines: list[TextLine],
+    local_models: list[str],
+    *,
+    registry: Any | None = None,
+    preferred_family: str | None = None,
+    style_model_path: Path | None = None,
+    power_mode: PowerMode = "normal",
+    page_image: Image.Image | None = None,
+    max_sample_lines: int = 20,
+    min_script_conf: float = 0.65,
+    min_secondary_share: float = 0.12,
+) -> dict[str, Any]:
+    """Inspect initial page lines to recommend a primary installed pack and auxiliary bilingual packs."""
+    sampled = _sample_even_lines(lines, max_sample_lines)
+    omitted_lines = max(0, len(lines) - len(sampled))
+
+    style_engine = OnnxStyleEngine(
+        model_path=style_model_path,
+        power_mode=power_mode,
+        allow_missing=True,
+    )
+    if not style_engine.available:
+        return {
+            "available": False,
+            "reason": "style_model_unavailable",
+            "sampled_lines": 0,
+            "omitted_lines": len(lines),
+        }
+    if not sampled:
+        return {
+            "available": False,
+            "reason": "no_lines",
+            "sampled_lines": 0,
+            "omitted_lines": omitted_lines,
+        }
+
+    rgb_img, _ = _load_page_rgb(image_path, page_image)
+    preds = style_engine.classify_page_scripts(sampled, rgb_img)
+
+    conf_counts: Counter[str] = Counter()
+    for ln in sampled:
+        pred = preds.get(ln.id, {"script": "other", "confidence": 0.0})
+        sc = str(pred.get("script", "other")).strip().lower()
+        conf = float(pred.get("confidence", 0.0))
+        if sc in SCRIPT_KEY_ALIASES and conf >= float(min_script_conf):
+            conf_counts[normalize_script_key(sc)] += 1
+
+    if not conf_counts:
+        return {
+            "available": False,
+            "reason": "low_confidence",
+            "sampled_lines": len(sampled),
+            "omitted_lines": omitted_lines,
+            "confident_lines": 0,
+        }
+
+    selection = _score_and_select_packs(
+        conf_counts,
+        local_models,
+        registry=registry,
+        preferred_family=preferred_family,
+        min_secondary_share=min_secondary_share,
+    )
+    return {
+        "available": True,
+        "sampled_lines": len(sampled),
+        "omitted_lines": omitted_lines,
+        **selection,
+    }
+
+
+def recommend_pack_for_pages(
+    page_items: list[tuple[str, Path, list[TextLine]]],
+    local_models: list[str],
+    *,
+    registry: Any | None = None,
+    preferred_family: str | None = None,
+    style_model_path: Path | None = None,
+    power_mode: PowerMode = "normal",
+    max_sample_lines: int = 24,
+    min_script_conf: float = 0.65,
+    min_secondary_share: float = 0.12,
+) -> dict[str, Any]:
+    """Sample lines across one or more pages to recommend a primary pack and auxiliary packs."""
+    total_lines_all = sum(len(lns) for _, _, lns in page_items)
+    valid_pages = [
+        (pid, img_p, [ln for ln in lns if ln.polygon or ln.baseline])
+        for pid, img_p, lns in page_items
+    ]
+    valid_pages = [(pid, img_p, lns) for pid, img_p, lns in valid_pages if lns]
+
+    style_engine = OnnxStyleEngine(
+        model_path=style_model_path,
+        power_mode=power_mode,
+        allow_missing=True,
+    )
+    if not style_engine.available:
+        return {
+            "available": False,
+            "reason": "style_model_unavailable",
+            "pages_inspected": [],
+            "sampled_lines": 0,
+            "omitted_lines": total_lines_all,
+        }
+    if not valid_pages:
+        return {
+            "available": False,
+            "reason": "no_lines",
+            "pages_inspected": [],
+            "sampled_lines": 0,
+            "omitted_lines": total_lines_all,
+        }
+
+    budget = max(1, int(max_sample_lines))
+    n_pages = len(valid_pages)
+    base_q = max(1, budget // n_pages)
+    rem = max(0, budget - base_q * n_pages)
+
+    conf_counts: Counter[str] = Counter()
+    per_page_scripts: dict[str, dict[str, Any]] = {}
+    pages_inspected: list[str] = []
+    sampled_total = 0
+
+    for idx, (pid, img_p, cand_lines) in enumerate(valid_pages):
+        quota = base_q + (1 if idx < rem else 0)
+        sampled = _sample_even_lines(cand_lines, quota)
+        if not sampled:
+            continue
+        sampled_total += len(sampled)
+        pages_inspected.append(pid)
+        rgb_img, _ = _load_page_rgb(img_p, None)
+        preds = style_engine.classify_page_scripts(sampled, rgb_img)
+        pg_counts: Counter[str] = Counter()
+        for ln in sampled:
+            pred = preds.get(ln.id, {"script": "other", "confidence": 0.0})
+            sc = str(pred.get("script", "other")).strip().lower()
+            conf = float(pred.get("confidence", 0.0))
+            if sc in SCRIPT_KEY_ALIASES and conf >= float(min_script_conf):
+                canon = normalize_script_key(sc)
+                conf_counts[canon] += 1
+                pg_counts[canon] += 1
+        per_page_scripts[pid] = {
+            "sampled": len(sampled),
+            "script_counts": dict(sorted(pg_counts.items())),
+        }
+
+    omitted_lines = max(0, total_lines_all - sampled_total)
+    if not conf_counts:
+        return {
+            "available": False,
+            "reason": "low_confidence",
+            "pages_inspected": pages_inspected,
+            "per_page_scripts": per_page_scripts,
+            "sampled_lines": sampled_total,
+            "omitted_lines": omitted_lines,
+            "confident_lines": 0,
+        }
+
+    selection = _score_and_select_packs(
+        conf_counts,
+        local_models,
+        registry=registry,
+        preferred_family=preferred_family,
+        min_secondary_share=min_secondary_share,
+    )
+    return {
+        "available": True,
+        "pages_inspected": pages_inspected,
+        "per_page_scripts": per_page_scripts,
+        "sampled_lines": sampled_total,
+        "omitted_lines": omitted_lines,
+        **selection,
     }
 
 

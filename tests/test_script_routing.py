@@ -423,3 +423,95 @@ def test_recommend_pack_for_lines_and_project_page(tmp_path: Path, monkeypatch: 
     assert rec_miss["recommended_model"] is None
     assert rec_miss["missing_primary_pack"] is not None
     assert rec_miss["missing_primary_pack"]["family"] == "cu_synodal"
+
+
+def test_api_hides_12in1_companion_models_and_recommends_across_pages(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    proj = TypolithProject.create_project(tmp_path / "proj_12in1", name="multi_page", script_profile="cu-synodal")
+    pages = []
+    for pidx in range(3):
+        src_img = tmp_path / f"page_{pidx}.png"
+        Image.new("RGB", (320, 260), (245, 240, 230)).save(src_img)
+        pg = proj.import_source(src_img)[0]
+        if pidx == 0:
+            # Short title page in pre-reform Russian (2 lines)
+            lns = [
+                TextLine(
+                    id=f"ru_{pidx}_{i}",
+                    reading_order=i,
+                    polygon=[(10, 10 + i * 25), (280, 10 + i * 25), (280, 30 + i * 25), (10, 30 + i * 25)],
+                    baseline=[(10, 26 + i * 25), (280, 26 + i * 25)],
+                )
+                for i in range(2)
+            ]
+        else:
+            # Body pages in Church Slavonic (5 lines each)
+            lns = [
+                TextLine(
+                    id=f"cu_{pidx}_{i}",
+                    reading_order=i,
+                    polygon=[(10, 10 + i * 25), (280, 10 + i * 25), (280, 30 + i * 25), (10, 30 + i * 25)],
+                    baseline=[(10, 26 + i * 25), (280, 26 + i * 25)],
+                )
+                for i in range(5)
+            ]
+        pg.regions = [TextRegion(id="r1", reading_order=0, lines=lns)]
+        proj.save_page(pg)
+        pages.append(pg)
+
+    models_dir = proj.root / "models"
+    models_dir.mkdir(parents=True, exist_ok=True)
+    main_onnx = models_dir / "cu_synodal_12in1.onnx"
+    main_onnx.write_bytes(b"teacher")
+    (models_dir / "cu_synodal_12in1.typolith-model.json").write_text('{"name": "cu_synodal_12in1"}\n', encoding="utf-8")
+    (models_dir / "cu_synodal_12in1.int8.onnx").write_bytes(b"int8")
+    for comp in ("student_bigru", "skeptic_conv", "aed"):
+        (models_dir / f"cu_synodal_12in1.{comp}.onnx").write_bytes(comp.encode("ascii"))
+        (models_dir / f"cu_synodal_12in1.{comp}.typolith-model.json").write_text("{}\n", encoding="utf-8")
+
+    empty_shared = tmp_path / "empty_shared"
+    empty_shared.mkdir(parents=True, exist_ok=True)
+    client = TestClient(create_app(project_dir=proj.root, shared_models_dir=empty_shared))
+
+    # 1. GET /api/engines exposes ONLY the main pack entrypoint, never companion artifacts
+    eng_resp = client.get("/api/engines")
+    assert eng_resp.status_code == 200
+    assert eng_resp.json()["local_models"] == [str(main_onnx.resolve())]
+
+    monkeypatch.setattr(
+        OnnxStyleEngine,
+        "classify_page_scripts",
+        lambda self, lines, page_image: {
+            ln.id: {"script": "ru" if ln.id.startswith("ru_") else "cu", "confidence": 0.94}
+            for ln in lines
+        },
+    )
+
+    # 2. Single title page detects Russian & recommends missing ru_prereform family
+    r1 = client.post(f"/api/pages/{pages[0].id}/recommend-pack")
+    assert r1.status_code == 200
+    d1 = r1.json()
+    assert d1["available"] is True
+    assert d1["primary_script"] == "ru"
+    assert d1["recommended_model"] is None
+    assert d1["missing_primary_pack"]["family"] == "ru_prereform"
+
+    # 3. Multi-page recommendation across [p1, p2, p3] is not fooled by the title page
+    r_multi = client.post(
+        "/api/project/recommend-pack",
+        json={"page_ids": [pg.id for pg in pages], "max_sample_lines": 12},
+    )
+    assert r_multi.status_code == 200
+    dm = r_multi.json()
+    assert dm["available"] is True
+    assert dm["pages_inspected"] == [pg.id for pg in pages]
+    assert dm["primary_script"] == "cu"
+    assert dm["recommended_model"] == str(main_onnx.resolve())
+
+    # 4. Empty body auto-selects segmented project pages
+    r_auto = client.post("/api/project/recommend-pack", json={})
+    assert r_auto.status_code == 200
+    assert r_auto.json()["primary_script"] == "cu"
+    assert len(r_auto.json()["pages_inspected"]) == 3

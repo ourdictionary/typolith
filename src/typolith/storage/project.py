@@ -1120,6 +1120,49 @@ class TypolithProject:
             max_sample_lines=max_sample_lines,
         )
 
+    def recommend_pack_for_pages(
+        self,
+        page_ids: list[str] | None = None,
+        *,
+        max_pages: int = 5,
+        max_sample_lines: int = 24,
+        power_mode: str = "normal",
+        style_model_path: Path | None = None,
+    ) -> dict[str, Any]:
+        """Recommend an optical pack across one or more segmented pages of the project."""
+        from typolith.engines.router import infer_pack_family, recommend_pack_for_pages
+
+        page_items: list[tuple[str, Path, list[TextLine]]] = []
+        if page_ids:
+            for pid in page_ids:
+                pg = self.get_page(pid)
+                lns = [ln for reg in pg.regions for ln in reg.lines]
+                page_items.append((pid, self.effective_page_image_path(pid), lns))
+        else:
+            segmented: list[tuple[str, Path, list[TextLine]]] = []
+            for pid in self.manifest.pages:
+                pg = self.get_page(pid)
+                lns = [ln for reg in pg.regions for ln in reg.lines]
+                if any(ln.polygon or ln.baseline for ln in lns):
+                    segmented.append((pid, self.effective_page_image_path(pid), lns))
+            if max_pages > 0 and len(segmented) > max_pages:
+                n_seg = len(segmented)
+                page_items = [segmented[int(i * n_seg / max_pages)] for i in range(max_pages)]
+            else:
+                page_items = segmented
+
+        local_models, registry = self._discover_local_optical_models()
+        preferred_family = infer_pack_family(getattr(self.manifest, "script_profile", "") or "", "")
+        return recommend_pack_for_pages(
+            page_items,
+            local_models,
+            registry=registry,
+            preferred_family=preferred_family,
+            style_model_path=style_model_path,
+            power_mode=power_mode,  # type: ignore[arg-type]
+            max_sample_lines=max_sample_lines,
+        )
+
     def _xml_mtime(self, page_id: str) -> int:
         xml_path = self.page_xml_dir / f"{page_id}.xml"
         return xml_path.stat().st_mtime_ns if xml_path.is_file() else 0
