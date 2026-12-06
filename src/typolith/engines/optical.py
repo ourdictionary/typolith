@@ -1157,6 +1157,12 @@ class OnnxCtcOpticalEngine:
         if self._book_adapter is not None:
             self._book_adapter.reset()
 
+    def recompute_book_adapter(self) -> bool:
+        """Recompute the analytical book adapter head from accumulated frames."""
+        if self._book_adapter is None:
+            return False
+        return self._book_adapter.recompute()
+
     def observe_verified_crop(
         self,
         crop: Image.Image,
@@ -1166,8 +1172,9 @@ class OnnxCtcOpticalEngine:
         rubric_preprocess: Literal["auto", "off", "cinnabar"] = "auto",
         normalize_dark: bool = False,
         restore_scan: RestoreMode = "off",
+        recompute: bool = True,
     ) -> int:
-        """Feed one human-verified line crop into the analytical book adapter and recompute."""
+        """Feed one human-verified line crop into the analytical book adapter."""
         if self._book_adapter is None or not verified_text.strip():
             return 0
         ten = self._prepare_tensor(
@@ -1188,7 +1195,7 @@ class OnnxCtcOpticalEngine:
             weight=weight,
             is_verified=True,
         )
-        if observed > 0:
+        if observed > 0 and recompute:
             self._book_adapter.recompute()
         return observed
 

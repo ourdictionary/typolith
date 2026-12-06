@@ -1092,6 +1092,63 @@ class TypolithProject:
         xml_path = self.page_xml_dir / f"{page_id}.xml"
         return xml_path.stat().st_mtime_ns if xml_path.is_file() else 0
 
+    def _warm_start_book_adapter(
+        self,
+        optical_engine: Any,
+        *,
+        exclude_page_ids: set[str] | None = None,
+        max_lines: int = 48,
+        weight: float = 4.0,
+    ) -> int:
+        """Warm-start the engine's analytical book adapter from already-verified project lines."""
+        adapter = getattr(optical_engine, "book_adapter", None)
+        observe_fn = getattr(optical_engine, "observe_verified_crop", None)
+        if adapter is None or not callable(observe_fn):
+            return 0
+
+        from typolith.engines.optical import dewarp_baseline_crop
+
+        excluded = set(exclude_page_ids or set())
+        used_lines = 0
+        total_observed_frames = 0
+        for pid in self.manifest.pages:
+            if pid in excluded or used_lines >= max_lines:
+                continue
+            try:
+                pg = self.get_page(pid)
+            except Exception:
+                continue
+            verified_lines = [
+                ln for r in pg.regions for ln in r.lines if ln.status == "verified" and ln.text.strip()
+            ]
+            if not verified_lines:
+                continue
+            try:
+                img_path = self.effective_page_image_path(pid)
+                with Image.open(img_path) as im:
+                    rgb_img = im.convert("RGB")
+                    rgb_img.load()
+            except Exception:
+                continue
+            for ln in verified_lines:
+                if used_lines >= max_lines:
+                    break
+                try:
+                    crop, _ = dewarp_baseline_crop(rgb_img, ln)
+                    obs = observe_fn(crop, ln.text, weight=weight, recompute=False)
+                except Exception:
+                    continue
+                total_observed_frames += int(obs or 0)
+                used_lines += 1
+
+        if total_observed_frames > 0:
+            recompute_fn = getattr(optical_engine, "recompute_book_adapter", None)
+            if callable(recompute_fn):
+                recompute_fn()
+            else:
+                adapter.recompute()
+        return used_lines
+
     def _commit_ocr_result(
         self,
         page: Page,
@@ -1209,6 +1266,20 @@ class TypolithProject:
             self.last_arbitration_report = None
             self.last_routing_report = None
             engine = load_optical_engine(model_path=primary_path, backend=backend, power_mode=power_mode)
+            self._warm_start_book_adapter(engine, exclude_page_ids={page_id})
+            if _accepts_kwarg(engine.recognize_lines, "doc_prior"):
+                from typolith.engines.lex_checker import DocumentLexiconPrior
+
+                shared_doc_prior = DocumentLexiconPrior()
+                for existing_pid in self.manifest.pages:
+                    if existing_pid == page_id:
+                        continue
+                    try:
+                        existing_pg = self.get_page(existing_pid)
+                        shared_doc_prior.observe_page(existing_pg)
+                    except Exception:
+                        continue
+                extra_kw["doc_prior"] = shared_doc_prior
             if page_image is not None and _accepts_kwarg(engine.recognize_lines, "page_image"):
                 extra_kw["page_image"] = page_image
             extra_kw.update(_book_lm_extra(engine))
@@ -1356,6 +1427,11 @@ class TypolithProject:
                 power_mode=power_mode,
             )
         )
+        if optical_engine is not None:
+            self._warm_start_book_adapter(
+                optical_engine,
+                exclude_page_ids=set(page_ids) if overwrite_verified else set(),
+            )
         layout_accepts_img = _accepts_kwarg(layout_engine.segment_page, "page_image")
         optical_accepts_img = (
             False if optical_engine is None else _accepts_kwarg(optical_engine.recognize_lines, "page_image")

@@ -590,3 +590,157 @@ def test_12in1_engine_book_adapter_verified_update_e2e(
     assert eng.book_adapter.stats()["verified_frames"] == obs
     eng.reset_book_adapter()
     assert eng.book_adapter.stats()["total_frames"] == 0
+
+
+def test_project_warm_starts_book_adapter_from_verified_pages(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pytest.importorskip("onnx")
+    from typolith.storage.project import TypolithProject
+
+    monkeypatch.setenv("TYPOLITH_ONNX_USE_COREML", "0")
+    monkeypatch.setenv("TYPOLITH_BOOK_ADAPT", "1")
+    monkeypatch.setenv("TYPOLITH_DISABLE_MICRO_TTA", "1")
+    alphabet = ["", "а", "б", " "]
+    m_path = tmp_path / "m.onnx"
+    _build_ctc_onnx(m_path, [1, 0, 3, 2, 0, 0], vocab=len(alphabet), with_enc_feat=True)
+    (tmp_path / "m.typolith-model.json").write_text(
+        json.dumps(
+            {
+                "model_id": "m_proj",
+                "alphabet": alphabet,
+                "blank_index": 0,
+                "input_height": 16,
+                "channels": 1,
+                "pad_x": 4,
+                "width_multiple": 4,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    proj = TypolithProject.create_project(tmp_path / "proj", name="Book Adapt WarmStart")
+    page_ids: list[str] = []
+    for idx in range(3):
+        p_img = tmp_path / f"scan_{idx + 1}.png"
+        im = Image.new("RGB", (220, 80), (242, 240, 235))
+        if idx == 0:
+            from PIL import ImageDraw
+
+            ImageDraw.Draw(im).rectangle((10, 22, 180, 44), fill=(25, 25, 25))
+        im.save(p_img)
+        page_ids.append(proj.import_source(p_img)[0].id)
+
+    p1 = proj.get_page(page_ids[0])
+    p1.regions = [
+        TextRegion(
+            id="r1",
+            lines=[
+                TextLine(
+                    id="l1",
+                    baseline=[(10, 44), (180, 44)],
+                    polygon=[(10, 18), (180, 18), (180, 50), (10, 50)],
+                    text="а б",
+                    conf=0.99,
+                    status="verified",
+                )
+            ],
+        )
+    ]
+    p1.status = "verified"
+    proj.save_page(p1)
+
+    p2 = proj.get_page(page_ids[1])
+    p2.regions = [
+        TextRegion(
+            id="r2",
+            lines=[
+                TextLine(
+                    id="l2",
+                    baseline=[(10, 44), (180, 44)],
+                    polygon=[(10, 18), (180, 18), (180, 50), (10, 50)],
+                )
+            ],
+        )
+    ]
+    p2.status = "segmented"
+    proj.save_page(p2)
+
+    p3 = proj.get_page(page_ids[2])
+    p3.regions = [
+        TextRegion(
+            id="r3",
+            lines=[
+                TextLine(
+                    id="l3",
+                    baseline=[(10, 44), (180, 44)],
+                    polygon=[(10, 18), (180, 18), (180, 50), (10, 50)],
+                    text="б а",
+                    conf=0.80,
+                    status="ok",
+                )
+            ],
+        )
+    ]
+    p3.status = "ocr"
+    proj.save_page(p3)
+
+    events: list[tuple[str, object]] = []
+    orig_observe = OnnxCtcOpticalEngine.observe_verified_crop
+    orig_recompute = OnnxCtcOpticalEngine.recompute_book_adapter
+    orig_recognize = OnnxCtcOpticalEngine.recognize_lines
+
+    def tracked_observe(self, crop, verified_text, **kwargs):
+        events.append(("observe", bool(kwargs.get("recompute", True)), verified_text))
+        return orig_observe(self, crop, verified_text, **kwargs)
+
+    def tracked_recompute(self):
+        events.append(("recompute",))
+        return orig_recompute(self)
+
+    def tracked_recognize(self, image_path, lines, **kwargs):
+        events.append(
+            (
+                "recognize",
+                self.book_adapter.stats()["verified_frames"] if self.book_adapter else 0,
+                kwargs.get("doc_prior") is not None,
+            )
+        )
+        return orig_recognize(self, image_path, lines, **kwargs)
+
+    monkeypatch.setattr(OnnxCtcOpticalEngine, "observe_verified_crop", tracked_observe)
+    monkeypatch.setattr(OnnxCtcOpticalEngine, "recompute_book_adapter", tracked_recompute)
+    monkeypatch.setattr(OnnxCtcOpticalEngine, "recognize_lines", tracked_recognize)
+
+    # Page 3 has zero verified lines -> effective_page_image_path should not be opened for Page 3 during warm-start
+    opened_in_warm: list[str] = []
+    orig_open = Image.open
+
+    def spying_open(fp, *args, **kwargs):
+        if Path(fp).name.startswith("p") and ("recognize" not in [e[0] for e in events]):
+            opened_in_warm.append(Path(fp).name)
+        return orig_open(fp, *args, **kwargs)
+
+    monkeypatch.setattr(Image, "open", spying_open)
+    proj.recognize_page(page_ids[1], model_path=m_path, detect_rubric=False, restore_scan="off")
+
+    assert any(ev[0] == "observe" and ev[1] is False and ev[2] == "а б" for ev in events)
+    recompute_idx = next(i for i, ev in enumerate(events) if ev[0] == "recompute")
+    recognize_idx = next(i for i, ev in enumerate(events) if ev[0] == "recognize")
+    assert recompute_idx < recognize_idx
+    assert events[recognize_idx][1] > 0  # verified_frames already loaded before recognize_lines!
+    assert events[recognize_idx][2] is True  # doc_prior forwarded for single-page recognize
+    assert len(opened_in_warm) == 1  # only Page 1 image opened during warm-start
+
+    # Now verify segment_and_recognize_pages excludes target page_ids when overwrite_verified=True
+    events.clear()
+    proj.segment_and_recognize_pages(
+        [page_ids[0]],
+        layout_backend="projection",
+        overwrite_verified=True,
+        model_path=m_path,
+        detect_rubric=False,
+        restore_scan="off",
+    )
+    assert not any(ev[0] == "observe" for ev in events)
+    assert events and events[0][0] == "recognize" and events[0][1] == 0
