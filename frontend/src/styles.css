@@ -220,7 +220,9 @@
 }
 
 :root:not([data-font])[data-script="cu-synodal"],
+:root:not([data-font])[data-script="cu-prenikon"],
 :root[data-font="auto"][data-script="cu-synodal"],
+:root[data-font="auto"][data-script="cu-prenikon"],
 :root[data-font="slavonic"] {
   --font-archival: "Ponomar Unicode", "Gentium Plus", "Monomakh Unicode", "Noto Serif", "DejaVu Serif", "Times New Roman", "Lucida Grande", "Arial Unicode MS", Georgia, serif;
 }

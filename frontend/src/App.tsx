@@ -127,9 +127,6 @@ export default function App() {
     if (saved === "auto" || saved === "off" || saved === "cinnabar") return saved;
     return "auto";
   });
-  const [autoDetectStyles, setAutoDetectStyles] = useState<boolean>(
-    () => localStorage.getItem("typolith_auto_detect_styles") !== "0"
-  );
 
   const t = useMemo(() => getMessages(lang), [lang]);
 
@@ -163,10 +160,6 @@ export default function App() {
   useEffect(() => {
     localStorage.setItem("typolith_rubric_preprocess", rubricPreprocess);
   }, [rubricPreprocess]);
-
-  useEffect(() => {
-    localStorage.setItem("typolith_auto_detect_styles", autoDetectStyles ? "1" : "0");
-  }, [autoDetectStyles]);
 
   const handleChangeFontSize = useCallback((delta: number) => {
     setEditorFontSize((prev) => Math.max(17, Math.min(30, prev + delta)));
@@ -870,7 +863,7 @@ export default function App() {
             power_mode: powerMode,
             restore_scan: restoreScan,
             rubric_preprocess: rubricPreprocess,
-            detect_styles: autoDetectStyles,
+            detect_styles: true,
             use_book_grammar: true,
           };
           if (dualActive) {
@@ -962,7 +955,6 @@ export default function App() {
       powerMode,
       restoreScan,
       rubricPreprocess,
-      autoDetectStyles,
       pages,
       engines,
       activePageId,
@@ -1262,7 +1254,7 @@ export default function App() {
         power_mode: powerMode,
         restore_scan: restoreScan,
         rubric_preprocess: rubricPreprocess,
-        detect_styles: autoDetectStyles,
+        detect_styles: true,
         use_book_grammar: true,
       };
       if (dualActive) {
@@ -1313,7 +1305,6 @@ export default function App() {
     powerMode,
     restoreScan,
     rubricPreprocess,
-    autoDetectStyles,
     loadOverview,
     showNotice,
     t,
@@ -2083,8 +2074,6 @@ export default function App() {
         autoRouteScripts={autoRouteScripts}
         powerMode={powerMode}
         restoreScan={restoreScan}
-        rubricPreprocess={rubricPreprocess}
-        autoDetectStyles={autoDetectStyles}
         activeScanStatus={activeScanStatus}
         busyAction={busyAction}
         workspaceMode={workspaceMode}
@@ -2101,8 +2090,6 @@ export default function App() {
         onChangeAutoRouteScripts={handleChangeAutoRouteScripts}
         onChangePowerMode={setPowerMode}
         onChangeRestoreScan={setRestoreScan}
-        onChangeRubricPreprocess={setRubricPreprocess}
-        onChangeAutoDetectStyles={setAutoDetectStyles}
         onEnhancePages={(scope, mode) => void handleEnhancePages(scope, mode)}
         onDetectStylesScope={(scope) => void handleDetectStylesScope(scope)}
         onSegmentCurrent={() => void handleSegmentCurrent()}
@@ -2482,6 +2469,7 @@ export default function App() {
       {activeModal === "settings" && (
         <SettingsDrawer
           t={t}
+          lang={lang}
           project={project}
           engines={engines}
           fontPreset={fontPreset}
@@ -2496,7 +2484,6 @@ export default function App() {
           onSaveProject={handleSaveProject}
           onNotify={showNotice}
           onReindex={handleReindex}
-          onUploadModel={handleUploadModel}
           onOpenModelCatalog={() => setActiveModal("models")}
           onClose={() => setActiveModal(null)}
         />

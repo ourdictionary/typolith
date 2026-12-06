@@ -56,7 +56,6 @@ export function BatchModal({
   const [modelPath, setModelPath] = useState<string>(defaultModel);
   const [powerMode, setPowerMode] = useState<PowerMode>(defaultPowerMode);
   const [restoreScan, setRestoreScan] = useState<RestoreScanMode>(defaultRestoreScan);
-  const [detectStyles, setDetectStyles] = useState(true);
   const [twoPass, setTwoPass] = useState(totalPages > 1);
   const [autoRouteScripts, setAutoRouteScripts] = useState(defaultAutoRouteScripts);
   const [overwriteVerified, setOverwriteVerified] = useState(false);
@@ -174,7 +173,7 @@ export function BatchModal({
           model_path: needsOcr ? modelPath : null,
           restore_scan: restoreScan,
           power_mode: powerMode,
-          detect_styles: detectStyles,
+          detect_styles: true,
           two_pass: needsOcr ? twoPass : false,
           auto_route_scripts: needsOcr ? autoRouteScripts : false,
         }),
@@ -247,28 +246,6 @@ export function BatchModal({
         </label>
       )}
 
-      {needsOcr && totalPages > 1 && (
-        <label className="checkbox-field">
-          <input
-            type="checkbox"
-            checked={twoPass}
-            onChange={(e) => setTwoPass(e.target.checked)}
-          />
-          <span>{t.batchTwoPassLabel}</span>
-        </label>
-      )}
-
-      <div className="form-grid-2">
-        <label className="checkbox-field">
-          <input
-            type="checkbox"
-            checked={detectStyles}
-            onChange={(e) => setDetectStyles(e.target.checked)}
-          />
-          <span>{t.batchDetectStyles}</span>
-        </label>
-      </div>
-
       <button
         type="button"
         className="collapsible-adv-btn"
@@ -278,6 +255,14 @@ export function BatchModal({
         <span className="collapsible-adv-title">
           <Settings2 size={13} />
           <span>{t.advancedSettingsBtn}</span>
+          {(layoutBackend !== defaultLayoutBackend ||
+            powerMode !== defaultPowerMode ||
+            restoreScan !== defaultRestoreScan ||
+            overwriteVerified ||
+            autoRouteScripts ||
+            (totalPages > 1 && !twoPass)) && (
+            <span className="tb-btn-dot" aria-hidden="true" />
+          )}
         </span>
         <ChevronDown
           size={13}
@@ -290,6 +275,17 @@ export function BatchModal({
 
       {showAdvanced && (
         <div className="collapsible-adv-body">
+          {needsOcr && totalPages > 1 && (
+            <label className="checkbox-field">
+              <input
+                type="checkbox"
+                checked={twoPass}
+                onChange={(e) => setTwoPass(e.target.checked)}
+              />
+              <span>{t.batchTwoPassLabel}</span>
+            </label>
+          )}
+
           {needsLayout && (
             <label className="field">
               <span>{t.segmentEngineLabel}</span>
