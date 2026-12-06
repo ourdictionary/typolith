@@ -937,6 +937,79 @@ class TypolithProject:
         return page
 
     @_locked
+    def delete_pages(self, page_ids: list[str]) -> dict[str, Any]:
+        """Delete one or more pages, removing images, PAGE XML, caches, and updating manifest/index."""
+        unique_ids: list[str] = []
+        seen: set[str] = set()
+        for raw_id in page_ids:
+            pid = str(raw_id or "").strip()
+            if pid and pid not in seen:
+                seen.add(pid)
+                unique_ids.append(pid)
+        if not unique_ids:
+            raise ValueError("page_ids cannot be empty")
+
+        manifest = self.manifest
+        known = set(manifest.pages)
+        for pid in unique_ids:
+            if pid not in known:
+                raise KeyError(f"Unknown page_id: {pid}")
+
+        pages_root = self.pages_dir.resolve()
+        images_to_unlink: list[Path] = []
+        for pid in unique_ids:
+            candidates = [self.pages_dir / f"{pid}.png"]
+            xml_path = self.page_xml_dir / f"{pid}.xml"
+            if xml_path.is_file():
+                try:
+                    page_obj = read_page_xml(xml_path, page_id=pid, index=0)
+                    if page_obj.image_filename:
+                        candidates.append(self.pages_dir / page_obj.image_filename)
+                except Exception:
+                    pass
+            for cand in candidates:
+                resolved = cand.resolve()
+                if resolved.is_relative_to(pages_root) and resolved not in images_to_unlink:
+                    images_to_unlink.append(resolved)
+
+        target_set = set(unique_ids)
+        new_manifest = manifest.model_copy(deep=True)
+        new_manifest.pages = [pid for pid in manifest.pages if pid not in target_set]
+        self._write_manifest(new_manifest)
+
+        for img_path in images_to_unlink:
+            try:
+                img_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+        for pid in unique_ids:
+            xml_path = self.page_xml_dir / f"{pid}.xml"
+            try:
+                xml_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            enh_img, enh_meta = self._enhanced_paths(pid)
+            for enh_target in (enh_img, enh_meta):
+                try:
+                    enh_target.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            self._invalidate_page_thumbs(pid)
+
+        self.reindex()
+        return {
+            "deleted": unique_ids,
+            "remaining_pages": len(new_manifest.pages),
+            "stats": self.index.get_stats(),
+        }
+
+    @_locked
+    def delete_page(self, page_id: str) -> dict[str, Any]:
+        """Delete a single page by ID."""
+        return self.delete_pages([page_id])
+
+    @_locked
     def update_line(
         self,
         page_id: str,

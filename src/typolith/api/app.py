@@ -179,6 +179,10 @@ class SplitSpreadsRequest(BaseModel):
     overwrite_verified: bool = False
 
 
+class DeletePagesRequest(BaseModel):
+    page_ids: list[str] = Field(min_length=1)
+
+
 class SegmentRequest(BaseModel):
     backend: str = "auto"
     raise_top_px: int | None = None
@@ -2013,6 +2017,26 @@ def create_app(
         except FileNotFoundError as exc:
             raise HTTPException(status_code=404, detail=_exc_message(exc)) from exc
         return page.model_dump()
+
+    @app.delete("/api/pages/{page_id}")
+    def delete_page_endpoint(page_id: str) -> dict:
+        proj = _project()
+        try:
+            return proj.delete_page(page_id)
+        except (KeyError, FileNotFoundError) as exc:
+            raise HTTPException(status_code=404, detail=_exc_message(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=_exc_message(exc)) from exc
+
+    @app.post("/api/pages/delete")
+    def delete_pages_endpoint(body: DeletePagesRequest) -> dict:
+        proj = _project()
+        try:
+            return proj.delete_pages(body.page_ids)
+        except (KeyError, FileNotFoundError) as exc:
+            raise HTTPException(status_code=404, detail=_exc_message(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=_exc_message(exc)) from exc
 
     @app.put("/api/pages/{page_id}/lines/{line_id}")
     def update_line(page_id: str, line_id: str, body: LineUpdateRequest) -> dict:
