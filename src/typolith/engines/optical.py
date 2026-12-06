@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import atexit
+import difflib
 import hashlib
 import importlib.util
 import json
@@ -81,6 +82,7 @@ class OnnxModelMeta(BaseModel):
     student_model: str | None = None
     student_escalate_mean_conf: float = Field(default=0.92, ge=0.0, le=1.0)
     student_escalate_min_char_conf: float = Field(default=0.78, ge=0.0, le=1.0)
+    student_escalate_max_blank_ambiguity: float = Field(default=1.0, ge=0.0, le=1.0)
     width_buckets: list[int] | None = None
     lexicon_model: str | None = None
     aux_style_labels: list[str] | None = None
@@ -390,10 +392,10 @@ def _build_coreml_static_model(
         else (bs, input_height, bucket_w, channels)
     )
     input_name = cpu_session.get_inputs()[0].name
-    output_name = cpu_session.get_outputs()[0].name
+    output_names = [o.name for o in cpu_session.get_outputs()]
     dummy_x = np.zeros(static_shape, dtype=np.float32)
-    dummy_out = np.asarray(cpu_session.run([output_name], {input_name: dummy_x})[0])
-    out_shape = [int(d) for d in dummy_out.shape]
+    dummy_outs = [np.asarray(o) for o in cpu_session.run(output_names, {input_name: dummy_x})]
+    out_shape = [int(d) for d in dummy_outs[0].shape]
     out_t = out_shape[1] if len(out_shape) >= 3 else out_shape[0]
 
     model = onnx.load(str(model_path), load_external_data=True)
@@ -402,11 +404,14 @@ def _build_coreml_static_model(
         if i < len(in_dims):
             in_dims[i].ClearField("dim_param")
             in_dims[i].dim_value = int(dim_val)
-    out_dims = model.graph.output[0].type.tensor_type.shape.dim
-    for i, dim_val in enumerate(out_shape):
-        if i < len(out_dims):
-            out_dims[i].ClearField("dim_param")
-            out_dims[i].dim_value = int(dim_val)
+    for out_idx, d_out in enumerate(dummy_outs):
+        if out_idx >= len(model.graph.output):
+            break
+        out_dims = model.graph.output[out_idx].type.tensor_type.shape.dim
+        for i, dim_val in enumerate(int(d) for d in d_out.shape):
+            if i < len(out_dims):
+                out_dims[i].ClearField("dim_param")
+                out_dims[i].dim_value = dim_val
 
     del model.graph.value_info[:]
     model = shape_inference.infer_shapes(model)
@@ -516,7 +521,7 @@ def resolve_onnx_line_workers(
 
 _OPTICAL_SESSION_CACHE: OrderedDict[tuple[Any, ...], Any] = OrderedDict()
 _OPTICAL_SESSION_CACHE_LOCK = threading.Lock()
-_OPTICAL_SESSION_CACHE_MAX = 4
+_OPTICAL_SESSION_CACHE_MAX = 12
 
 _COREML_BUCKET_CACHE: OrderedDict[tuple[Any, ...], tuple[Any, int, str, str]] = OrderedDict()
 _COREML_BUCKET_CACHE_LOCK = threading.Lock()
@@ -879,6 +884,7 @@ class OnnxCtcOpticalEngine:
         self.last_aux_styled_line_ids: set[str] = set()
         self._student_engine: OnnxCtcOpticalEngine | None = None
         self._last_min_char_confs: dict[str, float] = {}
+        self._last_max_blank_ambiguities: dict[str, float] = {}
         cascade_env = os.environ.get("TYPOLITH_CASCADE_MODE", "").strip().lower()
         if _allow_student and cascade_env not in {"off", "0", "false"}:
             stu_path = resolve_companion_student_path(resolved_model, self.meta)
@@ -1235,6 +1241,118 @@ class OnnxCtcOpticalEngine:
             sliced.append(raw[idx : idx + 1, :orig_t, :])
         return sliced
 
+    def _run_outputs_batch(
+        self,
+        tensors: list[np.ndarray],
+        batch_size: int,
+    ) -> list[tuple[np.ndarray, np.ndarray | None]]:
+        """Run width-sorted micro-batches returning primary CTC logits and optional aux style logits."""
+        if not self.has_aux_style_head:
+            return [(lg, None) for lg in self._run_logits_batch(tensors, batch_size)]
+        bs = max(1, int(batch_size))
+        if bs <= 1 or not self._dynamic_batch or self._batch_rejected or len(tensors) <= 1:
+            return [self._run_outputs(t) for t in tensors]
+
+        w_axis = 3 if self.meta.input_layout == "NCHW" else 2
+        pad_val = _compute_line_pad_value(self.meta)
+        mult = max(1, int(self.meta.width_multiple))
+        out_names = [o.name for o in self.session.get_outputs()[:2]]
+        order = sorted(range(len(tensors)), key=lambda i: -int(tensors[i].shape[w_axis]))
+        results: list[tuple[np.ndarray, np.ndarray | None] | None] = [None] * len(tensors)
+        for start in range(0, len(order), bs):
+            idxs = order[start : start + bs]
+            chunk = [tensors[i] for i in idxs]
+            if len(chunk) == 1 or self._batch_rejected:
+                for i in idxs:
+                    results[i] = self._run_outputs(tensors[i])
+                continue
+            orig_ws = [int(t.shape[w_axis]) for t in chunk]
+            batch_w = max(orig_ws)
+            if batch_w % mult:
+                batch_w += mult - batch_w % mult
+            sample_shape = list(chunk[0].shape[1:])
+            sample_shape[w_axis - 1] = batch_w
+            batch_arr = np.full((len(chunk), *sample_shape), pad_val, dtype=np.float32)
+            for k, (ten, ow) in enumerate(zip(chunk, orig_ws)):
+                if self.meta.input_layout == "NCHW":
+                    batch_arr[k, :, :, :ow] = ten[0]
+                else:
+                    batch_arr[k, :, :ow, :] = ten[0]
+            try:
+                outs = self.session.run(out_names, {self.input_name: batch_arr})
+                raw0 = np.asarray(outs[0], dtype=np.float32)
+                if raw0.ndim != 3 or raw0.shape[0] != len(chunk):
+                    raise ValueError("unexpected batched output shape")
+                raw1 = np.asarray(outs[1], dtype=np.float32) if len(outs) >= 2 else None
+                if raw1 is not None and (raw1.ndim != 3 or raw1.shape[0] != len(chunk)):
+                    raw1 = None
+            except Exception:
+                self._batch_rejected = True
+                for i in idxs:
+                    results[i] = self._run_outputs(tensors[i])
+                continue
+            out_t = int(raw0.shape[1])
+            for k, i in enumerate(idxs):
+                orig_t = max(1, min(out_t, int(round(orig_ws[k] * out_t / batch_w))))
+                aux_k = None
+                if raw1 is not None:
+                    aux_t = int(raw1.shape[1])
+                    aux_orig_t = max(1, min(aux_t, int(round(orig_ws[k] * aux_t / batch_w))))
+                    aux_k = raw1[k : k + 1, :aux_orig_t, :]
+                results[i] = (raw0[k : k + 1, :orig_t, :], aux_k)
+        return [r for r in results if r is not None]
+
+    def _run_outputs_batch_coreml(
+        self,
+        tensors: list[np.ndarray],
+        bucket_w: int,
+        batch_size: int,
+    ) -> list[tuple[np.ndarray, np.ndarray | None]]:
+        """Run a batch on a static CoreML session returning primary CTC logits and optional aux style logits."""
+        if not self.has_aux_style_head:
+            return [(lg, None) for lg in self._run_logits_batch_coreml(tensors, bucket_w=bucket_w, batch_size=batch_size)]
+        if not tensors:
+            return []
+        bs = max(1, int(batch_size))
+        if len(tensors) > bs:
+            raise ValueError(f"Chunk size {len(tensors)} exceeds static batch_size {bs}")
+
+        w_axis = 3 if self.meta.input_layout == "NCHW" else 2
+        pad_val = _compute_line_pad_value(self.meta)
+        sample_shape = list(tensors[0].shape[1:])
+        sample_shape[w_axis - 1] = int(bucket_w)
+
+        batch_arr = np.full((bs, *sample_shape), pad_val, dtype=np.float32)
+        orig_ws: list[int] = []
+        for idx, ten in enumerate(tensors):
+            ow = int(ten.shape[w_axis])
+            orig_ws.append(ow)
+            if self.meta.input_layout == "NCHW":
+                batch_arr[idx, :, :, :ow] = ten[0]
+            else:
+                batch_arr[idx, :, :ow, :] = ten[0]
+
+        cm_sess, out_t, cm_in, _ = self._get_coreml_bucket_session(int(bucket_w), batch_size=bs)
+        out_names = [o.name for o in cm_sess.get_outputs()[:2]]
+        outs = cm_sess.run(out_names, {cm_in: batch_arr})
+        raw0 = np.asarray(outs[0], dtype=np.float32)
+        if raw0.ndim == 2:
+            raw0 = raw0[np.newaxis, :, :]
+        raw1 = np.asarray(outs[1], dtype=np.float32) if len(outs) >= 2 else None
+        if raw1 is not None and raw1.ndim == 2:
+            raw1 = raw1[np.newaxis, :, :]
+
+        sliced: list[tuple[np.ndarray, np.ndarray | None]] = []
+        for idx, ow in enumerate(orig_ws):
+            orig_t = max(1, min(out_t, int(round(ow * out_t / bucket_w))))
+            aux_k = None
+            if raw1 is not None:
+                aux_t = int(raw1.shape[1])
+                aux_orig_t = max(1, min(aux_t, int(round(ow * aux_t / bucket_w))))
+                aux_k = raw1[idx : idx + 1, :aux_orig_t, :]
+            sliced.append((raw0[idx : idx + 1, :orig_t, :], aux_k))
+        return sliced
+
     def _decode_logits_to_line(
         self,
         line: TextLine,
@@ -1250,6 +1368,7 @@ class OnnxCtcOpticalEngine:
         lexicon_override: CompactLexicon | None = None,
         aux_style_logits: np.ndarray | None = None,
         min_char_conf_out: dict[str, float] | None = None,
+        max_blank_amb_out: dict[str, float] | None = None,
         aux_styled_out: set[str] | None = None,
     ) -> TextLine:
         eff_lm = char_lm_override if char_lm_override is not None else self.char_lm
@@ -1263,7 +1382,7 @@ class OnnxCtcOpticalEngine:
         )
         lexical_edits: list[LexicalEdit] = []
         raw_text_for_alt: str | None = None
-        if use_checker:
+        if use_checker or max_blank_amb_out is not None:
             dec = selective_ctc_decode_detailed(
                 logits,
                 alphabet=self.meta.alphabet,
@@ -1272,12 +1391,14 @@ class OnnxCtcOpticalEngine:
                 mode=eff_mode,
                 char_lm=eff_lm,
                 temperature=float(self.meta.temperature),
-                force_beam_for_uncertain=True,
+                force_beam_for_uncertain=use_checker,
             )
             text = dec.text
             mean_conf = dec.mean_conf
             min_char_conf = dec.min_char_conf
-            if text:
+            if max_blank_amb_out is not None:
+                max_blank_amb_out[line.id] = float(dec.max_blank_ambiguity)
+            if use_checker and text:
                 checker = VisualLexicalChecker(
                     lexicon=eff_lexicon,
                     char_lm=eff_lm,
@@ -1358,6 +1479,51 @@ class OnnxCtcOpticalEngine:
             doc_prior.observe_line(text, mean_conf, min_char_conf, verified=False)
         return updated
 
+    @staticmethod
+    def _transfer_aux_styles(stu_line: TextLine, teacher_line: TextLine) -> list[ColorSpan]:
+        """Map non-rubric aux style spans from a student line onto a re-recognized teacher line."""
+        stu_text = stu_line.text or ""
+        tea_text = teacher_line.text or ""
+        if not stu_text or not tea_text or not stu_line.styles:
+            return []
+        if stu_text == tea_text:
+            return [sp.model_copy(deep=True) for sp in stu_line.styles]
+
+        n_stu = len(stu_text)
+        n_tea = len(tea_text)
+        char_map: list[int | None] = [None] * n_stu
+        sm = difflib.SequenceMatcher(a=stu_text, b=tea_text, autojunk=False)
+        for tag, i1, i2, j1, j2 in sm.get_opcodes():
+            if tag == "equal":
+                for k in range(i2 - i1):
+                    char_map[i1 + k] = j1 + k
+            elif tag == "replace" and (i2 > i1) and (j2 > j1):
+                s_len = i2 - i1
+                t_len = j2 - j1
+                for k in range(s_len):
+                    char_map[i1 + k] = j1 + min(t_len - 1, (k * t_len) // max(1, s_len))
+
+        out: list[ColorSpan] = []
+        for sp in stu_line.styles:
+            s0 = max(0, int(sp.offset))
+            s1 = min(n_stu, s0 + max(0, int(sp.length)))
+            if s1 <= s0:
+                continue
+            mapped = [char_map[pos] for pos in range(s0, s1) if char_map[pos] is not None]
+            if not mapped:
+                continue
+            t0 = max(0, min(n_tea - 1, min(mapped)))
+            t1 = max(t0 + 1, min(n_tea, max(mapped) + 1))
+            out.append(
+                ColorSpan(
+                    offset=t0,
+                    length=t1 - t0,
+                    color=sp.color,
+                    kind=sp.kind,
+                )
+            )
+        return out
+
     def recognize_lines(
         self,
         image_path: Path,
@@ -1372,10 +1538,15 @@ class OnnxCtcOpticalEngine:
         doc_prior: DocumentLexiconPrior | None = None,
         enable_lexical_checker: bool = True,
         lexicon_override: CompactLexicon | None = None,
+        precomputed_crops: dict[str, Image.Image] | None = None,
+        _track_blank_ambiguity: bool = False,
     ) -> list[TextLine]:
         rgb_img, rgb_np = _load_page_rgb(image_path, page_image)
         min_char_confs: dict[str, float] = {}
+        max_blank_ambs: dict[str, float] = {}
         aux_styled_ids: set[str] = set()
+        need_blank_amb = bool(_track_blank_ambiguity or self.meta.student_escalate_max_blank_ambiguity < 1.0)
+        blank_amb_target: dict[str, float] | None = max_blank_ambs if need_blank_amb else None
 
         effective_rubric_preprocess = rubric_preprocess
         effective_detect_rubric = detect_rubric
@@ -1391,7 +1562,22 @@ class OnnxCtcOpticalEngine:
             else:
                 pending_items.append((idx, line))
 
+        crops_by_id: dict[str, Image.Image] = dict(precomputed_crops) if precomputed_crops is not None else {}
+        escalated_stu_by_id: dict[str, TextLine] = {}
         if self._student_engine is not None and pending_items:
+            missing_crop_lines = [it[1] for it in pending_items if it[1].id not in crops_by_id]
+            if missing_crop_lines:
+                crop_workers = min(4, self.line_workers) if (len(missing_crop_lines) >= 8 and self.line_workers > 1) else 1
+                if crop_workers > 1:
+                    for ln, (cr, _) in zip(
+                        missing_crop_lines,
+                        _get_optical_pool(crop_workers).map(lambda l: dewarp_baseline_crop(rgb_img, l), missing_crop_lines),
+                    ):
+                        crops_by_id[ln.id] = cr
+                else:
+                    for ln in missing_crop_lines:
+                        crops_by_id[ln.id] = dewarp_baseline_crop(rgb_img, ln)[0]
+
             stu_lines = self._student_engine.recognize_lines(
                 image_path=image_path,
                 lines=[it[1] for it in pending_items],
@@ -1405,26 +1591,33 @@ class OnnxCtcOpticalEngine:
                 doc_prior=doc_prior,
                 enable_lexical_checker=enable_lexical_checker,
                 lexicon_override=lexicon_override or self.lexicon,
+                precomputed_crops=crops_by_id,
+                _track_blank_ambiguity=self.meta.student_escalate_max_blank_ambiguity < 1.0,
             )
             escalate_items: list[tuple[int, TextLine]] = []
             accepted_cnt = 0
             for (orig_idx, orig_line), stu_line in zip(pending_items, stu_lines):
                 stu_conf = float(stu_line.conf if stu_line.conf is not None else 0.0)
                 stu_min_ch = float(self._student_engine._last_min_char_confs.get(stu_line.id, 1.0))
+                stu_blank_amb = float(self._student_engine._last_max_blank_ambiguities.get(stu_line.id, 0.0))
                 if (
                     stu_line.text
                     and stu_line.status != "low_conf"
                     and stu_conf >= self.meta.student_escalate_mean_conf
                     and stu_min_ch >= self.meta.student_escalate_min_char_conf
+                    and stu_blank_amb <= self.meta.student_escalate_max_blank_ambiguity
                     and compute_structural_penalty(stu_line.text) <= 0.0
                 ):
                     out[orig_idx] = stu_line
                     accepted_cnt += 1
                     min_char_confs[stu_line.id] = stu_min_ch
+                    max_blank_ambs[stu_line.id] = stu_blank_amb
                     if stu_line.id in self._student_engine.last_aux_styled_line_ids:
                         aux_styled_ids.add(stu_line.id)
                 else:
                     escalate_items.append((orig_idx, orig_line))
+                    if stu_line.id in self._student_engine.last_aux_styled_line_ids:
+                        escalated_stu_by_id[stu_line.id] = stu_line
             self.last_cascade_stats = {
                 "student_accepted": accepted_cnt,
                 "teacher_escalated": len(escalate_items),
@@ -1436,7 +1629,9 @@ class OnnxCtcOpticalEngine:
 
         def _prep_one(item: tuple[int, TextLine]) -> tuple[int, TextLine, np.ndarray, tuple[float, float]]:
             idx, line = item
-            crop, _ = dewarp_baseline_crop(rgb_img, line)
+            crop = crops_by_id.get(line.id)
+            if crop is None:
+                crop, _ = dewarp_baseline_crop(rgb_img, line)
             content_x_span = _compute_tensor_content_span(crop.size[0], crop.size[1], self.meta)
             tensor = self._prepare_tensor(
                 crop,
@@ -1454,11 +1649,30 @@ class OnnxCtcOpticalEngine:
 
         if not pending:
             self._last_min_char_confs = min_char_confs
+            self._last_max_blank_ambiguities = max_blank_ambs
             self.last_aux_styled_line_ids = aux_styled_ids
             return [ln for ln in out if ln is not None]
 
+        def _apply_escalated_styles(updated: TextLine) -> TextLine:
+            stu_line = escalated_stu_by_id.get(updated.id)
+            if stu_line is None:
+                return updated
+            if stu_line.styles and not (updated.id in aux_styled_ids):
+                transferred = self._transfer_aux_styles(stu_line, updated)
+                if transferred:
+                    seen = {(s.offset, s.length, s.kind) for s in updated.styles}
+                    merged = list(updated.styles)
+                    for sp in transferred:
+                        k = (sp.offset, sp.length, sp.kind)
+                        if k not in seen:
+                            merged.append(sp)
+                            seen.add(k)
+                    updated.styles = merged
+            aux_styled_ids.add(updated.id)
+            return updated
+
         # CoreML bucket batching path (B=4 by default on dominant buckets, B=1 for remainders 1..2).
-        if self._coreml_enabled and self._coreml_batch_size > 1 and not self.has_aux_style_head:
+        if self._coreml_enabled and self._coreml_batch_size > 1:
             w_axis = 3 if self.meta.input_layout == "NCHW" else 2
             by_bucket: dict[int, list[tuple[int, TextLine, np.ndarray, tuple[float, float]]]] = {}
             cpu_overflow: list[tuple[int, TextLine, np.ndarray, tuple[float, float]]] = []
@@ -1505,29 +1719,29 @@ class OnnxCtcOpticalEngine:
                     break
 
             if coreml_ok:
-                raw_results: list[tuple[int, TextLine, np.ndarray, tuple[float, float]]] = []
+                raw_results: list[tuple[int, TextLine, np.ndarray, np.ndarray | None, tuple[float, float]]] = []
                 try:
                     for bw, bs, chunk in batch_plan:
-                        logits_list = self._run_logits_batch_coreml(
+                        out_pairs = self._run_outputs_batch_coreml(
                             [c[2] for c in chunk],
                             bucket_w=bw,
                             batch_size=bs,
                         )
-                        for (idx, line, _, x_span), lg in zip(chunk, logits_list):
-                            raw_results.append((idx, line, lg, x_span))
+                        for (idx, line, _, x_span), (lg, aux_lg) in zip(chunk, out_pairs):
+                            raw_results.append((idx, line, lg, aux_lg, x_span))
+                    cpu_out_names = [o.name for o in self.session.get_outputs()[:2]] if self.has_aux_style_head else [self.output_name]
                     for idx, line, ten, x_span in cpu_overflow:
-                        raw = np.asarray(
-                            self.session.run([self.output_name], {self.input_name: ten})[0],
-                            dtype=np.float32,
-                        )
-                        raw_results.append((idx, line, raw, x_span))
+                        cpu_outs = self.session.run(cpu_out_names, {self.input_name: ten})
+                        lg = np.asarray(cpu_outs[0], dtype=np.float32)
+                        aux_lg = np.asarray(cpu_outs[1], dtype=np.float32) if (self.has_aux_style_head and len(cpu_outs) >= 2) else None
+                        raw_results.append((idx, line, lg, aux_lg, x_span))
                 except Exception:
                     self._coreml_enabled = False
                     coreml_ok = False
 
                 if coreml_ok:
-                    for idx, line, lg, x_span in raw_results:
-                        out[idx] = self._decode_logits_to_line(
+                    for idx, line, lg, aux_lg, x_span in raw_results:
+                        updated = self._decode_logits_to_line(
                             line,
                             lg,
                             rgb_np=rgb_np,
@@ -1538,19 +1752,24 @@ class OnnxCtcOpticalEngine:
                             doc_prior=doc_prior,
                             enable_lexical_checker=enable_lexical_checker,
                             lexicon_override=lexicon_override,
+                            aux_style_logits=aux_lg,
                             min_char_conf_out=min_char_confs,
+                            max_blank_amb_out=blank_amb_target,
+                            aux_styled_out=aux_styled_ids,
                         )
+                        out[idx] = _apply_escalated_styles(updated)
                     self._last_min_char_confs = min_char_confs
+                    self._last_max_blank_ambiguities = max_blank_ambs
                     self.last_aux_styled_line_ids = aux_styled_ids
                     return [ln for ln in out if ln is not None]
 
-        batch_size = self._resolve_batch_size() if (self._dynamic_batch and not self._coreml_enabled and not self.has_aux_style_head) else 1
+        batch_size = self._resolve_batch_size() if (self._dynamic_batch and not self._coreml_enabled) else 1
         if batch_size > 1 and len(pending) > 1:
             ordered = sorted(pending, key=lambda item: (-int(item[2].shape[-1]), item[0]))
-            logits_all = self._run_logits_batch([it[2] for it in ordered], batch_size)
-            if len(logits_all) == len(ordered):
-                for (idx, line, _, x_span), lg in zip(ordered, logits_all):
-                    out[idx] = self._decode_logits_to_line(
+            outs_all = self._run_outputs_batch([it[2] for it in ordered], batch_size)
+            if len(outs_all) == len(ordered):
+                for (idx, line, _, x_span), (lg, aux_lg) in zip(ordered, outs_all):
+                    updated = self._decode_logits_to_line(
                         line,
                         lg,
                         rgb_np=rgb_np,
@@ -1561,9 +1780,14 @@ class OnnxCtcOpticalEngine:
                         doc_prior=doc_prior,
                         enable_lexical_checker=enable_lexical_checker,
                         lexicon_override=lexicon_override,
+                        aux_style_logits=aux_lg,
                         min_char_conf_out=min_char_confs,
+                        max_blank_amb_out=blank_amb_target,
+                        aux_styled_out=aux_styled_ids,
                     )
+                    out[idx] = _apply_escalated_styles(updated)
                 self._last_min_char_confs = min_char_confs
+                self._last_max_blank_ambiguities = max_blank_ambs
                 self.last_aux_styled_line_ids = aux_styled_ids
                 return [ln for ln in out if ln is not None]
 
@@ -1583,9 +1807,10 @@ class OnnxCtcOpticalEngine:
                 lexicon_override=lexicon_override,
                 aux_style_logits=aux_style,
                 min_char_conf_out=min_char_confs,
+                max_blank_amb_out=blank_amb_target,
                 aux_styled_out=aux_styled_ids,
             )
-            return idx, updated
+            return idx, _apply_escalated_styles(updated)
 
         if self._coreml_enabled:
             w_axis = 3 if self.meta.input_layout == "NCHW" else 2
@@ -1614,6 +1839,7 @@ class OnnxCtcOpticalEngine:
                 out[idx] = updated
 
         self._last_min_char_confs = min_char_confs
+        self._last_max_blank_ambiguities = max_blank_ambs
         self.last_aux_styled_line_ids = aux_styled_ids
         return [ln for ln in out if ln is not None]
 

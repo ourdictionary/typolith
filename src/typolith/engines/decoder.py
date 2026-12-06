@@ -58,46 +58,84 @@ def ctc_greedy_decode(
     return _greedy_from_probs(probs, alphabet, blank_index, normalize_unicode)
 
 
+def _greedy_from_probs_full(
+    probs: np.ndarray,
+    alphabet: list[str],
+    blank_index: int,
+    normalize_unicode: str,
+) -> tuple[str, float, float, list[float], list[float], float]:
+    if probs.ndim != 2 or probs.shape[0] == 0:
+        return ("", 0.0, 0.0, [], [], 0.0)
+    best_idx = np.argmax(probs, axis=-1)
+    best_prob = np.max(probs, axis=-1)
+
+    t_len = int(best_idx.shape[0])
+    num_classes = int(probs.shape[1])
+    chars: list[str] = []
+    confs: list[float] = []
+    char_confs_raw: list[float] = []
+    char_margins_raw: list[float] = []
+
+    t_idx = 0
+    while t_idx < t_len:
+        cls_idx = int(best_idx[t_idx])
+        run_end = t_idx + 1
+        while run_end < t_len and int(best_idx[run_end]) == cls_idx:
+            run_end += 1
+        if cls_idx != blank_index and 0 <= cls_idx < len(alphabet):
+            token = alphabet[cls_idx]
+            if token:
+                peak_rel = int(np.argmax(best_prob[t_idx:run_end]))
+                peak_t = t_idx + peak_rel
+                peak_prob = float(best_prob[peak_t])
+                if num_classes >= 2:
+                    p2 = float(np.partition(probs[peak_t], -2)[-2])
+                else:
+                    p2 = 0.0
+                margin_12 = float(math.log(max(peak_prob, 1e-12) / max(p2, 1e-12)))
+                chars.append(token)
+                confs.append(peak_prob)
+                for _ch in token:
+                    char_confs_raw.append(peak_prob)
+                    char_margins_raw.append(margin_12)
+        t_idx = run_end
+
+    blank_mask = best_idx == blank_index
+    if 0 <= blank_index < num_classes and bool(np.any(blank_mask)):
+        max_blank_ambiguity = float(np.max(1.0 - probs[blank_mask, blank_index]))
+        max_blank_ambiguity = max(0.0, min(1.0, max_blank_ambiguity))
+    else:
+        max_blank_ambiguity = 0.0
+
+    raw_text = "".join(chars)
+    text, mapped_confs = _map_positions_across_unicode_norm(raw_text, char_confs_raw, normalize_unicode)
+    _, mapped_margins = _map_positions_across_unicode_norm(raw_text, char_margins_raw, normalize_unicode)
+    if not text or not confs:
+        return ("", 0.0, 0.0, [], [], max_blank_ambiguity)
+    mean_conf = float(sum(confs) / len(confs))
+    min_conf = float(min(confs))
+    clamped = [max(0.0, min(1.0, float(c))) for c in mapped_confs]
+    margins_out = [float(m) for m in mapped_margins]
+    return (
+        text,
+        max(0.0, min(1.0, mean_conf)),
+        max(0.0, min(1.0, min_conf)),
+        clamped,
+        margins_out,
+        max_blank_ambiguity,
+    )
+
+
 def _greedy_from_probs_detailed(
     probs: np.ndarray,
     alphabet: list[str],
     blank_index: int,
     normalize_unicode: str,
 ) -> tuple[str, float, float, list[float]]:
-    if probs.ndim != 2 or probs.shape[0] == 0:
-        return ("", 0.0, 0.0, [])
-    best_idx = np.argmax(probs, axis=-1)
-    best_prob = np.max(probs, axis=-1)
-
-    chars: list[str] = []
-    confs: list[float] = []
-    char_confs_raw: list[float] = []
-    prev_idx = -1
-    for t_idx in range(int(best_idx.shape[0])):
-        cls_idx = int(best_idx[t_idx])
-        if cls_idx == blank_index:
-            prev_idx = cls_idx
-            continue
-        if cls_idx == prev_idx:
-            continue
-        prev_idx = cls_idx
-        if 0 <= cls_idx < len(alphabet):
-            token = alphabet[cls_idx]
-            if token:
-                prob_f = float(best_prob[t_idx])
-                chars.append(token)
-                confs.append(prob_f)
-                for _ch in token:
-                    char_confs_raw.append(prob_f)
-
-    raw_text = "".join(chars)
-    text, mapped_confs = _map_positions_across_unicode_norm(raw_text, char_confs_raw, normalize_unicode)
-    if not text or not confs:
-        return ("", 0.0, 0.0, [])
-    mean_conf = float(sum(confs) / len(confs))
-    min_conf = float(min(confs))
-    clamped = [max(0.0, min(1.0, float(c))) for c in mapped_confs]
-    return (text, max(0.0, min(1.0, mean_conf)), max(0.0, min(1.0, min_conf)), clamped)
+    text, mean_conf, min_conf, clamped, _, _ = _greedy_from_probs_full(
+        probs, alphabet, blank_index, normalize_unicode
+    )
+    return (text, mean_conf, min_conf, clamped)
 
 
 def _greedy_from_probs(
@@ -347,6 +385,22 @@ def compute_structural_penalty(
         else:
             seen_marks.clear()
             has_base = not (cat.startswith("Z") or cat.startswith("P") or cat.startswith("C"))
+
+    # Flag multiple combining titlo marks (\u0483) within the same word (including combining marks)
+    word_chars: list[str] = []
+    for ch in text:
+        cat = unicodedata.category(ch)
+        if cat.startswith("L") or cat == "Mn":
+            word_chars.append(ch)
+        elif word_chars:
+            titlo_cnt = unicodedata.normalize("NFD", "".join(word_chars)).count("\u0483")
+            if titlo_cnt > 1:
+                penalty += bad_diacritic_weight * float(titlo_cnt - 1)
+            word_chars.clear()
+    if word_chars:
+        titlo_cnt = unicodedata.normalize("NFD", "".join(word_chars)).count("\u0483")
+        if titlo_cnt > 1:
+            penalty += bad_diacritic_weight * float(titlo_cnt - 1)
 
     return float(penalty)
 
@@ -844,6 +898,8 @@ class DecodeResult(NamedTuple):
     candidates: list[tuple[str, float]]
     greedy_text: str
     structural_penalty: float
+    char_margins: tuple[float, ...] = ()
+    max_blank_ambiguity: float = 0.0
 
 
 def selective_ctc_decode_detailed(
@@ -869,11 +925,12 @@ def selective_ctc_decode_detailed(
     if arr.ndim == 3:
         arr = arr[0]
     if arr.ndim != 2 or arr.shape[0] == 0:
-        return DecodeResult("", 0.0, 0.0, [], [], "", 0.0)
+        return DecodeResult("", 0.0, 0.0, [], [], "", 0.0, (), 0.0)
     probs, log_probs = _to_probs_and_log_probs(arr, temperature=temperature)
-    greedy_text, mean_conf, min_char_conf, char_confs = _greedy_from_probs_detailed(
+    greedy_text, mean_conf, min_char_conf, char_confs, char_margins, max_blank_amb = _greedy_from_probs_full(
         probs, alphabet, blank_index, normalize_unicode
     )
+    margins_t = tuple(char_margins)
     greedy_penalty = compute_structural_penalty(
         greedy_text,
         mixed_script_weight=mixed_script_weight,
@@ -888,6 +945,8 @@ def selective_ctc_decode_detailed(
             [(greedy_text, 0.0)] if greedy_text else [],
             greedy_text,
             greedy_penalty,
+            margins_t,
+            max_blank_amb,
         )
 
     needs_beam_for_checker = bool(force_beam_for_uncertain and min_char_conf < uncertain_char_conf)
@@ -906,6 +965,8 @@ def selective_ctc_decode_detailed(
             [(greedy_text, 0.0)],
             greedy_text,
             greedy_penalty,
+            margins_t,
+            max_blank_amb,
         )
 
     candidates = _ctc_prefix_beam_from_probs(
@@ -926,6 +987,8 @@ def selective_ctc_decode_detailed(
             [(greedy_text, 0.0)] if greedy_text else [],
             greedy_text,
             greedy_penalty,
+            margins_t,
+            max_blank_amb,
         )
 
     best_text = greedy_text
@@ -956,6 +1019,8 @@ def selective_ctc_decode_detailed(
             candidates,
             greedy_text,
             best_penalty if best_text else greedy_penalty,
+            margins_t,
+            max_blank_amb,
         )
     return DecodeResult(
         best_text,
@@ -965,6 +1030,8 @@ def selective_ctc_decode_detailed(
         candidates,
         greedy_text,
         best_penalty,
+        margins_t,
+        max_blank_amb,
     )
 
 

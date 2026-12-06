@@ -1528,6 +1528,7 @@ class TypolithProject:
         use_gpu_chunk_batch = (
             not use_routing
             and optical_engine is not None
+            and getattr(optical_engine, "_student_engine", None) is None
             and bool(getattr(optical_engine, "_has_gpu_ep", False))
             and bool(getattr(optical_engine, "_dynamic_batch", False))
             and len(pages) >= 2
@@ -1552,6 +1553,9 @@ class TypolithProject:
                 char_lm_override = (
                     BlendedCharLM(base_lm, book_lm, book_weight) if base_lm is not None else book_lm
                 )
+            decode_accepts_doc_prior = _accepts_kwarg(
+                optical_engine._decode_logits_to_line, "doc_prior"
+            )
 
             with ThreadPoolExecutor(max_workers=1) as prep_pool, ThreadPoolExecutor(
                 max_workers=1
@@ -1625,6 +1629,8 @@ class TypolithProject:
                                 }
                                 if char_lm_override is not None:
                                     decode_kw["char_lm_override"] = char_lm_override
+                                if decode_accepts_doc_prior:
+                                    decode_kw["doc_prior"] = shared_doc_prior
                                 slot["out_lines"][line_idx] = optical_engine._decode_logits_to_line(
                                     line, lg, **decode_kw
                                 )

@@ -304,6 +304,7 @@ class VisualLexicalChecker:
         import difflib
 
         word_alts: list[dict[str, float]] = [{} for _ in base_words]
+        span_alts: dict[tuple[int, int], dict[str, float]] = {}
         for cand_text, cand_lp in candidates:
             norm_cand = unicodedata.normalize("NFC", cand_text)
             if norm_cand == norm_base:
@@ -332,17 +333,103 @@ class VisualLexicalChecker:
                             prev = word_alts[bw_idx].get(alt)
                             if prev is None or vis_delta > prev:
                                 word_alts[bw_idx][alt] = vis_delta
+                elif tag == "replace" and (i2 - i1) == 1 and (j2 - j1) == 2:
+                    joined = cand_words[j1] + cand_words[j1 + 1]
+                    if _levenshtein(base_words[i1].casefold(), joined.casefold(), 1) <= 1:
+                        alt_span = f"{cand_words[j1]} {cand_words[j1 + 1]}"
+                        bucket = span_alts.setdefault((i1, i2), {})
+                        prev = bucket.get(alt_span)
+                        if prev is None or vis_delta > prev:
+                            bucket[alt_span] = vis_delta
+                elif tag == "replace" and (i2 - i1) == 2 and (j2 - j1) == 1:
+                    gap = norm_base[word_matches[i1].end() : word_matches[i1 + 1].start()]
+                    if gap.strip() == "":
+                        joined = base_words[i1] + base_words[i1 + 1]
+                        if _levenshtein(joined.casefold(), cand_words[j1].casefold(), 1) <= 1:
+                            alt_span = cand_words[j1]
+                            bucket = span_alts.setdefault((i1, i2), {})
+                            prev = bucket.get(alt_span)
+                            if prev is None or vis_delta > prev:
+                                bucket[alt_span] = vis_delta
 
-        if not any(word_alts):
+        if not any(word_alts) and not span_alts:
             return norm_base, []
 
-        chosen_replacements: dict[int, tuple[str, LexicalEditSource, float, float]] = {}
+        # Span replacements map (start_word_idx, end_word_idx) -> (replacement_str, src, vis_delta, gain)
+        chosen_spans: dict[tuple[int, int], tuple[str, LexicalEditSource, float, float]] = {}
+        used_word_indices: set[int] = set()
+
+        for (i1, i2), alts in span_alts.items():
+            if not alts or any(idx in used_word_indices for idx in range(i1, i2)):
+                continue
+            orig_span = norm_base[word_matches[i1].start() : word_matches[i2 - 1].end()]
+            span_start = word_matches[i1].start()
+            span_end = word_matches[i2 - 1].end()
+            orig_parts = [base_words[idx] for idx in range(i1, i2)]
+            if any(len(w) < 2 for w in orig_parts):
+                continue
+            orig_penalty = compute_structural_penalty(orig_span)
+            is_uncertain = orig_penalty > 0.0 or not has_confs or any(
+                float(char_confs[pos]) < self.uncertain_char_conf  # type: ignore[index]
+                for pos in range(span_start, span_end)
+            )
+            if not is_uncertain:
+                continue
+
+            left_ctx = norm_base[max(0, span_start - 8) : span_start]
+            right_ctx = norm_base[span_end : min(len(norm_base), span_end + 8)]
+            orig_lex = sum(self._word_lex_score(w) for w in orig_parts)
+            orig_doc = sum(self._word_doc_score(w) for w in orig_parts)
+            orig_lm = self._word_lm_score(left_ctx, orig_span, right_ctx)
+
+            best_span: tuple[str, LexicalEditSource, float, float] | None = None
+            for alt_raw, vis_delta in alts.items():
+                alt_parts = alt_raw.split()
+                if not alt_parts or any(len(w) < 2 for w in alt_parts):
+                    continue
+                alt_matched = [_match_casing(orig_parts[min(k, len(orig_parts) - 1)], ap) for k, ap in enumerate(alt_parts)]
+                alt_str = " ".join(alt_matched)
+                if alt_str == orig_span:
+                    continue
+                lex_ok = all(self.lexicon is not None and self.lexicon.frequency(w) > 0 for w in alt_matched)
+                doc_ok = all(self.doc_prior is not None and self.doc_prior.bonus(w) > 0.0 for w in alt_matched)
+                if not (lex_ok or doc_ok):
+                    continue
+
+                lex_delta = sum(self._word_lex_score(w) for w in alt_matched) - orig_lex
+                doc_delta = sum(self._word_doc_score(w) for w in alt_matched) - orig_doc
+                lm_delta = self._word_lm_score(left_ctx, alt_str, right_ctx) - orig_lm
+                pen_delta = orig_penalty - compute_structural_penalty(alt_str)
+
+                evidence_sum = max(0.0, lex_delta) + max(0.0, doc_delta) + max(0.0, lm_delta) + max(0.0, pen_delta)
+                if evidence_sum <= 0.25:
+                    continue
+                gain = float(vis_delta) + lex_delta + doc_delta + lm_delta + pen_delta
+                if gain < self.min_score_gain:
+                    continue
+
+                if doc_delta >= lex_delta and doc_delta >= lm_delta and doc_delta > 0.0:
+                    src: LexicalEditSource = "doc_prior"
+                elif lex_delta >= lm_delta and lex_delta > 0.0:
+                    src = "lexicon"
+                else:
+                    src = "lm"
+
+                if best_span is None or gain > best_span[3]:
+                    best_span = (alt_str, src, float(vis_delta), float(gain))
+
+            if best_span is not None:
+                chosen_spans[(i1, i2)] = best_span
+                used_word_indices.update(range(i1, i2))
+
         for w_idx, m in enumerate(word_matches):
+            if w_idx in used_word_indices:
+                continue
             alts = word_alts[w_idx]
             if not alts:
                 continue
             orig_word = m.group(0)
-            if len(orig_word) < 3:
+            if len(orig_word) < 2:
                 continue
             w_start, w_end = m.start(), m.end()
             orig_penalty = compute_structural_penalty(orig_word)
@@ -371,6 +458,11 @@ class VisualLexicalChecker:
                 alt = _match_casing(orig_word, alt_raw)
                 if alt == orig_word:
                     continue
+                if len(orig_word) == 2:
+                    strong_lex = self.lexicon is not None and self.lexicon.frequency(alt) >= 10
+                    strong_doc = self.doc_prior is not None and self.doc_prior.bonus(alt) > 0.5
+                    if not (strong_lex or strong_doc):
+                        continue
                 if _levenshtein(orig_word.casefold(), alt.casefold(), self.max_edit_distance) > self.max_edit_distance:
                     continue
                 alt_marks = _combining_marks_count(alt)
@@ -395,7 +487,7 @@ class VisualLexicalChecker:
                     continue
 
                 if doc_delta >= lex_delta and doc_delta >= lm_delta and doc_delta > 0.0:
-                    src: LexicalEditSource = "doc_prior"
+                    src = "doc_prior"
                 elif lex_delta >= lm_delta and lex_delta > 0.0:
                     src = "lexicon"
                 else:
@@ -405,29 +497,34 @@ class VisualLexicalChecker:
                     best_choice = (alt, src, float(vis_delta), float(gain))
 
             if best_choice is not None:
-                chosen_replacements[w_idx] = best_choice
+                chosen_spans[(w_idx, w_idx + 1)] = best_choice
+                used_word_indices.add(w_idx)
 
-        if not chosen_replacements:
+        if not chosen_spans:
             return norm_base, []
 
+        span_by_start = {start_idx: (end_idx, repl_info) for (start_idx, end_idx), repl_info in chosen_spans.items()}
         out_parts: list[str] = []
         edits: list[LexicalEdit] = []
         cursor = 0
         out_len = 0
-        for w_idx, m in enumerate(word_matches):
-            w_start, w_end = m.start(), m.end()
+        w_idx = 0
+        while w_idx < len(word_matches):
+            m = word_matches[w_idx]
+            w_start = m.start()
             if w_start > cursor:
                 gap = norm_base[cursor:w_start]
                 out_parts.append(gap)
                 out_len += len(gap)
-            orig_word = m.group(0)
-            if w_idx in chosen_replacements:
-                repl, src, vis_delta, gain = chosen_replacements[w_idx]
+            if w_idx in span_by_start:
+                end_idx, (repl, src, vis_delta, gain) = span_by_start[w_idx]
+                span_end = word_matches[end_idx - 1].end()
+                orig_span = norm_base[w_start:span_end]
                 edits.append(
                     LexicalEdit(
                         offset=out_len,
                         length=len(repl),
-                        original=orig_word,
+                        original=orig_span,
                         replacement=repl,
                         source=src,
                         visual_delta=round(vis_delta, 4),
@@ -436,10 +533,14 @@ class VisualLexicalChecker:
                 )
                 out_parts.append(repl)
                 out_len += len(repl)
+                cursor = span_end
+                w_idx = end_idx
             else:
+                orig_word = m.group(0)
                 out_parts.append(orig_word)
                 out_len += len(orig_word)
-            cursor = w_end
+                cursor = m.end()
+                w_idx += 1
 
         if cursor < len(norm_base):
             out_parts.append(norm_base[cursor:])

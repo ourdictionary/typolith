@@ -124,3 +124,33 @@ def test_ctc_align_char_positions_unpads_combines_and_interpolates() -> None:
     assert pos_edited[0] == pos[0]
     assert pos_edited[-1] == pos[-1]
     assert pos_edited[3] < pos_edited[4] < pos_edited[5]
+
+
+def test_peak_frame_confidence_margins_and_blank_ambiguity() -> None:
+    from typolith.engines.decoder import selective_ctc_decode_detailed
+
+    alphabet = ["", "а", "б", "ь"]
+    # Wide char 'а' over 3 frames: blurry edge frames 0.55, 0.62, sharp center 0.96 -> peak conf >= 0.94
+    # Frame 3: blank frame with near-miss hidden deletion candidate 'ь' (P(blank)=0.56, P('ь')=0.42)
+    probs = _make_probs(
+        [
+            {1: 0.55, 2: 0.44},
+            {1: 0.96, 2: 0.03},
+            {1: 0.62, 2: 0.37},
+            {0: 0.56, 3: 0.42},
+            {2: 0.95, 1: 0.04},
+        ],
+        len(alphabet),
+    )
+    dec = selective_ctc_decode_detailed(probs, alphabet, mode="auto")
+    assert dec.text == "аб"
+    assert dec.min_char_conf >= 0.94
+    assert len(dec.char_margins) == 2
+    assert dec.char_margins[0] > 3.0
+    assert dec.max_blank_ambiguity >= 0.40
+
+
+def test_structural_penalty_catches_double_titlo() -> None:
+    assert compute_structural_penalty("Б\u0483г\u0483омыслности") > 0.0
+    assert compute_structural_penalty("Бг\u0483омыслности") == 0.0
+    assert compute_structural_penalty("г\u0483дь бг\u0483ъ") == 0.0

@@ -649,8 +649,8 @@ def test_aux_style_head_skips_redundant_standalone_style_pass(tmp_path: Path, mo
     proj.save_page(pg)
 
     proj.recognize_page("p0001", teacher_onnx, backend="onnx", detect_rubric=False, restore_scan="off")
-    # Student accepted l1 (with aux style head); l2 escalated to teacher (no aux style head)
-    assert proj.last_aux_styled_line_ids == {"l1"}
+    # Student accepted l1 (with aux style head); l2 escalated to teacher and carried over student's aux styles
+    assert proj.last_aux_styled_line_ids == {"l1", "l2"}
 
     calls: list[list[str]] = []
 
@@ -662,8 +662,8 @@ def test_aux_style_head_skips_redundant_standalone_style_pass(tmp_path: Path, mo
     monkeypatch.setattr(style_onnx_mod, "resolve_default_style_model_path", lambda: tmp_path / "fake_style.onnx")
     monkeypatch.setattr(style_onnx_mod, "detect_page_styles_onnx", _fake_detect_page_styles_onnx)
 
-    # Partial skip: only escalated l2 should be sent to standalone style ONNX
-    rep_partial = detect_page_styles(
+    # Full skip: both Student-accepted l1 and escalated l2 carry Student aux styles -> standalone style ONNX skipped
+    rep_auto = detect_page_styles(
         proj,
         "p0001",
         analyze_visual=True,
@@ -672,10 +672,24 @@ def test_aux_style_head_skips_redundant_standalone_style_pass(tmp_path: Path, mo
         use_book_grammar=False,
         skip_visual_line_ids=proj.last_aux_styled_line_ids,
     )
+    assert rep_auto["style_engine"] == "optical_aux"
+    assert calls == []
+
+    # Partial skip: when only l1 is skipped, only l2 goes to standalone style ONNX
+    calls.clear()
+    rep_partial = detect_page_styles(
+        proj,
+        "p0001",
+        analyze_visual=True,
+        apply=False,
+        use_neural=True,
+        use_book_grammar=False,
+        skip_visual_line_ids={"l1"},
+    )
     assert rep_partial["style_engine"] == "optical_aux+onnx"
     assert calls == [["l2"]]
 
-    # Full skip: when every line is covered by aux style head, standalone ONNX is skipped completely
+    # Full explicit skip check
     calls.clear()
     rep_full = detect_page_styles(
         proj,
@@ -688,3 +702,95 @@ def test_aux_style_head_skips_redundant_standalone_style_pass(tmp_path: Path, mo
     )
     assert rep_full["style_engine"] == "optical_aux"
     assert calls == []
+
+
+def test_escalated_line_preserves_student_styles_and_single_dewarp(tmp_path: Path, monkeypatch) -> None:
+    from typolith.engines import optical as optical_mod
+
+    alphabet = ["", "а", "б", "в", "с", "т"]
+    teacher_onnx = tmp_path / "esc_tea.onnx"
+    student_onnx = tmp_path / "esc_tea.student.onnx"
+
+    w_student = _ctc_weights_for_word(alphabet, "абв", scale=0.8)  # low conf -> always escalates
+    w_style = np.array(
+        [
+            [-4.0, 6.0, -4.0],
+            [-4.0, 6.0, -4.0],
+            [6.0, -4.0, -4.0],
+        ],
+        dtype=np.float32,
+    )
+    w_teacher = _ctc_weights_for_word(alphabet, "сат", scale=12.0)
+
+    _build_mean_to_logits_onnx(student_onnx, w_student, aux_weights=w_style)
+    _build_mean_to_logits_onnx(teacher_onnx, w_teacher)
+
+    _write_meta(
+        tmp_path / "esc_tea.student.typolith-model.json",
+        model_id="stu_esc",
+        alphabet=alphabet,
+        input_height=16,
+        channels=1,
+        mean=0.0,
+        std=1.0,
+        prefer_coreml=False,
+        aux_style_labels=["normal", "bold", "italic"],
+    )
+    _write_meta(
+        tmp_path / "esc_tea.typolith-model.json",
+        model_id="tea_esc",
+        alphabet=alphabet,
+        input_height=16,
+        channels=1,
+        mean=0.0,
+        std=1.0,
+        prefer_coreml=False,
+        student_model="esc_tea.student.onnx",
+        student_escalate_mean_conf=0.95,
+    )
+
+    dewarp_calls = 0
+    orig_dewarp = optical_mod.dewarp_baseline_crop
+
+    def _counting_dewarp(img, ln):
+        nonlocal dewarp_calls
+        dewarp_calls += 1
+        return orig_dewarp(img, ln)
+
+    monkeypatch.setattr(optical_mod, "dewarp_baseline_crop", _counting_dewarp)
+
+    img_p = _make_blank_image(tmp_path / "page.png", brightness=255)
+    ln = TextLine(id="l_esc", reading_order=0, baseline=[(4, 24), (124, 24)], polygon=[(0, 0), (128, 0), (128, 30), (0, 30)])
+    eng = OnnxCtcOpticalEngine(teacher_onnx, power_mode="quiet")
+    out = eng.recognize_lines(img_p, [ln], detect_rubric=False, rubric_preprocess="off", restore_scan="off")
+
+    assert dewarp_calls == 1
+    assert out[0].text == "сат"
+    assert eng.last_cascade_stats == {"student_accepted": 0, "teacher_escalated": 1, "total": 1}
+    assert "l_esc" in eng.last_aux_styled_line_ids
+    assert any(sp.kind == "bold" for sp in out[0].styles)
+
+
+def test_lex_checker_space_split_merge_and_two_char_particle() -> None:
+    lex = CompactLexicon({"стояли": 200, "сто": 300, "яли": 150, "ся": 500})
+    checker = VisualLexicalChecker(lexicon=lex, min_score_gain=0.8)
+
+    # 2 -> 1 merge from CTC N-best lattice
+    merged_text, merged_edits = checker.check_line(
+        "сто яли",
+        [0.99, 0.99, 0.99, 0.60, 0.55, 0.99, 0.99],
+        [("сто яли", -2.2), ("стояли", -1.9)],
+    )
+    assert merged_text == "стояли"
+    assert len(merged_edits) == 1
+    assert merged_edits[0].original == "сто яли"
+    assert merged_edits[0].replacement == "стояли"
+
+    # 2-char uncertain word check ("сн" -> "ся")
+    part_text, part_edits = checker.check_line(
+        "сн",
+        [0.98, 0.55],
+        [("сн", -2.0), ("ся", -2.05)],
+    )
+    assert part_text == "ся"
+    assert len(part_edits) == 1
