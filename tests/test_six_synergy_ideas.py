@@ -388,6 +388,23 @@ def test_idea4_smart_pack_domain_profile_and_epoch_lint(tmp_path: Path) -> None:
 
     assert lint_text_for_profile("Исторія дома въ лѣсу.", loaded) == []
 
+    # Calibrated real-text rules: Roman numeral inflections, compound i-stems, and hyphen breaks do not false-positive
+    from typolith.proofread.domain_profile import resolve_domain_profile_key
+
+    assert resolve_domain_profile_key("pre-1918") == "ru_prereform"
+    assert resolve_domain_profile_key("belarusian-hist") == "hsbm_dict"
+    assert resolve_domain_profile_key("polytonic") == "el_polytonic"
+    assert (
+        lint_text_for_profile(
+            "Въ XVII-мъ вѣкѣ начертанъ пятиугольникъ и прин-\nятъ указъ въ ХІХ-мъ столѣтіи.",
+            "pre-1918",
+        )
+        == []
+    )
+    # While genuine missing ъ or modern и+гласная still triggers cleanly
+    still_bad = {iss["rule"] for iss in lint_text_for_profile("история дом", "pre-1918")}
+    assert still_bad == {"prereform_i_before_vowel", "prereform_missing_hard_sign"}
+
     # Church Slavonic linter catches modern ё/э and double titlo
     cu_issues = lint_text_for_profile("тёплый б\u0483г\u0483ъ", "cu-synodal")
     cu_rules = {iss["rule"] for iss in cu_issues}

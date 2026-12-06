@@ -268,8 +268,9 @@ export function GraphemePalette({ scriptProfile, lang = "en", onInsert }: Graphe
           for (const ch of grp.chars ?? []) {
             if (!ch.char || seen.has(ch.char)) continue;
             seen.add(ch.char);
+            const isCombiningMark = /^\p{Mn}/u.test(ch.char);
             merged.push({
-              label: ch.char,
+              label: isCombiningMark ? `\u25cc${ch.char}` : ch.char,
               insert: ch.char,
               title: ch.label || ch.char,
               titleEn: ch.label || ch.char,

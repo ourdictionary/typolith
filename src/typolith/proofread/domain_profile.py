@@ -287,27 +287,49 @@ _PROFILE_ALIASES: dict[str, str] = {
     "ru-prereform": "ru_prereform",
     "prereform": "ru_prereform",
     "ru-old": "ru_prereform",
+    "pre-1918": "ru_prereform",
+    "pre_1918": "ru_prereform",
     "hsbm": "hsbm_dict",
     "hsbm_dict": "hsbm_dict",
     "hsbm-dict": "hsbm_dict",
+    "belarusian-hist": "hsbm_dict",
+    "belarusian_hist": "hsbm_dict",
     "be-old": "hsbm_dict",
     "el": "el_polytonic",
     "grc": "el_polytonic",
     "el_polytonic": "el_polytonic",
     "el-polytonic": "el_polytonic",
+    "polytonic": "el_polytonic",
 }
 
 _PREREFORM_I_EXCEPTIONS_RE = re.compile(
-    r"^(миро|мирск|сине|наи|переи|прии|прио|приу|полуи|воин)", re.IGNORECASE
+    r"^(миро|мирск|сине|наи|переи|прии|прио|приу|полуи|воин|триипостас"
+    r"|пяти[аеоуяю]|шести[аеоуяю]|семи[аеоуяю]|восьми[аеоуяю]|девяти[аеоуяю]|десяти[аеоуяю])",
+    re.IGNORECASE,
 )
 _PREREFORM_HARD_CONSONANTS = set("бвгдзклмнпрстфхц")
 _PREREFORM_FINAL_ALLOWED_BARE = {
     "без", "в", "во", "до", "за", "из", "к", "ко", "над", "об", "от", "по",
     "под", "пред", "при", "про", "с", "со", "у", "чрез", "или", "но", "да",
     "а", "и", "о", "же", "ли", "бы", "не", "ни", "он", "онъ", "мы", "вы",
-    "ты", "онъ", "год", "г", "стр", "гл", "ст", "т", "св", "им", "см",
+    "ты", "год", "г", "стр", "гл", "ст", "т", "св", "им", "см",
 }
 _LATIN_LOOKALIKE_RE = re.compile(r"[aeopcxiyAEOPCXMTHBK]")
+_ROMAN_NUMERAL_RE = re.compile(r"^[IVXLCDM]+$")
+
+
+def _is_roman_numeral_inflection(tok: str) -> bool:
+    """Return True for valid Roman numerals with Cyrillic inflection suffix like `XVII-мъ` or `XIX-го`."""
+    if "-" not in tok:
+        return False
+    parts = [p for p in tok.split("-") if p]
+    if len(parts) < 2 or not _ROMAN_NUMERAL_RE.match(parts[0]):
+        return False
+    for tail in parts[1:]:
+        tail_has_lat = any("LATIN" in unicodedata.name(c, "") for c in tail if c.isalpha())
+        if tail_has_lat:
+            return False
+    return True
 
 
 def resolve_domain_profile_key(script_profile: str | None) -> str:
@@ -317,9 +339,9 @@ def resolve_domain_profile_key(script_profile: str | None) -> str:
         return _PROFILE_ALIASES[raw]
     if "prenikon" in raw or "donikon" in raw:
         return "cu_prenikon"
-    if "prereform" in raw:
+    if "prereform" in raw or "1918" in raw:
         return "ru_prereform"
-    if "hsbm" in raw:
+    if "hsbm" in raw or "belarus" in raw:
         return "hsbm_dict"
     if "greek" in raw or "polytonic" in raw or raw.startswith("el"):
         return "el_polytonic"
@@ -475,7 +497,7 @@ def lint_text_for_profile(
         has_cyr = any("CYRILLIC" in unicodedata.name(c, "") for c in tok if c.isalpha())
         has_lat = any("LATIN" in unicodedata.name(c, "") for c in tok if c.isalpha())
 
-        if has_cyr and has_lat and _LATIN_LOOKALIKE_RE.search(tok):
+        if has_cyr and has_lat and _LATIN_LOOKALIKE_RE.search(tok) and not _is_roman_numeral_inflection(tok):
             issues.append(
                 {
                     "offset": start,
@@ -520,7 +542,7 @@ def lint_text_for_profile(
 
         tok_low = unicodedata.normalize("NFC", tok.lower())
         tok_plain = _COMBINING_MARKS_RE.sub("", tok_low)
-        trailing_dot = end < n and text[end] == "."
+        trailing_break = end < n and text[end] in (".", "-", "\u2010", "\u2011", "\u00ac")
 
         if pid == "ru_prereform" and has_cyr and not has_lat:
             m_iv = re.search(r"и([аеёиоуыэюяѣй])", tok_plain)
@@ -540,7 +562,7 @@ def lint_text_for_profile(
                 )
 
             if (
-                not trailing_dot
+                not trailing_break
                 and len(tok_plain) >= 3
                 and tok_plain[-1] in _PREREFORM_HARD_CONSONANTS
                 and tok_plain not in _PREREFORM_FINAL_ALLOWED_BARE

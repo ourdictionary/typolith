@@ -560,6 +560,8 @@ body,
   left: 0;
   min-width: 280px;
   max-width: calc(100vw - 24px);
+  max-height: calc(100vh - 76px);
+  overflow-y: auto;
   background: var(--surface-panel);
   border: 1px solid var(--border-strong);
   border-radius: 10px;
@@ -3050,13 +3052,23 @@ button:disabled {
 
 .export-card {
   text-align: left;
-  padding: 10px 12px;
+  padding: 8px 10px;
   border: 1px solid var(--border-subtle);
   background: var(--surface-subtle);
   border-radius: var(--radius-md);
   display: flex;
   flex-direction: column;
   gap: 4px;
+}
+
+.modal-body > .modal-actions-row {
+  position: sticky;
+  bottom: -16px;
+  background: var(--surface-panel);
+  padding: 10px 0 4px;
+  margin-top: auto;
+  border-top: 1px solid var(--border-subtle);
+  z-index: 2;
 }
 
 .export-card:hover {

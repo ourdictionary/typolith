@@ -423,7 +423,7 @@ export function WordClustersModal({
           </div>
         </div>
 
-        {data && (
+        {filterMode !== "disputed" && data && (
           <div className="clusters-stats-bar mono-num">
             <span>
               {t.clustersTotalWords}: {data.unique_words} · {t.clustersTotalTokens}:{" "}
