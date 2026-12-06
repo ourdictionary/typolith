@@ -27,6 +27,7 @@ from pydantic import BaseModel, Field
 from typolith.engines.base import OpticalEngine
 from typolith.engines.cascade_12in1 import (
     BidirAedRescorer,
+    BookRidgeHeadAdapter,
     MondrianConformalGate,
     align_tier1_words,
     decode_ctc_word_metrics,
@@ -922,6 +923,15 @@ class OnnxCtcOpticalEngine:
         self._conformal_gate: MondrianConformalGate | None = None
         self._last_min_char_confs: dict[str, float] = {}
         self._last_max_blank_ambiguities: dict[str, float] = {}
+        book_adapt_env = os.environ.get("TYPOLITH_BOOK_ADAPT", "1").strip().lower()
+        self._book_adapter: BookRidgeHeadAdapter | None = (
+            BookRidgeHeadAdapter(
+                vocab_size=len(self.meta.alphabet),
+                blank_index=self.meta.blank_index,
+            )
+            if (self.has_enc_feat_output and book_adapt_env not in {"0", "false", "off"})
+            else None
+        )
         cascade_env = os.environ.get("TYPOLITH_CASCADE_MODE", "").strip().lower()
         if _allow_student and cascade_env not in {"off", "0", "false"}:
             stu_path = resolve_companion_student_path(resolved_model, self.meta)
@@ -1136,6 +1146,51 @@ class OnnxCtcOpticalEngine:
             enc_feat = np.asarray(outs[1], dtype=np.float32) if len(outs) >= 2 else None
             return logits, enc_feat
         return self._run_logits(tensor), None
+
+    @property
+    def book_adapter(self) -> BookRidgeHeadAdapter | None:
+        """Optional zero-gradient analytical book adapter backed by Teacher ``enc_feat``."""
+        return self._book_adapter
+
+    def reset_book_adapter(self) -> None:
+        """Reset accumulated book adaptation statistics when switching books."""
+        if self._book_adapter is not None:
+            self._book_adapter.reset()
+
+    def observe_verified_crop(
+        self,
+        crop: Image.Image,
+        verified_text: str,
+        *,
+        weight: float = 4.0,
+        rubric_preprocess: Literal["auto", "off", "cinnabar"] = "auto",
+        normalize_dark: bool = False,
+        restore_scan: RestoreMode = "off",
+    ) -> int:
+        """Feed one human-verified line crop into the analytical book adapter and recompute."""
+        if self._book_adapter is None or not verified_text.strip():
+            return 0
+        ten = self._prepare_tensor(
+            crop,
+            rubric_preprocess=rubric_preprocess,
+            normalize_dark=normalize_dark,
+            restore_scan=restore_scan,
+        )
+        raw_logits, enc_feat = self._run_teacher_with_enc(ten)
+        if enc_feat is None:
+            return 0
+        observed = self._book_adapter.observe_ctc_aligned(
+            enc_feat,
+            raw_logits,
+            text=verified_text,
+            alphabet=self.meta.alphabet,
+            normalize_unicode=self.meta.normalize_unicode,
+            weight=weight,
+            is_verified=True,
+        )
+        if observed > 0:
+            self._book_adapter.recompute()
+        return observed
 
     def _collect_raw_outputs_for_crops(
         self,
@@ -1394,7 +1449,12 @@ class OnnxCtcOpticalEngine:
                     normalize_dark=normalize_dark,
                     restore_scan=restore_scan,
                 )
-                tea_w_lg, tea_w_enc = self._run_teacher_with_enc(win_ten)
+                tea_w_lg_raw, tea_w_enc = self._run_teacher_with_enc(win_ten)
+                tea_w_lg = (
+                    self._book_adapter.adapt_logits(tea_w_enc, tea_w_lg_raw)
+                    if (self._book_adapter is not None and tea_w_enc is not None)
+                    else tea_w_lg_raw
+                )
                 tea_w_dec = decode_ctc_word_metrics(
                     tea_w_lg,
                     self.meta.alphabet,
@@ -1502,6 +1562,17 @@ class OnnxCtcOpticalEngine:
                 if not span_ok:
                     crc_flagged_spans += 1
                     line_crc_flagged = True
+                elif (
+                    self._book_adapter is not None
+                    and tea_w_enc is not None
+                    and tea_win_cc >= 0.92
+                ):
+                    self._book_adapter.observe_ctc_aligned(
+                        tea_w_enc,
+                        tea_w_lg_raw,
+                        min_frame_prob=0.92,
+                        weight=1.0,
+                    )
                 pred_words.append(pred_center)
                 span_confs.append(tea_win_cc if tea_win_cc > 0.0 else float(sp["stu_cc"]))
 
@@ -1616,6 +1687,7 @@ class OnnxCtcOpticalEngine:
                 doc_prior.observe_line(line_text, mean_conf, min_ch_conf, verified=False)
             out[orig_idx] = updated
 
+        adapter_stats = self._book_adapter.stats() if self._book_adapter is not None else None
         self.last_cascade_stats = {
             "student_accepted": accepted_cnt,
             "teacher_escalated": escalated_lines,
@@ -1624,6 +1696,8 @@ class OnnxCtcOpticalEngine:
             "stratum_b_spans": stratum_b_spans,
             "crc_flagged_spans": crc_flagged_spans,
             "crc_flagged_lines": crc_flagged_lines,
+            "book_adapter_frames": int(adapter_stats["total_frames"]) if adapter_stats is not None else 0,
+            "book_adapter_ready": int(bool(adapter_stats["ready"])) if adapter_stats is not None else 0,
         }
         self._last_min_char_confs = min_char_confs
         self._last_max_blank_ambiguities = max_blank_ambs

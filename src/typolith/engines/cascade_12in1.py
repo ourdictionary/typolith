@@ -8,6 +8,7 @@ Provides zero-PyTorch NumPy/ONNX Runtime implementations of:
 - 1-pass shared-weight bidirectional L2R+R2L discriminative AED arbiter
 - 2-stratum Mondrian conformal gate (Clopper-Pearson calibrated)
 - Book-level visual prototype bank and cross-page retro-pass proposals
+- Gradient-free analytical Ridge head book adaptation (BookRidgeHeadAdapter)
 """
 
 from __future__ import annotations
@@ -858,3 +859,356 @@ def run_book_retro_pass(
                 item["proto_delta"] = round(float(deltas[0]), 4)
         proposals.append(item)
     return proposals
+
+
+def _ctc_forced_align_frames(
+    log_probs: np.ndarray,
+    target_ids: list[int],
+    blank_index: int = 0,
+) -> np.ndarray | None:
+    """Monotonic Viterbi CTC forced alignment returning per-frame class IDs."""
+    lp = np.asarray(log_probs, dtype=np.float64)
+    if lp.ndim != 2 or not target_ids:
+        return None
+    t_len, vocab = lp.shape
+    if t_len < len(target_ids):
+        return None
+    for cid in target_ids:
+        if cid < 0 or cid >= vocab:
+            return None
+
+    ext: list[int] = [blank_index]
+    for cid in target_ids:
+        ext.append(int(cid))
+        ext.append(blank_index)
+    s_len = len(ext)
+
+    dp = np.full((t_len, s_len), -1e12, dtype=np.float64)
+    bp = np.zeros((t_len, s_len), dtype=np.int64)
+    dp[0, 0] = lp[0, blank_index]
+    bp[0, 0] = 0
+    if s_len > 1:
+        dp[0, 1] = lp[0, ext[1]]
+        bp[0, 1] = 1
+
+    for t in range(1, t_len):
+        prev_row = dp[t - 1]
+        best_prev = prev_row.copy()
+        best_idx = np.arange(s_len, dtype=np.int64)
+
+        cand1 = prev_row[:-1]
+        mask1 = cand1 > best_prev[1:]
+        best_prev[1:] = np.where(mask1, cand1, best_prev[1:])
+        best_idx[1:] = np.where(mask1, np.arange(s_len - 1, dtype=np.int64), best_idx[1:])
+
+        for s in range(2, s_len):
+            if ext[s] != blank_index and ext[s] != ext[s - 2]:
+                if prev_row[s - 2] > best_prev[s]:
+                    best_prev[s] = prev_row[s - 2]
+                    best_idx[s] = s - 2
+
+        emit = np.array([lp[t, ext[s]] for s in range(s_len)], dtype=np.float64)
+        dp[t] = best_prev + emit
+        bp[t] = best_idx
+
+    cur = s_len - 1
+    if s_len >= 2 and dp[t_len - 1, s_len - 2] > dp[t_len - 1, s_len - 1]:
+        cur = s_len - 2
+    if dp[t_len - 1, cur] <= -1e11:
+        return None
+
+    aligned = np.empty((t_len,), dtype=np.int64)
+    for t in range(t_len - 1, -1, -1):
+        aligned[t] = ext[cur]
+        cur = int(bp[t, cur])
+    return aligned
+
+
+class BookRidgeHeadAdapter:
+    """Gradient-free analytical Ridge residual readout over Teacher encoder features.
+
+    Incrementally accumulates sufficient statistics `(X^T X, X^T R)` from confident
+    agreed words and verified user lines without PyTorch or GPU, solving an exact
+    closed-form Ridge adjustment with rare-class collapse protection.
+    """
+
+    def __init__(
+        self,
+        vocab_size: int,
+        *,
+        blank_index: int = 0,
+        ridge_lambda: float = 25.0,
+        min_total_frames: int = 64,
+        min_class_frames: int = 4,
+        blend_alpha: float = 0.30,
+        residual_gain: float = 4.0,
+        max_delta: float = 3.5,
+        blank_weight_ratio: float = 0.20,
+    ) -> None:
+        self.vocab_size = max(2, int(vocab_size))
+        self.blank_index = int(blank_index)
+        self.ridge_lambda = max(1e-3, float(ridge_lambda))
+        self.min_total_frames = max(1, int(min_total_frames))
+        self.min_class_frames = max(1, int(min_class_frames))
+        self.blend_alpha = float(max(0.0, min(1.0, blend_alpha)))
+        self.residual_gain = float(residual_gain)
+        self.max_delta = max(0.1, float(max_delta))
+        self.blank_weight_ratio = max(0.0, min(1.0, float(blank_weight_ratio)))
+
+        self._feat_dim: int | None = None
+        self._xtx: np.ndarray | None = None
+        self._xty: np.ndarray | None = None
+        self._class_counts = np.zeros((self.vocab_size,), dtype=np.int64)
+        self._total_frames = 0
+        self._verified_frames = 0
+        self._recomputes = 0
+        self._active_classes = 0
+        self._weights: np.ndarray | None = None
+        self._dirty = False
+
+    def reset(self) -> None:
+        """Clear all book-specific accumulated statistics and fitted head weights."""
+        self._feat_dim = None
+        self._xtx = None
+        self._xty = None
+        self._class_counts.fill(0)
+        self._total_frames = 0
+        self._verified_frames = 0
+        self._recomputes = 0
+        self._active_classes = 0
+        self._weights = None
+        self._dirty = False
+
+    @property
+    def is_ready(self) -> bool:
+        return (
+            self._weights is not None
+            and self._total_frames >= self.min_total_frames
+            and self._active_classes > 0
+        )
+
+    @staticmethod
+    def _flatten_feat(enc_feat: np.ndarray) -> np.ndarray:
+        arr = np.asarray(enc_feat, dtype=np.float64)
+        if arr.ndim == 3:
+            arr = arr.reshape(-1, arr.shape[-1])
+        elif arr.ndim != 2:
+            raise ValueError(f"Expected 2D or 3D enc_feat, got shape {arr.shape}")
+        return arr
+
+    def observe_frames(
+        self,
+        enc_feat: np.ndarray,
+        class_ids: np.ndarray,
+        *,
+        base_logits: np.ndarray | None = None,
+        weight: float = 1.0,
+        is_verified: bool = False,
+    ) -> int:
+        """Accumulate normal-equation statistics `(X^T W X, X^T W R)` for labeled frames."""
+        if weight <= 0.0:
+            return 0
+        feat_2d = self._flatten_feat(enc_feat)
+        cls_arr = np.asarray(class_ids, dtype=np.int64).reshape(-1)
+        if feat_2d.shape[0] != cls_arr.shape[0] or feat_2d.shape[0] == 0:
+            return 0
+
+        valid = (cls_arr >= 0) & (cls_arr < self.vocab_size)
+        if not bool(np.any(valid)):
+            return 0
+        feat_2d = feat_2d[valid]
+        cls_arr = cls_arr[valid]
+        n_frames, feat_dim = feat_2d.shape
+
+        if self._feat_dim is None:
+            self._feat_dim = feat_dim
+            self._xtx = np.zeros((feat_dim + 1, feat_dim + 1), dtype=np.float64)
+            self._xty = np.zeros((feat_dim + 1, self.vocab_size), dtype=np.float64)
+        elif self._feat_dim != feat_dim:
+            return 0
+
+        x_aug = np.empty((n_frames, feat_dim + 1), dtype=np.float64)
+        x_aug[:, :feat_dim] = feat_2d
+        x_aug[:, feat_dim] = 1.0
+
+        targets = np.zeros((n_frames, self.vocab_size), dtype=np.float64)
+        targets[np.arange(n_frames), cls_arr] = 1.0
+        if base_logits is not None:
+            lg = np.asarray(base_logits, dtype=np.float32)
+            if lg.ndim == 3:
+                lg = lg.reshape(-1, lg.shape[-1])
+            if lg.shape == (cls_arr.shape[0] if bool(np.all(valid)) else valid.shape[0], self.vocab_size):
+                lg_valid = lg[valid] if not bool(np.all(valid)) else lg
+                probs, _ = _to_probs_and_log_probs(lg_valid, temperature=1.0)
+                residual = self.residual_gain * (targets - probs.astype(np.float64))
+            else:
+                residual = self.residual_gain * (targets - (1.0 / float(self.vocab_size)))
+        else:
+            residual = self.residual_gain * (targets - (1.0 / float(self.vocab_size)))
+
+        w_vec = np.where(
+            cls_arr == self.blank_index,
+            float(weight) * self.blank_weight_ratio,
+            float(weight),
+        )
+        xw = x_aug * w_vec[:, None]
+        assert self._xtx is not None and self._xty is not None
+        self._xtx += xw.T @ x_aug
+        self._xty += xw.T @ residual
+
+        np.add.at(self._class_counts, cls_arr, 1)
+        self._total_frames += n_frames
+        if is_verified:
+            self._verified_frames += n_frames
+        self._dirty = True
+        return n_frames
+
+    @staticmethod
+    def _encode_text_for_alphabet(
+        text: str,
+        alphabet: list[str],
+        *,
+        blank_index: int = 0,
+        normalize_unicode: str = "NFC",
+    ) -> list[int]:
+        char_to_idx: dict[str, int] = {}
+        for idx, tok in enumerate(alphabet):
+            if idx != blank_index and tok:
+                char_to_idx.setdefault(tok, idx)
+        for norm_form in (normalize_unicode, "NFD", "NFC"):
+            cand = unicodedata.normalize(norm_form, text or "")
+            ids = [char_to_idx[ch] for ch in cand if ch in char_to_idx]
+            if len(ids) == len(cand) and ids:
+                return ids
+        fallback = unicodedata.normalize(normalize_unicode, text or "")
+        return [char_to_idx[ch] for ch in fallback if ch in char_to_idx]
+
+    def observe_ctc_aligned(
+        self,
+        enc_feat: np.ndarray,
+        base_logits: np.ndarray,
+        *,
+        text: str | None = None,
+        alphabet: list[str] | None = None,
+        normalize_unicode: str = "NFC",
+        min_frame_prob: float = 0.88,
+        weight: float = 1.0,
+        is_verified: bool = False,
+    ) -> int:
+        """Observe frames using CTC forced alignment when ``text`` is given, else high-confidence frames."""
+        feat_2d = self._flatten_feat(enc_feat)
+        lg_2d = np.asarray(base_logits, dtype=np.float32)
+        if lg_2d.ndim == 3:
+            lg_2d = lg_2d[0]
+        if (
+            lg_2d.ndim != 2
+            or lg_2d.shape[0] != feat_2d.shape[0]
+            or lg_2d.shape[1] != self.vocab_size
+        ):
+            return 0
+
+        probs, log_probs = _to_probs_and_log_probs(lg_2d, temperature=1.0)
+        if text is not None and alphabet is not None:
+            target_ids = self._encode_text_for_alphabet(
+                text,
+                alphabet,
+                blank_index=self.blank_index,
+                normalize_unicode=normalize_unicode,
+            )
+            aligned = _ctc_forced_align_frames(log_probs, target_ids, blank_index=self.blank_index)
+            if aligned is None:
+                return 0
+            return self.observe_frames(
+                feat_2d,
+                aligned,
+                base_logits=lg_2d,
+                weight=weight,
+                is_verified=is_verified,
+            )
+
+        best_idx = np.argmax(probs, axis=-1)
+        best_p = np.max(probs, axis=-1)
+        keep = best_p >= float(min_frame_prob)
+        if not bool(np.any(keep)):
+            return 0
+        return self.observe_frames(
+            feat_2d[keep],
+            best_idx[keep],
+            base_logits=lg_2d[keep],
+            weight=weight,
+            is_verified=is_verified,
+        )
+
+    def recompute(self) -> bool:
+        """Solve the regularized closed-form Ridge system in pure float64 NumPy."""
+        if self._xtx is None or self._xty is None or self._feat_dim is None:
+            return False
+        if self._total_frames < self.min_total_frames:
+            return False
+
+        d_aug = self._feat_dim + 1
+        reg = np.eye(d_aug, dtype=np.float64) * self.ridge_lambda
+        reg[-1, -1] = 1e-3  # Keep bias minimally regularized.
+        w_mat = np.linalg.solve(self._xtx + reg, self._xty)
+
+        active_mask = self._class_counts >= self.min_class_frames
+        if not bool(np.any(active_mask)):
+            self._weights = None
+            self._active_classes = 0
+            self._dirty = False
+            return False
+
+        w_mat[:, ~active_mask] = 0.0
+        self._weights = w_mat.astype(np.float32)
+        self._active_classes = int(np.sum(active_mask))
+        self._dirty = False
+        self._recomputes += 1
+        return True
+
+    def adapt_logits(
+        self,
+        enc_feat: np.ndarray,
+        base_logits: np.ndarray,
+        *,
+        alpha: float | None = None,
+    ) -> np.ndarray:
+        """Apply bounded analytical Ridge correction to Teacher logits when ready."""
+        if self._dirty and self._total_frames >= self.min_total_frames:
+            self.recompute()
+        if not self.is_ready or self._weights is None:
+            return base_logits
+
+        eff_alpha = self.blend_alpha if alpha is None else float(max(0.0, min(1.0, alpha)))
+        if eff_alpha <= 0.0:
+            return base_logits
+
+        lg = np.asarray(base_logits, dtype=np.float32)
+        feat = np.asarray(enc_feat, dtype=np.float32)
+        squeeze_out = False
+        if lg.ndim == 2:
+            lg_3d = lg[None, :, :]
+            squeeze_out = True
+        else:
+            lg_3d = lg
+        feat_3d = feat[None, :, :] if feat.ndim == 2 else feat
+        if feat_3d.shape[:2] != lg_3d.shape[:2] or feat_3d.shape[2] != self._feat_dim:
+            return base_logits
+
+        flat_f = feat_3d.reshape(-1, feat_3d.shape[2])
+        x_aug = np.empty((flat_f.shape[0], flat_f.shape[1] + 1), dtype=np.float32)
+        x_aug[:, : flat_f.shape[1]] = flat_f
+        x_aug[:, flat_f.shape[1]] = 1.0
+        delta = np.clip(x_aug @ self._weights, -self.max_delta, self.max_delta)
+        adapted = (lg_3d + np.float32(eff_alpha) * delta.reshape(lg_3d.shape)).astype(np.float32)
+        return adapted[0] if squeeze_out else adapted
+
+    def stats(self) -> dict[str, Any]:
+        """Return lightweight runtime telemetry for tests and cascade summaries."""
+        return {
+            "ready": self.is_ready,
+            "total_frames": self._total_frames,
+            "verified_frames": self._verified_frames,
+            "active_classes": self._active_classes,
+            "recomputes": self._recomputes,
+            "feat_dim": self._feat_dim,
+        }

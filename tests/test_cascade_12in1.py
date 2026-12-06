@@ -13,6 +13,7 @@ from PIL import Image
 
 from typolith.engines.base import OpenAIVLMConfig
 from typolith.engines.cascade_12in1 import (
+    BookRidgeHeadAdapter,
     BookVisualPrototypeBank,
     MondrianConformalGate,
     align_tier1_words,
@@ -484,3 +485,108 @@ def test_12in1_full_cascade_onnx_e2e(tmp_path: Path, monkeypatch: pytest.MonkeyP
     monkeypatch.setenv("TYPOLITH_CASCADE_MODE", "off")
     eng_off = OnnxCtcOpticalEngine(tmp_path / "m.onnx", power_mode="quiet")
     assert eng_off._student_engine is None and eng_off._skeptic_engine is None
+
+
+def test_book_ridge_adapter_domain_shift_anti_collapse_and_speed() -> None:
+    import time
+
+    rng = np.random.default_rng(20261206)
+    vocab = 8
+    dim = 224
+    # Simulate domain shift: class 1 and class 2 look swapped in base logits, while enc_feat cleanly separates them.
+    adapter = BookRidgeHeadAdapter(
+        vocab_size=vocab,
+        blank_index=0,
+        ridge_lambda=10.0,
+        min_total_frames=20,
+        min_class_frames=4,
+        blend_alpha=0.35,
+        residual_gain=6.0,
+    )
+    feat_small = rng.normal(0.0, 0.1, size=(12, dim)).astype(np.float32)
+    cls_small = np.array([1] * 6 + [2] * 6, dtype=np.int64)
+    logits_wrong = np.full((12, vocab), -4.0, dtype=np.float32)
+    logits_wrong[:6, 1] = -0.8
+    logits_wrong[:6, 2] = 0.4  # mistakenly favors class 2 over class 1 (realistic 1.2 confusion margin)
+    logits_wrong[6:, 2] = -0.8
+    logits_wrong[6:, 1] = 0.4  # mistakenly favors class 1 over class 2
+    assert adapter.observe_frames(feat_small, cls_small, base_logits=logits_wrong) == 12
+    assert adapter.recompute() is False  # Below min_total_frames guard
+
+    # Construct orthogonal signals in enc_feat for class 1 (+e0) and class 2 (+e1), plus 2 rare frames of class 3 (< min_class_frames)
+    feat_tr = rng.normal(0.0, 0.05, size=(62, dim)).astype(np.float32)
+    feat_tr[:30, 0] += 2.0
+    feat_tr[30:60, 1] += 2.0
+    feat_tr[60:62, 2] += 2.0
+    cls_tr = np.array([1] * 30 + [2] * 30 + [3] * 2, dtype=np.int64)
+    logits_tr = np.full((62, vocab), -4.0, dtype=np.float32)
+    logits_tr[:30, 1] = -0.8
+    logits_tr[:30, 2] = 0.4
+    logits_tr[30:60, 2] = -0.8
+    logits_tr[30:60, 1] = 0.4
+    logits_tr[60:62, 1] = 0.4
+
+    # CTC forced-alignment verified update test
+    seq_logits = np.full((8, vocab), -2.0, dtype=np.float32)
+    seq_logits[:, 0] = -0.5
+    seq_feat = rng.normal(0.0, 0.05, size=(8, dim)).astype(np.float32)
+    seq_feat[1:3, 0] += 2.0
+    seq_feat[5:7, 1] += 2.0
+    obs_ver = adapter.observe_ctc_aligned(
+        seq_feat,
+        seq_logits,
+        text="аб",
+        alphabet=["", "а", "б", "в", "г", "д", "е", " "],
+        weight=3.0,
+        is_verified=True,
+    )
+    assert obs_ver == 8
+    adapter.observe_frames(feat_tr, cls_tr, base_logits=logits_tr)
+
+    t0 = time.perf_counter()
+    assert adapter.recompute() is True
+    solve_sec = time.perf_counter() - t0
+    assert solve_sec < 0.20
+
+    # Rare class 3 must remain strictly masked out (zero delta column)
+    assert adapter._weights is not None
+    assert np.allclose(adapter._weights[:, 3], 0.0)
+
+    # New shifted samples should flip cleanly from wrong class to true class after adaptation
+    adapted = adapter.adapt_logits(feat_tr[:60], logits_tr[:60])
+    assert int(np.sum(np.argmax(adapted[:30], axis=-1) == 1)) == 30
+    assert int(np.sum(np.argmax(adapted[30:60], axis=-1) == 2)) == 30
+    assert adapter.stats()["verified_frames"] == 8
+
+
+def test_12in1_engine_book_adapter_verified_update_e2e(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pytest.importorskip("onnx")
+    monkeypatch.setenv("TYPOLITH_ONNX_USE_COREML", "0")
+    monkeypatch.setenv("TYPOLITH_BOOK_ADAPT", "1")
+    alphabet = ["", "а", "б", " "]
+    _build_ctc_onnx(tmp_path / "m.onnx", [1, 0, 3, 2, 0, 0], vocab=len(alphabet), with_enc_feat=True)
+    (tmp_path / "m.typolith-model.json").write_text(
+        json.dumps(
+            {
+                "model_id": "m_book",
+                "alphabet": alphabet,
+                "blank_index": 0,
+                "input_height": 16,
+                "channels": 1,
+                "pad_x": 4,
+                "width_multiple": 4,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    eng = OnnxCtcOpticalEngine(tmp_path / "m.onnx", power_mode="normal")
+    assert eng.book_adapter is not None
+    crop = Image.new("RGB", (64, 16), (242, 240, 235))
+    obs = eng.observe_verified_crop(crop, "а б")
+    assert obs > 0
+    assert eng.book_adapter.stats()["verified_frames"] == obs
+    eng.reset_book_adapter()
+    assert eng.book_adapter.stats()["total_frames"] == 0
