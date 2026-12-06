@@ -64,6 +64,27 @@ class OnnxModelMeta(BaseModel):
     pad_y: int = Field(default=0, ge=0)
     pad_value: float | None = None
     width_multiple: int = Field(default=1, ge=1)
+    temperature: float = Field(default=1.0, gt=0.0)
+    preferred_batch_size: int | None = Field(default=None, ge=1)
+    prefer_coreml: bool | None = None
+
+
+_COREML_UNFRIENDLY_OPS = frozenset(
+    {"Attention", "MultiHeadAttention", "Softmax", "LogSoftmax", "LSTM", "GRU"}
+)
+_GPU_DEFAULT_BATCH_SIZE = 8
+_MAX_BATCH_SIZE = 64
+
+
+def _onnx_has_coreml_unfriendly_ops(model_path: Path) -> bool:
+    """Return True when the graph has Attention/Softmax/LSTM/GRU ops that fall back to CPU on CoreML."""
+    try:
+        import onnx
+
+        model = onnx.load(str(model_path), load_external_data=False)
+        return any(node.op_type in _COREML_UNFRIENDLY_OPS for node in model.graph.node)
+    except Exception:
+        return False
 
 
 COREML_WIDTH_BUCKETS: tuple[int, ...] = (256, 384, 512, 640, 768, 1024, 1280, 1536, 1664, 1792, 2048)
@@ -670,9 +691,22 @@ class OnnxCtcOpticalEngine:
                     coreml_mode == "auto"
                     and sys.platform == "darwin"
                     and st.st_size >= _COREML_MIN_AUTO_MODEL_BYTES
+                    and (
+                        self.meta.prefer_coreml is True
+                        or (
+                            self.meta.prefer_coreml is None
+                            and not _onnx_has_coreml_unfriendly_ops(resolved_model)
+                        )
+                    )
                 )
             )
         )
+        self._has_gpu_ep = has_gpu_ep
+        inp_shape = list(self.session.get_inputs()[0].shape)
+        self._dynamic_batch = bool(inp_shape) and (
+            inp_shape[0] is None or isinstance(inp_shape[0], str)
+        )
+        self._batch_rejected = False
         self._model_sha16: str | None = None
         self._coreml_init_lock = threading.Lock()
         self._coreml_batch_size = _resolve_coreml_batch_size()
@@ -810,6 +844,68 @@ class OnnxCtcOpticalEngine:
         outputs = self.session.run([self.output_name], {self.input_name: tensor})
         return np.asarray(outputs[0], dtype=np.float32)
 
+    def _resolve_batch_size(self, has_gpu_ep: bool | None = None) -> int:
+        """Resolve micro-batch size: env, then model meta, then 8 on GPU / 1 on CPU."""
+        if has_gpu_ep is None:
+            has_gpu_ep = self._has_gpu_ep
+        raw = os.environ.get("TYPOLITH_ONNX_BATCH_SIZE", "").strip()
+        if raw:
+            try:
+                return max(1, min(_MAX_BATCH_SIZE, int(raw)))
+            except ValueError:
+                pass
+        if self.meta.preferred_batch_size is not None:
+            return max(1, min(_MAX_BATCH_SIZE, int(self.meta.preferred_batch_size)))
+        return _GPU_DEFAULT_BATCH_SIZE if has_gpu_ep else 1
+
+    def _run_logits_batch(self, tensors: list[np.ndarray], batch_size: int) -> list[np.ndarray]:
+        """Run width-sorted micro-batches on a dynamic-batch session; falls back to B=1."""
+        bs = max(1, int(batch_size))
+        if bs <= 1 or not self._dynamic_batch or self._batch_rejected or len(tensors) <= 1:
+            return [self._run_logits(t) for t in tensors]
+
+        w_axis = 3 if self.meta.input_layout == "NCHW" else 2
+        pad_val = _compute_line_pad_value(self.meta)
+        mult = max(1, int(self.meta.width_multiple))
+        order = sorted(range(len(tensors)), key=lambda i: -int(tensors[i].shape[w_axis]))
+        results: list[np.ndarray | None] = [None] * len(tensors)
+        for start in range(0, len(order), bs):
+            idxs = order[start : start + bs]
+            chunk = [tensors[i] for i in idxs]
+            if len(chunk) == 1 or self._batch_rejected:
+                for i in idxs:
+                    results[i] = self._run_logits(tensors[i])
+                continue
+            orig_ws = [int(t.shape[w_axis]) for t in chunk]
+            batch_w = max(orig_ws)
+            if batch_w % mult:
+                batch_w += mult - batch_w % mult
+            sample_shape = list(chunk[0].shape[1:])
+            sample_shape[w_axis - 1] = batch_w
+            batch_arr = np.full((len(chunk), *sample_shape), pad_val, dtype=np.float32)
+            for k, (ten, ow) in enumerate(zip(chunk, orig_ws)):
+                if self.meta.input_layout == "NCHW":
+                    batch_arr[k, :, :, :ow] = ten[0]
+                else:
+                    batch_arr[k, :, :ow, :] = ten[0]
+            try:
+                raw = np.asarray(
+                    self.session.run([self.output_name], {self.input_name: batch_arr})[0],
+                    dtype=np.float32,
+                )
+                if raw.ndim != 3 or raw.shape[0] != len(chunk):
+                    raise ValueError("unexpected batched output shape")
+            except Exception:
+                self._batch_rejected = True
+                for i in idxs:
+                    results[i] = self._run_logits(tensors[i])
+                continue
+            out_t = int(raw.shape[1])
+            for k, i in enumerate(idxs):
+                orig_t = max(1, min(out_t, int(round(orig_ws[k] * out_t / batch_w))))
+                results[i] = raw[k : k + 1, :orig_t, :]
+        return [r for r in results if r is not None]
+
     def _run_logits_batch_coreml(
         self,
         tensors: list[np.ndarray],
@@ -871,6 +967,7 @@ class OnnxCtcOpticalEngine:
             normalize_unicode=self.meta.normalize_unicode,
             mode=eff_mode,
             char_lm=eff_lm,
+            temperature=float(self.meta.temperature),
         )
         updated = line.model_copy(deep=True)
         _upsert_optical_hypothesis(updated, text=text, conf=mean_conf, model_id=self.meta.model_id)
@@ -1029,6 +1126,23 @@ class OnnxCtcOpticalEngine:
                         )
                     return [ln for ln in out if ln is not None]
 
+        batch_size = self._resolve_batch_size() if (self._dynamic_batch and not self._coreml_enabled) else 1
+        if batch_size > 1 and len(pending) > 1:
+            ordered = sorted(pending, key=lambda item: (-int(item[2].shape[-1]), item[0]))
+            logits_all = self._run_logits_batch([it[2] for it in ordered], batch_size)
+            if len(logits_all) == len(ordered):
+                for (idx, line, _, x_span), lg in zip(ordered, logits_all):
+                    out[idx] = self._decode_logits_to_line(
+                        line,
+                        lg,
+                        rgb_np=rgb_np,
+                        low_conf_threshold=low_conf_threshold,
+                        detect_rubric=effective_detect_rubric,
+                        content_x_span=x_span,
+                        char_lm_override=char_lm_override,
+                    )
+                return [ln for ln in out if ln is not None]
+
         def _infer_one(item: tuple[int, TextLine, np.ndarray, tuple[float, float]]) -> tuple[int, TextLine]:
             idx, line, tensor, x_span = item
             logits = self._run_logits(tensor)
@@ -1171,6 +1285,34 @@ class KrakenOpticalEngine:
                 updated.styles = detect_rubric_spans(rgb_np, updated)
             out.append(updated)
         return out
+
+
+def warm_up_optical_model(
+    model_path: Path,
+    power_mode: PowerMode = "normal",
+    buckets: tuple[int, ...] | None = None,
+) -> dict[str, Any]:
+    """Load an ONNX optical engine and pre-warm CoreML buckets when enabled."""
+    engine = OnnxCtcOpticalEngine(model_path=Path(model_path), power_mode=power_mode)
+    warmed: list[int] = []
+    if engine._coreml_enabled:
+        wanted = tuple(buckets) if buckets is not None else engine._coreml_buckets
+        for bw in wanted:
+            try:
+                engine._get_coreml_bucket_session(int(bw), batch_size=1)
+                warmed.append(int(bw))
+            except Exception:
+                engine._coreml_enabled = False
+                break
+    return {
+        "ready": True,
+        "model_id": engine.meta.model_id,
+        "providers": list(engine.providers),
+        "coreml_enabled": bool(engine._coreml_enabled),
+        "warmed_buckets": warmed,
+        "batch_size": engine._resolve_batch_size() if engine._dynamic_batch else 1,
+        "has_char_lm": engine.char_lm is not None,
+    }
 
 
 def available_optical_backends(kraken_bin: str | None = None) -> dict[str, Any]:

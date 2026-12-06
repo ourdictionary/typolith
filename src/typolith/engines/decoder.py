@@ -4,11 +4,16 @@ from __future__ import annotations
 
 import difflib
 import gzip
+import hashlib
 import json
 import math
+import os
 import re
+import struct
+import tempfile
+import threading
 import unicodedata
-from collections import Counter, defaultdict
+from collections import Counter, OrderedDict, defaultdict
 from pathlib import Path
 from typing import Iterable, Literal
 
@@ -28,6 +33,7 @@ def ctc_greedy_decode(
     alphabet: list[str],
     blank_index: int = 0,
     normalize_unicode: str = "NFC",
+    temperature: float = 1.0,
 ) -> tuple[str, float, float]:
     """Decode CTC frame logits into (text, mean_conf, min_char_conf)."""
     arr = np.asarray(logits, dtype=np.float32)
@@ -36,14 +42,30 @@ def ctc_greedy_decode(
     if arr.ndim != 2 or arr.shape[0] == 0:
         return ("", 0.0, 0.0)
 
+    temp = max(1e-3, float(temperature))
     row_sums = arr.sum(axis=-1)
     is_probs = bool(
         np.all(arr >= -1e-5)
         and np.all(arr <= 1.0 + 1e-5)
         and np.allclose(row_sums, 1.0, atol=1e-2)
     )
-    probs = arr if is_probs else _softmax(arr)
+    if is_probs and temp == 1.0:
+        probs = arr
+    elif is_probs:
+        probs = _to_probs_and_log_probs(arr, temperature=temp)[0]
+    else:
+        probs = _softmax(arr / np.float32(temp) if temp != 1.0 else arr)
+    return _greedy_from_probs(probs, alphabet, blank_index, normalize_unicode)
 
+
+def _greedy_from_probs(
+    probs: np.ndarray,
+    alphabet: list[str],
+    blank_index: int,
+    normalize_unicode: str,
+) -> tuple[str, float, float]:
+    if probs.ndim != 2 or probs.shape[0] == 0:
+        return ("", 0.0, 0.0)
     best_idx = np.argmax(probs, axis=-1)
     best_prob = np.max(probs, axis=-1)
 
@@ -311,8 +333,20 @@ def compute_structural_penalty(
     return float(penalty)
 
 
+_CHAR_LM_CACHE_MAX = 16
+_CHAR_LM_CACHE: "OrderedDict[tuple[str, int, int], CharNgramLM]" = OrderedDict()
+_CHAR_LM_LOCK = threading.Lock()
+
+
+def _charlm_cache_file(resolved: Path) -> Path:
+    digest = hashlib.sha256(str(resolved).encode("utf-8")).hexdigest()[:16]
+    return Path.home() / ".cache" / "typolith" / "charlm" / f"{digest}.bin"
+
+
 class CharNgramLM:
     """Compact stupid-backoff character n-gram language model stored as gzipped JSON."""
+
+    _MAGIC = b"TLMX\x01"
 
     def __init__(
         self,
@@ -328,6 +362,12 @@ class CharNgramLM:
         self.log_alpha = math.log(max(1e-6, self.backoff_alpha))
         self.tables: list[dict[str, dict[str, float]]] = tables or [{} for _ in range(self.order)]
         self.vocab_size = max(32, len(self.tables[0].get("", {})))
+        self._refresh_fast()
+
+    def _refresh_fast(self) -> None:
+        self._uni = self.tables[0].get("", {}) if self.tables else {}
+        self._unk_logp = math.log(0.5 / float(max(32, self.vocab_size)))
+        self._pad_prefix = "\u0002" * max(0, self.order - 1)
 
     @classmethod
     def train_from_texts(
@@ -383,34 +423,148 @@ class CharNgramLM:
 
         lm = cls(order=order, min_count=min_count, backoff_alpha=backoff_alpha, tables=tables)
         lm.vocab_size = vocab_size
+        lm._refresh_fast()
         return lm
 
     def score_char(self, context: str, ch: str) -> float:
         """Compute log probability of ``ch`` given trailing context."""
+        order = self.order
+        tables = self.tables
+        log_alpha = self.log_alpha
         penalty = 0.0
-        ctx = context[-(self.order - 1) :] if self.order > 1 else ""
-        for n_idx in range(self.order - 1, 0, -1):
+        ctx = context[-(order - 1) :] if order > 1 else ""
+        for n_idx in range(order - 1, 0, -1):
             sub_ctx = ctx[-n_idx:]
             if len(sub_ctx) == n_idx:
-                row = self.tables[n_idx].get(sub_ctx)
+                row = tables[n_idx].get(sub_ctx)
                 if row is not None and ch in row:
                     return float(row[ch]) + penalty
-            penalty += self.log_alpha
-        uni = self.tables[0].get("", {})
+            penalty += log_alpha
+        uni = self._uni
         if ch in uni:
             return float(uni[ch]) + penalty
-        return math.log(0.5 / float(max(32, self.vocab_size))) + penalty
+        return self._unk_logp + penalty
 
     def score_text(self, text: str) -> float:
         """Score a normalized text line (total log probability in nats)."""
         if not text:
             return -50.0
-        padded = ("\u0002" * (self.order - 1)) + text + "\u0003"
+        order = self.order
+        padded = self._pad_prefix + text + "\u0003"
+        tables = self.tables
+        log_alpha = self.log_alpha
+        uni = self._uni
+        unk = self._unk_logp
         total = 0.0
-        for idx in range(self.order - 1, len(padded)):
-            ctx = padded[idx - (self.order - 1) : idx] if self.order > 1 else ""
-            total += self.score_char(ctx, padded[idx])
+        for idx in range(order - 1, len(padded)):
+            ch = padded[idx]
+            penalty = 0.0
+            found = False
+            for n_idx in range(order - 1, 0, -1):
+                row = tables[n_idx].get(padded[idx - n_idx : idx])
+                if row is not None and ch in row:
+                    total += float(row[ch]) + penalty
+                    found = True
+                    break
+                penalty += log_alpha
+            if found:
+                continue
+            if ch in uni:
+                total += float(uni[ch]) + penalty
+            else:
+                total += unk + penalty
         return total
+
+    def save_bin(self, path: Path) -> Path:
+        """Persist tables in the compact custom binary format (no pickle/marshal)."""
+        out = Path(path)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        parts: list[bytes] = [
+            self._MAGIC,
+            struct.pack("<BIfI", self.order, self.min_count, self.backoff_alpha, self.vocab_size),
+            struct.pack("<I", len(self.tables)),
+        ]
+        for tbl in self.tables:
+            parts.append(struct.pack("<I", len(tbl)))
+            for ctx, row in tbl.items():
+                cb = ctx.encode("utf-8")
+                parts.append(struct.pack("<I", len(cb)) + cb + struct.pack("<I", len(row)))
+                for ch, lp in row.items():
+                    chb = ch.encode("utf-8")
+                    parts.append(struct.pack("<I", len(chb)) + chb + struct.pack("<f", float(lp)))
+        data = b"".join(parts)
+        fd, tmp = tempfile.mkstemp(dir=str(out.parent), prefix=out.name + ".", suffix=".tmp")
+        try:
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(data)
+            os.replace(tmp, out)
+        except BaseException:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
+        return out
+
+    @classmethod
+    def _from_bin_bytes(cls, data: bytes) -> "CharNgramLM":
+        mlen = len(cls._MAGIC)
+        if data[:mlen] != cls._MAGIC:
+            raise ValueError("not a TLMX binary char LM")
+        pos = mlen
+        total = len(data)
+
+        def _need(n: int) -> None:
+            if n < 0 or pos + n > total:
+                raise ValueError("truncated or corrupt TLMX data")
+
+        _need(struct.calcsize("<BIfI"))
+        order, min_count, alpha, vocab = struct.unpack_from("<BIfI", data, pos)
+        pos += struct.calcsize("<BIfI")
+        _need(4)
+        (n_tables,) = struct.unpack_from("<I", data, pos)
+        pos += 4
+        if order < 1 or n_tables > 1024:
+            raise ValueError("corrupt TLMX header")
+        tables: list[dict[str, dict[str, float]]] = []
+        for _ in range(n_tables):
+            _need(4)
+            (n_ctx,) = struct.unpack_from("<I", data, pos)
+            pos += 4
+            tbl: dict[str, dict[str, float]] = {}
+            for _c in range(n_ctx):
+                _need(4)
+                (clen,) = struct.unpack_from("<I", data, pos)
+                pos += 4
+                _need(clen + 4)
+                ctx = data[pos : pos + clen].decode("utf-8")
+                pos += clen
+                (n_ent,) = struct.unpack_from("<I", data, pos)
+                pos += 4
+                row: dict[str, float] = {}
+                for _e in range(n_ent):
+                    _need(4)
+                    (elen,) = struct.unpack_from("<I", data, pos)
+                    pos += 4
+                    _need(elen + 4)
+                    ch = data[pos : pos + elen].decode("utf-8")
+                    pos += elen
+                    (lp,) = struct.unpack_from("<f", data, pos)
+                    pos += 4
+                    row[ch] = float(lp)
+                tbl[ctx] = row
+            tables.append(tbl)
+        if pos != total:
+            raise ValueError("trailing bytes in TLMX data")
+        lm = cls(order=order, min_count=min_count, backoff_alpha=float(alpha), tables=tables or None)
+        lm.vocab_size = int(vocab)
+        lm._refresh_fast()
+        return lm
+
+    @classmethod
+    def load_bin(cls, path: Path) -> "CharNgramLM":
+        """Load a model saved by :meth:`save_bin`."""
+        return cls._from_bin_bytes(Path(path).read_bytes())
 
     def save(self, path: Path) -> Path:
         """Persist model tables to compact gzipped JSON."""
@@ -429,9 +583,8 @@ class CharNgramLM:
         return out
 
     @classmethod
-    def load(cls, path: Path) -> "CharNgramLM":
-        """Load model tables from gzipped JSON."""
-        with gzip.open(Path(path), "rt", encoding="utf-8") as fh:
+    def _load_json_gz(cls, path: Path) -> "CharNgramLM":
+        with gzip.open(path, "rt", encoding="utf-8") as fh:
             payload = json.load(fh)
         lm = cls(
             order=int(payload.get("order", 5)),
@@ -440,6 +593,46 @@ class CharNgramLM:
             tables=payload.get("tables", []),
         )
         lm.vocab_size = int(payload.get("vocab_size", lm.vocab_size))
+        lm._refresh_fast()
+        return lm
+
+    @classmethod
+    def _load_uncached(cls, resolved: Path, mtime_ns: int) -> "CharNgramLM":
+        with open(resolved, "rb") as fh:
+            head = fh.read(len(cls._MAGIC))
+        if head == cls._MAGIC:
+            return cls.load_bin(resolved)
+        cache_file = _charlm_cache_file(resolved)
+        for cand in (resolved.with_suffix(".bin"), cache_file):
+            try:
+                if cand != resolved and cand.is_file() and cand.stat().st_mtime_ns >= mtime_ns:
+                    return cls.load_bin(cand)
+            except (OSError, ValueError, struct.error, UnicodeDecodeError):
+                continue
+        lm = cls._load_json_gz(resolved)
+        try:
+            lm.save_bin(cache_file)
+        except Exception:
+            pass
+        return lm
+
+    @classmethod
+    def load(cls, path: Path) -> "CharNgramLM":
+        """Load model tables (gzipped JSON or TLMX binary) with a thread-safe LRU cache."""
+        resolved = Path(path).resolve()
+        st = resolved.stat()
+        key = (str(resolved), st.st_mtime_ns, st.st_size)
+        with _CHAR_LM_LOCK:
+            hit = _CHAR_LM_CACHE.get(key)
+            if hit is not None:
+                _CHAR_LM_CACHE.move_to_end(key)
+                return hit
+        lm = cls._load_uncached(resolved, st.st_mtime_ns)
+        with _CHAR_LM_LOCK:
+            _CHAR_LM_CACHE[key] = lm
+            _CHAR_LM_CACHE.move_to_end(key)
+            while len(_CHAR_LM_CACHE) > _CHAR_LM_CACHE_MAX:
+                _CHAR_LM_CACHE.popitem(last=False)
         return lm
 
 
@@ -465,7 +658,10 @@ class BlendedCharLM:
         return (1.0 - w) * self.base_lm.score_text(text) + w * self.book_lm.score_text(text)
 
 
-def _to_probs_and_log_probs(logits: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+def _to_probs_and_log_probs(
+    logits: np.ndarray, temperature: float = 1.0
+) -> tuple[np.ndarray, np.ndarray]:
+    temp = max(1e-3, float(temperature))
     arr = np.asarray(logits, dtype=np.float32)
     if arr.ndim == 3:
         arr = arr[0]
@@ -479,7 +675,11 @@ def _to_probs_and_log_probs(logits: np.ndarray) -> tuple[np.ndarray, np.ndarray]
     )
     if is_probs:
         probs = np.clip(arr, 1e-12, 1.0)
-        return probs, np.log(probs)
+        if temp == 1.0:
+            return probs, np.log(probs)
+        arr = np.log(probs)
+    if temp != 1.0:
+        arr = arr / np.float32(temp)
     shifted = arr - np.max(arr, axis=-1, keepdims=True)
     log_sum = np.log(np.maximum(np.sum(np.exp(shifted), axis=-1, keepdims=True), 1e-12))
     log_probs = shifted - log_sum
@@ -496,6 +696,7 @@ def ctc_prefix_beam_decode(
     beam_width: int = 12,
     top_k_per_step: int = 8,
     blank_skip_prob: float = 0.995,
+    temperature: float = 1.0,
 ) -> list[tuple[str, float]]:
     """Run CTC prefix beam search returning ranked [(normalized_text, log_prob), ...]."""
     arr = np.asarray(logits, dtype=np.float32)
@@ -504,17 +705,45 @@ def ctc_prefix_beam_decode(
     if arr.ndim != 2 or arr.shape[0] == 0:
         return []
 
-    probs, log_probs = _to_probs_and_log_probs(arr)
+    probs, log_probs = _to_probs_and_log_probs(arr, temperature=temperature)
+    return _ctc_prefix_beam_from_probs(
+        probs,
+        log_probs,
+        alphabet,
+        blank_index=blank_index,
+        normalize_unicode=normalize_unicode,
+        beam_width=beam_width,
+        top_k_per_step=top_k_per_step,
+        blank_skip_prob=blank_skip_prob,
+    )
+
+
+def _ctc_prefix_beam_from_probs(
+    probs: np.ndarray,
+    log_probs: np.ndarray,
+    alphabet: list[str],
+    *,
+    blank_index: int = 0,
+    normalize_unicode: str = "NFC",
+    beam_width: int = 12,
+    top_k_per_step: int = 8,
+    blank_skip_prob: float = 0.995,
+) -> list[tuple[str, float]]:
+    if probs.ndim != 2 or probs.shape[0] == 0:
+        return []
     t_steps, num_classes = log_probs.shape
     beam: dict[tuple[int, ...], tuple[float, float]] = {(): (0.0, _NEG_INF)}
     top_k = max(1, min(int(top_k_per_step), max(1, num_classes - 1)))
+    frame_argmax = np.argmax(probs, axis=-1)
+    frame_max = probs[np.arange(t_steps), frame_argmax]
 
     for t in range(t_steps):
         p_b_step = float(probs[t, blank_index])
         lp_row = log_probs[t]
         lp_blank = float(lp_row[blank_index])
 
-        if p_b_step >= blank_skip_prob and int(np.argmax(probs[t])) == blank_index:
+        s_top = int(frame_argmax[t])
+        if p_b_step >= blank_skip_prob and s_top == blank_index:
             next_beam: dict[tuple[int, ...], tuple[float, float]] = {}
             for prefix, (p_b, p_nb) in beam.items():
                 next_beam[prefix] = (_logaddexp(p_b, p_nb) + lp_blank, _NEG_INF)
@@ -522,7 +751,10 @@ def ctc_prefix_beam_decode(
             continue
 
         # Candidate non-blank tokens: top-k by log-prob at frame t
-        if num_classes - 1 <= top_k:
+        if s_top != blank_index and float(frame_max[t]) >= blank_skip_prob:
+            # Peaked non-blank frame: only the dominant token can matter.
+            cand_indices = [s_top]
+        elif num_classes - 1 <= top_k:
             cand_indices = [idx for idx in range(num_classes) if idx != blank_index]
         else:
             # Partial sort indices
@@ -598,13 +830,17 @@ def selective_ctc_decode(
     lm_weight: float = 0.25,
     mixed_script_weight: float = 2.0,
     bad_diacritic_weight: float = 1.8,
+    temperature: float = 1.0,
 ) -> tuple[str, float, float]:
     """Decode CTC logits via greedy fast-path plus selective prefix beam search + structural priors."""
-    greedy_text, mean_conf, min_char_conf = ctc_greedy_decode(
-        logits,
-        alphabet=alphabet,
-        blank_index=blank_index,
-        normalize_unicode=normalize_unicode,
+    arr = np.asarray(logits, dtype=np.float32)
+    if arr.ndim == 3:
+        arr = arr[0]
+    if arr.ndim != 2 or arr.shape[0] == 0:
+        return ("", 0.0, 0.0)
+    probs, log_probs = _to_probs_and_log_probs(arr, temperature=temperature)
+    greedy_text, mean_conf, min_char_conf = _greedy_from_probs(
+        probs, alphabet, blank_index, normalize_unicode
     )
     if mode == "greedy":
         return (greedy_text, mean_conf, min_char_conf)
@@ -617,9 +853,10 @@ def selective_ctc_decode(
     if mode == "auto" and greedy_text and min_char_conf >= beam_trigger_conf and greedy_penalty <= 0.0:
         return (greedy_text, mean_conf, min_char_conf)
 
-    candidates = ctc_prefix_beam_decode(
-        logits,
-        alphabet=alphabet,
+    candidates = _ctc_prefix_beam_from_probs(
+        probs,
+        log_probs,
+        alphabet,
         blank_index=blank_index,
         normalize_unicode=normalize_unicode,
         beam_width=beam_width,

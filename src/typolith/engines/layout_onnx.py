@@ -1051,8 +1051,10 @@ class OnnxLayoutEngine:
 
             intra_threads, inter_threads = resolve_onnx_threads(power_mode)
             sess_options = ort.SessionOptions()
-            sess_options.intra_op_num_threads = intra_threads
+            sess_options.intra_op_num_threads = min(intra_threads, 4)
             sess_options.inter_op_num_threads = inter_threads
+            if hasattr(ort, "GraphOptimizationLevel"):
+                sess_options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
             providers = select_onnx_providers(ort.get_available_providers())
             session = ort.InferenceSession(
                 str(self.model_path),

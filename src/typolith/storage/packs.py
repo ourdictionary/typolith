@@ -31,9 +31,14 @@ PACK_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{1,63}$")
 MODEL_SUFFIX = ".onnx"
 META_SUFFIX = ".typolith-model.json"
 CHARLM_SUFFIX = ".charlm.json.gz"
+CHARLM_BIN_SUFFIX = ".charlm.bin"
 
 ROLES = ("ocr_model", "ocr_meta", "charlm", "grapheme_palette", "style_rules", "export_css")
-MODEL_ROLES = ("ocr_model", "ocr_meta", "charlm")
+# ``charlm_bin`` is an optional binary CharLM cache; kept out of ROLES so the
+# classic role set of typolith-pack/1.0 stays unchanged.
+ALL_ROLES = ROLES + ("charlm_bin",)
+MODEL_ROLES = ("ocr_model", "ocr_meta", "charlm", "charlm_bin")
+HINT_KEYS_FROM_META = ("temperature", "preferred_batch_size")
 FIXED_NAMES = {
     "grapheme_palette": "palette.json",
     "style_rules": "style_rules.json",
@@ -94,13 +99,18 @@ def _check_member_path(name: str) -> str:
 
 
 def _check_role_path(role: str, path: str) -> None:
-    if role not in ROLES:
+    if role not in ALL_ROLES:
         raise PackError(f"Unsupported role: {role!r}")
     if role in MODEL_ROLES:
         parts = path.split("/")
         if len(parts) != 2 or parts[0] != "models" or not _BASENAME_RE.match(parts[1]):
             raise PackError(f"Model file must be models/<name>: {path!r}")
-        suffix = {"ocr_model": MODEL_SUFFIX, "ocr_meta": META_SUFFIX, "charlm": CHARLM_SUFFIX}[role]
+        suffix = {
+            "ocr_model": MODEL_SUFFIX,
+            "ocr_meta": META_SUFFIX,
+            "charlm": CHARLM_SUFFIX,
+            "charlm_bin": CHARLM_BIN_SUFFIX,
+        }[role]
         if not parts[1].endswith(suffix):
             raise PackError(f"Role {role} requires *{suffix}: {path!r}")
     elif path != FIXED_NAMES[role]:
@@ -154,6 +164,17 @@ def _read_member(zf: zipfile.ZipFile, info: zipfile.ZipInfo) -> bytes:
     return data
 
 
+def _check_runtime_hints(hints: Any) -> None:
+    if hints is None:
+        return
+    if not isinstance(hints, dict) or not all(isinstance(k, str) for k in hints):
+        raise PackError("runtime_hints must be an object with string keys")
+    try:
+        json.dumps(hints, allow_nan=False)
+    except (TypeError, ValueError) as exc:
+        raise PackError(f"runtime_hints is not valid JSON data: {exc}") from exc
+
+
 def _validate_manifest(raw: Any) -> dict[str, Any]:
     if not isinstance(raw, dict):
         raise PackError("pack.json must be an object")
@@ -169,6 +190,7 @@ def _validate_manifest(raw: Any) -> dict[str, Any]:
         val = raw.get(key, [])
         if not isinstance(val, list) or not all(isinstance(v, str) for v in val):
             raise PackError(f"Manifest field {key!r} must be a list of strings")
+    _check_runtime_hints(raw.get("runtime_hints"))
     files = raw.get("files")
     if not isinstance(files, list) or not files:
         raise PackError("Manifest declares no files")
@@ -195,7 +217,7 @@ def _validate_manifest(raw: Any) -> dict[str, Any]:
     if total > MAX_TOTAL_BYTES:
         raise PackError("Declared payload exceeds size limit")
     roles = [e["role"] for e in files]
-    for role in ROLES:
+    for role in ALL_ROLES:
         if roles.count(role) > 1:
             raise PackError(f"Role {role!r} declared more than once")
     return raw
@@ -272,10 +294,13 @@ def create_pack(
     grapheme_palette: dict | Path | None = None,
     style_rules: dict | Path | None = None,
     export_css: str | Path | None = None,
+    charlm_bin: Path | None = None,
+    runtime_hints: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Build a deterministic ``.typolith-pack`` archive and return its manifest."""
     if not PACK_ID_RE.match(pack_id or ""):
         raise PackError(f"Invalid pack id: {pack_id!r}")
+    _check_runtime_hints(runtime_hints)
     if not name.strip() or not version.strip():
         raise PackError("name and version are required")
 
@@ -293,6 +318,9 @@ def create_pack(
     if charlm is not None:
         p, d = _model_file(charlm, CHARLM_SUFFIX, "charlm")
         items.append((p, "charlm", d))
+    if charlm_bin is not None:
+        p, d = _model_file(charlm_bin, CHARLM_BIN_SUFFIX, "charlm_bin")
+        items.append((p, "charlm_bin", d))
     if grapheme_palette is not None:
         items.append(("palette.json", "grapheme_palette", _as_bytes_json(grapheme_palette, "grapheme_palette")))
     if style_rules is not None:
@@ -329,6 +357,8 @@ def create_pack(
             {"path": p, "role": r, "sha256": _sha256_bytes(d), "bytes": len(d)} for p, r, d in items
         ],
     }
+    if runtime_hints:
+        manifest["runtime_hints"] = json.loads(json.dumps(runtime_hints))
     manifest_bytes = (json.dumps(manifest, ensure_ascii=False, indent=2, sort_keys=True) + "\n").encode("utf-8")
 
     out_path = Path(out_path)
@@ -383,11 +413,13 @@ def install_pack(
     packs_dir: Path,
     *,
     overwrite: bool = False,
+    prewarm_lm: bool = True,
 ) -> dict[str, Any]:
     """Atomically install a verified pack; roll back fully on any failure.
 
     Model files go to ``models_dir``; the manifest and auxiliary files go to
-    ``packs_dir/<id>/``.
+    ``packs_dir/<id>/``. With ``prewarm_lm`` a binary CharLM cache is built
+    best-effort after a clean install when the pack ships only the JSON LM.
     """
     manifest, payload = _load_verified(pack_path)
     pid = manifest["id"]
@@ -432,6 +464,8 @@ def install_pack(
             "model_files": sorted(t.name for t in model_targets.values()),
             "manifest": manifest,
         }
+        if manifest.get("runtime_hints"):
+            record["runtime_hints"] = manifest["runtime_hints"]
         (stage / INSTALL_RECORD).write_text(
             json.dumps(record, ensure_ascii=False, indent=2, sort_keys=True) + "\n", encoding="utf-8"
         )
@@ -475,6 +509,12 @@ def install_pack(
     finally:
         shutil.rmtree(stage, ignore_errors=True)
 
+    prewarmed: str | None = None
+    if prewarm_lm:
+        roles = {e["role"]: e["path"] for e in manifest["files"]}
+        if "charlm" in roles and "charlm_bin" not in roles:
+            prewarmed = _prewarm_charlm_bin(models_dir / roles["charlm"].split("/", 1)[1], pack_dir)
+
     return {
         "id": pid,
         "version": manifest["version"],
@@ -482,7 +522,43 @@ def install_pack(
         "model_files": sorted(str(t) for t in model_targets.values()),
         "aux_files": sorted(str(t) for t in aux_targets.values()),
         "manifest": manifest,
+        "runtime_hints": dict(manifest.get("runtime_hints") or {}),
+        "prewarmed_files": [prewarmed] if prewarmed else [],
     }
+
+
+def _lm_bin_path(lm_json: Path) -> Path:
+    return lm_json.with_name(lm_json.name[: -len(CHARLM_SUFFIX)] + CHARLM_BIN_SUFFIX)
+
+
+def _prewarm_charlm_bin(lm_json: Path, pack_dir: Path) -> str | None:
+    """Best-effort binary cache next to the JSON LM; never raises."""
+    bin_path = _lm_bin_path(lm_json)
+    try:
+        from typolith.engines.decoder import CharNgramLM
+
+        lm = CharNgramLM.load(lm_json)
+        tmp = bin_path.with_name(f".{bin_path.name}.{uuid.uuid4().hex}.tmp")
+        try:
+            lm.save_bin(tmp)
+            tmp.replace(bin_path)
+        finally:
+            tmp.unlink(missing_ok=True)
+    except Exception:
+        # a stale cache must not outlive a replaced JSON LM
+        try:
+            bin_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        return None
+    try:
+        rec_path = pack_dir / INSTALL_RECORD
+        rec = json.loads(rec_path.read_text(encoding="utf-8"))
+        rec["prewarmed_files"] = [bin_path.name]
+        rec_path.write_text(json.dumps(rec, ensure_ascii=False, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    except Exception:
+        pass
+    return str(bin_path)
 
 
 def _read_record(pack_dir: Path) -> dict[str, Any] | None:
@@ -527,6 +603,9 @@ def uninstall_pack(pack_id: str, models_dir: Path, packs_dir: Path) -> dict[str,
         if target.is_file() or target.is_symlink():
             target.unlink()
             removed.append(fname)
+    for fname in rec.get("prewarmed_files", []):
+        if isinstance(fname, str) and _BASENAME_RE.match(fname) and fname.endswith(CHARLM_BIN_SUFFIX):
+            (models_dir / fname).unlink(missing_ok=True)
     shutil.rmtree(pack_dir)
     return {"id": pid, "removed_model_files": sorted(removed), "removed_pack_dir": str(pack_dir)}
 
@@ -545,6 +624,7 @@ def export_installed_model_as_pack(
     license_str: str = "",
     description: str = "",
     grapheme_palette: dict | None = None,
+    runtime_hints: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Package ``<models_dir>/<model_id>.onnx`` with its sidecars into a pack."""
     if not _BASENAME_RE.match(model_id or ""):
@@ -555,6 +635,7 @@ def export_installed_model_as_pack(
         raise PackError(f"Installed model not found: {onnx.name}")
     meta = models_dir / f"{model_id}{META_SUFFIX}"
     lm = models_dir / f"{model_id}{CHARLM_SUFFIX}"
+    lm_bin = models_dir / f"{model_id}{CHARLM_BIN_SUFFIX}"
 
     meta_obj: dict[str, Any] = {}
     if meta.is_file():
@@ -568,6 +649,13 @@ def export_installed_model_as_pack(
     profiles = [profile] if isinstance(profile, str) and profile else []
     langs = meta_obj.get("languages")
     languages = [x for x in langs if isinstance(x, str)] if isinstance(langs, list) else []
+
+    hints: dict[str, Any] = {}
+    for key in HINT_KEYS_FROM_META:
+        val = meta_obj.get(key)
+        if isinstance(val, (int, float)) and not isinstance(val, bool) and val == val:
+            hints[key] = val
+    hints.update(runtime_hints or {})
 
     slug = re.sub(r"[^a-z0-9._-]+", "-", model_id.lower()).strip("-._") or "model"
     if len(slug) < 2:
@@ -586,5 +674,7 @@ def export_installed_model_as_pack(
         ocr_model=onnx,
         ocr_meta=meta if meta.is_file() else None,
         charlm=lm if lm.is_file() else None,
+        charlm_bin=lm_bin if lm_bin.is_file() and not lm_bin.is_symlink() else None,
         grapheme_palette=grapheme_palette,
+        runtime_hints=hints or None,
     )
