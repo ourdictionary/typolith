@@ -44,6 +44,7 @@ interface ReadingViewProps {
   prevPageId?: string | null;
   nextPageId?: string | null;
   fontPreset: FontPreset;
+  autoResolvedFont?: "academic" | "slavonic";
   editorFontSize: number;
   selectedLineId: string | null;
   busy?: boolean;
@@ -200,13 +201,23 @@ function getRegionMedianHeight(
   return computeMedian(heights);
 }
 
-function fontForScriptKind(script: "default" | "cs" | "greek"): string | undefined {
-  if (script === "cs") return '"Ponomar Unicode", var(--font-archival)';
-  if (script === "greek") return '"Gentium Plus", var(--font-archival)';
+function fontForScriptKind(
+  script: "default" | "cs" | "greek",
+  allowCsFont: boolean,
+  allowGreekFont: boolean
+): string | undefined {
+  if (script === "cs") return allowCsFont ? '"Ponomar Unicode", var(--font-archival)' : undefined;
+  if (script === "greek") return allowGreekFont ? '"Gentium Plus", var(--font-archival)' : undefined;
   return undefined;
 }
 
-function splitLineSegments(line: TextLine, defaultFill: string): TextSegment[] {
+function splitLineSegments(
+  line: TextLine,
+  defaultFill: string,
+  allowCsFont: boolean,
+  allowGreekFont: boolean,
+  allowExplicitCsFont: boolean
+): TextSegment[] {
   const text = line.text;
   const n = text.length;
   if (!text.trim()) return [];
@@ -249,7 +260,15 @@ function splitLineSegments(line: TextLine, defaultFill: string): TextSegment[] {
   const segs: TextSegment[] = [];
   if (valid.length === 0) {
     for (const run of splitScriptRuns(text.trim())) {
-      pushSegment(segs, run.text, defaultFill, false, false, false, fontForScriptKind(run.script));
+      pushSegment(
+        segs,
+        run.text,
+        defaultFill,
+        false,
+        false,
+        false,
+        fontForScriptKind(run.script, allowCsFont, allowGreekFont)
+      );
     }
     return segs.filter((s) => s.text.length > 0);
   }
@@ -274,12 +293,36 @@ function splitLineSegments(line: TextLine, defaultFill: string): TextSegment[] {
     const fill = rubric ? rubric.color || "#A92626" : defaultFill;
 
     if (hasCs) {
-      pushSegment(segs, chunk, fill, bold, italic, spaced, fontForScriptKind("cs"));
+      pushSegment(
+        segs,
+        chunk,
+        fill,
+        bold,
+        italic,
+        spaced,
+        fontForScriptKind("cs", allowExplicitCsFont, allowGreekFont)
+      );
     } else if (hasGreek) {
-      pushSegment(segs, chunk, fill, bold, italic, spaced, fontForScriptKind("greek"));
+      pushSegment(
+        segs,
+        chunk,
+        fill,
+        bold,
+        italic,
+        spaced,
+        fontForScriptKind("greek", allowCsFont, allowGreekFont)
+      );
     } else {
       for (const run of splitScriptRuns(chunk)) {
-        pushSegment(segs, run.text, fill, bold, italic, spaced, fontForScriptKind(run.script));
+        pushSegment(
+          segs,
+          run.text,
+          fill,
+          bold,
+          italic,
+          spaced,
+          fontForScriptKind(run.script, allowCsFont, allowGreekFont)
+        );
       }
     }
   }
@@ -405,6 +448,7 @@ export function ReadingView({
   prevPageId = null,
   nextPageId = null,
   fontPreset,
+  autoResolvedFont,
   editorFontSize,
   selectedLineId,
   busy = false,
@@ -542,15 +586,21 @@ export function ReadingView({
     [t]
   );
 
+  const autoFontDesc = autoResolvedFont
+    ? `${t.fontDescAuto}: ${
+        autoResolvedFont === "slavonic" ? t.fontShortSlavonic : t.fontShortAcademic
+      }`
+    : t.fontDescAuto;
+
   const fontOptions = useMemo<Array<SelectOption<FontPreset>>>(
     () => [
-      { value: "auto", label: t.fontShortAuto, description: t.fontDescAuto },
+      { value: "auto", label: t.fontShortAuto, description: autoFontDesc },
       { value: "academic", label: t.fontShortAcademic, description: t.fontDescAcademic },
       { value: "slavonic", label: t.fontShortSlavonic, description: t.fontDescSlavonic },
       { value: "sans", label: t.fontShortSans, description: t.fontDescSans },
       { value: "mono", label: t.fontShortMono, description: t.fontDescMono },
     ],
-    [t]
+    [t, autoFontDesc]
   );
 
   const pageSig = useMemo(() => {
@@ -687,6 +737,10 @@ export function ReadingView({
 
   const svgLines = useMemo(() => {
     if (!page) return [];
+    const allowCsFont =
+      fontPreset === "slavonic" || (fontPreset === "auto" && autoResolvedFont === "slavonic");
+    const allowGreekFont = fontPreset !== "sans" && fontPreset !== "mono";
+    const allowExplicitCsFont = fontPreset !== "sans" && fontPreset !== "mono";
     const out: Array<{
       line: TextLine;
       x0: number;
@@ -706,7 +760,13 @@ export function ReadingView({
         reg.region_type === "drop-capital" ? "#A92626" : "#18181A";
       for (const line of reg.lines) {
         if (!line.text.trim()) continue;
-        const segments = splitLineSegments(line, defaultFill);
+        const segments = splitLineSegments(
+          line,
+          defaultFill,
+          allowCsFont,
+          allowGreekFont,
+          allowExplicitCsFont
+        );
         if (segments.length === 0) continue;
         const [x0, y0, x1, y1] = getLineBbox(line, page.width, page.height);
         const boxH = Math.max(8, y1 - y0);
@@ -724,7 +784,7 @@ export function ReadingView({
       }
     }
     return out;
-  }, [page]);
+  }, [page, fontPreset, autoResolvedFont]);
 
   const ornamentRegions = useMemo(() => {
     if (!page) return [];
@@ -825,7 +885,7 @@ export function ReadingView({
     });
     observer.observe(document.documentElement, {
       attributes: true,
-      attributeFilter: ["data-font", "data-script"],
+      attributeFilter: ["data-font", "data-script", "data-auto-font"],
     });
     return () => {
       cancelled = true;

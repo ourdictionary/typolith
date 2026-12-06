@@ -219,18 +219,22 @@
   --well-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.42);
 }
 
-:root:not([data-font])[data-script="cu-synodal"],
-:root:not([data-font])[data-script="cu-prenikon"],
-:root[data-font="auto"][data-script="cu-synodal"],
-:root[data-font="auto"][data-script="cu-prenikon"],
+:root:not([data-font])[data-auto-font="slavonic"],
+:root[data-font="auto"][data-auto-font="slavonic"],
+:root:not([data-font]):not([data-auto-font])[data-script="cu-synodal"],
+:root:not([data-font]):not([data-auto-font])[data-script="cu-prenikon"],
+:root[data-font="auto"]:not([data-auto-font])[data-script="cu-synodal"],
+:root[data-font="auto"]:not([data-auto-font])[data-script="cu-prenikon"],
 :root[data-font="slavonic"] {
   --font-archival: "Ponomar Unicode", "Gentium Plus", "Monomakh Unicode", "Noto Serif", "DejaVu Serif", "Times New Roman", "Lucida Grande", "Arial Unicode MS", Georgia, serif;
 }
 
-:root:not([data-font])[data-script="belarusian-hist"],
-:root:not([data-font])[data-script="pre-1918"],
-:root[data-font="auto"][data-script="belarusian-hist"],
-:root[data-font="auto"][data-script="pre-1918"],
+:root:not([data-font])[data-auto-font="academic"],
+:root[data-font="auto"][data-auto-font="academic"],
+:root:not([data-font]):not([data-auto-font])[data-script="belarusian-hist"],
+:root:not([data-font]):not([data-auto-font])[data-script="pre-1918"],
+:root[data-font="auto"]:not([data-auto-font])[data-script="belarusian-hist"],
+:root[data-font="auto"]:not([data-auto-font])[data-script="pre-1918"],
 :root[data-font="academic"] {
   --font-archival: "Gentium Plus", "Ponomar Marks", "Charis SIL", "Noto Serif", "PT Serif", "DejaVu Serif", "Times New Roman", "Lucida Grande", "Ponomar Unicode", Georgia, serif;
 }
@@ -800,6 +804,7 @@ body,
   font-family: "Gentium Plus", "Ponomar Marks", Georgia, serif;
 }
 
+:root[data-auto-font="slavonic"] .font-swatch-auto,
 .font-swatch-slavonic {
   font-family: "Ponomar Unicode", "Gentium Plus", Georgia, serif;
 }
@@ -5333,12 +5338,22 @@ kbd {
   color: inherit;
 }
 
-.cs-shaped-word {
+:root[data-font="slavonic"] .cs-shaped-word,
+:root[data-font="auto"][data-auto-font="slavonic"] .cs-shaped-word {
   font-family: "Ponomar Unicode", var(--font-archival);
 }
 
 .greek-shaped-word {
   font-family: "Gentium Plus", var(--font-archival);
+}
+
+:root[data-font="sans"] .span-script-cs,
+:root[data-font="mono"] .span-script-cs,
+:root[data-font="sans"] .span-script-greek,
+:root[data-font="mono"] .span-script-greek,
+:root[data-font="sans"] .greek-shaped-word,
+:root[data-font="mono"] .greek-shaped-word {
+  font-family: var(--font-archival);
 }
 
 .reading-dehyphen-banner {
@@ -5985,8 +6000,13 @@ kbd {
   transition: background 120ms ease, color 120ms ease;
 }
 
-.canvas-view-btn:hover {
+.canvas-view-btn:hover:not(:disabled) {
   color: var(--ink-primary);
+}
+
+.canvas-view-btn:disabled {
+  opacity: 0.55;
+  cursor: wait;
 }
 
 .canvas-view-btn.active {

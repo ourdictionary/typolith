@@ -27,6 +27,7 @@ import { createUndoRedoStack, popRedo, popUndo, pushCommand } from "./history";
 import { extractApiError, formatUserError } from "./errors";
 import { getMessages } from "./i18n";
 import { apiUrl } from "./platform";
+import { inferEffectiveFontPreset } from "./utils/scriptShaping";
 import {
   estimateOcrSeconds,
   estimateSegmentSeconds,
@@ -182,6 +183,15 @@ export default function App() {
 
   const [layoutBackend, setLayoutBackend] = useState<LayoutBackend>("auto");
   const [selectedModel, setSelectedModel] = useState<string>("");
+
+  const autoResolvedFont = useMemo(
+    () => inferEffectiveFontPreset(activePage, selectedModel, project?.manifest.script_profile),
+    [activePage, selectedModel, project?.manifest.script_profile]
+  );
+
+  useEffect(() => {
+    document.documentElement.setAttribute("data-auto-font", autoResolvedFont);
+  }, [autoResolvedFont]);
   const [dualModelEnabled, setDualModelEnabled] = useState<boolean>(
     () => localStorage.getItem("typolith_dual_model_enabled") === "1"
   );
@@ -1863,7 +1873,6 @@ export default function App() {
             setSelectedLineId(null);
           }
         }
-        setImageVersion((v) => v + 1);
         await loadOverview();
         setPendingDeletePageIds(null);
         showNotice(`${t.deletedPagesNotice} ${data.deleted.length}`);
@@ -2152,6 +2161,7 @@ export default function App() {
         canRedo={historyStack.future.length > 0}
         theme={theme}
         fontPreset={fontPreset}
+        autoResolvedFont={autoResolvedFont}
         editorFontSize={editorFontSize}
         lang={lang}
         t={t}
@@ -2242,6 +2252,7 @@ export default function App() {
                 prevPageId={pages[activePageIndex - 1]?.id ?? null}
                 nextPageId={pages[activePageIndex + 1]?.id ?? null}
                 fontPreset={fontPreset}
+                autoResolvedFont={autoResolvedFont}
                 editorFontSize={editorFontSize}
                 selectedLineId={selectedLineId}
                 busy={busyAction !== null}
@@ -2336,6 +2347,7 @@ export default function App() {
             lang={lang}
             heightPx={stripHeight}
             fontPreset={fontPreset}
+            autoResolvedFont={autoResolvedFont}
             editorFontSize={editorFontSize}
             imageVersion={imageVersion}
             modalOpen={activeModal !== null || Boolean(pendingDeletePageIds?.length)}

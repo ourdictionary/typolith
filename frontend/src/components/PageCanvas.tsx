@@ -836,19 +836,48 @@ export function PageCanvas({
                 type="button"
                 className={imageView === "original" ? "canvas-view-btn active" : "canvas-view-btn"}
                 onClick={() => onChangeImageView("original")}
+                title={t.scanViewOriginal}
               >
                 {t.scanViewOriginal}
               </button>
               <button
                 type="button"
-                className={imageView !== "original" ? "canvas-view-btn active" : "canvas-view-btn"}
-                onClick={() => onChangeImageView("enhanced")}
+                className={
+                  imageView !== "original" && scanStatus.mode !== "deep"
+                    ? "canvas-view-btn active"
+                    : "canvas-view-btn"
+                }
+                disabled={busy || (!onQuickEnhanceCurrent && scanStatus.mode !== "light")}
+                onClick={() => {
+                  if (scanStatus.mode === "light") {
+                    onChangeImageView("enhanced");
+                  } else {
+                    onQuickEnhanceCurrent?.("light");
+                  }
+                }}
+                title={t.scanEnhanceLightTip}
               >
-                {t.scanViewCleaned}
+                {t.scanModeLightBtn}
               </button>
-              <span className="canvas-view-tag">
-                {scanStatus.mode === "deep" ? t.scanModeDeepTag : t.scanModeLightTag}
-              </span>
+              <button
+                type="button"
+                className={
+                  imageView !== "original" && scanStatus.mode === "deep"
+                    ? "canvas-view-btn active"
+                    : "canvas-view-btn"
+                }
+                disabled={busy || (!onQuickEnhanceCurrent && scanStatus.mode !== "deep")}
+                onClick={() => {
+                  if (scanStatus.mode === "deep") {
+                    onChangeImageView("enhanced");
+                  } else {
+                    onQuickEnhanceCurrent?.("deep");
+                  }
+                }}
+                title={t.scanEnhanceDeepTip}
+              >
+                {t.scanModeDeepBtn}
+              </button>
             </div>
           )}
           {!scanStatus?.enhanced &&

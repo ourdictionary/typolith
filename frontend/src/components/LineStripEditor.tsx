@@ -28,6 +28,7 @@ interface LineStripEditorProps {
   lang?: LangCode;
   heightPx: number;
   fontPreset: FontPreset;
+  autoResolvedFont?: "academic" | "slavonic";
   editorFontSize: number;
   imageVersion?: number;
   modalOpen?: boolean;
@@ -62,6 +63,7 @@ export function LineStripEditor({
   lang = "en",
   heightPx,
   fontPreset,
+  autoResolvedFont,
   editorFontSize,
   imageVersion = 0,
   modalOpen = false,
@@ -285,15 +287,21 @@ export function LineStripEditor({
     [t]
   );
 
+  const autoFontDesc = autoResolvedFont
+    ? `${t.fontDescAuto}: ${
+        autoResolvedFont === "slavonic" ? t.fontShortSlavonic : t.fontShortAcademic
+      }`
+    : t.fontDescAuto;
+
   const fontOptions = useMemo<Array<SelectOption<FontPreset>>>(
     () => [
-      { value: "auto", label: t.fontShortAuto, description: t.fontDescAuto },
+      { value: "auto", label: t.fontShortAuto, description: autoFontDesc },
       { value: "academic", label: t.fontShortAcademic, description: t.fontDescAcademic },
       { value: "slavonic", label: t.fontShortSlavonic, description: t.fontDescSlavonic },
       { value: "sans", label: t.fontShortSans, description: t.fontDescSans },
       { value: "mono", label: t.fontShortMono, description: t.fontDescMono },
     ],
-    [t]
+    [t, autoFontDesc]
   );
 
   const cropVersion = useMemo(

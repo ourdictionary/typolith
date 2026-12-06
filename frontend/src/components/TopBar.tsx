@@ -77,6 +77,7 @@ interface TopBarProps {
   canRedo: boolean;
   theme: ThemeMode;
   fontPreset: FontPreset;
+  autoResolvedFont?: "academic" | "slavonic";
   editorFontSize: number;
   lang: LangCode;
   t: Messages;
@@ -138,6 +139,7 @@ export function TopBar({
   canRedo,
   theme,
   fontPreset,
+  autoResolvedFont,
   editorFontSize,
   lang,
   t,
@@ -992,7 +994,17 @@ export function TopBar({
                 <div className="font-popover-hint">{t.fontMenuHint}</div>
                 {(
                   [
-                    { id: "auto", label: t.fontShortAuto, desc: t.fontDescAuto },
+                    {
+                      id: "auto",
+                      label: t.fontShortAuto,
+                      desc: autoResolvedFont
+                        ? `${t.fontDescAuto}: ${
+                            autoResolvedFont === "slavonic"
+                              ? t.fontShortSlavonic
+                              : t.fontShortAcademic
+                          }`
+                        : t.fontDescAuto,
+                    },
                     { id: "academic", label: t.fontShortAcademic, desc: t.fontDescAcademic },
                     { id: "slavonic", label: t.fontShortSlavonic, desc: t.fontDescSlavonic },
                     { id: "sans", label: t.fontShortSans, desc: t.fontDescSans },

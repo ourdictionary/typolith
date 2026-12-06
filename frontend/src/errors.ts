@@ -226,6 +226,12 @@ export function humanizeErrorMessage(
       : "Cannot reach the local Typolith server. Make sure it is running and reload the page.";
   }
 
+  if (status === 405 || low === "method not allowed" || low.includes("method not allowed")) {
+    return ru
+      ? "Локальный сервер Typolith запущен со старой версией и не поддерживает это действие. Остановите сервер в терминале (Ctrl+C), запустите его заново и обновите вкладку."
+      : "The running local Typolith server is on an older version and does not support this action. Stop the server in your terminal (Ctrl+C), restart it, and reload this tab.";
+  }
+
   // 1. Segmentation & lines state
   if (low.includes("overwrite_verified") || low.includes("contains verified lines")) {
     return ru
