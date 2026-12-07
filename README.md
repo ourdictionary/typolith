@@ -7,6 +7,17 @@
 
 Compact open-source (`AGPL-3.0`) local OCR/HTR studio and batch pipeline for historical, Church Slavonic, Old Belarusian, pre-1918 Cyrillic, and polytonic Greek books and dictionaries. Built for 100% local and portable archival workflows — no Docker, PostgreSQL, or cloud lock-in required.
 
+## Studio Preview
+
+![Typolith Studio Editor — HSBM dictionary line segmentation, crop preview, and transcription](docs/assets/studio-editor.png)
+*3-pane Studio Editor with baseline/polygon overlays, inline formatting (`Typolith-Style v2`), and line-crop verification on a 1982 HSBM archival dictionary scan.*
+
+![Typolith Side-by-Side Comparison — Original scan vs. Reprint PDF 1:1](docs/assets/studio-reading.png)
+*Side-by-side proofing comparing the archival page image against the synchronized `Reprint PDF 1:1` facsimile with preserved bold headwords and italics.*
+
+![Typolith Recognition Model Showcase — Local catalog and Kraken to ONNX import](docs/assets/studio-models.png)
+*Built-in Recognition Model Showcase with one-click catalog downloads and direct Kraken checkpoint (`.mlmodel` / `.safetensors`) to fast ONNX conversion.*
+
 ## Bundled Local Models & Pre-Trained Weights
 
 Core layout, style, and scan-restoration models ship directly inside the Python package and run locally via `ONNX Runtime`, while pre-trained OCR weights install in one click from the built-in Model Catalog:
@@ -22,7 +33,7 @@ Core layout, style, and scan-restoration models ship directly inside the Python 
 
 - **100% local & portable storage:** Projects live in plain self-contained folders (`project.typolith.json` + `pages/*.png` + canonical `page/*.xml` in `PAGE XML 2019-07-15`) backed by a rebuildable `SQLite WAL + FTS5` cache (`project.typolith.db`). Supports portable `.typolith-pack` bundles (`typolith pack`) and `quire-split` / `quire-merge` packages for collaborative editing across quires.
 - **Historical typography & adaptive layout:** Pitch-adaptive `auto_raise_top` polygon ceilings prevent neighboring lines from overlapping on dense 300 dpi columns while preserving stacked titlos and superscripts. Includes automatic spread splitting, 3-way scan inspection (original / restored / clean view), inline cinnabar rubrication (`ColorSpan`), script profiles (`cu-synodal`, `pre-1918`, `belarusian-hist`, `polytonic`), and calibrated domain profiles (including Pre-Nikon Church Slavonic and HSBM dictionaries).
-- **Proofreading, QA & scholarly apparatus:** Combines local optical CTC recognition (`ONNX Runtime` / Kraken) with selective OpenAI-compatible VLM verification or imported second-model TSV hypotheses (`typolith import-hypotheses`), word-cluster batch typo fixing, book-wide quality audits and QA diagnostics (Latin-in-Cyrillic homoglyphs, dangling combining marks, empty/stub lines), dictionary headword alphabetical checking, marginalia/footnote linking, multi-witness textual collation (`HTML` and `TEI` critical apparatus), analytical per-book adaptation, and book style grammar rules.
+- **Proofreading, QA & scholarly apparatus:** Combines local optical CTC recognition (`ONNX Runtime` / Kraken, plus in-app Kraken `.mlmodel` / `.safetensors` → fast ONNX conversion) with selective OpenAI-compatible VLM verification or imported second-model TSV hypotheses (`typolith import-hypotheses`), word-cluster batch typo fixing, book-wide quality audits and QA diagnostics (Latin-in-Cyrillic homoglyphs, dangling combining marks, empty/stub lines), dictionary headword alphabetical checking, marginalia/footnote linking, multi-witness textual collation (`HTML` and `TEI` critical apparatus), analytical per-book adaptation, and book style grammar rules.
 - **Training readiness at a glance:** Built-in `page-disjoint` train/validation bundle export (`typolith-train-bundle.zip`) with per-character alphabet coverage diagnostics flagging rare (`< 10`) and missing profile glyphs prior to fine-tuning.
 - **14 Archival, Publishing & Lexicographic Exports:** Two-layer `Searchable PDF` (`/ActualText` + subsetted Unicode fonts), `Reprint PDF 1:1`, `EPUB 3.3`, `Offline HTML Reader`, `DOCX`, `Markdown`, `ALTO 4.4`, `TEI P5 XML`, `TEI Lex-0 XML`, `Dictionary JSON`, `Dictionary SQLite`, `Dual-Layer Text`, `PAGE XML 2019-07-15`, and `Train Bundle ZIP`. Accepts `PNG`/`JPG`/`TIFF`, `PDF`, `DjVu`, and Transkribus/Kraken `PAGE XML 2013/2019` ZIP imports.
 
