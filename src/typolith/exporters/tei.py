@@ -13,6 +13,8 @@ from lxml import etree
 
 from typolith.ir.models import ColorSpan, TextLine
 from typolith.proofread.dictionary import parse_dictionary_entries
+
+from ._text import filter_spans_for_profile, normalize_text_and_spans
 from typolith.proofread.structure import (
     build_book_vocabulary,
     build_dehyphenated_book,
@@ -73,21 +75,50 @@ def _append_text_segment(
         prev_el.tail = (prev_el.tail or "") + chunk
 
 
+def _strip_xml_illegal_with_spans(
+    text: str,
+    styles: list[ColorSpan],
+) -> tuple[str, list[ColorSpan]]:
+    if not _XML_ILLEGAL_RE.search(text):
+        return text, styles
+    pos = [0] * (len(text) + 1)
+    kept: list[str] = []
+    out_len = 0
+    for idx, ch in enumerate(text):
+        if _XML_ILLEGAL_RE.match(ch):
+            pos[idx + 1] = out_len
+        else:
+            kept.append(ch)
+            out_len += 1
+            pos[idx + 1] = out_len
+    remapped: list[ColorSpan] = []
+    n = len(text)
+    for sp in styles:
+        s = pos[max(0, min(n, sp.offset))]
+        e = pos[max(0, min(n, sp.offset + sp.length))]
+        if e > s:
+            remapped.append(ColorSpan(offset=s, length=e - s, color=sp.color, kind=sp.kind))
+    return "".join(kept), remapped
+
+
 def _append_styled_segments(
     container: etree._Element,
     text: str,
     styles: list[ColorSpan],
     *,
     after_el: etree._Element | None = None,
+    script_profile: str = "",
 ) -> etree._Element | None:
     """Append styled text with safe splitting across overlapping ``ColorSpan`` ranges."""
-    norm_text = _xs(unicodedata.normalize("NFC", text))
+    filtered_styles = filter_spans_for_profile(styles, script_profile)
+    nfc_text, norm_styles = normalize_text_and_spans(text, filtered_styles)
+    norm_text, norm_styles = _strip_xml_illegal_with_spans(nfc_text, norm_styles)
     if not norm_text:
         return after_el
 
     valid: list[tuple[int, int, str]] = []
     n = len(norm_text)
-    for sp in styles:
+    for sp in norm_styles:
         s = max(0, sp.offset)
         e = min(n, sp.offset + sp.length)
         if e > s:
@@ -246,6 +277,7 @@ def export_tei_xml(
     from typolith.proofread.tables import reconstruct_table_region
 
     total_lines = 0
+    script_profile = project.manifest.script_profile
     for page in pages:
         facs_page_id = _add_page_surface_zones(facsimile, page)
 
@@ -305,6 +337,7 @@ def export_tei_xml(
                         joined["text"],
                         [ColorSpan(**sp) for sp in joined["styles"]],
                         after_el=None,
+                        script_profile=script_profile,
                     )
             else:
                 prev_el: etree._Element | None = None
@@ -318,7 +351,13 @@ def export_tei_xml(
                         ab.append(lb)
                     else:
                         ab.insert(ab.index(prev_el) + 1, lb)
-                    res_el = _append_styled_segments(ab, line.text, line.styles, after_el=lb)
+                    res_el = _append_styled_segments(
+                        ab,
+                        line.text,
+                        line.styles,
+                        after_el=lb,
+                        script_profile=script_profile,
+                    )
                     prev_el = res_el if res_el is not None else lb
 
     _atomic_write_xml(root, out_path)
@@ -339,17 +378,21 @@ def export_tei_lex0(
         raise ValueError("No pages to export")
 
     pages = [project.get_page(pid) for pid in targets]
+    script_profile = project.manifest.script_profile
+    bw, bh = build_book_vocabulary(project) if dehyphenate else (None, None)
     headwords = detect_dictionary_headwords(
         pages,
         alphabet_profile=alphabet_profile,
-        script_profile=project.manifest.script_profile,
+        script_profile=script_profile,
     )
     hw_by_line = {(h["page_id"], h["line_id"]): h for h in headwords}
     parsed_dict = parse_dictionary_entries(
         pages,
         alphabet_profile=alphabet_profile,
-        script_profile=project.manifest.script_profile,
+        script_profile=script_profile,
         dehyphenate=dehyphenate,
+        book_words=bw,
+        book_hyphenated=bh,
     )
     parsed_by_line = {(e["page_id"], e["line_id"]): e for e in parsed_dict["entries"]}
 
@@ -403,6 +446,8 @@ def export_tei_lex0(
                 lines_slice,
                 region_id=reg_id,
                 region_type=reg_type,
+                book_words=bw,
+                book_hyphenated=bh,
             )
             if joined["text"]:
                 holder_tag = "ab" if container is front_div else "seg"
@@ -411,6 +456,7 @@ def export_tei_lex0(
                     holder,
                     joined["text"],
                     [ColorSpan(**sp) for sp in joined["styles"]],
+                    script_profile=script_profile,
                 )
         else:
             block = etree.SubElement(container, _tei("ab"), type=_xs(reg_type), n=_xs(reg_id)) if container is front_div else container
@@ -423,7 +469,13 @@ def export_tei_lex0(
                     block.append(lb)
                 else:
                     block.insert(block.index(prev_el) + 1, lb)
-                res_el = _append_styled_segments(block, ln.text, ln.styles, after_el=lb)
+                res_el = _append_styled_segments(
+                    block,
+                    ln.text,
+                    ln.styles,
+                    after_el=lb,
+                    script_profile=script_profile,
+                )
                 prev_el = res_el if res_el is not None else lb
 
     for page in pages:
@@ -461,7 +513,11 @@ def export_tei_lex0(
 
                 entry_count += 1
                 entry_id = f"entry_{entry_count:04d}"
-                norm_line = _xs(unicodedata.normalize("NFC", ln.text))
+                nfc_line, norm_styles = normalize_text_and_spans(
+                    ln.text,
+                    filter_spans_for_profile(ln.styles, script_profile),
+                )
+                norm_line, norm_styles = _strip_xml_illegal_with_spans(nfc_line, norm_styles)
                 hw_text = _xs(unicodedata.normalize("NFC", str(hw["headword"])))
                 lstrip_len = len(norm_line) - len(norm_line.lstrip())
                 pos = norm_line.find(hw_text, lstrip_len)
@@ -482,7 +538,8 @@ def export_tei_lex0(
                 _append_styled_segments(
                     orth_el,
                     norm_line[pos:lemma_end] or hw_text,
-                    _slice_styles(ln.styles, pos, lemma_end),
+                    _slice_styles(norm_styles, pos, lemma_end),
+                    script_profile=script_profile,
                 )
 
                 parsed_entry = parsed_by_line.get((page.id, ln.id))
@@ -536,7 +593,7 @@ def export_tei_lex0(
                             baseline=ln.baseline,
                             polygon=ln.polygon,
                             text=rest_text,
-                            styles=_slice_styles(ln.styles, rest_offset, len(norm_line)),
+                            styles=_slice_styles(norm_styles, rest_offset, len(norm_line)),
                         )
                         pending.append(rest_line)
 

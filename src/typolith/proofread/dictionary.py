@@ -7,7 +7,8 @@ import unicodedata
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any
 
-from typolith.ir.models import Page, TextLine
+from typolith.ir.models import ColorSpan, Page, TextLine
+from typolith.ir.text import normalize_text_and_spans
 from typolith.proofread.structure import (
     _BREAK_HYPHENS,
     _is_letter,
@@ -77,7 +78,21 @@ _GRAMMAR_LABELS = frozenset(
         "дат.",
         "він.",
         "твор.",
+        "нескл.",
+        "безас.",
+        "іст.",
+        "гіст.",
+        "дзс.",
+        "перан.",
+        "месн.",
         "меск.",
+        "адз.",
+        "зб.",
+        "абл.",
+        "уст.",
+        "разм.",
+        "кніжн.",
+        "царк.",
     }
 )
 
@@ -138,7 +153,7 @@ _SENSE_SPLIT_RE = re.compile(
     r"(?:"
     r"(?P<arab>[1-9]\d?)[.)](?=\s)"
     r"|(?P<roman>(?:[XХ]{1,3}(?:[IІ][XХ]|[IІ]V|V?[IІ]{0,3})?|[IІ][XХ]|[IІ]V|V[IІ]{0,3}|[IІ]{1,3}))\.(?=\s)"
-    r"|(?P<sep>\|\||◆)"
+    r"|(?P<sep>\|\||◆|◊)"
     r")"
 )
 
@@ -459,6 +474,74 @@ def _extract_cross_refs(
     return refs, is_only
 
 
+def _join_entry_lines_with_styles(
+    lines: list[TextLine],
+    *,
+    region_id: str,
+    dehyphenate: bool,
+    book_words: Mapping[str, int] | None,
+    book_hyphenated: Mapping[str, int] | None,
+) -> tuple[str, list[ColorSpan]]:
+    if not lines:
+        return "", []
+    norm_lines: list[TextLine] = []
+    for ln in lines:
+        nt, ns = normalize_text_and_spans(ln.text, ln.styles)
+        norm_lines.append(
+            TextLine(
+                id=ln.id,
+                reading_order=ln.reading_order,
+                baseline=ln.baseline,
+                polygon=ln.polygon,
+                text=nt,
+                styles=ns,
+            )
+        )
+    if dehyphenate:
+        joined = join_region_lines_dehyphenated(
+            norm_lines,
+            region_id=region_id,
+            region_type="paragraph",
+            book_words=book_words,
+            book_hyphenated=book_hyphenated,
+        )
+        raw_text = unicodedata.normalize("NFC", str(joined["text"])).strip()
+        raw_styles = [
+            sp if isinstance(sp, ColorSpan) else ColorSpan(**sp)
+            for sp in joined.get("styles", [])
+        ]
+        return raw_text, raw_styles
+
+    parts: list[str] = []
+    spans: list[ColorSpan] = []
+    cur_len = 0
+    for ln in norm_lines:
+        stripped_leading = ln.text.lstrip()
+        lead_off = len(ln.text) - len(stripped_leading)
+        trimmed = stripped_leading.rstrip()
+        if not trimmed:
+            continue
+        if parts:
+            parts.append(" ")
+            cur_len += 1
+        seg_end = lead_off + len(trimmed)
+        for sp in ln.styles:
+            s = max(lead_off, sp.offset)
+            e = min(seg_end, sp.offset + sp.length)
+            if e > s:
+                spans.append(
+                    ColorSpan(
+                        offset=cur_len + (s - lead_off),
+                        length=e - s,
+                        color=sp.color,
+                        kind=sp.kind,
+                    )
+                )
+        parts.append(trimmed)
+        cur_len += len(trimmed)
+    return "".join(parts), spans
+
+
 def _join_entry_lines(
     lines: list[TextLine],
     *,
@@ -467,20 +550,14 @@ def _join_entry_lines(
     book_words: Mapping[str, int] | None,
     book_hyphenated: Mapping[str, int] | None,
 ) -> str:
-    if not lines:
-        return ""
-    if dehyphenate:
-        joined = join_region_lines_dehyphenated(
-            lines,
-            region_id=region_id,
-            region_type="paragraph",
-            book_words=book_words,
-            book_hyphenated=book_hyphenated,
-        )
-        return unicodedata.normalize("NFC", str(joined["text"])).strip()
-
-    parts = [unicodedata.normalize("NFC", ln.text).strip() for ln in lines if ln.text.strip()]
-    return " ".join(parts).strip()
+    text, _styles = _join_entry_lines_with_styles(
+        lines,
+        region_id=region_id,
+        dehyphenate=dehyphenate,
+        book_words=book_words,
+        book_hyphenated=book_hyphenated,
+    )
+    return text
 
 
 def _build_parsed_entry(
@@ -492,12 +569,13 @@ def _build_parsed_entry(
     dehyphenate: bool,
     book_words: Mapping[str, int] | None,
     book_hyphenated: Mapping[str, int] | None,
+    include_styles: bool = False,
 ) -> dict[str, Any]:
     first_page_id, first_reg_id, first_line = line_records[0]
     end_page_id = line_records[-1][0]
     text_lines = [ln for _, _, ln in line_records]
 
-    raw_text = _join_entry_lines(
+    raw_text, raw_styles = _join_entry_lines_with_styles(
         text_lines,
         region_id=first_reg_id,
         dehyphenate=dehyphenate,
@@ -534,7 +612,7 @@ def _build_parsed_entry(
     # Suppress empty/broken trailing-hyphen noise right before join
     _ = _BREAK_HYPHENS
 
-    return {
+    entry_dict: dict[str, Any] = {
         "id": f"entry_{seq:04d}",
         "seq": seq,
         "headword": headword,
@@ -552,6 +630,9 @@ def _build_parsed_entry(
         "line_ids": [{"page_id": pid, "line_id": ln.id} for pid, _rid, ln in line_records],
         "raw_text": raw_text,
     }
+    if include_styles:
+        entry_dict["raw_styles"] = [sp.model_dump() for sp in raw_styles]
+    return entry_dict
 
 
 def parse_dictionary_entries(
@@ -562,6 +643,7 @@ def parse_dictionary_entries(
     dehyphenate: bool = True,
     book_words: Mapping[str, int] | None = None,
     book_hyphenated: Mapping[str, int] | None = None,
+    include_styles: bool = False,
 ) -> dict[str, Any]:
     """Parse dictionary pages into structured headword/sense/citation entries."""
     ordered_pages = sorted(pages, key=lambda p: p.index)
@@ -600,6 +682,7 @@ def parse_dictionary_entries(
                 dehyphenate=dehyphenate,
                 book_words=bw,
                 book_hyphenated=bh,
+                include_styles=include_styles,
             )
         )
         cur_hw = None

@@ -11,13 +11,19 @@ import unicodedata
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from ._text import (
+    filter_spans_for_profile,
+    is_civil_historical_profile,
+    normalize_text_and_spans,
+)
+
 if TYPE_CHECKING:
     from typolith.ir.models import ColorSpan, TextLine, TextRegion
     from typolith.storage.project import TypolithProject
 
 _BT_ET_RE = re.compile(r"BT\b.*?ET\b", re.DOTALL)
 _CS_EXCLUSIVE_RE = re.compile(
-    r"[\u0460\u0461\u0464-\u0471\u0474-\u0489\u1C80-\u1C8F\u2DE0-\u2DFF\uA640-\uA69F\uFE2E\uFE2F]"
+    r"[\u0460\u0461\u0464-\u0471\u0476-\u0489\u1C80-\u1C8F\u2DE0-\u2DFF\uA640-\uA69F\uFE2E\uFE2F]"
 )
 
 _BUNDLED_PONOMAR_TTF = Path(__file__).resolve().parents[1] / "fonts" / "PonomarUnicode.ttf"
@@ -91,6 +97,8 @@ def find_unicode_fonts(
             ordered.append(general[0])
         if slavonic:
             ordered.append(slavonic[0])
+        if len(general) >= 2:
+            ordered.append(general[1])
     return ordered or [existing[0]]
 
 
@@ -159,17 +167,23 @@ def _split_token_by_font(
     token: str,
     font_paths: list[Path],
     cmaps: list[set[int]],
+    *,
+    prefer_primary_clusters: bool = False,
 ) -> list[tuple[str, int]]:
     """Split a non-whitespace token across complementary fonts only when a single font lacks glyphs."""
     if len(font_paths) <= 1 or not token or token.isspace():
         return [(token, 0)]
-    idx = _pick_font_idx(token, font_paths, cmaps)
-    if _font_covers_token(token, cmaps[idx]):
-        return [(token, idx)]
+    if prefer_primary_clusters:
+        if _font_covers_token(token, cmaps[0]):
+            return [(token, 0)]
+    else:
+        idx = _pick_font_idx(token, font_paths, cmaps)
+        if _font_covers_token(token, cmaps[idx]):
+            return [(token, idx)]
 
     clusters = _split_grapheme_clusters(token)
     if len(clusters) <= 1:
-        return [(token, idx)]
+        return [(token, _pick_font_idx(token, font_paths, cmaps))]
 
     parts: list[tuple[str, int]] = []
     for cl in clusters:
@@ -337,16 +351,18 @@ def export_searchable_pdf(
 
     pages = [project.get_page(pid) for pid in targets]
     all_text = "\n".join(
-        line.text
+        unicodedata.normalize("NFC", line.text)
         for pg in pages
         for reg in pg.regions
         for line in reg.lines
         if line.text.strip()
     )
 
+    script_profile = project.manifest.script_profile
+    prefer_primary_clusters = is_civil_historical_profile(script_profile)
     font_paths = find_unicode_fonts(
         preferred=font_path,
-        script_profile=project.manifest.script_profile,
+        script_profile=script_profile,
     )
     cmaps = [_load_font_cmap(fp) for fp in font_paths]
     routed_chunks: list[list[str]] = [[] for _ in font_paths]
@@ -354,9 +370,14 @@ def export_searchable_pdf(
         for pg in pages:
             for reg in pg.regions:
                 for line in reg.lines:
-                    for word in line.text.strip().split():
+                    for word in unicodedata.normalize("NFC", line.text).strip().split():
                         if word:
-                            for sub_tok, idx in _split_token_by_font(word, font_paths, cmaps):
+                            for sub_tok, idx in _split_token_by_font(
+                                word,
+                                font_paths,
+                                cmaps,
+                                prefer_primary_clusters=prefer_primary_clusters,
+                            ):
                                 routed_chunks[idx].append(sub_tok)
 
     with tempfile.TemporaryDirectory() as td:
@@ -396,7 +417,7 @@ def export_searchable_pdf(
 
             for reg in sorted(pg.regions, key=lambda r: r.reading_order):
                 for line in sorted(reg.lines, key=lambda ln: ln.reading_order):
-                    stripped = line.text.strip()
+                    stripped = unicodedata.normalize("NFC", line.text).strip()
                     if not stripped:
                         continue
                     x0, y0, x1, y1 = _line_bbox(line, pg.width, pg.height)
@@ -417,7 +438,12 @@ def export_searchable_pdf(
                             natural_w += _measure_text(tok, fobj, fontsize)
                             tok_list.append((tok, slot_idx))
                         else:
-                            for sub_tok, chosen in _split_token_by_font(tok, font_paths, cmaps):
+                            for sub_tok, chosen in _split_token_by_font(
+                                tok,
+                                font_paths,
+                                cmaps,
+                                prefer_primary_clusters=prefer_primary_clusters,
+                            ):
                                 slot_idx = chosen if chosen in slot_fonts else 0
                                 fobj = slot_fonts[slot_idx][2]
                                 natural_w += _measure_text(sub_tok, fobj, fontsize)
@@ -517,19 +543,22 @@ def _parse_hex_rgb_float(color: str) -> tuple[float, float, float]:
 def _split_line_runs(
     line: TextLine,
     default_color: tuple[float, float, float],
+    *,
+    script_profile: str = "",
 ) -> list[tuple[str, tuple[float, float, float], bool, bool, bool, bool]]:
     """Split line.text by ColorSpan boundaries, preserving color and style flags before trimming."""
-    text = line.text
+    filtered_styles = filter_spans_for_profile(line.styles, script_profile)
+    text, norm_styles = normalize_text_and_spans(line.text, filtered_styles)
     n = len(text)
     if not text.strip():
         return []
 
-    if not line.styles:
+    if not norm_styles:
         return [(text.strip(), default_color, False, False, False, False)]
 
     boundaries = {0, n}
     valid: list[ColorSpan] = []
-    for sp in line.styles:
+    for sp in norm_styles:
         start = max(0, min(n, sp.offset))
         end = max(start, min(n, sp.offset + sp.length))
         if end > start:
@@ -710,16 +739,18 @@ def export_reprint_pdf(
 
     pages = [project.get_page(pid) for pid in targets]
     all_text = "\n".join(
-        line.text
+        unicodedata.normalize("NFC", line.text)
         for pg in pages
         for reg in pg.regions
         for line in reg.lines
         if line.text.strip()
     )
 
+    script_profile = project.manifest.script_profile
+    prefer_primary_clusters = is_civil_historical_profile(script_profile)
     font_paths = find_unicode_fonts(
         preferred=font_path,
-        script_profile=project.manifest.script_profile,
+        script_profile=script_profile,
     )
     cmaps = [_load_font_cmap(fp) for fp in font_paths]
     routed_chunks: list[list[str]] = [[] for _ in font_paths]
@@ -727,9 +758,14 @@ def export_reprint_pdf(
         for pg in pages:
             for reg in pg.regions:
                 for line in reg.lines:
-                    for tok in _TOKEN_WS_RE.findall(line.text):
+                    for tok in _TOKEN_WS_RE.findall(unicodedata.normalize("NFC", line.text)):
                         if tok and not tok.isspace():
-                            for sub_tok, idx in _split_token_by_font(tok, font_paths, cmaps):
+                            for sub_tok, idx in _split_token_by_font(
+                                tok,
+                                font_paths,
+                                cmaps,
+                                prefer_primary_clusters=prefer_primary_clusters,
+                            ):
                                 routed_chunks[idx].append(sub_tok)
 
     with tempfile.TemporaryDirectory() as td:
@@ -805,7 +841,7 @@ def export_reprint_pdf(
                 for idx, line in enumerate(sorted_lines):
                     if not line.text.strip():
                         continue
-                    runs = _split_line_runs(line, default_color)
+                    runs = _split_line_runs(line, default_color, script_profile=script_profile)
                     if not runs:
                         continue
 
@@ -839,7 +875,12 @@ def export_reprint_pdf(
                                 natural_w += _measure_token_with_spacing(tok, fobj, run_fs, is_spaced)
                                 tok_list.append((tok, slot_idx))
                             else:
-                                for sub_tok, chosen in _split_token_by_font(tok, font_paths, cmaps):
+                                for sub_tok, chosen in _split_token_by_font(
+                                    tok,
+                                    font_paths,
+                                    cmaps,
+                                    prefer_primary_clusters=prefer_primary_clusters,
+                                ):
                                     slot_idx = chosen if chosen in slot_fonts else 0
                                     fobj = slot_fonts[slot_idx][2]
                                     natural_w += _measure_token_with_spacing(sub_tok, fobj, run_fs, is_spaced)

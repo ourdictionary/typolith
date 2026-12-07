@@ -16,6 +16,7 @@ from PIL import Image
 
 from typolith.engines.preprocess import crop_masked_line
 from typolith.ir.models import ColorSpan, Page, SpanKind, TextLine
+from typolith.ir.text import normalize_text_and_spans
 from typolith.proofread.style_grammar import apply_book_style_grammar, learn_book_style_grammar
 
 if TYPE_CHECKING:
@@ -593,7 +594,15 @@ def join_region_lines_dehyphenated(
     prev_trimmed = ""
 
     for ln in non_empty:
-        raw = unicodedata.normalize("NFC", ln.text)
+        raw, norm_styles = normalize_text_and_spans(ln.text, ln.styles)
+        norm_ln = TextLine(
+            id=ln.id,
+            reading_order=ln.reading_order,
+            baseline=ln.baseline,
+            polygon=ln.polygon,
+            text=raw,
+            styles=norm_styles,
+        )
         lstrip_len = len(raw) - len(raw.lstrip())
         trimmed = raw.strip()
         if not trimmed:
@@ -602,7 +611,7 @@ def join_region_lines_dehyphenated(
 
         if prev_line is None:
             parts.append(trimmed)
-            spans.extend(_slice_line_spans(ln, lstrip_len, r_end, cur_len))
+            spans.extend(_slice_line_spans(norm_ln, lstrip_len, r_end, cur_len))
             cur_len += len(trimmed)
             prev_line = ln
             prev_trimmed = trimmed
@@ -659,13 +668,13 @@ def join_region_lines_dehyphenated(
                 }
             )
             parts.append(trimmed)
-            spans.extend(_slice_line_spans(ln, lstrip_len, r_end, cur_len))
+            spans.extend(_slice_line_spans(norm_ln, lstrip_len, r_end, cur_len))
             cur_len += len(trimmed)
         else:
             parts.append(" ")
             cur_len += 1
             parts.append(trimmed)
-            spans.extend(_slice_line_spans(ln, lstrip_len, r_end, cur_len))
+            spans.extend(_slice_line_spans(norm_ln, lstrip_len, r_end, cur_len))
             cur_len += len(trimmed)
 
         prev_line = ln

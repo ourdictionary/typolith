@@ -31,6 +31,7 @@ def export_project(
     paper: str = "white",
     include_ornaments: bool = True,
     dehyphenate: bool = False,
+    dictionary_mode: bool = False,
 ) -> dict[str, Any]:
     """Dispatch export across supported archival, publishing, and training formats."""
     key = fmt.strip().lower()
@@ -71,7 +72,13 @@ def export_project(
     if key == "docx":
         return export_docx(project, out_docx=out_path, page_ids=page_ids, dehyphenate=dehyphenate)
     if key in {"epub", "epub3"}:
-        return export_epub3(project, out_path=out_path, page_ids=page_ids, dehyphenate=dehyphenate)
+        return export_epub3(
+            project,
+            out_path=out_path,
+            page_ids=page_ids,
+            dehyphenate=dehyphenate,
+            dictionary_mode=dictionary_mode,
+        )
     if key in {"md", "markdown"}:
         return export_markdown(project, out_md=out_path, page_ids=page_ids, dehyphenate=dehyphenate)
     if key in {"dual-layer", "dual_layer"}:

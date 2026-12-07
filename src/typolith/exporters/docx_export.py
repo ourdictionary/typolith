@@ -4,15 +4,23 @@ from __future__ import annotations
 
 import os
 import re
+import unicodedata
 from pathlib import Path
 from typing import TYPE_CHECKING
+
+from ._text import (
+    filter_spans_for_profile,
+    is_church_slavonic_profile,
+    is_civil_historical_profile,
+    normalize_text_and_spans,
+)
 
 if TYPE_CHECKING:
     from typolith.ir.models import ColorSpan, TextLine
     from typolith.storage.project import TypolithProject
 
 _CS_EXCLUSIVE_RE = re.compile(
-    r"[\u0460\u0461\u0464-\u0471\u0474-\u0489\u1C80-\u1C8F\u2DE0-\u2DFF\uA640-\uA69F\uFE2E\uFE2F]"
+    r"[\u0460\u0461\u0464-\u0471\u0476-\u0489\u1C80-\u1C8F\u2DE0-\u2DFF\uA640-\uA69F\uFE2E\uFE2F]"
 )
 _GREEK_RE = re.compile(r"[\u0370-\u03FF\u1F00-\u1FFF]")
 _WS_SPLIT_RE = re.compile(r"(\s+)")
@@ -32,10 +40,12 @@ def _resolve_chunk_font(
     chunk: str,
     default_font: str | None,
     active_kinds: set[str],
+    *,
+    allow_cs_switch: bool = True,
 ) -> str | None:
     if "greek" in active_kinds or _GREEK_RE.search(chunk):
         return "Gentium Plus"
-    if "cs" in active_kinds or _CS_EXCLUSIVE_RE.search(chunk):
+    if allow_cs_switch and ("cs" in active_kinds or _CS_EXCLUSIVE_RE.search(chunk)):
         return "Ponomar Unicode"
     return default_font or "Gentium Plus"
 
@@ -77,11 +87,12 @@ def _add_shaped_runs(
     is_spaced: bool,
     rubric_rgb: tuple[int, int, int] | None,
     is_superscript: bool = False,
+    allow_cs_switch: bool = True,
 ) -> None:
     from docx.shared import RGBColor
 
     # Split into word/whitespace runs unless explicit cs/greek span locks the whole chunk
-    if "cs" in active_kinds or "greek" in active_kinds:
+    if (allow_cs_switch and "cs" in active_kinds) or "greek" in active_kinds:
         tokens = [chunk]
     else:
         tokens = [tok for tok in _WS_SPLIT_RE.split(chunk) if tok]
@@ -93,9 +104,13 @@ def _add_shaped_runs(
                 prev_txt, prev_font = grouped[-1]
                 grouped[-1] = (prev_txt + tok, prev_font)
             else:
-                grouped.append((tok, _resolve_chunk_font(tok, default_font, active_kinds)))
+                grouped.append(
+                    (tok, _resolve_chunk_font(tok, default_font, active_kinds, allow_cs_switch=allow_cs_switch))
+                )
             continue
-        chosen_font = _resolve_chunk_font(tok, default_font, active_kinds)
+        chosen_font = _resolve_chunk_font(
+            tok, default_font, active_kinds, allow_cs_switch=allow_cs_switch
+        )
         if grouped and grouped[-1][1] == chosen_font:
             prev_txt, prev_font = grouped[-1]
             grouped[-1] = (prev_txt + tok, prev_font)
@@ -119,12 +134,20 @@ def _add_shaped_runs(
             run.font.color.rgb = RGBColor(r, g, bl)
 
 
-def _append_styled_line(paragraph: object, line: TextLine, font_name: str | None) -> None:
-    text = line.text
+def _append_styled_line(
+    paragraph: object,
+    line: TextLine,
+    font_name: str | None,
+    *,
+    script_profile: str = "",
+) -> None:
+    filtered_styles = filter_spans_for_profile(line.styles, script_profile)
+    text, norm_styles = normalize_text_and_spans(line.text, filtered_styles)
+    allow_cs_switch = not is_civil_historical_profile(script_profile)
     n = len(text)
     if not text:
         return
-    if not line.styles:
+    if not norm_styles:
         _add_shaped_runs(
             paragraph,
             text,
@@ -134,12 +157,13 @@ def _append_styled_line(paragraph: object, line: TextLine, font_name: str | None
             is_italic=False,
             is_spaced=False,
             rubric_rgb=None,
+            allow_cs_switch=allow_cs_switch,
         )
         return
 
     boundaries = {0, n}
     valid: list[ColorSpan] = []
-    for sp in line.styles:
+    for sp in norm_styles:
         start = max(0, min(n, sp.offset))
         end = max(start, min(n, sp.offset + sp.length))
         if end > start:
@@ -163,6 +187,7 @@ def _append_styled_line(paragraph: object, line: TextLine, font_name: str | None
             is_spaced="spaced" in kinds,
             rubric_rgb=_parse_hex_rgb(rubric_sp.color) if rubric_sp is not None else None,
             is_superscript="superscript" in kinds,
+            allow_cs_switch=allow_cs_switch,
         )
 
 
@@ -189,7 +214,8 @@ def export_docx(
     out = Path(out_docx)
     out.parent.mkdir(parents=True, exist_ok=True)
 
-    font_name = "Ponomar Unicode" if "cu" in project.manifest.script_profile else None
+    script_profile = project.manifest.script_profile
+    font_name = "Ponomar Unicode" if is_church_slavonic_profile(script_profile) else None
     doc = Document()
     doc.add_heading(project.manifest.name, level=0)
 
@@ -241,11 +267,10 @@ def export_docx(
                     target_cell = target_cell.merge(row_cells[c0 + span - 1])
                 para = target_cell.paragraphs[0]
                 para.text = ""
-                txt = str(cell_item.get("text") or "")
+                txt = unicodedata.normalize("NFC", str(cell_item.get("text") or ""))
                 if txt:
                     run = para.add_run(txt)
-                    if font_name:
-                        _set_run_font(run, font_name)
+                    _set_run_font(run, font_name or "Gentium Plus")
                     if is_header:
                         run.bold = True
 
@@ -283,7 +308,7 @@ def export_docx(
                     para = doc.add_heading("", level=2)
                 else:
                     para = doc.add_paragraph()
-                _append_styled_line(para, merged_line, font_name=font_name)
+                _append_styled_line(para, merged_line, font_name=font_name, script_profile=script_profile)
                 if reg_entry["region_type"] in {"footnote", "marginalia"}:
                     _style_note_paragraph(
                         para,
@@ -316,7 +341,7 @@ def export_docx(
                 for idx, ln in enumerate(non_empty):
                     if idx > 0:
                         para.add_run("\n" if region.region_type != "heading" else " ")
-                    _append_styled_line(para, ln, font_name=font_name)
+                    _append_styled_line(para, ln, font_name=font_name, script_profile=script_profile)
                     exported_lines += 1
                 if region.region_type in {"footnote", "marginalia"}:
                     _style_note_paragraph(

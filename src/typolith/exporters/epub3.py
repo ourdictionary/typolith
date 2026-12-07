@@ -25,6 +25,14 @@ from typolith.proofread.links import link_page_notes
 from typolith.proofread.structure import build_book_vocabulary, build_dehyphenated_book
 from typolith.proofread.tables import extract_page_tables
 
+from ._text import (
+    filter_spans_for_profile,
+    is_church_slavonic_profile,
+    is_civil_historical_profile,
+    normalize_text_and_spans,
+    remap_intervals_to_nfc,
+)
+
 if TYPE_CHECKING:
     from typolith.storage.project import TypolithProject
 
@@ -99,13 +107,32 @@ class _Anchor:
     own_id: str
 
 
-def _render_text(text: str, spans: list[ColorSpan], anchors: list[_Anchor] | None = None) -> str:
+def _render_text(
+    text: str,
+    spans: list[ColorSpan],
+    anchors: list[_Anchor] | None = None,
+    *,
+    script_profile: str = "",
+) -> str:
     """Render text with inline spans as well-nested XHTML (never overlapping tags)."""
     text = _clean(text)
+    anchors = anchors or []
+    filtered_spans = filter_spans_for_profile(spans, script_profile)
+    nfc_text, norm_spans = normalize_text_and_spans(text, filtered_spans)
+    if anchors and text != nfc_text:
+        _, mapped_anchors = remap_intervals_to_nfc(
+            text, [(an.offset, an.offset + an.length) for an in anchors]
+        )
+        anchors = [
+            _Anchor(s, e - s, an.href_id, an.own_id)
+            for an, (s, e) in zip(anchors, mapped_anchors)
+            if e > s
+        ]
+    text = nfc_text
+    spans = norm_spans
     n = len(text)
     if n == 0:
         return ""
-    anchors = anchors or []
     valid_spans = []
     for sp in spans:
         a, b = max(0, sp.offset), min(n, sp.offset + sp.length)
@@ -245,12 +272,24 @@ def _region_lines(reg: TextRegion):
     return [ln for ln in sorted(reg.lines, key=lambda x: x.reading_order) if (ln.text or "").strip()]
 
 
-def _line_mode_html(reg: TextRegion, anchors_by_line: dict[str, list[_Anchor]]) -> tuple[str, str]:
+def _line_mode_html(
+    reg: TextRegion,
+    anchors_by_line: dict[str, list[_Anchor]],
+    *,
+    script_profile: str = "",
+) -> tuple[str, str]:
     parts: list[str] = []
     plains: list[str] = []
     for ln in _region_lines(reg):
-        parts.append(_render_text(ln.text, ln.styles, anchors_by_line.get(ln.id)))
-        plains.append(ln.text)
+        parts.append(
+            _render_text(
+                ln.text,
+                ln.styles,
+                anchors_by_line.get(ln.id),
+                script_profile=script_profile,
+            )
+        )
+        plains.append(unicodedata.normalize("NFC", ln.text))
     return " ".join(parts), _plain(" ".join(plains))
 
 
@@ -259,13 +298,18 @@ def _flow_html(
     reg: TextRegion,
     dehyph: dict[tuple[str, str], dict[str, Any]],
     anchors_by_line: dict[str, list[_Anchor]],
+    *,
+    script_profile: str = "",
 ) -> tuple[str, str]:
     has_anchor = any(ln.id in anchors_by_line for ln in reg.lines)
     entry = dehyph.get((page.id, reg.id))
     if entry is not None and not has_anchor:
         spans = [ColorSpan(**sp) for sp in entry["styles"]]
-        return _render_text(entry["text"], spans), _plain(entry["text"])
-    return _line_mode_html(reg, anchors_by_line)
+        return (
+            _render_text(entry["text"], spans, script_profile=script_profile),
+            _plain(unicodedata.normalize("NFC", entry["text"])),
+        )
+    return _line_mode_html(reg, anchors_by_line, script_profile=script_profile)
 
 
 def _render_table(table: dict[str, Any], tid: str) -> str:
@@ -299,6 +343,8 @@ def _render_page(
     ordinal: int,
     dehyph: dict[tuple[str, str], dict[str, Any]],
     stats: dict[str, int],
+    *,
+    script_profile: str = "",
 ) -> None:
     label = _page_label(page, ordinal)
     b.start_page(page.id, label)
@@ -338,7 +384,7 @@ def _render_page(
                 b.add_block(_render_table(tbl, rid))
                 stats["tables"] += 1
                 continue
-        inner, plain = _flow_html(page, reg, dehyph, anchors_by_line)
+        inner, plain = _flow_html(page, reg, dehyph, anchors_by_line, script_profile=script_profile)
         if not plain:
             continue
         stats["lines"] += len(_region_lines(reg))
@@ -401,7 +447,29 @@ def _norm_target(text: str) -> str:
         return unicodedata.normalize("NFC", text).lower()
 
 
-def _render_entry(entry: dict[str, Any], by_key: dict[str, str]) -> str:
+def _slice_entry_spans(raw_styles: list[ColorSpan], start: int, end: int) -> list[ColorSpan]:
+    out: list[ColorSpan] = []
+    for sp in raw_styles:
+        s = max(start, sp.offset)
+        e = min(end, sp.offset + sp.length)
+        if e > s:
+            out.append(
+                ColorSpan(
+                    offset=s - start,
+                    length=e - s,
+                    color=sp.color,
+                    kind=sp.kind,
+                )
+            )
+    return out
+
+
+def _render_entry(
+    entry: dict[str, Any],
+    by_key: dict[str, str],
+    *,
+    script_profile: str = "",
+) -> str:
     eid = _safe_id(entry["id"])
     parts = [f'<article class="entry" id="{eid}">']
     parts.append(f'<h2 class="headword">{_esc(entry["headword"])}</h2>')
@@ -421,10 +489,25 @@ def _render_entry(entry: dict[str, Any], by_key: dict[str, str]) -> str:
             links.append(f'<span class="xref-marker">{_esc(r["marker"])}</span> {tgt}')
         parts.append(f'<p class="xref">{"; ".join(links)}</p>')
     else:
+        raw_text = str(entry.get("raw_text") or "")
+        raw_styles = [
+            sp if isinstance(sp, ColorSpan) else ColorSpan(**sp)
+            for sp in (entry.get("raw_styles") or [])
+        ]
+        search_from = 0
         for sense in entry.get("senses") or []:
             idx = str(sense.get("index", ""))
             no = f'<span class="sense-no">{_esc(idx)}</span> ' if idx and idx != "0" else ""
-            parts.append(f'<p class="sense">{no}{_esc(str(sense.get("definition") or ""))}</p>')
+            defn = str(sense.get("definition") or "")
+            defn_html = _esc(defn)
+            if defn and raw_styles and raw_text:
+                pos = raw_text.find(defn, search_from)
+                if pos >= 0:
+                    sense_spans = _slice_entry_spans(raw_styles, pos, pos + len(defn))
+                    search_from = pos + len(defn)
+                    if sense_spans:
+                        defn_html = _render_text(defn, sense_spans, script_profile=script_profile)
+            parts.append(f'<p class="sense">{no}{defn_html}</p>')
         refs = entry.get("cross_refs") or []
         if refs:
             links = []
@@ -442,7 +525,13 @@ def _render_entry(entry: dict[str, Any], by_key: dict[str, str]) -> str:
 
 
 def _render_dictionary(
-    b: _Builder, pages: list[Page], labels: list[str], parsed: dict[str, Any], stats: dict[str, int]
+    b: _Builder,
+    pages: list[Page],
+    labels: list[str],
+    parsed: dict[str, Any],
+    stats: dict[str, int],
+    *,
+    script_profile: str = "",
 ) -> None:
     entries = parsed["entries"]
     by_key: dict[str, str] = {}
@@ -473,7 +562,7 @@ def _render_dictionary(
             b.cur.title = lt
             b.cur.has_heading = True
             b.cur.body.append(f'<h1 class="letter">{_esc(lt)}</h1>')
-        b.add_block(_render_entry(e, by_key))
+        b.add_block(_render_entry(e, by_key, script_profile=script_profile))
         stats["entries"] += 1
     start_up_to(len(pages) - 1)
     b.flush_pagebreak()
@@ -482,17 +571,34 @@ def _render_dictionary(
 # --------------------------------------------------------------------------- documents
 
 
-def _css(embed_font: bool) -> str:
+def _css(embed_font: bool, script_profile: str = "cu-synodal") -> str:
     font_face = ""
     body_font = 'Georgia, "Times New Roman", serif'
     if embed_font:
-        font_face = (
-            '@font-face {\n  font-family: "Ponomar Unicode";\n'
-            '  src: url("../fonts/PonomarUnicode.ttf") format("truetype");\n'
-            "  font-weight: normal;\n  font-style: normal;\n}\n"
-        )
-        body_font = 'Georgia, "Times New Roman", serif, "Ponomar Unicode"'
-    cs_font = '"Ponomar Unicode", ' + body_font if embed_font else body_font
+        if is_church_slavonic_profile(script_profile):
+            font_face = (
+                '@font-face {\n  font-family: "Ponomar Unicode";\n'
+                '  src: url("../fonts/PonomarUnicode.ttf") format("truetype");\n'
+                "  font-weight: normal;\n  font-style: normal;\n}\n"
+            )
+            body_font = '"Ponomar Unicode", Georgia, "Times New Roman", serif'
+        else:
+            font_face = (
+                '@font-face {\n  font-family: "Ponomar Unicode";\n'
+                '  src: url("../fonts/PonomarUnicode.ttf") format("truetype");\n'
+                "  font-weight: normal;\n  font-style: normal;\n}\n"
+                '@font-face {\n  font-family: "Ponomar Marks";\n'
+                '  src: url("../fonts/PonomarUnicode.ttf") format("truetype");\n'
+                "  font-weight: normal;\n  font-style: normal;\n"
+                "  unicode-range: U+030F, U+0311, U+033E, U+0460-0461, U+0464-0471, "
+                "U+0476-0489, U+1C80-1C8F, U+2DE0-2DFF, U+A640-A69F, U+FE2E-FE2F;\n}\n"
+            )
+            body_font = 'Georgia, "Times New Roman", "Ponomar Marks", "Ponomar Unicode", serif'
+    if is_civil_historical_profile(script_profile):
+        cs_rule = ".cs { font-family: inherit; }\n"
+    else:
+        cs_font = '"Ponomar Unicode", ' + body_font if embed_font else body_font
+        cs_rule = f".cs {{ font-family: {cs_font}; }}\n"
     return (
         f"{font_face}"
         f"body {{ font-family: {body_font}; line-height: 1.5; margin: 0 5%; }}\n"
@@ -506,7 +612,7 @@ def _css(embed_font: bool) -> str:
         ".italic { font-style: italic; }\n"
         ".spaced { letter-spacing: 0.12em; }\n"
         ".superscript { vertical-align: super; font-size: 0.75em; line-height: 0; }\n"
-        f".cs {{ font-family: {cs_font}; }}\n"
+        f"{cs_rule}"
         ".dropcap { float: left; font-size: 3em; line-height: 0.85; padding-right: 0.08em; color: #b02a20; }\n"
         ".marginalia { margin: 0.6em 0 0.6em 1.5em; padding-left: 0.6em; border-left: 2px solid #b02a20;"
         " font-size: 0.85em; font-style: italic; }\n"
@@ -658,12 +764,27 @@ def export_epub3(
             dehyphenate=dehyphenate,
             book_words=bw,
             book_hyphenated=bh,
+            include_styles=True,
         )
     if parsed is not None and parsed["entries"]:
-        _render_dictionary(builder, pages, labels, parsed, stats)
+        _render_dictionary(
+            builder,
+            pages,
+            labels,
+            parsed,
+            stats,
+            script_profile=project.manifest.script_profile,
+        )
     else:
         for i, page in enumerate(pages):
-            _render_page(builder, page, i + 1, dehyph, stats)
+            _render_page(
+                builder,
+                page,
+                i + 1,
+                dehyph,
+                stats,
+                script_profile=project.manifest.script_profile,
+            )
 
     # Finalise chapters.
     chapters = builder.chapters
@@ -718,7 +839,10 @@ def export_epub3(
             zf.writestr("META-INF/container.xml", _CONTAINER_XML.encode("utf-8"))
             zf.writestr("OEBPS/content.opf", opf.encode("utf-8"))
             zf.writestr("OEBPS/nav.xhtml", nav.encode("utf-8"))
-            zf.writestr("OEBPS/styles/book.css", _css(font is not None).encode("utf-8"))
+            zf.writestr(
+                "OEBPS/styles/book.css",
+                _css(font is not None, project.manifest.script_profile).encode("utf-8"),
+            )
             for c, doc in zip(chapters, chapter_docs):
                 zf.writestr(f"OEBPS/{c.filename}", doc)
             if font is not None:

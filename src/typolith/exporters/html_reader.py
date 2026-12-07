@@ -5,16 +5,18 @@ from __future__ import annotations
 import json
 import os
 import tempfile
-import unicodedata
 import zipfile
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from PIL import Image
 
+from typolith.ir.models import ColorSpan
 from typolith.proofread.links import link_page_notes
 from typolith.proofread.structure import build_book_vocabulary, build_dehyphenated_book
 from typolith.proofread.tables import extract_page_tables
+
+from ._text import filter_spans_for_profile, normalize_text_and_spans
 
 if TYPE_CHECKING:
     from typolith.storage.project import TypolithProject
@@ -62,7 +64,7 @@ _READER_INDEX_HTML = """<!doctype html>
     font-weight: 400 700;
     font-style: normal;
     font-display: swap;
-    unicode-range: U+0460-0461, U+0464-0471, U+0474-0489, U+1C80-1C8F, U+2DE0-2DFF, U+A640-A69F, U+FE2E-FE2F, U+1F540-1F544;
+    unicode-range: U+030F, U+0311, U+033E, U+0460-0461, U+0464-0471, U+0476-0489, U+1C80-1C8F, U+2DE0-2DFF, U+A640-A69F, U+FE2E-FE2F, U+1F540-1F544;
   }
   @font-face {
     font-family: "Gentium Plus";
@@ -239,9 +241,11 @@ _READER_INDEX_HTML = """<!doctype html>
   .sp-bold { font-weight: 700; }
   .sp-italic { font-style: italic; }
   .sp-spaced { letter-spacing: 0.12em; }
-  .sp-superscript { vertical-align: super; font-size: 0.78em; }
+  .sp-superscript { vertical-align: super; font-size: 0.78em; line-height: 0; }
   .sp-cs { font-family: "Ponomar Unicode", "Monomakh Unicode", "Georgia", serif; }
   .sp-greek { font-family: "Gentium Plus", "Georgia", serif; }
+  html[data-script="belarusian-hist"] .sp-cs { font-family: inherit; }
+  html[data-script^="cu"] body { font-family: "Ponomar Unicode", "Gentium Plus", "Georgia", "Times New Roman", serif; }
   .overview-grid {
     display: grid;
     grid-template-columns: repeat(auto-fill, minmax(180px, 1fr));
@@ -296,6 +300,9 @@ _READER_INDEX_HTML = """<!doctype html>
     zoom: 1.0
   };
   var SPAN_ORDER = ["rubric", "bold", "italic", "spaced", "superscript", "cs", "greek", "latin"];
+  if (data.script_profile) {
+    document.documentElement.setAttribute("data-script", String(data.script_profile));
+  }
   var titleEl = document.getElementById("bookTitle");
   var pageSelect = document.getElementById("pageSelect");
   var prevBtn = document.getElementById("prevBtn");
@@ -489,7 +496,8 @@ _READER_INDEX_HTML = """<!doctype html>
           renderedTables[reg.region_id] = true;
           return renderTableHtml(tablesByReg[reg.region_id]);
         }
-        return '<div class="region-block">' + renderStyledHtml(reg.text, reg.styles) + "</div>";
+        var rCls = (reg.region_type === "footnote" || reg.region_type === "marginalia") ? (" region-" + reg.region_type) : "";
+        return '<div class="region-block' + rCls + '">' + renderStyledHtml(reg.text, reg.styles) + "</div>";
       }).join("");
     } else {
       var anchorByLine = {};
@@ -621,39 +629,8 @@ _READER_INDEX_HTML = """<!doctype html>
 
 def _normalize_line_with_styles(text: str, styles: list[Any]) -> tuple[str, list[dict[str, Any]]]:
     """NFC-normalize text and remap ColorSpan code-point offsets onto the normalized string."""
-    nfc_text = unicodedata.normalize("NFC", text)
-    if text == nfc_text or not styles:
-        return nfc_text, [sp.model_dump() for sp in styles]
-
-    n_raw = len(text)
-    n_nfc = len(nfc_text)
-    # pos[i] = length of the NFC form of the first i raw characters.
-    pos = [0] * (n_raw + 1)
-    for i in range(1, n_raw + 1):
-        pos[i] = len(unicodedata.normalize("NFC", text[:i]))
-
-    def map_start(i: int) -> int:
-        i = max(0, min(n_raw, i))
-        if i < n_raw and unicodedata.combining(text[i]):
-            # A span starting on a combining mark begins at the composed character.
-            return max(0, min(n_nfc, pos[i] - 1))
-        return max(0, min(n_nfc, pos[i]))
-
-    def map_end(i: int) -> int:
-        i = max(0, min(n_raw, i))
-        return max(0, min(n_nfc, pos[i]))
-
-    out: list[dict[str, Any]] = []
-    for sp in styles:
-        start = map_start(sp.offset)
-        end = max(start, map_end(sp.offset + sp.length))
-        if end <= start:
-            continue
-        item = sp.model_dump()
-        item["offset"] = start
-        item["length"] = end - start
-        out.append(item)
-    return nfc_text, out
+    nfc_text, norm_spans = normalize_text_and_spans(text, list(styles))
+    return nfc_text, [sp.model_dump() for sp in norm_spans]
 
 
 def export_html_reader(
@@ -698,11 +675,13 @@ def export_html_reader(
             rgb.save(buf, format="JPEG", quality=jpeg_quality, optimize=True)
             image_entries.append((f"images/{page.id}.jpg", buf.getvalue()))
 
+        script_profile = project.manifest.script_profile
         lines_payload: list[dict[str, Any]] = []
         for reg in sorted(page.regions, key=lambda r: r.reading_order):
             for ln in sorted(reg.lines, key=lambda item: item.reading_order):
                 total_lines += 1
-                nfc_text, styles_payload = _normalize_line_with_styles(ln.text, ln.styles)
+                filtered_styles = filter_spans_for_profile(ln.styles, script_profile)
+                nfc_text, styles_payload = _normalize_line_with_styles(ln.text, filtered_styles)
                 lines_payload.append(
                     {
                         "id": ln.id,
@@ -717,16 +696,22 @@ def export_html_reader(
                 )
 
         dehyph_entry = dehyph_by_page.get(page.id, {"regions": []})
-        dehyph_regions = [
-            {
-                "region_id": r["region_id"],
-                "region_type": r["region_type"],
-                "text": r["text"],
-                "styles": r["styles"],
-                "joins": r["joins"],
-            }
-            for r in dehyph_entry["regions"]
-        ]
+        dehyph_regions: list[dict[str, Any]] = []
+        for r in dehyph_entry["regions"]:
+            r_spans = filter_spans_for_profile(
+                [sp if isinstance(sp, ColorSpan) else ColorSpan(**sp) for sp in r["styles"]],
+                script_profile,
+            )
+            r_text, r_styles_payload = _normalize_line_with_styles(r["text"], r_spans)
+            dehyph_regions.append(
+                {
+                    "region_id": r["region_id"],
+                    "region_type": r["region_type"],
+                    "text": r_text,
+                    "styles": r_styles_payload,
+                    "joins": r["joins"],
+                }
+            )
         pages_payload.append(
             {
                 "id": page.id,
