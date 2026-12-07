@@ -163,6 +163,22 @@ def _pick_font_idx(token: str, font_paths: list[Path], cmaps: list[set[int]]) ->
     return best_idx
 
 
+def _slot_fs_scale(
+    font_paths: list[Path],
+    slot_idx: int,
+    prefer_primary_clusters: bool,
+) -> float:
+    """Scale Slavonic fallback glyphs down slightly in civil lines so tall ꙋ does not touch upper lines."""
+    if (
+        prefer_primary_clusters
+        and slot_idx > 0
+        and slot_idx < len(font_paths)
+        and _is_slavonic_font(font_paths[slot_idx])
+    ):
+        return 0.86
+    return 1.0
+
+
 def _split_token_by_font(
     token: str,
     font_paths: list[Path],
@@ -446,7 +462,8 @@ def export_searchable_pdf(
                             ):
                                 slot_idx = chosen if chosen in slot_fonts else 0
                                 fobj = slot_fonts[slot_idx][2]
-                                natural_w += _measure_text(sub_tok, fobj, fontsize)
+                                s_fs = fontsize * _slot_fs_scale(font_paths, slot_idx, prefer_primary_clusters)
+                                natural_w += _measure_text(sub_tok, fobj, s_fs)
                                 tok_list.append((sub_tok, slot_idx))
 
                     if not any(not tok.isspace() for tok, _ in tok_list):
@@ -461,7 +478,8 @@ def export_searchable_pdf(
                             new_w = 0.0
                             for tok, slot_idx in tok_list:
                                 fobj = slot_fonts[slot_idx][2] if slot_fonts else None
-                                new_w += _measure_text(tok, fobj, active_fs)
+                                s_fs = active_fs * _slot_fs_scale(font_paths, slot_idx, prefer_primary_clusters)
+                                new_w += _measure_text(tok, fobj, s_fs)
                             sx = min(1.0, target_w / max(1.0, new_w))
                         else:
                             sx = ratio
@@ -470,7 +488,8 @@ def export_searchable_pdf(
                     exported_lines += 1
                     for tok, slot_idx in tok_list:
                         fobj = slot_fonts[slot_idx][2] if slot_fonts else None
-                        tok_w = _measure_text(tok, fobj, active_fs) * sx
+                        tok_fs = active_fs * _slot_fs_scale(font_paths, slot_idx, prefer_primary_clusters)
+                        tok_w = _measure_text(tok, fobj, tok_fs) * sx
                         if tok.isspace():
                             cursor_x += tok_w
                             continue
@@ -492,7 +511,7 @@ def export_searchable_pdf(
                             pymupdf.Point(cursor_x, pdf_y),
                             draw_arg,
                             fontname=font_name,
-                            fontsize=active_fs,
+                            fontsize=tok_fs,
                             render_mode=3,
                             morph=morph,
                         )
@@ -883,7 +902,8 @@ def export_reprint_pdf(
                                 ):
                                     slot_idx = chosen if chosen in slot_fonts else 0
                                     fobj = slot_fonts[slot_idx][2]
-                                    natural_w += _measure_token_with_spacing(sub_tok, fobj, run_fs, is_spaced)
+                                    s_fs = run_fs * _slot_fs_scale(font_paths, slot_idx, prefer_primary_clusters)
+                                    natural_w += _measure_token_with_spacing(sub_tok, fobj, s_fs, is_spaced)
                                     tok_list.append((sub_tok, slot_idx))
                         tokenized_runs.append(
                             (run_txt, run_color, is_bold, is_italic, is_spaced, is_superscript, tok_list)
@@ -902,7 +922,10 @@ def export_reprint_pdf(
                                 run_active_fs = max(4.5, active_fs * 0.72) if is_sup else active_fs
                                 for tok, slot_idx in tok_list:
                                     fobj = slot_fonts[slot_idx][2] if slot_fonts else None
-                                    new_w += _measure_token_with_spacing(tok, fobj, run_active_fs, is_spc)
+                                    s_fs = run_active_fs * _slot_fs_scale(
+                                        font_paths, slot_idx, prefer_primary_clusters
+                                    )
+                                    new_w += _measure_token_with_spacing(tok, fobj, s_fs, is_spc)
                             sx = min(1.0, target_w / max(1.0, new_w))
                         else:
                             sx = ratio
@@ -927,7 +950,8 @@ def export_reprint_pdf(
                         draw_y = (pdf_y - 0.30 * active_fs) if is_superscript else pdf_y
                         for tok, slot_idx in tok_list:
                             fobj = slot_fonts[slot_idx][2] if slot_fonts else None
-                            tok_w = _measure_token_with_spacing(tok, fobj, draw_fs, is_spaced) * sx
+                            tok_fs = draw_fs * _slot_fs_scale(font_paths, slot_idx, prefer_primary_clusters)
+                            tok_w = _measure_token_with_spacing(tok, fobj, tok_fs, is_spaced) * sx
                             if tok.isspace():
                                 cursor_x += tok_w + extra_gap
                                 continue
@@ -960,7 +984,7 @@ def export_reprint_pdf(
                                         pymupdf.Point(char_x, draw_y),
                                         ch,
                                         fontname=font_name,
-                                        fontsize=draw_fs,
+                                        fontsize=tok_fs,
                                         color=run_color,
                                         render_mode=2 if is_bold else 0,
                                         morph=ch_morph,
@@ -968,8 +992,8 @@ def export_reprint_pdf(
                                     )
                                     segments_for_page.append(ch)
                                     exported_runs += 1
-                                    char_x += _measure_text(ch, fobj, draw_fs) * sx + (
-                                        0.10 * draw_fs * sx if ch_idx + 1 < len(tok_clusters) else 0.0
+                                    char_x += _measure_text(ch, fobj, tok_fs) * sx + (
+                                        0.10 * tok_fs * sx if ch_idx + 1 < len(tok_clusters) else 0.0
                                     )
                             else:
                                 morph = (
@@ -984,7 +1008,7 @@ def export_reprint_pdf(
                                     pymupdf.Point(cursor_x, draw_y),
                                     draw_arg,
                                     fontname=font_name,
-                                    fontsize=draw_fs,
+                                    fontsize=tok_fs,
                                     color=run_color,
                                     render_mode=2 if is_bold else 0,
                                     morph=morph,

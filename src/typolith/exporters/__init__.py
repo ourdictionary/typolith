@@ -76,7 +76,7 @@ def export_project(
             project,
             out_path=out_path,
             page_ids=page_ids,
-            dehyphenate=dehyphenate,
+            dehyphenate=bool(dehyphenate or dictionary_mode),
             dictionary_mode=dictionary_mode,
         )
     if key in {"md", "markdown"}:

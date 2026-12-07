@@ -363,11 +363,16 @@ def _split_senses(body_text: str) -> list[dict[str, Any]]:
     for m in _SENSE_SPLIT_RE.finditer(clean):
         if not _is_outside(m.start()):
             continue
-        marker_label = m.group("arab") or m.group("roman") or "||"
+        sep_tok = m.group("sep")
+        marker_label = (
+            m.group("arab")
+            or m.group("roman")
+            or (sep_tok if sep_tok == "◊" else "||")
+        )
         splits.append((m.start(), m.end(), marker_label))
 
     # Ignore stray single Roman numeral inside prose unless followed by another or at start
-    if len(splits) == 1 and splits[0][2] not in {"||", "1", "I"} and splits[0][0] > 0:
+    if len(splits) == 1 and splits[0][2] not in {"||", "◊", "1", "I"} and splits[0][0] > 0:
         splits = []
 
     if not splits:
@@ -403,6 +408,8 @@ def _split_senses(body_text: str) -> list[dict[str, Any]]:
         if label == "||":
             sense_idx = str(seq_num)
             seq_num += 1
+        elif label == "◊":
+            sense_idx = "◊"
         else:
             sense_idx = label
             if label.isdigit():

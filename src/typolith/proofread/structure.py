@@ -1007,11 +1007,20 @@ def _line_x0(line: TextLine) -> float | None:
     return float(min(px for px, _ in pts))
 
 
+_LEAD_SUPER_RE = re.compile(r"^(?:[\u00B2\u00B3\u00B9\u2070\u2074-\u2079*†]+(?:\s+|$))+")
+
+
 def _first_token_span(text: str) -> tuple[str, int, int] | None:
     stripped = text.lstrip()
     if not stripped:
         return None
     offset = len(text) - len(stripped)
+    m_lead = _LEAD_SUPER_RE.match(stripped)
+    if m_lead:
+        rest = stripped[m_lead.end() :].lstrip()
+        if not rest:
+            return None
+        offset = len(text) - len(rest)
     end = offset
     while end < len(text) and _is_letter_or_mark(text[end]):
         end += 1
@@ -1059,7 +1068,7 @@ def detect_dictionary_headwords(
                 tok_info = _first_token_span(trimmed)
                 if tok_info is None:
                     continue
-                tok, _, tok_end = tok_info
+                tok, tok_start, tok_end = tok_info
                 plain_tok = _strip_combining(tok).lower()
                 if plain_tok in _ROMAN_NUMERALS:
                     continue
@@ -1078,7 +1087,7 @@ def detect_dictionary_headwords(
                 lstrip_offset = len(raw) - len(raw.lstrip())
                 has_styled_lead = any(
                     sp.kind in {"bold", "rubric", "spaced"}
-                    and sp.offset <= lstrip_offset + 1
+                    and sp.offset <= lstrip_offset + tok_start + 1
                     and (sp.offset + sp.length) >= (lstrip_offset + tok_end)
                     for sp in ln.styles
                 )

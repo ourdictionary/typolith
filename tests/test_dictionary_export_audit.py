@@ -324,3 +324,78 @@ def test_nfd_spans_preserved_in_dehyphenated_join_and_helpers() -> None:
     assert joined["text"] == "йстанова4"
     assert joined["styles"][0]["offset"] == 8
     assert joined["styles"][0]["kind"] == "superscript"
+
+
+def test_hsbm_leading_superscript_headword_and_lozenge_sense_preserved(tmp_path: Path) -> None:
+    from typolith.proofread.dictionary import parse_dictionary_entries
+
+    proj = TypolithProject.create_project(
+        tmp_path / "hsbm_super",
+        name="HSBM Visual QA Audit",
+        script_profile="belarusian-hist",
+    )
+    _make_blank_image(proj.pages_dir / "p001.png")
+    pg = Page(
+        id="p001",
+        index=0,
+        image_filename="p001.png",
+        width=1200,
+        height=1600,
+        regions=[
+            TextRegion(
+                id="r1",
+                reading_order=0,
+                region_type="paragraph",
+                lines=[
+                    TextLine(
+                        id="l1",
+                        reading_order=0,
+                        text="Богомыслный прым. 1. Набожны. ◊ Бого-",
+                        status="verified",
+                        styles=[ColorSpan(offset=0, length=11, color="#111111", kind="bold")],
+                    ),
+                    TextLine(
+                        id="l2",
+                        reading_order=1,
+                        text="мыслный животъ. 2. У знач. наз. Набожны.",
+                        status="verified",
+                    ),
+                    TextLine(
+                        id="l3",
+                        reading_order=2,
+                        text="³ Богоначальный прым. Які атрымаў па-",
+                        status="verified",
+                        styles=[ColorSpan(offset=2, length=13, color="#111111", kind="bold")],
+                    ),
+                    TextLine(
+                        id="l4",
+                        reading_order=3,
+                        text="чатак ад бога.",
+                        status="verified",
+                    ),
+                ],
+            )
+        ],
+        status="verified",
+    )
+    proj.manifest.pages.append("p001")
+    proj._write_manifest(proj.manifest)
+    proj.save_page(pg)
+
+    parsed = parse_dictionary_entries([pg], script_profile="belarusian-hist", dehyphenate=True)
+    assert [e["headword"] for e in parsed["entries"]] == ["Богомыслный", "Богоначальный"]
+    senses0 = parsed["entries"][0]["senses"]
+    assert [s["index"] for s in senses0] == ["1", "◊", "2"]
+    assert "Богомыслный животъ" in senses0[1]["definition"]
+    assert "по- " not in parsed["entries"][1]["raw_text"]
+
+    out_ep = tmp_path / "hsbm_dict_default.epub"
+    export_project(proj, "epub3", out_ep, dictionary_mode=True)
+    with zipfile.ZipFile(out_ep) as zf:
+        chaps = "\n".join(
+            zf.read(n).decode("utf-8") for n in zf.namelist() if n.startswith("OEBPS/chap_")
+        )
+        assert "Богоначальный" in chaps
+        assert "Богомыслный животъ" in chaps
+        assert "пачатак" in chaps
+        assert '<span class="sense-no">◊</span>' in chaps
