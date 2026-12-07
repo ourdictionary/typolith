@@ -57,6 +57,69 @@ def _norm_nfc(text: str) -> str:
     return unicodedata.normalize("NFC", text or "")
 
 
+def _norm_align_key(text: str) -> str:
+    """Fold case, canonical decomposition, and combining marks for robust anchor matching."""
+    return "".join(
+        ch for ch in unicodedata.normalize("NFD", text or "").casefold() if unicodedata.combining(ch) == 0
+    )
+
+
+def _levenshtein(a: str, b: str) -> int:
+    """Compute exact Levenshtein edit distance for short window strings."""
+    if a == b:
+        return 0
+    if not a:
+        return len(b)
+    if not b:
+        return len(a)
+    if len(a) < len(b):
+        a, b = b, a
+    prev = list(range(len(b) + 1))
+    for i, ca in enumerate(a, 1):
+        curr = [i]
+        for j, cb in enumerate(b, 1):
+            cost = 0 if ca == cb else 1
+            curr.append(min(curr[-1] + 1, prev[j] + 1, prev[j - 1] + cost))
+        prev = curr
+    return prev[-1]
+
+
+def detect_alphabet_norm_mode(alphabet: list[str]) -> str:
+    """Return ``'NFC'`` if NFD decomposition would drop characters from ``alphabet``, else ``'NFD'``."""
+    cmap = {ch for i, ch in enumerate(alphabet) if i > 0 and ch}
+    for ch in cmap:
+        if len(ch) != 1:
+            continue
+        nfd = unicodedata.normalize("NFD", ch)
+        if nfd != ch and any(piece not in cmap for piece in nfd):
+            return "NFC"
+    return "NFD"
+
+
+def encode_text_for_alphabet(
+    text: str,
+    char_to_idx: dict[str, int],
+    norm_mode: str = "NFD",
+    max_len: int | None = None,
+) -> list[int]:
+    """Encode ``text`` using ``norm_mode`` with per-character NFD/NFC fallback for missing glyphs."""
+    other_mode = "NFD" if norm_mode == "NFC" else "NFC"
+    primary = unicodedata.normalize(norm_mode, text or "")
+    ids: list[int] = []
+    for ch in primary:
+        idx = char_to_idx.get(ch)
+        if idx is not None and idx > 0:
+            ids.append(idx)
+        else:
+            for sub in unicodedata.normalize(other_mode, ch):
+                sub_idx = char_to_idx.get(sub)
+                if sub_idx is not None and sub_idx > 0:
+                    ids.append(sub_idx)
+    if max_len is not None and max_len > 0:
+        return ids[:max_len]
+    return ids
+
+
 def word_spans(text: str) -> list[tuple[str, int, int]]:
     """Split text into whitespace-delimited ``(word, start, end)`` spans."""
     spans: list[tuple[str, int, int]] = []
@@ -435,31 +498,130 @@ def extract_center_span(
     left_ctx: str,
     right_ctx: str,
     fallback_center: str,
+    *,
+    left_alts: tuple[str, ...] = (),
+    right_alts: tuple[str, ...] = (),
+    center_alts: tuple[str, ...] = (),
 ) -> str:
-    """Extract only the center target span from a winning +/-1 neighbor context window."""
+    """Extract the center target span from a winning +/-1 context window via 3-segment DP."""
     w_toks = [w for w, _, _ in word_spans(winner_win)]
     if not w_toks:
         return fallback_center
-    l_toks = [w for w, _, _ in word_spans(left_ctx)]
-    r_toks = [w for w, _, _ in word_spans(right_ctx)]
 
-    lo = 0
-    if l_toks and len(w_toks) > len(l_toks):
-        if [_norm_nfc(x) for x in w_toks[: len(l_toks)]] == [_norm_nfc(x) for x in l_toks]:
-            lo = len(l_toks)
-        elif _norm_nfc(w_toks[0]) == _norm_nfc(l_toks[-1]):
-            lo = 1
+    def _dedup_refs(vals: tuple[str, ...]) -> list[str]:
+        out: list[str] = []
+        seen: set[str] = set()
+        for v in vals:
+            s = (v or "").strip()
+            if s and s not in seen:
+                seen.add(s)
+                out.append(s)
+        return out
 
-    hi = len(w_toks)
-    if r_toks and hi - lo > len(r_toks):
-        if [_norm_nfc(x) for x in w_toks[hi - len(r_toks) : hi]] == [_norm_nfc(x) for x in r_toks]:
-            hi -= len(r_toks)
-        elif _norm_nfc(w_toks[hi - 1]) == _norm_nfc(r_toks[0]):
-            hi -= 1
+    left_refs = _dedup_refs((left_ctx, *left_alts))
+    right_refs = _dedup_refs((right_ctx, *right_alts))
+    center_refs = _dedup_refs((fallback_center, *center_alts))
+    has_left = bool(left_refs)
+    has_right = bool(right_refs)
+    if not has_left and not has_right:
+        return " ".join(w_toks)
 
-    if hi > lo:
-        return " ".join(w_toks[lo:hi])
-    return fallback_center
+    def _seg_cost(seg: str, refs: list[str]) -> float:
+        ak_seg = _norm_align_key(seg)
+        nfc_seg = _norm_nfc(seg)
+        return min(
+            _levenshtein(ak_seg, _norm_align_key(r)) + 0.05 * _levenshtein(nfc_seg, _norm_nfc(r))
+            for r in refs
+        )
+
+    expected_center_toks = max(1, len(word_spans(center_refs[0]))) if center_refs else 1
+    lo_range = range(0, len(w_toks) + 1) if has_left else range(0, 1)
+
+    nonempty_best: tuple[float, int, int, int] | None = None
+    empty_cands: list[tuple[float, int, int, int]] = []
+
+    min_left_len = max(1, min((len(_norm_align_key(r)) for r in left_refs), default=1))
+    min_right_len = max(1, min((len(_norm_align_key(r)) for r in right_refs), default=1))
+    center_is_short_or_punct = bool(center_refs) and all(
+        len(_norm_align_key(r)) <= 2 or not any(ch.isalnum() for ch in r) for r in center_refs
+    )
+
+    for lo in lo_range:
+        if not has_left:
+            c_left = 0.0
+        else:
+            c_left = _seg_cost(" ".join(w_toks[:lo]), left_refs)
+            if lo >= 2 and len(w_toks[0]) <= 3:
+                c_left = min(c_left, _seg_cost(" ".join(w_toks[1:lo]), left_refs) + 1.5)
+
+        hi_range = range(lo, len(w_toks) + 1) if has_right else range(len(w_toks), len(w_toks) + 1)
+        for hi in hi_range:
+            if not has_right:
+                c_right = 0.0
+            else:
+                c_right = _seg_cost(" ".join(w_toks[hi:]), right_refs)
+                if len(w_toks) - hi >= 2 and len(w_toks[-1]) <= 3:
+                    c_right = min(c_right, _seg_cost(" ".join(w_toks[hi:-1]), right_refs) + 1.5)
+
+            center_str = " ".join(w_toks[lo:hi])
+            c_center = _seg_cost(center_str, center_refs) if center_refs else (0.0 if hi > lo else 1.0)
+            total_cost = c_left + c_center + c_right
+            tie_break = abs((hi - lo) - expected_center_toks)
+
+            if lo == hi:
+                # Allow deleting a spurious Tier-1 token only when neighbors align tightly.
+                left_ok = (not has_left) or (lo > 0 and c_left <= max(1.0, 0.30 * min_left_len))
+                right_ok = (not has_right) or (hi < len(w_toks) and c_right <= max(1.0, 0.30 * min_right_len))
+                if left_ok and right_ok:
+                    empty_cands.append((total_cost, tie_break, lo, hi))
+            else:
+                cand = (total_cost, tie_break, lo, hi)
+                if nonempty_best is None or (total_cost, tie_break) < (nonempty_best[0], nonempty_best[1]):
+                    nonempty_best = cand
+
+    chosen = nonempty_best
+    if empty_cands:
+        best_empty = min(empty_cands, key=lambda x: (x[0], x[1]))
+        if nonempty_best is None:
+            chosen = best_empty
+        elif center_is_short_or_punct and (best_empty[0], best_empty[1]) < (nonempty_best[0], nonempty_best[1]):
+            chosen = best_empty
+        elif best_empty[0] <= nonempty_best[0] - 2.0:
+            chosen = best_empty
+
+    if chosen is None:
+        return fallback_center
+
+    _, _, best_lo, best_hi = chosen
+    if best_lo == best_hi:
+        return ""
+
+    out_toks = list(w_toks[best_lo:best_hi])
+    if has_left and best_lo == 0 and out_toks and center_refs:
+        t_nfc = _norm_nfc(out_toks[0])
+        before_c = _seg_cost(t_nfc, center_refs)
+        for l_ref in left_refs:
+            l_nfc = _norm_nfc(l_ref)
+            kl = _norm_align_key(l_nfc)
+            if kl and len(t_nfc) > len(l_nfc) and _norm_align_key(t_nfc[: len(l_nfc)]) == kl:
+                stripped = t_nfc[len(l_nfc) :].lstrip()
+                if stripped and _seg_cost(stripped, center_refs) <= before_c - 1.0:
+                    out_toks[0] = stripped
+                    break
+
+    if has_right and best_hi == len(w_toks) and out_toks and center_refs:
+        t_nfc = _norm_nfc(out_toks[-1])
+        before_c = _seg_cost(t_nfc, center_refs)
+        for r_ref in right_refs:
+            r_nfc = _norm_nfc(r_ref)
+            kr = _norm_align_key(r_nfc)
+            if kr and len(t_nfc) > len(r_nfc) and _norm_align_key(t_nfc[-len(r_nfc) :]) == kr:
+                stripped = t_nfc[: -len(r_nfc)].rstrip()
+                if stripped and _seg_cost(stripped, center_refs) <= before_c - 1.0:
+                    out_toks[-1] = stripped
+                    break
+
+    return " ".join(t for t in out_toks if t)
 
 
 def measure_crop_contrast(img: Image.Image) -> float:
@@ -714,6 +876,7 @@ class BidirAedRescorer:
         for idx, ch in enumerate(self.alphabet):
             if idx != self.blank_index and ch:
                 self.char_to_idx.setdefault(ch, idx)
+        self._norm_mode: str = detect_alphabet_norm_mode(self.alphabet)
 
         active_path = self.model_path
         prec_mode = os.environ.get("TYPOLITH_ONNX_PRECISION", "").strip().lower()
@@ -738,12 +901,12 @@ class BidirAedRescorer:
         self.output_name = self.session.get_outputs()[0].name
 
     def _encode_nfd(self, text: str) -> list[int]:
-        norm = unicodedata.normalize("NFD", text or "")
-        ids = [self.char_to_idx[ch] for ch in norm if ch in self.char_to_idx]
-        if not ids:
-            nfc = unicodedata.normalize("NFC", text or "")
-            ids = [self.char_to_idx[ch] for ch in nfc if ch in self.char_to_idx]
-        return ids[: max(1, self.max_len - 2)]
+        return encode_text_for_alphabet(
+            text,
+            self.char_to_idx,
+            norm_mode=self._norm_mode,
+            max_len=max(1, self.max_len - 2),
+        )
 
     def score_candidates(
         self,

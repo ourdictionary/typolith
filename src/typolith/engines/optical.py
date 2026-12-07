@@ -1566,8 +1566,23 @@ class OnnxCtcOpticalEngine:
                             with_beam=True,
                         )
 
-                left_ctx = (left_sp["stu_text"] if left_sp is not None else "").strip()
+                left_ctx = (
+                    pred_words[-1].strip()
+                    if (left_sp is not None and pred_words and pred_words[-1].strip())
+                    else ((left_sp["stu_text"] if left_sp is not None else "").strip())
+                )
                 right_ctx = (right_sp["stu_text"] if right_sp is not None else "").strip()
+                left_alts = (
+                    tuple(x for x in (left_sp["stu_text"], left_sp["skep_text"]) if x)
+                    if left_sp is not None
+                    else ()
+                )
+                right_alts = (
+                    tuple(x for x in (right_sp["stu_text"], right_sp["skep_text"]) if x)
+                    if right_sp is not None
+                    else ()
+                )
+                center_alts = tuple(x for x in (sp["stu_text"], sp["skep_text"]) if x)
 
                 def _compose_win(center: str) -> str:
                     parts = [p for p in (left_ctx, center.strip(), right_ctx) if p]
@@ -1616,9 +1631,23 @@ class OnnxCtcOpticalEngine:
                     aed_margin = float(scored[0][0] - scored[1][0])
 
                 tea_center = extract_center_span(
-                    tea_win_greedy, left_ctx, right_ctx, sp["stu_text"] or sp["skep_text"]
+                    tea_win_greedy,
+                    left_ctx,
+                    right_ctx,
+                    sp["stu_text"] or sp["skep_text"],
+                    left_alts=left_alts,
+                    right_alts=right_alts,
+                    center_alts=center_alts,
                 )
-                pred_center = extract_center_span(winner_win, left_ctx, right_ctx, tea_center)
+                pred_center = extract_center_span(
+                    winner_win,
+                    left_ctx,
+                    right_ctx,
+                    tea_center,
+                    left_alts=left_alts,
+                    right_alts=right_alts,
+                    center_alts=center_alts,
+                )
                 tea_win_cc = float(tea_w_dec["min_char_conf"])
                 tea_win_m12 = float(min(tea_w_dec["char_margins"] or [0.0]))
                 u_b = [

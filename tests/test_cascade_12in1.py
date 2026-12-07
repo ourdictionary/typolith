@@ -18,6 +18,8 @@ from typolith.engines.cascade_12in1 import (
     MondrianConformalGate,
     align_tier1_words,
     decode_ctc_word_metrics,
+    detect_alphabet_norm_mode,
+    encode_text_for_alphabet,
     extract_center_span,
     recrop_word_window,
     run_book_retro_pass,
@@ -744,3 +746,94 @@ def test_project_warm_starts_book_adapter_from_verified_pages(
     )
     assert not any(ev[0] == "observe" for ev in events)
     assert events and events[0][0] == "recognize" and events[0][1] == 0
+
+
+def test_extract_center_span_dp_and_edge_cases() -> None:
+    assert (
+        extract_center_span(
+            "ственныхъ интересахъ.",
+            "",
+            "интересахъъ.",
+            "ственныхъ",
+        )
+        == "ственныхъ"
+    )
+    assert (
+        extract_center_span(
+            "подозрительнаго вора» распопы",
+            "одозрительнаго",
+            "распопы",
+            "вора»",
+        )
+        == "вора»"
+    )
+    assert (
+        extract_center_span(
+            "какомъ состоянїи безполезна",
+            "Каком",
+            "безиолезна",
+            "состояніи",
+        )
+        == "состоянїи"
+    )
+    assert (
+        extract_center_span(
+            "«неправедный и взятколюбивый»",
+            "«неправедныи",
+            "",
+            "ивзятколюбивыи»",
+        )
+        == "и взятколюбивый»"
+    )
+    assert (
+        extract_center_span(
+            "болѣзнїю имѣли",
+            "болѣзнію",
+            "инѣли",
+            "»",
+        )
+        == ""
+    )
+    assert (
+        extract_center_span(
+            "иЦицеронъ [0e",
+            "и",
+            "[De",
+            "Цицеронъ",
+        )
+        == "Цицеронъ"
+    )
+    assert (
+        extract_center_span(
+            "хх слово слѡво дѣло",
+            "слово",
+            "дѣло",
+            "слѡво",
+        )
+        == "слѡво"
+    )
+    assert (
+        extract_center_span(
+            "въ домѣ въ",
+            "въ",
+            "въ",
+            "домѣ",
+        )
+        == "домѣ"
+    )
+
+
+def test_detect_alphabet_norm_mode_and_smart_encode() -> None:
+    nfd_alpha = ["<blank>", "а", "и", "і", "\u0306", "\u0308", "\u0301"]
+    assert detect_alphabet_norm_mode(nfd_alpha) == "NFD"
+
+    nfc_alpha = ["<blank>", "а", "д", "е", "г", "и", "й", "ї", "м", "о", "р", "т", "у", "\u0301"]
+    assert detect_alphabet_norm_mode(nfc_alpha) == "NFC"
+
+    c_map = {ch: i for i, ch in enumerate(nfc_alpha) if i > 0}
+    mode = detect_alphabet_norm_mode(nfc_alpha)
+    for word in ("другой", "матерїи", "а\u0301"):
+        ids = encode_text_for_alphabet(word, c_map, norm_mode=mode)
+        decoded = "".join(nfc_alpha[i] for i in ids)
+        assert decoded == word
+
