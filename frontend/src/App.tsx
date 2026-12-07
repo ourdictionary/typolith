@@ -260,6 +260,8 @@ export default function App() {
   const [searchMode, setSearchMode] = useState<SearchMode>("both");
   const [searchHits, setSearchHits] = useState<SearchHit[]>([]);
   const [historyStack, setHistoryStack] = useState(() => createUndoRedoStack());
+  const [hasUnsavedLineDraft, setHasUnsavedLineDraft] = useState(false);
+  const lineRevertRef = useRef<(() => void) | null>(null);
 
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -584,6 +586,11 @@ export default function App() {
   );
 
   const handleUndo = useCallback(async () => {
+    if (hasUnsavedLineDraft && lineRevertRef.current) {
+      lineRevertRef.current();
+      showNotice(`↩ ${selectedLineId ?? ""}`.trim());
+      return;
+    }
     const { command, stack } = popUndo(historyStack);
     if (!command) return;
     setHistoryStack(stack);
@@ -617,7 +624,7 @@ export default function App() {
         showNotice(`↩ ${command.label}`);
       }
     }
-  }, [historyStack, applyLineUpdate, loadOverview, showNotice]);
+  }, [hasUnsavedLineDraft, selectedLineId, historyStack, applyLineUpdate, loadOverview, showNotice]);
 
   const handleRedo = useCallback(async () => {
     const { command, stack } = popRedo(historyStack);
@@ -2221,7 +2228,7 @@ export default function App() {
         activeScanStatus={activeScanStatus}
         busyAction={busyAction}
         workspaceMode={workspaceMode}
-        canUndo={historyStack.past.length > 0}
+        canUndo={historyStack.past.length > 0 || hasUnsavedLineDraft}
         canRedo={historyStack.future.length > 0}
         theme={theme}
         fontPreset={fontPreset}
@@ -2425,6 +2432,8 @@ export default function App() {
             onPrevLine={handlePrevLine}
             onNextLine={handleNextLine}
             onNextFlagged={() => void handleNextFlagged()}
+            onDirtyChange={setHasUnsavedLineDraft}
+            revertRef={lineRevertRef}
           />
         </main>
       </div>

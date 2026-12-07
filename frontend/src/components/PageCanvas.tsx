@@ -462,17 +462,20 @@ export function PageCanvas({
         ctx.strokeStyle = regPalette.stroke;
         ctx.strokeRect(rx0, ry0, Math.max(1, rx1 - rx0), Math.max(1, ry1 - ry0));
         ctx.setLineDash([]);
-        const rfSize = Math.max(11, Math.round(12 / zoom));
+        const rfSize = Math.max(10, Math.round(11 / zoom));
         ctx.font = `700 ${rfSize}px -apple-system, BlinkMacSystemFont, sans-serif`;
         const regLabel =
           regType === "paragraph" ? `Col ${region.reading_order + 1}` : regMeta.label;
-        const rPad = 4 / zoom;
+        const rPad = 3 / zoom;
         const rtw = ctx.measureText(regLabel).width + rPad * 2;
         const rth = rfSize + rPad;
+        const rby = Math.max(0, ry0 - rth - 2 / zoom);
+        ctx.globalAlpha = 0.88;
         ctx.fillStyle = regPalette.color;
-        ctx.fillRect(rx0, ry0, rtw, rth);
+        ctx.fillRect(rx0, rby, rtw, rth);
+        ctx.globalAlpha = 1.0;
         ctx.fillStyle = "#FFFFFF";
-        ctx.fillText(regLabel, rx0 + rPad, ry0 + rfSize);
+        ctx.fillText(regLabel, rx0 + rPad, rby + rfSize);
         ctx.restore();
       }
 
@@ -530,23 +533,33 @@ export function PageCanvas({
         if (showOrder && poly.length >= 1) {
           const lx = Math.min(...poly.map((p) => p[0]));
           const ly = Math.min(...poly.map((p) => p[1]));
-          const fontSize = Math.max(11, Math.round(12 / zoom));
+          const lyMax = Math.max(...poly.map((p) => p[1]));
+          const fontSize = Math.max(10, Math.round(11 / zoom));
           ctx.font = `600 ${fontSize}px -apple-system, BlinkMacSystemFont, sans-serif`;
           const label =
             regType === "paragraph"
               ? String(line.reading_order + 1)
               : `${line.reading_order + 1} · ${regMeta.short}`;
-          const pad = 4 / zoom;
+          const pad = 3 / zoom;
           const tw = ctx.measureText(label).width + pad * 2;
           const th = fontSize + pad;
+          const marginRoom = lx >= tw + 4 / zoom;
+          const bx = marginRoom ? lx - tw - 4 / zoom : Math.max(2 / zoom, lx);
+          const by = marginRoom
+            ? Math.max(0, ly + Math.max(0, (lyMax - ly - th) * 0.5))
+            : Math.max(0, ly - th);
+          ctx.save();
+          ctx.globalAlpha = 0.88;
           ctx.fillStyle = isSelected
             ? "#1F446E"
             : regType !== "paragraph"
               ? regPalette.color
               : "rgba(23, 23, 26, 0.78)";
-          ctx.fillRect(lx, Math.max(0, ly - th), tw, th);
+          ctx.fillRect(bx, by, tw, th);
+          ctx.globalAlpha = 1.0;
           ctx.fillStyle = "#FFFFFF";
-          ctx.fillText(label, lx + pad, Math.max(fontSize, ly - pad * 0.5));
+          ctx.fillText(label, bx + pad, by + fontSize);
+          ctx.restore();
         }
 
         // Vertex and baseline handles in Edit mode

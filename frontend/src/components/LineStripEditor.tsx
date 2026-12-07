@@ -10,7 +10,7 @@ import {
   Type,
   ZoomIn,
 } from "lucide-react";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { type MutableRefObject, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { computeSideDiff } from "../diff";
 import type { Messages } from "../i18n";
 import { lineCropUrl } from "../platform";
@@ -52,6 +52,8 @@ interface LineStripEditorProps {
   onPrevLine: () => void;
   onNextLine: () => void;
   onNextFlagged: () => void;
+  onDirtyChange?: (dirty: boolean) => void;
+  revertRef?: MutableRefObject<(() => void) | null>;
 }
 
 export function LineStripEditor({
@@ -76,6 +78,8 @@ export function LineStripEditor({
   onPrevLine,
   onNextLine,
   onNextFlagged,
+  onDirtyChange,
+  revertRef,
 }: LineStripEditorProps) {
   const [draft, setDraft] = useState("");
   const [draftStyles, setDraftStyles] = useState<ColorSpan[]>([]);
@@ -309,6 +313,31 @@ export function LineStripEditor({
     [line?.polygon, imageVersion]
   );
 
+  const isDirty = Boolean(line && draft !== line.text);
+
+  useEffect(() => {
+    onDirtyChange?.(isDirty);
+  }, [isDirty, onDirtyChange]);
+
+  useEffect(() => {
+    return () => {
+      onDirtyChange?.(false);
+    };
+  }, [onDirtyChange]);
+
+  useEffect(() => {
+    if (!revertRef) return;
+    revertRef.current = () => {
+      if (!line) return;
+      setDraft(line.text);
+      setDraftStatus(line.status);
+      setDraftStyles(line.styles ?? []);
+    };
+    return () => {
+      revertRef.current = null;
+    };
+  }, [revertRef, line]);
+
   if (!pageId || !line) {
     return (
       <div className="strip-pane empty" style={{ height: `${heightPx}px` }}>
@@ -328,7 +357,6 @@ export function LineStripEditor({
     .filter(Boolean)
     .join(" ");
 
-  const isDirty = draft !== line.text;
   const rubricCount = draftStyles.filter((s) => s.kind === "rubric").length;
   const hasRubric = rubricCount > 0;
   const onlyRubric = hasRubric && rubricCount === draftStyles.length;
@@ -577,7 +605,7 @@ export function LineStripEditor({
         <div className="hypotheses">
           {line.status === "disagree" && (
             <div className="disagree-badge">
-              {vlm ? t.disagreeHeading : t.disagreeHeadingDual}
+              {vlm ? t.disagreeHeading : opticalAlt ? t.disagreeHeadingDual : t.disagreeHeadingCascade}
             </div>
           )}
           {optical && (

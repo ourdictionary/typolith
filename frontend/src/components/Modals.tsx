@@ -56,6 +56,21 @@ import type {
 } from "../types";
 import { CustomSelect, type SelectOption } from "./CustomSelect";
 
+function formatLineStatus(status: string, t: Messages): string {
+  switch (status) {
+    case "ok":
+      return t.statusOk;
+    case "low_conf":
+      return t.statusLowConf;
+    case "disagree":
+      return t.statusDisagree;
+    case "verified":
+      return t.statusVerified;
+    default:
+      return status;
+  }
+}
+
 interface ModalFrameProps {
   title: string;
   subtitle?: string;
@@ -1885,7 +1900,7 @@ export function QaModal({ t, onJumpIssue, onClose }: QaModalProps) {
                     <span className="mono-num qa-loc">
                       {wl.page_id} · {wl.line_id}
                     </span>
-                    <span className={`status-pill status-${wl.status}`}>{wl.status}</span>
+                    <span className={`status-pill status-${wl.status}`}>{formatLineStatus(wl.status, t)}</span>
                     {wl.conf !== null && (
                       <span className="mono-num muted">{(wl.conf * 100).toFixed(0)}%</span>
                     )}

@@ -31,6 +31,21 @@ function occKey(occ: WordClusterOccurrence | DisputedCardOccurrence): string {
   return `${occ.page_id}::${occ.line_id}`;
 }
 
+function formatLineStatus(status: string, t: Messages): string {
+  switch (status) {
+    case "ok":
+      return t.statusOk;
+    case "low_conf":
+      return t.statusLowConf;
+    case "disagree":
+      return t.statusDisagree;
+    case "verified":
+      return t.statusVerified;
+    default:
+      return status;
+  }
+}
+
 export function WordClustersModal({
   t,
   lang,
@@ -667,7 +682,7 @@ export function WordClustersModal({
                                 </span>
                               )}
                               <span className={`status-pill status-${occ.status}`}>
-                                {occ.status}
+                                {formatLineStatus(occ.status, t)}
                               </span>
                               <button
                                 type="button"
@@ -824,7 +839,7 @@ export function WordClustersModal({
                               </span>
                             )}
                             <span className={`status-pill status-${occ.status}`}>
-                              {occ.status}
+                              {formatLineStatus(occ.status, t)}
                             </span>
                             <button
                               type="button"

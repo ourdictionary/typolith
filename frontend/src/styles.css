@@ -2596,13 +2596,13 @@ button:disabled {
   justify-content: space-between;
   align-items: center;
   flex-wrap: wrap;
-  gap: 10px;
+  gap: 8px;
 }
 
 .strip-meta {
   display: flex;
   align-items: center;
-  gap: 9px;
+  gap: 7px;
   flex-wrap: wrap;
 }
 
@@ -2618,6 +2618,7 @@ button:disabled {
   border-radius: 999px;
   background: var(--warning-soft);
   color: var(--warning);
+  white-space: nowrap;
 }
 
 .status-select.csel-trigger-sm {
@@ -3071,8 +3072,8 @@ button:disabled {
 
 .toast-stack {
   position: fixed;
+  top: 60px;
   right: 16px;
-  bottom: 16px;
   display: flex;
   flex-direction: column;
   gap: 8px;
@@ -5074,7 +5075,7 @@ kbd {
   border: 1px solid var(--border-strong);
   border-radius: var(--radius-md);
   background: var(--surface-input);
-  min-width: 240px;
+  min-width: 290px;
 }
 
 .clusters-search-box input {

@@ -70,8 +70,8 @@ export function CustomSelect<T extends string = string>({
     const minW = Math.max(rect.width, size === "sm" ? 176 : 230);
     const spaceBelow = window.innerHeight - rect.bottom - 12;
     const spaceAbove = rect.top - 12;
-    const placeTop = spaceBelow < 210 && spaceAbove > spaceBelow;
-    const maxHeight = Math.max(140, Math.min(320, placeTop ? spaceAbove : spaceBelow));
+    const placeTop = spaceBelow < 240 && spaceAbove > spaceBelow;
+    const maxHeight = Math.max(140, Math.min(520, placeTop ? spaceAbove : spaceBelow));
     const clampedLeft = Math.max(
       8,
       Math.min(rect.left, window.innerWidth - minW - 8)
