@@ -4580,6 +4580,50 @@ kbd {
   color: var(--ink-primary);
 }
 
+.catalog-kraken-details .model-upload-box {
+  gap: 10px;
+}
+
+.kraken-import-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.kraken-name-field {
+  margin: 0;
+}
+
+.kraken-name-input {
+  width: 100%;
+  padding: 7px 10px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-subtle);
+  background: var(--surface-panel);
+  color: var(--ink-primary);
+  font-size: 13px;
+}
+
+.kraken-name-input:focus {
+  outline: none;
+  border-color: var(--accent);
+}
+
+.kraken-overwrite-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12.5px;
+  color: var(--ink-secondary);
+  cursor: pointer;
+}
+
+.kraken-deps-note {
+  font-size: 12.5px;
+  line-height: 1.45;
+}
+
 /* ---------------- Accuracy Evaluation (CER) Modal ---------------- */
 
 .accuracy-tabs {

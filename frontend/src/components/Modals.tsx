@@ -2043,6 +2043,12 @@ interface ModelCatalogModalProps {
     registry: EnginesInfo["registry"]
   ) => void;
   onUploadModel: (files: FileList, scope: "shared" | "project") => Promise<boolean>;
+  onImportKraken: (
+    file: File,
+    scope: "shared" | "project",
+    overwrite: boolean,
+    modelName: string
+  ) => Promise<{ ok: boolean; error?: string }>;
   onClose: () => void;
 }
 
@@ -2077,6 +2083,7 @@ export function ModelCatalogModal({
   onSelectModel,
   onModelInstalled,
   onUploadModel,
+  onImportKraken,
   onClose,
 }: ModelCatalogModalProps) {
   const [profileFilter, setProfileFilter] = useState<string>("all");
@@ -2084,6 +2091,13 @@ export function ModelCatalogModal({
   const [jobsByModel, setJobsByModel] = useState<Record<string, ModelInstallJob>>({});
   const [customFiles, setCustomFiles] = useState<FileList | null>(null);
   const [customInputKey, setCustomInputKey] = useState(0);
+  const [krakenFile, setKrakenFile] = useState<File | null>(null);
+  const [krakenInputKey, setKrakenInputKey] = useState(0);
+  const [krakenModelName, setKrakenModelName] = useState("");
+  const [krakenOverwrite, setKrakenOverwrite] = useState(false);
+  const [krakenBusy, setKrakenBusy] = useState(false);
+  const [krakenError, setKrakenError] = useState<string | null>(null);
+  const krakenExportReady = engines?.optical.kraken_onnx_export !== false;
   const pollTimersRef = useRef<Record<string, number>>({});
 
   useEffect(() => {
@@ -2453,6 +2467,105 @@ export function ModelCatalogModal({
           })}
         </div>
       )}
+
+      <details className="catalog-custom-details catalog-kraken-details">
+        <summary className="catalog-custom-summary">
+          <Sparkles size={15} />
+          <span>{t.krakenImportHeading}</span>
+        </summary>
+        <div className="model-upload-box">
+          <p className="model-upload-hint">{t.krakenImportSub}</p>
+          {!krakenExportReady && (
+            <div className="kraken-deps-note warn-box">{t.krakenDepsMissing}</div>
+          )}
+          <div className="kraken-import-row">
+            <label className="tb-btn file-picker-label">
+              <FolderUp size={15} />
+              <span>{t.krakenChooseFile}</span>
+              <input
+                key={krakenInputKey}
+                type="file"
+                accept=".mlmodel,.safetensors"
+                onChange={(e) => {
+                  const chosen = e.target.files?.[0] ?? null;
+                  setKrakenFile(chosen);
+                  setKrakenError(null);
+                }}
+                hidden
+              />
+            </label>
+            {krakenFile && (
+              <span className="file-chip mono-num">{krakenFile.name}</span>
+            )}
+          </div>
+          <label className="field kraken-name-field">
+            <span>{t.krakenNameLabel}</span>
+            <input
+              type="text"
+              className="text-input kraken-name-input"
+              value={krakenModelName}
+              placeholder={t.krakenNamePlaceholder}
+              disabled={busy || krakenBusy || !krakenExportReady}
+              onChange={(e) => {
+                setKrakenModelName(e.target.value);
+                setKrakenError(null);
+              }}
+            />
+          </label>
+          <label className="kraken-overwrite-check">
+            <input
+              type="checkbox"
+              checked={krakenOverwrite}
+              disabled={busy || krakenBusy || !krakenExportReady}
+              onChange={(e) => {
+                setKrakenOverwrite(e.target.checked);
+                setKrakenError(null);
+              }}
+            />
+            <span>{t.krakenOverwriteLabel}</span>
+          </label>
+          {krakenError && (
+            <div className="catalog-error-box warn-box">{krakenError}</div>
+          )}
+          <button
+            type="button"
+            className="btn-primary"
+            disabled={busy || krakenBusy || !krakenFile || !krakenExportReady}
+            title={!krakenExportReady ? t.krakenDepsMissing : undefined}
+            onClick={async () => {
+              if (!krakenFile) return;
+              setKrakenBusy(true);
+              setKrakenError(null);
+              try {
+                const res = await onImportKraken(
+                  krakenFile,
+                  installScope,
+                  krakenOverwrite,
+                  krakenModelName
+                );
+                if (res.ok) {
+                  setKrakenFile(null);
+                  setKrakenModelName("");
+                  setKrakenOverwrite(false);
+                  setKrakenError(null);
+                  setKrakenInputKey((k) => k + 1);
+                } else {
+                  setKrakenError(res.error ?? t.krakenImportHeading);
+                }
+              } finally {
+                setKrakenBusy(false);
+              }
+            }}
+          >
+            {krakenBusy ? (
+              <Loader2 size={15} className="spin" />
+            ) : (
+              <RefreshCw size={15} />
+            )}
+            <span>{krakenBusy ? t.krakenConverting : t.krakenConvertRun}</span>
+          </button>
+        </div>
+      </details>
 
       <details className="catalog-custom-details" open={rawEntries.length === 0}>
         <summary className="catalog-custom-summary">

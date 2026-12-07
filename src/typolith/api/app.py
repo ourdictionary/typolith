@@ -6,6 +6,7 @@ import io
 import json
 import os
 import re
+import shutil
 import tempfile
 import time
 import unicodedata
@@ -23,6 +24,7 @@ from pydantic import BaseModel, Field
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from typolith import __version__
+from typolith.engines import export_onnx as export_onnx_engine
 from typolith.engines.base import OpenAIVLMConfig
 from typolith.engines.layout import available_layout_backends
 from typolith.engines.optical import OnnxModelMeta, available_optical_backends
@@ -2524,6 +2526,131 @@ def create_app(
             "saved_files": saved_files,
             "scope": scope,
             "local_models": _discover_local_models(),
+        }
+
+    @app.post("/api/models/import-kraken")
+    async def import_kraken_model_endpoint(
+        file: UploadFile = File(...),
+        scope: Literal["shared", "project"] = Form(default="shared"),
+        overwrite: bool = Form(default=False),
+        model_name: str = Form(default=""),
+    ) -> dict:
+        budget = [0]
+        raw = await _read_capped(file, budget)
+        if not raw:
+            raise HTTPException(status_code=400, detail="Uploaded Kraken checkpoint file is empty.")
+
+        fname = Path((file.filename or "").replace("\\", "/")).name
+        if not fname.lower().endswith((".mlmodel", ".safetensors")):
+            raise HTTPException(
+                status_code=400,
+                detail="Unsupported Kraken checkpoint format. Select a .mlmodel or .safetensors file.",
+            )
+
+        suffix = Path(fname).suffix.lower()
+        raw_stem = model_name.strip() or Path(fname).stem
+        safe_stem = re.sub(r"[^A-Za-z0-9._-]+", "_", raw_stem).strip("._-") or "kraken_model"
+
+        target_dir = repo_models_dir if scope == "shared" else proj_models_dir
+        dest_onnx = target_dir / f"{safe_stem}.onnx"
+        dest_meta = target_dir / f"{safe_stem}.typolith-model.json"
+        if not overwrite and (dest_onnx.exists() or dest_meta.exists()):
+            raise HTTPException(
+                status_code=409,
+                detail=f"Model '{safe_stem}' already exists. Pass overwrite=true to replace.",
+            )
+
+        def _convert_and_install() -> dict:
+            with tempfile.TemporaryDirectory(prefix="typolith_kraken_import_") as tmp_str:
+                tmp_dir = Path(tmp_str)
+                tmp_weights = tmp_dir / f"{safe_stem}{suffix}"
+                tmp_weights.write_bytes(raw)
+                staged_onnx_target = tmp_dir / f"{safe_stem}.onnx"
+
+                try:
+                    out_onnx, out_meta = export_onnx_engine.export_kraken_to_onnx(
+                        tmp_weights,
+                        staged_onnx_target,
+                    )
+                except (RuntimeError, ImportError) as exc:
+                    msg = _exc_message(exc)
+                    low_msg = msg.lower()
+                    if any(
+                        tok in low_msg
+                        for tok in (
+                            "requires pytorch",
+                            "requires torch",
+                            "not installed",
+                            "no module named",
+                            "torch",
+                            "kraken",
+                            "onnx",
+                        )
+                    ):
+                        raise HTTPException(
+                            status_code=422,
+                            detail=f"Kraken-to-ONNX conversion requires optional dependencies (torch, kraken, onnx): {msg}",
+                        ) from exc
+                    raise HTTPException(status_code=400, detail=msg) from exc
+                except ValueError as exc:
+                    raise HTTPException(status_code=400, detail=_exc_message(exc)) from exc
+                except Exception as exc:
+                    raise HTTPException(status_code=400, detail=_exc_message(exc)) from exc
+
+                out_onnx_path = Path(out_onnx)
+                out_meta_path = Path(out_meta)
+                if not out_onnx_path.is_file() or not out_meta_path.is_file():
+                    raise HTTPException(
+                        status_code=500,
+                        detail="ONNX conversion completed without producing model and metadata files.",
+                    )
+
+                try:
+                    meta_payload = json.loads(out_meta_path.read_text(encoding="utf-8"))
+                    meta_payload["model_id"] = safe_stem
+                    OnnxModelMeta.model_validate(meta_payload)
+                except (UnicodeDecodeError, ValueError, TypeError) as exc:
+                    raise HTTPException(
+                        status_code=400,
+                        detail=f"Generated ONNX metadata is invalid: {exc}",
+                    ) from exc
+
+                target_dir.mkdir(parents=True, exist_ok=True)
+                stamp = f"{os.getpid()}.{time.time_ns()}"
+                tmp_dest_meta = target_dir / f".{dest_meta.name}.{stamp}.tmp"
+                tmp_dest_onnx = target_dir / f".{dest_onnx.name}.{stamp}.tmp"
+                try:
+                    tmp_dest_meta.write_text(
+                        json.dumps(meta_payload, ensure_ascii=False, indent=2) + "\n",
+                        encoding="utf-8",
+                    )
+                    shutil.copyfile(out_onnx_path, tmp_dest_onnx)
+                    os.replace(tmp_dest_meta, dest_meta)
+                    os.replace(tmp_dest_onnx, dest_onnx)
+                except Exception:
+                    for leftover in (tmp_dest_meta, tmp_dest_onnx):
+                        try:
+                            if leftover.exists():
+                                leftover.unlink()
+                        except OSError:
+                            pass
+                    raise
+
+                return meta_payload
+
+        meta_payload = await run_in_threadpool(_convert_and_install)
+        local_models = _discover_local_models()
+        registry = load_model_registry(proj_models_dir, repo_models_dir, local_models)
+        return {
+            "converted": str(dest_onnx.resolve()),
+            "meta_path": str(dest_meta.resolve()),
+            "model_id": safe_stem,
+            "alphabet_size": len(meta_payload.get("alphabet", [])),
+            "input_height": int(meta_payload.get("input_height", 0)),
+            "channels": int(meta_payload.get("channels", 1)),
+            "scope": scope,
+            "local_models": local_models,
+            "registry": registry.model_dump(),
         }
 
     @app.post("/api/models/install")

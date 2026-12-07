@@ -9,6 +9,7 @@ export type ErrorContext =
   | "export"
   | "upload"
   | "uploadModel"
+  | "importKraken"
   | "import"
   | "geometry"
   | "addLine"
@@ -125,6 +126,10 @@ function contextFallback(
       return ru
         ? "Не удалось загрузить файлы модели. Для ONNX выберите вместе файл .onnx и его паспорт .typolith-model.json (или ZIP)."
         : "Model upload failed. For ONNX models, select both .onnx and .typolith-model.json files together (or a ZIP archive).";
+    case "importKraken":
+      return ru
+        ? "Не удалось конвертировать чекпоинт Kraken в ONNX. Проверьте формат файла (.mlmodel или .safetensors) и наличие пакетов torch, kraken и onnx."
+        : "Could not convert the Kraken checkpoint to ONNX. Check the file format (.mlmodel or .safetensors) and that torch, kraken, and onnx are installed.";
     case "installModel":
       return ru
         ? "Не удалось скачать и установить модель из каталога. Проверьте подключение к интернету."
@@ -558,6 +563,16 @@ export function humanizeErrorMessage(
     return ru
       ? "Доля проверочной выборки должна быть больше 0 и меньше 0.8."
       : "Validation split ratio must be between 0.0 and 0.8.";
+  }
+  if (low.includes("requires optional dependencies (torch, kraken, onnx)") || low.includes("exporting kraken models to onnx requires")) {
+    return ru
+      ? "Для конвертации моделей Kraken в ONNX нужны дополнительные пакеты PyTorch, kraken и onnx (`pip install torch kraken onnx`)."
+      : "Converting Kraken checkpoints to ONNX requires optional packages torch, kraken, and onnx (`pip install torch kraken onnx`).";
+  }
+  if (low.includes("already exists") && context === "importKraken") {
+    return ru
+      ? "Модель с таким именем уже существует. Включите галочку «Перезаписать существующую» или задайте другое имя."
+      : "A model with this name already exists. Enable 'Overwrite existing' or choose a different name.";
   }
   if (low.includes("greater than or equal to") || low.includes("less than or equal to") || status === 422) {
     return ru

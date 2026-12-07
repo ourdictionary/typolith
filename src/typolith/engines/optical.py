@@ -2739,6 +2739,9 @@ def available_optical_backends(kraken_bin: str | None = None) -> dict[str, Any]:
         "onnxruntime": ort_spec is not None,
         "onnx_providers": providers,
         "kraken": KrakenOpticalEngine.is_available(kraken_bin=kraken_bin),
+        "kraken_onnx_export": all(
+            importlib.util.find_spec(mod) is not None for mod in ("torch", "kraken", "onnx")
+        ),
     }
 
 

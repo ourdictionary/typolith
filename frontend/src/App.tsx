@@ -1525,6 +1525,68 @@ export default function App() {
     [loadOverview, showNotice, t.modelUploadedNotice, t.activityUploadingModel, lang]
   );
 
+  const handleImportKraken = useCallback(
+    async (
+      file: File,
+      scope: "shared" | "project",
+      overwrite: boolean,
+      modelName: string
+    ): Promise<{ ok: boolean; error?: string }> => {
+      setBusyAction("model-upload");
+      setActivity({
+        kind: "model-upload",
+        label: t.activityConvertingKraken,
+        current: 1,
+        total: 1,
+        startedAt: Date.now(),
+        estimatedTotalMs: null,
+        completedUnits: 0,
+        totalUnits: 0,
+      });
+      setError(null);
+      try {
+        const fd = new FormData();
+        fd.append("file", file);
+        fd.append("scope", scope);
+        fd.append("overwrite", overwrite ? "true" : "false");
+        fd.append("model_name", modelName.trim());
+        const res = await fetch(apiUrl("/api/models/import-kraken"), {
+          method: "POST",
+          body: fd,
+        });
+        if (!res.ok) {
+          throw await extractApiError(res, lang, "importKraken");
+        }
+        const data = (await res.json()) as {
+          converted: string;
+          model_id: string;
+          local_models?: string[];
+          registry?: EnginesInfo["registry"];
+        };
+        if (data.local_models && data.registry) {
+          const nextLocal = data.local_models;
+          const nextReg = data.registry;
+          setEngines((prev) =>
+            prev ? { ...prev, local_models: nextLocal, registry: nextReg } : prev
+          );
+        } else {
+          await loadOverview();
+        }
+        setSelectedModel(data.converted);
+        showNotice(`${t.krakenConvertedNotice} ${data.model_id}`);
+        return { ok: true };
+      } catch (err) {
+        const msg = formatUserError(err, lang, "importKraken");
+        setError(msg);
+        return { ok: false, error: msg };
+      } finally {
+        setBusyAction(null);
+        setActivity(null);
+      }
+    },
+    [loadOverview, showNotice, t.krakenConvertedNotice, t.activityConvertingKraken, lang]
+  );
+
   const handleImportPath = useCallback(
     async (sourcePath: string, dpi = 300, splitSpreads = false) => {
       setBusyAction("import");
@@ -2603,6 +2665,7 @@ export default function App() {
             showNotice(`${t.catalogInstalledNotice} ${title}`);
           }}
           onUploadModel={handleUploadModel}
+          onImportKraken={handleImportKraken}
           onClose={() => setActiveModal(null)}
         />
       )}

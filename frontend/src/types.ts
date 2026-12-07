@@ -228,6 +228,7 @@ export interface EnginesInfo {
     onnxruntime: boolean;
     onnx_providers: string[];
     kraken: boolean;
+    kraken_onnx_export?: boolean;
   };
   registry: {
     version?: string;
