@@ -1,14 +1,30 @@
 # Typolith
 
-Compact open-source (`AGPL-3.0`) local OCR/HTR studio and batch pipeline for historical, Church Slavonic, Old Belarusian, pre-1918 Cyrillic, and polytonic Greek books and dictionaries.
+[![License: AGPL-3.0](https://img.shields.io/badge/License-AGPL--3.0-blue.svg)](LICENSE)
+[![Models: CC BY-NC-SA 4.0](https://img.shields.io/badge/Models-CC%20BY--NC--SA%204.0-teal.svg)](MODELS_LICENSE.md)
+[![Python 3.11–3.13](https://img.shields.io/badge/Python-3.11%E2%80%933.13-3776AB.svg)](pyproject.toml)
+[![Hugging Face](https://img.shields.io/badge/Hugging%20Face-Typolith%2Fhsbm--v2-FFD21E.svg)](https://huggingface.co/Typolith/hsbm-v2)
 
-## Core Principles
-- **100% local & portable:** Projects live in plain folders (`project.typolith.json` + `pages/*.png` + canonical `page/*.xml` in `PAGE XML 2019-07-15`) indexed by a rebuildable `SQLite WAL + FTS5` cache (`project.typolith.db`). No Docker, PostgreSQL, or cloud lock-in.
-- **Pitch-adaptive layout & historical typography:** Automatic `auto_raise_top` polygon ceiling adaptation prevents overlapping neighboring lines on dense 300 dpi columns while preserving stacked titlos and superscripts. Supports inline cinnabar rubrication (`ColorSpan`) and script profiles (`cu-synodal`, `pre-1918`, `belarusian-hist`, `polytonic`).
-- **Two-model verification & QA:** Combines local optical CTC recognition (`ONNX Runtime` / Kraken) with selective OpenAI-compatible VLM verification or imported second-model TSV hypotheses (`typolith import-hypotheses`), worst-first flagged sorting, and 1-click book QA diagnostics (Latin-in-Cyrillic homoglyphs, dangling combining marks, empty/stub lines, unsegmented pages).
-- **Training readiness at a glance:** Built-in `page-disjoint` train/validation bundle export (`typolith-train-bundle.zip`) with per-character alphabet coverage diagnostics flagging rare (`< 10`) and missing profile glyphs before fine-tuning.
-- **Bundled local models & 1-click weights:** `Typolith-Layout v2` (5 MB ONNX), `Typolith-Style v2` (2.3 MB ONNX inline bold/italic/spaced/rubric/superscript & script detector), and opt-in `Typolith-Restore v1` (3 MB ONNX scan restoration for bleed-through, shadows, and creases with cinnabar preservation) ship directly inside the package, while pre-trained OCR weights (starting with **`HSBM v2.2`**, 16.2 MB) are hosted on [Hugging Face (`Typolith/hsbm-v2`)](https://huggingface.co/Typolith/hsbm-v2) and install in one click from the Model Catalog.
-- **10 archival, reading & training exports:** Two-layer `Searchable PDF` (`/ActualText` + subsetted Unicode fonts), `Reprint PDF 1:1`, `ALTO 4.4`, `TEI P5 XML`, `TEI Lex-0 XML`, `DOCX`, `Markdown`, `Offline HTML Reader`, `PAGE XML 2019`, plus `Train Bundle ZIP` and Transkribus `PAGE XML 2013/2019` ZIP import.
+Compact open-source (`AGPL-3.0`) local OCR/HTR studio and batch pipeline for historical, Church Slavonic, Old Belarusian, pre-1918 Cyrillic, and polytonic Greek books and dictionaries. Built for 100% local and portable archival workflows — no Docker, PostgreSQL, or cloud lock-in required.
+
+## Bundled Local Models & Pre-Trained Weights
+
+Core layout, style, and scan-restoration models ship directly inside the Python package and run locally via `ONNX Runtime`, while pre-trained OCR weights install in one click from the built-in Model Catalog:
+
+| Model | Size | Delivery | Role & Measured Characteristics |
+|---|---|---|---|
+| **Typolith-Layout v3** | `11.7 MB` ONNX | Bundled (`MobileNetV3-Large FPN`) | Baseline, body/start/end channels, adaptive `roof_up`/`desc_down` geometry, and 12 semantic region classes (`paragraph`, `heading`, `header`, `page-number`, `marginalia`, `footnote`, `drop-capital`, `ornament`, `table`, `separator`, `rubric`, `page_frame`). Fallback: `Typolith-Layout v2` (`5.2 MB`). |
+| **Typolith-Style v2** | `2.3 MB` ONNX | Bundled | Line-level formatting (`bold`, `italic`, `spaced`, `rubric`, `superscript`) and inline script routing (`cu`, `ru`, `el`, `la`) with `99.5%` script accuracy on real lines (`99.2%` macro span F1 on validation). |
+| **Typolith-Restore v2** | `3.0 MB` ONNX | Bundled (opt-in, `NAFNet-Lite`) | Scan restoration for bleed-through, shadows, and creases while preserving cinnabar rubrication (`39.1 dB` clean-identity PSNR). |
+| **[`HSBM v2.2`](https://huggingface.co/Typolith/hsbm-v2)** | `16.2 MB` ONNX | 1-click download (`Typolith/hsbm-v2`) | Historical Belarusian & archival dictionaries (`belarusian-hist`): **`0.55% CER`** overall (`0.45%` letters), **`79.7%`** exact lines, `0.53%` preface; `~0.85 s/page` on Mac CoreML or `~1.80 s/page` INT8 CPU. |
+
+## Core Capabilities
+
+- **100% local & portable storage:** Projects live in plain self-contained folders (`project.typolith.json` + `pages/*.png` + canonical `page/*.xml` in `PAGE XML 2019-07-15`) backed by a rebuildable `SQLite WAL + FTS5` cache (`project.typolith.db`). Supports portable `.typolith-pack` bundles (`typolith pack`) and `quire-split` / `quire-merge` packages for collaborative editing across quires.
+- **Historical typography & adaptive layout:** Pitch-adaptive `auto_raise_top` polygon ceilings prevent neighboring lines from overlapping on dense 300 dpi columns while preserving stacked titlos and superscripts. Includes automatic spread splitting, 3-way scan inspection (original / restored / clean view), inline cinnabar rubrication (`ColorSpan`), script profiles (`cu-synodal`, `pre-1918`, `belarusian-hist`, `polytonic`), and calibrated domain profiles (including Pre-Nikon Church Slavonic and HSBM dictionaries).
+- **Proofreading, QA & scholarly apparatus:** Combines local optical CTC recognition (`ONNX Runtime` / Kraken) with selective OpenAI-compatible VLM verification or imported second-model TSV hypotheses (`typolith import-hypotheses`), word-cluster batch typo fixing, book-wide quality audits and QA diagnostics (Latin-in-Cyrillic homoglyphs, dangling combining marks, empty/stub lines), dictionary headword alphabetical checking, marginalia/footnote linking, multi-witness textual collation (`HTML` and `TEI` critical apparatus), analytical per-book adaptation, and book style grammar rules.
+- **Training readiness at a glance:** Built-in `page-disjoint` train/validation bundle export (`typolith-train-bundle.zip`) with per-character alphabet coverage diagnostics flagging rare (`< 10`) and missing profile glyphs prior to fine-tuning.
+- **14 Archival, Publishing & Lexicographic Exports:** Two-layer `Searchable PDF` (`/ActualText` + subsetted Unicode fonts), `Reprint PDF 1:1`, `EPUB 3.3`, `Offline HTML Reader`, `DOCX`, `Markdown`, `ALTO 4.4`, `TEI P5 XML`, `TEI Lex-0 XML`, `Dictionary JSON`, `Dictionary SQLite`, `Dual-Layer Text`, `PAGE XML 2019-07-15`, and `Train Bundle ZIP`. Accepts `PNG`/`JPG`/`TIFF`, `PDF`, `DjVu`, and Transkribus/Kraken `PAGE XML 2013/2019` ZIP imports.
 
 ## 30-Second Quick Start (`v0.4.3`)
 
@@ -38,40 +54,44 @@ py -3 -m venv .venv
 .venv\Scripts\typolith serve .\my-book --open
 ```
 
-### Batch CLI Workflow (Optional)
+## CLI Workflow
+
 ```bash
+# 1. Initialize project, import scans, and segment with pitch-adaptive polygon ceilings
 typolith init ./my-book --name "HSBM Vol. 1" --profile belarusian-hist
-# Accepts image folder, PDF, DjVu, or Kraken/Transkribus PAGE XML folder/ZIP
 typolith import ./my-book ./scans/
 typolith segment ./my-book --raise-top 36
-```
 
-### Batch OCR, QA & Multi-Model Import
-```bash
-# Run optical CTC recognition via ONNX Runtime (.onnx + .typolith-model.json) or Kraken weights
+# 2. Run optical CTC recognition via ONNX Runtime (.onnx + .typolith-model.json) or Kraken weights
 typolith ocr ./my-book --model ./models/hsbm_v2.onnx
 
-# Optional: quantize FP32 ONNX weights to Static INT8 for ~2.5x faster pure-CPU execution
+# Optional: quantize FP32 ONNX weights to INT8/UINT8 for faster pure-CPU execution
 typolith quantize-onnx ./models/hsbm_v2.onnx
 
-# Import readings from a second model (TSV: line_id<TAB>text[<TAB>conf]) and flag disagreements
+# 3. Manage portable .typolith-pack bundles
+typolith pack install ./hsbm_v2.typolith-pack
+typolith pack list
+
+# 4. Multi-model verification, QA & book-wide quality audit
 typolith import-hypotheses ./my-book ./second_model_preds.tsv --source vlm --model-id alt-model
-
-# Selective OpenAI-compatible VLM verification on flagged/low-confidence lines
 typolith verify ./my-book --base-url http://127.0.0.1:8000/v1 --model Qwen/Qwen3-VL-8B-Instruct
-
-# Run document-wide QA diagnostics (homoglyphs, dangling marks, empty/stub lines)
 typolith qa ./my-book
+typolith audit ./my-book
 
-# Export Searchable PDF, Reprint PDF 1:1, ALTO 4.4, TEI P5, TEI Lex-0, DOCX, Markdown, HTML Reader, or training bundle
+# 5. Export archival, reading, dictionary, and training artifacts
 typolith export ./my-book --format pdf --out ./exports/book.pdf
-typolith export ./my-book --format alto --out ./exports/alto.zip
+typolith export ./my-book --format reprint-pdf --out ./exports/reprint.pdf
+typolith export ./my-book --format epub3 --out ./exports/book.epub
 typolith export ./my-book --format tei-lex0 --out ./exports/book.lex0.tei.xml
+typolith export ./my-book --format dict-sqlite --out ./exports/book.sqlite
+typolith export ./my-book --format alto --out ./exports/alto.zip
 typolith export ./my-book --format train-bundle --out ./exports/typolith-train-bundle.zip
 
-# End-to-end headless pipeline & honest CER evaluation
+# 6. Headless batch pipeline, honest CER evaluation & collaborative quire workflow
 typolith batch ./my-book --source ./scans/ --model ./models/hsbm_v2.onnx --export-pdf ./book.pdf
 typolith eval ./refs.tsv ./preds.tsv
+typolith quire-split ./my-book ./quires/
+typolith quire-merge ./my-book ./quires/quire_01/
 ```
 
 For frontend development:
@@ -81,7 +101,15 @@ npm install
 npm run build   # or npm run dev
 ```
 
+## Documentation
+
+- [Architecture & Data Formats](docs/ARCHITECTURE.md) — on-disk project structure, `PAGE XML 2019-07-15` mapping, engine contracts, and exporters
+- [Model Weights License](MODELS_LICENSE.md) — `CC BY-NC-SA 4.0` open-weights terms and institutional waivers
+- [Citation Metadata](CITATION.cff) — BibTeX/CFF citation details for scholarly publications
+- [Third-Party Notices](NOTICE) — font and open-standard attributions
+
 ## Author & License
+
 Copyright 2026 Aleksandr Masenkov.
 
 Typolith is dual-licensed:

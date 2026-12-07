@@ -5,11 +5,37 @@ build-backend = "hatchling.build"
 [project]
 name = "typolith"
 version = "0.4.3"
-description = "Compact local OCR/HTR studio for historical, Church Slavonic, and polytonic editions."
+description = "Compact local OCR/HTR studio for historical, Church Slavonic, Old Belarusian, pre-1918 Cyrillic, and polytonic editions."
 readme = "README.md"
 license = { file = "LICENSE" }
 requires-python = ">=3.11"
 authors = [{ name = "Aleksandr Masenkov" }]
+keywords = [
+    "ocr",
+    "htr",
+    "historical-documents",
+    "church-slavonic",
+    "old-belarusian",
+    "pre-1918-cyrillic",
+    "polytonic-greek",
+    "page-xml",
+    "tei-lex0",
+    "alto",
+    "onnx",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Science/Research",
+    "Intended Audience :: Education",
+    "License :: OSI Approved :: GNU Affero General Public License v3 or later (AGPLv3+)",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Scientific/Engineering :: Image Recognition",
+    "Topic :: Text Processing :: Linguistic",
+]
 dependencies = [
     "fastapi>=0.115",
     "uvicorn[standard]>=0.30",
@@ -54,7 +80,9 @@ all = [
 [project.urls]
 Homepage = "https://github.com/ourdictionary/typolith"
 Repository = "https://github.com/ourdictionary/typolith"
+Documentation = "https://github.com/ourdictionary/typolith/blob/main/docs/ARCHITECTURE.md"
 Issues = "https://github.com/ourdictionary/typolith/issues"
+Models = "https://huggingface.co/Typolith"
 
 [project.scripts]
 typolith = "typolith.cli:main"

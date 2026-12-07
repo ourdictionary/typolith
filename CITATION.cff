@@ -1,19 +1,28 @@
 cff-version: 1.2.0
 title: Typolith
 message: "If you use Typolith in archival or scholarly work, please cite this software."
+abstract: "Compact open-source local OCR/HTR studio and batch pipeline for historical, Church Slavonic, Old Belarusian, pre-1918 Cyrillic, and polytonic Greek books and dictionaries, supporting PAGE XML 2019-07-15, ALTO 4.4, TEI P5, TEI Lex-0, EPUB 3.3, and two-layer Searchable PDF exports."
 type: software
 authors:
   - family-names: Masenkov
     given-names: Aleksandr
 repository-code: "https://github.com/ourdictionary/typolith"
+url: "https://huggingface.co/Typolith"
 license: AGPL-3.0-only
 version: "0.4.3"
-date-released: "2026-12-02"
+date-released: "2026-12-07"
 keywords:
   - ocr
   - htr
   - page-xml
   - alto
   - tei
+  - tei-lex-0
+  - epub3
+  - onnx
   - church-slavonic
+  - old-belarusian
+  - pre-1918-cyrillic
   - historical-documents
+  - historical-dictionaries
+  - slavic-studies
