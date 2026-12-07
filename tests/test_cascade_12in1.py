@@ -1027,3 +1027,50 @@ def test_dense_line_full_teacher_fast_path(monkeypatch, tmp_path: Path) -> None:
     assert len(teacher_calls) == 3
 
 
+def test_mondrian_gate_chosen_robust_precedence(tmp_path: Path) -> None:
+    gate_rob = tmp_path / "rob.gate.json"
+    gate_rob.write_text(
+        json.dumps(
+            {
+                "stratum_a": {"weights": [0.24, 0.24, 0.20, 0.16, 0.10, 0.06]},
+                "stratum_b": {"weights": [0.22, 0.16, 0.24, 0.14, 0.12, 0.12]},
+                "by_target": {
+                    "0.10": {
+                        "target_cer_pct": 0.10,
+                        "chosen_emp": {"tau_a": 0.05, "tau_b": 0.15},
+                        "chosen_ucb95": {"tau_a": 0.01, "tau_b": 0.08},
+                        "chosen_robust": {"tau_a": 0.08, "tau_b": 0.20},
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    g1 = MondrianConformalGate.from_json(gate_rob, target_cer=0.10)
+    assert g1.tau_a == pytest.approx(0.08)
+    assert g1.tau_b == pytest.approx(0.20)
+    assert g1.used_ucb95 is True
+
+    gate_legacy = tmp_path / "legacy.gate.json"
+    gate_legacy.write_text(
+        json.dumps(
+            {
+                "stratum_a": {"weights": [0.24, 0.24, 0.20, 0.16, 0.10, 0.06]},
+                "stratum_b": {"weights": [0.22, 0.16, 0.24, 0.14, 0.12, 0.12]},
+                "by_target": {
+                    "0.10": {
+                        "target_cer_pct": 0.10,
+                        "chosen_emp": {"tau_a": 0.05, "tau_b": 0.15},
+                        "chosen_ucb95": {"tau_a": 0.01, "tau_b": 0.08},
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    g2 = MondrianConformalGate.from_json(gate_legacy, target_cer=0.10)
+    assert g2.tau_a == pytest.approx(0.01)
+    assert g2.tau_b == pytest.approx(0.08)
+
+
+

@@ -993,9 +993,14 @@ class MondrianConformalGate:
                 key = min(avail, key=lambda x: x[0])[1]
 
         entry = by_target.get(key) or {}
+        chosen_rob = entry.get("chosen_robust")
         chosen_ucb = entry.get("chosen_ucb95")
         chosen_emp = entry.get("chosen_emp")
-        chosen = chosen_ucb if isinstance(chosen_ucb, dict) else chosen_emp
+        chosen = (
+            chosen_rob
+            if isinstance(chosen_rob, dict)
+            else (chosen_ucb if isinstance(chosen_ucb, dict) else chosen_emp)
+        )
         if not isinstance(chosen, dict):
             chosen = {"tau_a": 0.15, "tau_b": 0.25}
         return cls(
@@ -1004,7 +1009,7 @@ class MondrianConformalGate:
             tau_a=float(chosen.get("tau_a", 0.15)),
             tau_b=float(chosen.get("tau_b", 0.25)),
             target_cer_pct=float(entry.get("target_cer_pct", target_cer)),
-            used_ucb95=isinstance(chosen_ucb, dict),
+            used_ucb95=isinstance(chosen_rob, dict) or isinstance(chosen_ucb, dict),
         )
 
     def evaluate_stratum_a(self, u_feats: list[float] | np.ndarray) -> tuple[float, bool]:
