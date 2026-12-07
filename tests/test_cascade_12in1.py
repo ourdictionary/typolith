@@ -1073,4 +1073,23 @@ def test_mondrian_gate_chosen_robust_precedence(tmp_path: Path) -> None:
     assert g2.tau_b == pytest.approx(0.08)
 
 
+def test_score_arbiter_candidates_uses_doc_prior_tie_breaker() -> None:
+    class _FakeDocPrior:
+        def bonus(self, w: str) -> float:
+            return 2.0 if w == "благодати" else 0.0
+
+    # When CTC & AED probabilities are tied (both from Teacher N-best without Student/Skeptic preference),
+    # doc_prior breaks the tie in favor of the word attested across the book.
+    winner, _, _ = score_arbiter_candidates(
+        ["благѡдати", "благодати"],
+        [-3.0, -3.0],
+        ctc_lp_map={"благѡдати": -0.5, "благодати": -0.5},
+        tea_win_greedy="",
+        stu_win="",
+        skep_win="",
+        doc_prior=_FakeDocPrior(),
+    )
+    assert winner == "благодати"
+
+
 

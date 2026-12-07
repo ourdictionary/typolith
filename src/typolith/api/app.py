@@ -259,7 +259,7 @@ class RecommendPackRequest(BaseModel):
 
 
 class EnhancePageRequest(BaseModel):
-    mode: Literal["light", "deep", "off"]
+    mode: Literal["auto", "light", "deep", "off"]
     power_mode: Literal["quiet", "normal", "max"] = "normal"
 
 

@@ -12,7 +12,11 @@ from PIL import Image, ImageDraw
 
 from typolith.api.app import create_app
 from typolith.engines import optical as optical_mod
-from typolith.engines.preprocess import analyze_page_scan_quality, enhance_page_image
+from typolith.engines.preprocess import (
+    analyze_page_scan_quality,
+    assess_page_degradation,
+    enhance_page_image,
+)
 from typolith.engines.restore_onnx import resolve_default_restore_model_path
 from typolith.ir.models import Page, TextLine, TextRegion
 from typolith.storage.project import TypolithProject
@@ -357,3 +361,38 @@ def test_api_engines_deduplicates_identical_model_filenames(tmp_path: Path) -> N
     matching = [m for m in local_models if Path(m).name == "cu_synodal_v3.onnx"]
     assert len(matching) == 1
     assert Path(matching[0]).resolve() == (proj_models / "cu_synodal_v3.onnx").resolve()
+
+
+def test_assess_page_degradation_and_enhance_auto() -> None:
+    clean_img = _make_clean_scan(640, 480)
+    clean_deg = assess_page_degradation(clean_img)
+    assert clean_deg["recommended_mode"] == "none"
+
+    auto_clean_img, auto_clean_meta = enhance_page_image(clean_img, mode="auto")
+    assert auto_clean_img.size == clean_img.size
+    assert auto_clean_meta["mode"] == "none"
+    assert auto_clean_meta["applied"] is False
+    assert auto_clean_meta["used_neural"] is False
+
+    # Unevenly lit crisp photo (bright top-right 235, shaded bottom-left 160) should route to 'light'
+    yy, xx = np.meshgrid(np.arange(480), np.arange(640), indexing="ij")
+    bg_grad = 160.0 + 75.0 * (xx / 639.0)
+    arr_uneven = np.stack([bg_grad, bg_grad * 0.98, bg_grad * 0.94], axis=-1)
+    for y in range(40, 420, 48):
+        arr_uneven[y : y + 14, 48:590] = np.array([22.0, 20.0, 18.0])
+    uneven_img = Image.fromarray(np.clip(arr_uneven, 0, 255).astype(np.uint8), mode="RGB")
+    uneven_deg = assess_page_degradation(uneven_img)
+    assert uneven_deg["recommended_mode"] == "light"
+    auto_light_img, auto_light_meta = enhance_page_image(uneven_img, mode="auto")
+    assert auto_light_img.size == uneven_img.size
+    assert auto_light_meta["mode"] == "light"
+    assert auto_light_meta["applied"] is True
+    assert auto_light_meta["used_neural"] is False
+
+    # Heavily blurred / washed-out scan should route to 'deep'
+    arr_washed = np.full((320, 480, 3), 210.0, dtype=np.float32)
+    for y in range(40, 280, 36):
+        arr_washed[y : y + 12, 40:440] = 172.0
+    washed_img = Image.fromarray(arr_washed.astype(np.uint8), mode="RGB")
+    washed_deg = assess_page_degradation(washed_img)
+    assert washed_deg["recommended_mode"] == "deep"

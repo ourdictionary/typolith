@@ -11,7 +11,7 @@ from PIL import Image, ImageDraw, ImageFilter
 from typolith.ir.models import TextLine
 
 RestoreMode = Literal["off", "auto", "restore", "neural"]
-PageEnhanceMode = Literal["light", "deep"]
+PageEnhanceMode = Literal["auto", "light", "deep"]
 DEFAULT_RESTORE_MODE: RestoreMode = "off"
 
 
@@ -523,6 +523,90 @@ def analyze_page_scan_quality(image: Image.Image) -> dict[str, Any]:
     }
 
 
+def assess_page_degradation(image: Image.Image) -> dict[str, Any]:
+    """Classify page degradation via brightness, uneven lighting, speckle, ink contrast, and stroke sharpness."""
+    rgb_img = image if image.mode == "RGB" else image.convert("RGB")
+    w, h = rgb_img.size
+    scale = min(1.0, 640.0 / float(max(1, w, h)))
+    if scale < 1.0:
+        sw = max(32, int(round(w * scale)))
+        sh = max(32, int(round(h * scale)))
+        work = rgb_img.resize((sw, sh), Image.Resampling.BILINEAR)
+    else:
+        work = rgb_img
+
+    rgb_u8 = np.asarray(work, dtype=np.uint8)
+    bg_map = _estimate_page_background_2d(work)
+    bg_lum = 0.299 * bg_map[:, :, 0] + 0.587 * bg_map[:, :, 1] + 0.114 * bg_map[:, :, 2]
+
+    bg_p10, bg_p90, bg_p95 = np.percentile(bg_lum, [10.0, 90.0, 95.0])
+    bg_std = float(np.std(bg_lum))
+    bg_unevenness = float(bg_p95 - bg_p10)
+
+    rgb_f = rgb_u8.astype(np.float32)
+    lum = 0.299 * rgb_f[:, :, 0] + 0.587 * rgb_f[:, :, 1] + 0.114 * rgb_f[:, :, 2]
+    ink_depth = np.maximum(0.0, bg_lum - lum)
+    ink_contrast = float(np.percentile(ink_depth, 98.0))
+
+    gx = np.abs(np.diff(lum, axis=1, prepend=lum[:, :1]))
+    gy = np.abs(np.diff(lum, axis=0, prepend=lum[:1, :]))
+    grad_mag = np.maximum(gx, gy)
+    grad_p98 = 0.5 * (float(np.percentile(gx, 98.0)) + float(np.percentile(gy, 98.0)))
+    ink_mask = ink_depth >= max(12.0, 0.25 * ink_contrast)
+    edge_mask = ink_mask & (grad_mag >= max(6.0, 0.08 * ink_contrast))
+    if np.any(edge_mask):
+        edge_grad = float(np.percentile(grad_mag[edge_mask], 90.0))
+        edge_sharpness = edge_grad / max(1.0, ink_contrast)
+    else:
+        edge_sharpness = 1.0 if ink_contrast >= 60.0 else (grad_p98 / max(1.0, ink_contrast))
+    bg_speckle_ratio = float(np.mean((ink_depth >= 15.0) & (ink_depth <= 55.0)))
+
+    alpha_red, _frac, rubric_px, _ = detect_cinnabar_strength(rgb_u8)
+    has_cinnabar = bool(rubric_px >= 24)
+
+    if ink_contrast >= 75.0:
+        high_thr = min(64.0, 0.34 * ink_contrast)
+        strong_pil = Image.fromarray(
+            np.where(ink_depth >= high_thr, 255, 0).astype(np.uint8),
+            mode="L",
+        )
+        near_strong = np.asarray(strong_pil.filter(ImageFilter.MaxFilter(size=5)), dtype=np.uint8) > 0
+        faint_mask = (ink_depth > 14.0) & (ink_depth < high_thr) & (~near_strong) & (alpha_red < 0.2)
+        bleed_fraction = float(np.mean(faint_mask))
+    else:
+        bleed_fraction = 0.0
+
+    needs_deep = bool(
+        ink_contrast < 60.0
+        or edge_sharpness < 0.48
+        or (grad_p98 < 48.0 and ink_contrast < 120.0)
+        or bleed_fraction >= 0.085
+    )
+    needs_light = bool(
+        not needs_deep and (bg_unevenness >= 32.0 or float(bg_p90) < 125.0)
+    )
+
+    if needs_deep:
+        recommended_mode: Literal["none", "light", "deep"] = "deep"
+    elif needs_light:
+        recommended_mode = "light"
+    else:
+        recommended_mode = "none"
+
+    return {
+        "recommended_mode": recommended_mode,
+        "has_cinnabar": has_cinnabar,
+        "bg_luma_p90": round(float(bg_p90), 1),
+        "bg_std": round(bg_std, 2),
+        "bg_unevenness": round(bg_unevenness, 1),
+        "ink_contrast": round(ink_contrast, 1),
+        "grad_p98": round(grad_p98, 1),
+        "edge_sharpness": round(edge_sharpness, 3),
+        "bg_speckle_ratio": round(bg_speckle_ratio, 4),
+        "bleed_fraction": round(bleed_fraction, 4),
+    }
+
+
 def _ink_retention_ok(src_rgb: Image.Image, out_rgb: Image.Image) -> tuple[bool, float]:
     """Verify deep scan restoration preserved genuine dark-stroke ink contrast."""
     w, h = src_rgb.size
@@ -567,8 +651,8 @@ def enhance_page_image(
     mode: PageEnhanceMode,
     power_mode: Literal["quiet", "normal", "max"] = "normal",
 ) -> tuple[Image.Image, dict[str, Any]]:
-    """Apply full-page illumination flattening ('light') or deep restoration ('deep')."""
-    if mode not in ("light", "deep"):
+    """Apply automatic ('auto'), illumination flattening ('light'), or deep neural ('deep') restoration."""
+    if mode not in ("auto", "light", "deep"):
         raise ValueError(f"Unsupported page enhance mode: {mode!r}")
 
     rgb_img = image if image.mode == "RGB" else image.convert("RGB")
@@ -577,11 +661,31 @@ def enhance_page_image(
     luma_before = 0.299 * rgb_f[:, :, 0] + 0.587 * rgb_f[:, :, 1] + 0.114 * rgb_f[:, :, 2]
     bg_before = float(np.percentile(luma_before, 90.0))
 
+    degradation: dict[str, Any] | None = None
+    effective_mode: Literal["none", "light", "deep"]
+    if mode == "auto":
+        degradation = assess_page_degradation(rgb_img)
+        effective_mode = degradation["recommended_mode"]
+        if effective_mode == "none":
+            return rgb_img.copy(), {
+                "mode": "none",
+                "requested_mode": "auto",
+                "resolved_mode": "none",
+                "applied": False,
+                "used_neural": False,
+                "ink_guard_triggered": False,
+                "bg_luma_before": round(bg_before, 1),
+                "bg_luma_after": round(bg_before, 1),
+                "degradation": degradation,
+            }
+    else:
+        effective_mode = mode
+
     used_neural = False
     ink_guard_triggered = False
     out_img: Image.Image
 
-    if mode == "light":
+    if effective_mode == "light":
         bg_map = _estimate_page_background_2d(rgb_img)
         bg_lum = 0.299 * bg_map[:, :, 0] + 0.587 * bg_map[:, :, 1] + 0.114 * bg_map[:, :, 2]
         gain = np.clip(236.0 / np.maximum(bg_lum, 38.0), 0.90, 2.15)
@@ -637,10 +741,16 @@ def enhance_page_image(
     luma_after = 0.299 * out_f_after[:, :, 0] + 0.587 * out_f_after[:, :, 1] + 0.114 * out_f_after[:, :, 2]
     bg_after = float(np.percentile(luma_after, 90.0))
 
-    return out_img, {
-        "mode": mode,
+    out_meta: dict[str, Any] = {
+        "mode": effective_mode,
+        "requested_mode": mode,
+        "resolved_mode": effective_mode,
+        "applied": True,
         "used_neural": used_neural,
         "ink_guard_triggered": ink_guard_triggered,
         "bg_luma_before": round(bg_before, 1),
         "bg_luma_after": round(bg_after, 1),
     }
+    if degradation is not None:
+        out_meta["degradation"] = degradation
+    return out_img, out_meta

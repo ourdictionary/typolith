@@ -1754,6 +1754,7 @@ class OnnxCtcOpticalEngine:
                         token_lens=token_lens,
                         char_lm=eff_lm,
                         lexicon=eff_lexicon,
+                        doc_prior=doc_prior,
                     )
 
                 tea_center = extract_center_span(

@@ -613,13 +613,13 @@ class TypolithProject:
         self,
         page_id: str,
         *,
-        mode: Literal["light", "deep"],
+        mode: Literal["auto", "light", "deep"],
         power_mode: Literal["quiet", "normal", "max"] = "normal",
     ) -> dict[str, Any]:
         """Generate or replace a non-destructive cleaned image in ``.enhanced/`` from the original scan."""
         from typolith.engines.preprocess import enhance_page_image
 
-        if mode not in ("light", "deep"):
+        if mode not in ("auto", "light", "deep"):
             raise ValueError(f"Unsupported page enhance mode: {mode!r}")
 
         orig_path = self.page_image_path(page_id)
@@ -634,6 +634,8 @@ class TypolithProject:
             rgb.load()
 
         out_img, metrics = enhance_page_image(rgb, mode=mode, power_mode=power_mode)
+        if metrics.get("mode") == "none":
+            return self.clear_page_enhancement(page_id)
         tmp_img = enh_img_path.with_name(f".{enh_img_path.name}.tmp")
         out_img.save(tmp_img, format="PNG", optimize=True)
         os.replace(tmp_img, enh_img_path)

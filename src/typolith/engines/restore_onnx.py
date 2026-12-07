@@ -19,7 +19,12 @@ INPUT_MULTIPLE = 8
 DEFAULT_TILE_SIZE = 512
 DEFAULT_OVERLAP = 48
 MODEL_FILENAME = "typolith_restore_v1.onnx"
-MODEL_FILENAMES: tuple[str, ...] = ("typolith_restore_v2.onnx", "typolith_restore_v1.onnx")
+MODEL_FILENAMES: tuple[str, ...] = (
+    "typolith_restore_v22.onnx",
+    "typolith_restore_v2.2.onnx",
+    "typolith_restore_v2.onnx",
+    "typolith_restore_v1.onnx",
+)
 
 RestorePowerMode = Literal["auto", "quiet", "normal", "max"]
 

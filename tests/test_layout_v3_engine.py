@@ -57,17 +57,51 @@ def test_resolve_default_layout_model_path_prefers_v3_over_v2_and_v1(
     rv1 = repo_models / "typolith_layout_v1.onnx"
     rv2 = repo_models / "typolith_layout_v2.onnx"
     rv3 = repo_models / "typolith_layout_v3.onnx"
+    rv4 = repo_models / "typolith_layout_v4.onnx"
     rv1.write_bytes(b"v1")
     rv2.write_bytes(b"v2")
     rv3.write_bytes(b"v3")
+    rv4.write_bytes(b"v4")
 
     monkeypatch.setattr(lo_mod, "__file__", str(fake_pkg))
     monkeypatch.chdir(tmp_path / "repo")
+    assert lo_mod.resolve_default_layout_model_path() == rv4
+    rv4.unlink()
     assert lo_mod.resolve_default_layout_model_path() == rv3
     rv3.unlink()
     assert lo_mod.resolve_default_layout_model_path() == rv2
     rv2.unlink()
     assert lo_mod.resolve_default_layout_model_path() == rv1
+
+
+def test_resolve_default_restore_model_path_prefers_v22_over_v2_and_v1(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    import typolith.engines.restore_onnx as ro_mod
+
+    monkeypatch.delenv("TYPOLITH_RESTORE_MODEL", raising=False)
+    fake_pkg = tmp_path / "repo_r" / "src" / "typolith" / "engines" / "restore_onnx.py"
+    fake_pkg.parent.mkdir(parents=True)
+    fake_pkg.write_text("# stub\n", encoding="utf-8")
+    repo_models = tmp_path / "repo_r" / "models"
+    repo_models.mkdir(parents=True)
+    r1 = repo_models / "typolith_restore_v1.onnx"
+    r2 = repo_models / "typolith_restore_v2.onnx"
+    r22_dot = repo_models / "typolith_restore_v2.2.onnx"
+    r22 = repo_models / "typolith_restore_v22.onnx"
+    for p in (r1, r2, r22_dot, r22):
+        p.write_bytes(b"restore")
+
+    monkeypatch.setattr(ro_mod, "__file__", str(fake_pkg))
+    monkeypatch.chdir(tmp_path / "repo_r")
+    assert ro_mod.resolve_default_restore_model_path() == r22
+    r22.unlink()
+    assert ro_mod.resolve_default_restore_model_path() == r22_dot
+    r22_dot.unlink()
+    assert ro_mod.resolve_default_restore_model_path() == r2
+    r2.unlink()
+    assert ro_mod.resolve_default_restore_model_path() == r1
 
 
 def test_vectorize_layout_12ch_page_frame_gating_and_fallback() -> None:

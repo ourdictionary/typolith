@@ -779,6 +779,7 @@ def score_arbiter_candidates(
     aed_scale: float = 3.5,
     char_lm: Any = None,
     lexicon: Any = None,
+    doc_prior: Any = None,
 ) -> tuple[str, float, list[tuple[float, str]]]:
     """Rank Stratum-B window candidates with length-normalized AED, Skeptic boost, anti-deletion, and LM/lexicon tie-break."""
     if not unique_wins:
@@ -846,16 +847,22 @@ def score_arbiter_candidates(
             lm_bonus = 0.03 * math.exp(max(-4.0, (lm_per_char[idx] - max_lm_pc) * 2.0))
 
         lex_bonus = 0.0
-        if lexicon is not None:
+        doc_bonus = 0.0
+        if lexicon is not None or doc_prior is not None:
             try:
                 words = [w for w, _, _ in word_spans(cand_txt) if any(ch.isalpha() for ch in w)]
                 if words:
-                    hits = sum(1 for w in words if lexicon.contains(w))
-                    lex_bonus = 0.03 * (float(hits) / float(len(words)))
+                    if lexicon is not None:
+                        hits = sum(1 for w in words if lexicon.contains(w))
+                        lex_bonus = 0.03 * (float(hits) / float(len(words)))
+                    if doc_prior is not None:
+                        bonuses = [min(1.0, float(doc_prior.bonus(w)) / 1.5) for w in words]
+                        doc_bonus = 0.03 * (sum(bonuses) / float(len(words)))
             except Exception:
                 lex_bonus = 0.0
+                doc_bonus = 0.0
 
-        total_score = 0.48 * d_aed + ctc_bonus + lm_bonus + lex_bonus + anti_del_pen
+        total_score = 0.48 * d_aed + ctc_bonus + lm_bonus + lex_bonus + doc_bonus + anti_del_pen
         scored.append((float(total_score), cand_txt))
 
     scored.sort(key=lambda item: item[0], reverse=True)

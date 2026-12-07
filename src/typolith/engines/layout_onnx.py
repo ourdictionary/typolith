@@ -62,6 +62,9 @@ def resolve_default_layout_model_path(model_path: Path | None = None) -> Path | 
     cwd_models_dir = Path.cwd() / "models"
     bundled_models_dir = Path(__file__).resolve().parent.parent / "assets" / "models"
     candidates = [
+        models_dir / "typolith_layout_v4.onnx",
+        cwd_models_dir / "typolith_layout_v4.onnx",
+        bundled_models_dir / "typolith_layout_v4.onnx",
         models_dir / "typolith_layout_v3.onnx",
         cwd_models_dir / "typolith_layout_v3.onnx",
         bundled_models_dir / "typolith_layout_v3.onnx",
@@ -975,6 +978,13 @@ def vectorize_layout(
         x0_o, x1_o = min(xs_l), max(xs_l)
         if (x1_o - x0_o) < 4:
             continue
+        if (
+            orig_w >= 800
+            and it["region_type"] in ("paragraph", "heading")
+            and (x1_o - x0_o) < 0.032 * float(orig_w)
+            and float(it.get("base_score", 0.0)) < 0.68
+        ):
+            continue
 
         pre_lines.append(
             {
@@ -1091,8 +1101,9 @@ class OnnxLayoutEngine:
         resolved = resolve_default_layout_model_path(model_path)
         if resolved is None or not resolved.is_file():
             raise FileNotFoundError(
-                "Typolith-Layout ONNX model not found (expected models/typolith_layout_v3.onnx, "
-                "models/typolith_layout_v2.onnx, models/typolith_layout_v1.onnx, or TYPOLITH_LAYOUT_MODEL)."
+                "Typolith-Layout ONNX model not found (expected models/typolith_layout_v4.onnx, "
+                "models/typolith_layout_v3.onnx, models/typolith_layout_v2.onnx, "
+                "models/typolith_layout_v1.onnx, or TYPOLITH_LAYOUT_MODEL)."
             )
         self.model_path = resolved.resolve()
         self.power_mode: PowerMode = power_mode
