@@ -576,11 +576,12 @@ def assess_page_degradation(image: Image.Image) -> dict[str, Any]:
     else:
         bleed_fraction = 0.0
 
+    bleed_thr = 0.14 if (has_cinnabar and edge_sharpness >= 0.50 and ink_contrast >= 75.0) else 0.085
     needs_deep = bool(
         ink_contrast < 60.0
         or edge_sharpness < 0.48
         or (grad_p98 < 48.0 and ink_contrast < 120.0)
-        or bleed_fraction >= 0.085
+        or bleed_fraction >= bleed_thr
     )
     needs_light = bool(
         not needs_deep and (bg_unevenness >= 32.0 or float(bg_p90) < 125.0)

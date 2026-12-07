@@ -396,3 +396,30 @@ def test_assess_page_degradation_and_enhance_auto() -> None:
     washed_img = Image.fromarray(arr_washed.astype(np.uint8), mode="RGB")
     washed_deg = assess_page_degradation(washed_img)
     assert washed_deg["recommended_mode"] == "deep"
+
+
+def test_assess_page_degradation_cinnabar_sharp_bleed_guard() -> None:
+    """Sharp cinnabar pages with moderate faint pink/verso wash stay on 'light', not 'deep'."""
+    w, h = 640, 480
+    yy, xx = np.meshgrid(np.arange(h), np.arange(w), indexing="ij")
+    bg_grad = 165.0 + 68.0 * (xx / float(w - 1)) + 8.0 * np.sin(yy / 40.0)
+    arr = np.stack([bg_grad, bg_grad * 0.97, bg_grad * 0.92], axis=-1)
+    # Crisp dark body ink lines
+    for y in range(40, 260, 40):
+        arr[y : y + 10, 40:590] = np.array([24.0, 22.0, 20.0])
+    # Crisp cinnabar rubric block
+    arr[290:320, 40:420] = np.array([165.0, 32.0, 28.0])
+    # Faint neutral/pinkish non-strong wash (~10% of pixels) that stays in faint_mask
+    for x0 in range(40, 560, 44):
+        arr[330:458, x0 : x0 + 22] -= 30.0
+    cin_img = Image.fromarray(np.clip(arr, 0, 255).astype(np.uint8), mode="RGB")
+    cin_deg = assess_page_degradation(cin_img)
+    assert cin_deg["has_cinnabar"] is True
+    assert cin_deg["edge_sharpness"] >= 0.50
+    assert cin_deg["ink_contrast"] >= 75.0
+    assert 0.085 <= cin_deg["bleed_fraction"] < 0.14
+    assert cin_deg["recommended_mode"] == "light"
+
+    bleed_deg = assess_page_degradation(_make_bleed_scan(640, 480))
+    assert bleed_deg["has_cinnabar"] is False
+    assert bleed_deg["recommended_mode"] == "deep"
