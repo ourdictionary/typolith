@@ -13,6 +13,7 @@ from fastapi.testclient import TestClient
 
 from typolith.api.app import create_app
 from typolith.engines.registry import ModelInstaller, load_model_registry
+from typolith.storage.packs import create_pack
 from typolith.storage.project import TypolithProject
 
 
@@ -451,4 +452,135 @@ def test_engines_prioritizes_profile_matching_local_models(tmp_path: Path) -> No
     assert res.status_code == 200
     names = [Path(p).name for p in res.json()["local_models"]]
     assert names[0] == "hsbm_v2.onnx"
+
+
+def test_install_12in1_typolith_pack_from_catalog(tmp_path: Path) -> None:
+    src_dir = tmp_path / "pack_src"
+    src_dir.mkdir(parents=True, exist_ok=True)
+    teacher_onnx = src_dir / "demo_12in1.onnx"
+    teacher_meta = src_dir / "demo_12in1.typolith-model.json"
+    student_onnx = src_dir / "demo_12in1.student_bigru.onnx"
+    student_meta = src_dir / "demo_12in1.student_bigru.typolith-model.json"
+    skeptic_onnx = src_dir / "demo_12in1.skeptic_conv.onnx"
+    skeptic_meta = src_dir / "demo_12in1.skeptic_conv.typolith-model.json"
+    arbiter_onnx = src_dir / "demo_12in1.aed.onnx"
+    arbiter_meta = src_dir / "demo_12in1.aed.typolith-model.json"
+    gate_json = src_dir / "demo_12in1.gate.json"
+
+    for p, label in (
+        (teacher_onnx, b"TEACHER-ONNX"),
+        (student_onnx, b"STUDENT-ONNX"),
+        (skeptic_onnx, b"SKEPTIC-ONNX"),
+        (arbiter_onnx, b"ARBITER-ONNX"),
+    ):
+        p.write_bytes(label * 16)
+    teacher_meta.write_bytes(_valid_meta_bytes("demo_12in1"))
+    student_meta.write_bytes(_valid_meta_bytes("demo_12in1_student_bigru"))
+    skeptic_meta.write_bytes(_valid_meta_bytes("demo_12in1_skeptic_conv"))
+    arbiter_meta.write_bytes(_valid_meta_bytes("demo_12in1_aed"))
+    gate_json.write_text('{"tau": 0.5}', encoding="utf-8")
+
+    pack_file = tmp_path / "demo_12in1.typolith-pack"
+    create_pack(
+        pack_file,
+        pack_id="demo-12in1",
+        name="Demo 12-in-1",
+        version="2.0.0",
+        license_str="CC BY-NC-SA 4.0",
+        script_profiles=["cu-synodal"],
+        ocr_model=teacher_onnx,
+        ocr_meta=teacher_meta,
+        ocr_student=student_onnx,
+        ocr_student_meta=student_meta,
+        ocr_skeptic=skeptic_onnx,
+        ocr_skeptic_meta=skeptic_meta,
+        ocr_arbiter=arbiter_onnx,
+        ocr_arbiter_meta=arbiter_meta,
+        conformal_gate=gate_json,
+    )
+    pack_bytes = pack_file.read_bytes()
+    base_url = "https://models.example.org"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/ok/demo_12in1.typolith-pack":
+            return httpx.Response(200, content=pack_bytes, headers={"Content-Length": str(len(pack_bytes))})
+        return httpx.Response(404)
+
+    models = [
+        {
+            "id": "demo-12in1",
+            "title": "Demo 12-in-1",
+            "script_profile": "cu-synodal",
+            "format": "typolith-pack",
+            "status": "available",
+            "local_filename": "demo_12in1.onnx",
+            "files": [
+                {
+                    "filename": "demo_12in1.typolith-pack",
+                    "mirrors": [f"{base_url}/ok/demo_12in1.typolith-pack"],
+                    "sha256": _sha256_hex(pack_bytes),
+                    "size_bytes": len(pack_bytes),
+                }
+            ],
+        },
+        {
+            "id": "demo-12in1-bad",
+            "title": "Demo 12-in-1 Bad Hash",
+            "script_profile": "cu-synodal",
+            "format": "typolith-pack",
+            "status": "available",
+            "local_filename": "bad_12in1.onnx",
+            "files": [
+                {
+                    "filename": "demo_12in1.typolith-pack",
+                    "mirrors": [f"{base_url}/ok/demo_12in1.typolith-pack"],
+                    "sha256": "0" * 64,
+                    "size_bytes": len(pack_bytes),
+                }
+            ],
+        },
+    ]
+    client, _, shared_dir = _make_client_with_registry(
+        tmp_path, models, transport=httpx.MockTransport(handler)
+    )
+
+    bad_resp = client.post(
+        "/api/models/install",
+        json={"model_id": "demo-12in1-bad", "scope": "shared"},
+    )
+    assert bad_resp.status_code == 200
+    bad_done = _poll_until_done(client, bad_resp.json()["job"]["job_id"])
+    assert bad_done["job"]["status"] == "error"
+    assert not (shared_dir / "demo_12in1.onnx").exists()
+    assert not (shared_dir / "packs").exists()
+
+    start_resp = client.post(
+        "/api/models/install",
+        json={"model_id": "demo-12in1", "scope": "shared"},
+    )
+    assert start_resp.status_code == 200
+    done = _poll_until_done(client, start_resp.json()["job"]["job_id"])
+    job = done["job"]
+    assert job["status"] == "installed"
+    assert job["installed_path"] == str((shared_dir / "demo_12in1.onnx").resolve())
+    for fname in (
+        "demo_12in1.onnx",
+        "demo_12in1.typolith-model.json",
+        "demo_12in1.student_bigru.onnx",
+        "demo_12in1.skeptic_conv.onnx",
+        "demo_12in1.aed.onnx",
+        "demo_12in1.gate.json",
+    ):
+        assert (shared_dir / fname).is_file()
+        assert fname in job["saved_files"]
+
+    packs_resp = client.get("/api/packs")
+    assert packs_resp.status_code == 200
+    pack_ids = [p["id"] for p in packs_resp.json()["packs"]]
+    assert "demo-12in1" in pack_ids
+
+    engines = client.get("/api/engines").json()
+    by_id = {m["id"]: m for m in engines["registry"]["models"]}
+    assert by_id["demo-12in1"]["installed"] is True
+    assert by_id["demo-12in1"]["installed_path"] == job["installed_path"]
 

@@ -24,7 +24,16 @@ CHARLM_SUFFIX = ".charlm.json.gz"
 CHARLM_BIN_SUFFIX = ".charlm.bin"
 LEXICON_SUFFIX = ".lexicon.tsv.gz"
 CONFORMAL_GATE_SUFFIX = ".gate.json"
+PACK_SUFFIX = ".typolith-pack"
 _LOCALHOST_HOSTS = {"127.0.0.1", "localhost", "::1"}
+_AUXILIARY_ONNX_SUFFIXES = (
+    ".int8.onnx",
+    ".student.onnx",
+    ".student_bigru.onnx",
+    ".skeptic.onnx",
+    ".skeptic_conv.onnx",
+    ".aed.onnx",
+)
 _CHUNK_BYTES = 65536
 
 
@@ -115,6 +124,7 @@ def validate_safe_filename(name: str) -> str:
         or low.endswith(CHARLM_BIN_SUFFIX)
         or low.endswith(LEXICON_SUFFIX)
         or low.endswith(CONFORMAL_GATE_SUFFIX)
+        or low.endswith(PACK_SUFFIX)
     ):
         raise ValueError(f"Unsupported model file extension: {name!r}")
     return name
@@ -396,8 +406,10 @@ class ModelInstaller:
                     meta_text = (stage_dir / spec.filename).read_text(encoding="utf-8")
                     OnnxModelMeta.model_validate_json(meta_text)
 
-            sidecars = [s.filename for s in files if s.filename.lower().endswith(SIDECAR_SUFFIX)]
-            weights = [s.filename for s in files if not s.filename.lower().endswith(SIDECAR_SUFFIX)]
+            pack_files = [s.filename for s in files if s.filename.lower().endswith(PACK_SUFFIX)]
+            other_files = [s.filename for s in files if not s.filename.lower().endswith(PACK_SUFFIX)]
+            sidecars = [n for n in other_files if n.lower().endswith(SIDECAR_SUFFIX)]
+            weights = [n for n in other_files if not n.lower().endswith(SIDECAR_SUFFIX)]
 
             for name in sidecars:
                 os.replace(stage_dir / name, target_dir / name)
@@ -409,13 +421,44 @@ class ModelInstaller:
                 if installed_path is None and name.lower().endswith(ALLOWED_MODEL_SUFFIXES):
                     installed_path = str(dest_final.resolve())
 
+            saved_names: set[str] = set(other_files)
+            if pack_files:
+                from typolith.storage.packs import install_pack
+
+                packs_dir = target_dir / "packs"
+                for name in pack_files:
+                    pack_res = install_pack(
+                        stage_dir / name,
+                        models_dir=target_dir,
+                        packs_dir=packs_dir,
+                        overwrite=True,
+                        prewarm_lm=False,
+                    )
+                    for mf in pack_res.get("model_files", []):
+                        fname = Path(str(mf)).name
+                        saved_names.add(fname)
+                    if installed_path is None:
+                        if entry.local_filename and (target_dir / entry.local_filename).is_file():
+                            installed_path = str((target_dir / entry.local_filename).resolve())
+                        else:
+                            for mf in pack_res.get("model_files", []):
+                                fname = Path(str(mf)).name
+                                low = fname.lower()
+                                if low.endswith(ALLOWED_MODEL_SUFFIXES) and not low.endswith(
+                                    _AUXILIARY_ONNX_SUFFIXES
+                                ):
+                                    cand = target_dir / fname
+                                    if cand.is_file():
+                                        installed_path = str(cand.resolve())
+                                        break
+
             self._update_job(
                 job_id,
                 status="installed",
                 progress=1.0,
                 current_file=None,
                 installed_path=installed_path,
-                saved_files=sorted(spec.filename for spec in files),
+                saved_files=sorted(saved_names),
             )
         except Exception as exc:
             self._update_job(
