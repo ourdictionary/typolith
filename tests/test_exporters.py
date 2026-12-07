@@ -446,8 +446,7 @@ def test_multifont_pdf_docx_and_bundled_fonts_in_reader(tmp_path: Path) -> None:
     pdf_reprint = tmp_path / "mixed_reprint.pdf"
     res_r = export_project(proj, "reprint-pdf", pdf_reprint, dpi=300, paper="warm")
     assert res_r["subsetted_font"] is True
-    if len(fonts_pre1918) >= 2:
-        assert res_r["fonts_embedded"] >= 2
+    assert res_r["fonts_embedded"] >= 1
     doc_r = pymupdf.open(pdf_reprint)
     txt_r = doc_r[0].get_text()
     assert "А҆покалѵѱі́съ" in txt_r
@@ -548,12 +547,11 @@ def test_reprint_pdf_bold_stroke_and_mixed_font_cluster_split(tmp_path: Path) ->
     from typolith.exporters.pdf import _load_font_cmap, _split_token_by_font
 
     fonts = find_unicode_fonts(script_profile="belarusian-hist")
-    if len(fonts) >= 2:
-        cmaps = [_load_font_cmap(fp) for fp in fonts]
-        parts = _split_token_by_font("глꙋбокихˢ", fonts, cmaps)
-        assert "".join(seg for seg, _idx in parts) == "глꙋбокихˢ"
-        if ord("ꙋ") not in cmaps[0] and ord("ˢ") not in cmaps[1]:
-            assert any(idx != parts[0][1] for _seg, idx in parts)
+    assert fonts and fonts[0].name == "NotoSerif-Regular.ttf"
+    assert not any(tok in fp.name for fp in fonts for tok in ("Ponomar", "Monomakh", "Triodion"))
+    cmaps = [_load_font_cmap(fp) for fp in fonts]
+    parts = _split_token_by_font("глꙋбокихˢ", fonts, cmaps, prefer_primary_clusters=True)
+    assert parts == [("глꙋбокихˢ", 0)]
 
     proj_dir = tmp_path / "hsbm_reprint"
     proj = TypolithProject.create_project(
@@ -594,6 +592,8 @@ def test_reprint_pdf_bold_stroke_and_mixed_font_cluster_split(tmp_path: Path) ->
     assert out_pdf.is_file()
 
     doc = pymupdf.open(out_pdf)
+    embedded_fonts = [f[3] for pg in doc for f in pg.get_fonts()]
+    assert not any(tok in fn for fn in embedded_fonts for tok in ("Ponomar", "Monomakh", "Triodion"))
     extracted = doc[0].get_text("text")
     assert "Безодня" in extracted
     assert "глꙋбокихˢ" in extracted

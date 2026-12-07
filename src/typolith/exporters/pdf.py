@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING
 
 from ._text import (
     filter_spans_for_profile,
+    is_church_slavonic_profile,
     is_civil_historical_profile,
     normalize_text_and_spans,
 )
@@ -27,9 +28,11 @@ _CS_EXCLUSIVE_RE = re.compile(
 )
 
 _BUNDLED_PONOMAR_TTF = Path(__file__).resolve().parents[1] / "fonts" / "PonomarUnicode.ttf"
+_BUNDLED_NOTO_SERIF_TTF = Path(__file__).resolve().parents[1] / "fonts" / "NotoSerif-Regular.ttf"
 
 _FONT_CANDIDATES: list[Path] = [
     _BUNDLED_PONOMAR_TTF,
+    _BUNDLED_NOTO_SERIF_TTF,
     Path.home() / "Library" / "Fonts" / "PonomarUnicode.ttf",
     Path.home() / "Library" / "Fonts" / "Ponomar-Regular.ttf",
     Path.home() / "Library" / "Fonts" / "MonomakhUnicode.ttf",
@@ -87,18 +90,17 @@ def find_unicode_fonts(
         ]
 
     ordered: list[Path] = []
-    if "cu" in (script_profile or "").lower():
+    if is_church_slavonic_profile(script_profile):
         if slavonic:
             ordered.append(slavonic[0])
         if general:
             ordered.append(general[0])
+    elif is_civil_historical_profile(script_profile):
+        return general[:3] or [existing[0]]
     else:
-        if general:
-            ordered.append(general[0])
+        ordered.extend(general[:3])
         if slavonic:
             ordered.append(slavonic[0])
-        if len(general) >= 2:
-            ordered.append(general[1])
     return ordered or [existing[0]]
 
 
@@ -404,7 +406,7 @@ def export_searchable_pdf(
     )
 
     script_profile = project.manifest.script_profile
-    prefer_primary_clusters = is_civil_historical_profile(script_profile)
+    prefer_primary_clusters = not is_church_slavonic_profile(script_profile)
     font_paths = find_unicode_fonts(
         preferred=font_path,
         script_profile=script_profile,
@@ -795,7 +797,7 @@ def export_reprint_pdf(
     )
 
     script_profile = project.manifest.script_profile
-    prefer_primary_clusters = is_civil_historical_profile(script_profile)
+    prefer_primary_clusters = not is_church_slavonic_profile(script_profile)
     font_paths = find_unicode_fonts(
         preferred=font_path,
         script_profile=script_profile,

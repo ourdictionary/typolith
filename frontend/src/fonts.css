@@ -1,6 +1,14 @@
 /* Self-hosted historical script fonts served from /fonts/ */
 
 @font-face {
+  font-family: "Noto Serif";
+  src: url("/fonts/NotoSerif-Regular.woff") format("woff");
+  font-weight: 400 700;
+  font-style: normal;
+  font-display: swap;
+}
+
+@font-face {
   font-family: "Ponomar Unicode";
   src: url("/fonts/PonomarUnicode.woff2") format("woff2");
   font-weight: 400 700;

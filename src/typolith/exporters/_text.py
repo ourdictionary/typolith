@@ -9,7 +9,7 @@ from typolith.ir.text import normalize_text_and_spans, remap_intervals_to_nfc
 def is_civil_historical_profile(script_profile: str) -> bool:
     """Return True for civil-script historical profiles (e.g. Belarusian HSBM)."""
     low = (script_profile or "").lower()
-    return "belarus" in low or "hsbm" in low
+    return "belarus" in low or "hsbm" in low or low == "be" or low.startswith("be-")
 
 
 def is_church_slavonic_profile(script_profile: str) -> bool:

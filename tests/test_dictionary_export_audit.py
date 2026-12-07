@@ -141,7 +141,7 @@ def _build_hsbm_project(tmp_path: Path) -> TypolithProject:
 def test_hsbm_dictionary_exports_all_formats(tmp_path: Path) -> None:
     proj = _build_hsbm_project(tmp_path)
 
-    # 1. DOCX: zero Ponomar Unicode runs, all runs Gentium Plus, NFC text, styles preserved
+    # 1. DOCX: zero Ponomar Unicode runs, all runs Noto Serif, NFC text, styles preserved
     out_docx = tmp_path / "hsbm.docx"
     export_project(proj, "docx", out_docx, dehyphenate=True)
     doc = Document(str(out_docx))
@@ -149,7 +149,7 @@ def test_hsbm_dictionary_exports_all_formats(tmp_path: Path) -> None:
     body_runs = [r for p in doc.paragraphs if p.style.name == "Normal" for r in p.runs]
     assert all_runs and body_runs
     assert not any(r.font.name == "Ponomar Unicode" for r in all_runs)
-    assert all(r.font.name == "Gentium Plus" for r in body_runs)
+    assert all(r.font.name == "Noto Serif" for r in body_runs)
     full_docx_text = "\n".join(p.text for p in doc.paragraphs)
     assert "ўстанова4" in full_docx_text
     assert "\u0306" not in full_docx_text
@@ -162,7 +162,9 @@ def test_hsbm_dictionary_exports_all_formats(tmp_path: Path) -> None:
     out_html = tmp_path / "hsbm_reader.zip"
     export_project(proj, "html-reader", out_html, dehyphenate=True)
     with zipfile.ZipFile(out_html) as zf:
+        assert "fonts/NotoSerif-Regular.woff" in zf.namelist()
         index_html = zf.read("index.html").decode("utf-8")
+        assert 'html[data-script="belarusian-hist"] body { font-family: "Noto Serif"' in index_html
         assert 'html[data-script="belarusian-hist"] .sp-cs { font-family: inherit; }' in index_html
         assert '.sp-superscript { vertical-align: super; font-size: 0.78em; line-height: 0; }' in index_html
         assert 'document.documentElement.setAttribute("data-script"' in index_html
@@ -189,11 +191,13 @@ def test_hsbm_dictionary_exports_all_formats(tmp_path: Path) -> None:
         info_ep = export_project(proj, "epub3", out_epub, dehyphenate=True, dictionary_mode=dict_mode)
         assert info_ep["language"] == "be"
         with zipfile.ZipFile(out_epub) as zf:
+            names_ep = set(zf.namelist())
+            assert "OEBPS/fonts/NotoSerif-Regular.ttf" in names_ep
+            assert "OEBPS/fonts/PonomarUnicode.ttf" not in names_ep
             css = zf.read("OEBPS/styles/book.css").decode("utf-8")
+            assert "Ponomar" not in css
             assert ".cs { font-family: inherit; }" in css
-            if "Ponomar Unicode" in css:
-                body_line = next(ln for ln in css.splitlines() if ln.startswith("body "))
-                assert body_line.index('"Ponomar Unicode"') < body_line.index("serif")
+            assert '"Noto Serif"' in css
             chap_texts = [
                 zf.read(name).decode("utf-8")
                 for name in zf.namelist()
@@ -211,17 +215,22 @@ def test_hsbm_dictionary_exports_all_formats(tmp_path: Path) -> None:
 
     # 4. Searchable PDF & Reprint PDF
     fonts = find_unicode_fonts(script_profile="belarusian-hist")
-    if len(fonts) >= 2:
-        cmaps = [_load_font_cmap(fp) for fp in fonts]
-        if ord("ꙋ") not in cmaps[0] and ord("р") in cmaps[0]:
-            parts = _split_token_by_font("ꙋрадъ", fonts, cmaps, prefer_primary_clusters=True)
-            assert parts[0] == ("ꙋ", 1)
-            assert parts[1] == ("радъ", 0)
+    assert fonts and fonts[0].name == "NotoSerif-Regular.ttf"
+    assert not any(
+        tok in fp.name for fp in fonts for tok in ("Ponomar", "Monomakh", "Triodion")
+    )
+    cmaps = [_load_font_cmap(fp) for fp in fonts]
+    parts = _split_token_by_font("ꙋрадъ", fonts, cmaps, prefer_primary_clusters=True)
+    assert parts == [("ꙋрадъ", 0)]
 
     for fmt, pdf_name in (("pdf", "hsbm_search.pdf"), ("reprint-pdf", "hsbm_reprint.pdf")):
         out_pdf = tmp_path / pdf_name
         export_project(proj, fmt, out_pdf, dpi=300)
         doc_p = pymupdf.open(out_pdf)
+        embedded_fonts = [f[3] for pg in doc_p for f in pg.get_fonts()]
+        assert not any(
+            tok in fname for fname in embedded_fonts for tok in ("Ponomar", "Monomakh", "Triodion")
+        )
         full_pdf = "\n".join(pg.get_text("text") for pg in doc_p)
         doc_p.close()
         for expected in ("бг҃а", "ст҃аꙗ", "гсⷣь", "ꙋраду", "глꙋбокихˢ", "◊", "ўстанова4"):
@@ -399,3 +408,67 @@ def test_hsbm_leading_superscript_headword_and_lozenge_sense_preserved(tmp_path:
         assert "Богомыслный животъ" in chaps
         assert "пачатак" in chaps
         assert '<span class="sense-no">◊</span>' in chaps
+
+
+def test_hsbm_p240_zero_slavonic_fonts_and_pre1918_regression(tmp_path: Path) -> None:
+    sample_words = (
+        "глꙋбокихˢ",
+        "глꙋбокость",
+        "ꙋкривжоному",
+        "ꙋчинити",
+        "безѡтволочнꙋю",
+        "бꙋдеть",
+        "огнѧ",
+        "бг҃ъ",
+        "проластˢ",
+    )
+    line_text = " ".join(sample_words)
+    for profile in ("belarusian-hist", "pre-1918"):
+        proj = TypolithProject.create_project(
+            tmp_path / f"p240_{profile}",
+            name=f"P240 {profile}",
+            script_profile=profile,
+        )
+        _make_blank_image(proj.pages_dir / "p001.png")
+        pg = Page(
+            id="p001",
+            index=0,
+            image_filename="p001.png",
+            width=1400,
+            height=400,
+            regions=[
+                TextRegion(
+                    id="r1",
+                    reading_order=0,
+                    region_type="paragraph",
+                    polygon=[(40, 40), (1360, 40), (1360, 200), (40, 200)],
+                    lines=[
+                        TextLine(
+                            id="l1",
+                            reading_order=0,
+                            baseline=[(40, 120), (1360, 120)],
+                            polygon=[(40, 80), (1360, 80), (1360, 130), (40, 130)],
+                            text=line_text,
+                            status="verified",
+                        )
+                    ],
+                )
+            ],
+            status="verified",
+        )
+        proj.manifest.pages.append("p001")
+        proj._write_manifest(proj.manifest)
+        proj.save_page(pg)
+
+        for fmt in ("pdf", "reprint-pdf"):
+            out_pdf = tmp_path / f"{profile}_{fmt}.pdf"
+            export_project(proj, fmt, out_pdf, dpi=300)
+            doc = pymupdf.open(out_pdf)
+            embedded = [f[3] for p in doc for f in p.get_fonts()]
+            assert not any(
+                tok in fname for fname in embedded for tok in ("Ponomar", "Monomakh", "Triodion")
+            ), f"Unexpected Slavonic font in {profile} {fmt}: {embedded}"
+            txt = doc[0].get_text("text")
+            doc.close()
+            for w in sample_words:
+                assert w in txt

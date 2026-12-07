@@ -4,7 +4,7 @@
 :root[data-theme="light"] {
   color-scheme: light;
   --font-ui: "Inter", -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Roboto, "Lucida Grande", "Arial Unicode MS", "Ponomar Marks", "Gentium Plus", sans-serif;
-  --font-archival: "Gentium Plus", "Ponomar Marks", "Charis SIL", "Noto Serif", "PT Serif", "DejaVu Serif", "Times New Roman", "Lucida Grande", "Ponomar Unicode", Georgia, serif;
+  --font-archival: "Gentium Plus", "Noto Serif", "Ponomar Marks", "Charis SIL", "PT Serif", "DejaVu Serif", "Times New Roman", "Lucida Grande", "Ponomar Unicode", Georgia, serif;
   --font-mono: ui-monospace, "SFMono-Regular", Menlo, Monaco, Consolas, "Ponomar Marks", "Gentium Plus", "Lucida Grande", "Ponomar Unicode", monospace;
   --sidebar-w: 264px;
 
@@ -231,17 +231,20 @@
 
 :root:not([data-font])[data-auto-font="academic"],
 :root[data-font="auto"][data-auto-font="academic"],
-:root:not([data-font]):not([data-auto-font])[data-script="belarusian-hist"],
 :root:not([data-font]):not([data-auto-font])[data-script="pre-1918"],
-:root[data-font="auto"]:not([data-auto-font])[data-script="belarusian-hist"],
 :root[data-font="auto"]:not([data-auto-font])[data-script="pre-1918"],
 :root[data-font="academic"] {
-  --font-archival: "Gentium Plus", "Ponomar Marks", "Charis SIL", "Noto Serif", "PT Serif", "DejaVu Serif", "Times New Roman", "Lucida Grande", "Ponomar Unicode", Georgia, serif;
+  --font-archival: "Gentium Plus", "Noto Serif", "Ponomar Marks", "Charis SIL", "PT Serif", "DejaVu Serif", "Times New Roman", "Lucida Grande", "Ponomar Unicode", Georgia, serif;
+}
+
+:root:not([data-font])[data-script="belarusian-hist"],
+:root[data-font="auto"][data-script="belarusian-hist"] {
+  --font-archival: "Noto Serif", "PT Serif", "DejaVu Serif", "Times New Roman", Georgia, serif;
 }
 
 :root:not([data-font])[data-script="polytonic"],
 :root[data-font="auto"][data-script="polytonic"] {
-  --font-archival: "Gentium Plus", "Ponomar Marks", "Cardo", "Noto Serif", "Palatino Linotype", "Times New Roman", "Lucida Grande", "Ponomar Unicode", Georgia, serif;
+  --font-archival: "Gentium Plus", "Noto Serif", "Ponomar Marks", "Cardo", "Palatino Linotype", "Times New Roman", "Lucida Grande", "Ponomar Unicode", Georgia, serif;
 }
 
 :root[data-font="sans"] {
@@ -801,7 +804,7 @@ body,
 
 .font-swatch-auto,
 .font-swatch-academic {
-  font-family: "Gentium Plus", "Ponomar Marks", Georgia, serif;
+  font-family: "Gentium Plus", "Noto Serif", "Ponomar Marks", Georgia, serif;
 }
 
 :root[data-auto-font="slavonic"] .font-swatch-auto,

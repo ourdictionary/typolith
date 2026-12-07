@@ -35,6 +35,9 @@ def _collect_reader_fonts() -> list[tuple[str, bytes]]:
         ponomar = root / "PonomarUnicode.woff2"
         if ponomar.is_file():
             found.append(("fonts/PonomarUnicode.woff2", ponomar.read_bytes()))
+        noto = root / "NotoSerif-Regular.woff"
+        if noto.is_file():
+            found.append(("fonts/NotoSerif-Regular.woff", noto.read_bytes()))
         gentium_dir = root / "gentium-plus"
         if gentium_dir.is_dir():
             for wf in sorted(gentium_dir.glob("*.woff2")):
@@ -51,6 +54,13 @@ _READER_INDEX_HTML = """<!doctype html>
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Typolith Offline Reader</title>
 <style>
+  @font-face {
+    font-family: "Noto Serif";
+    src: url("fonts/NotoSerif-Regular.woff") format("woff");
+    font-weight: 400 700;
+    font-style: normal;
+    font-display: swap;
+  }
   @font-face {
     font-family: "Ponomar Unicode";
     src: url("fonts/PonomarUnicode.woff2") format("woff2");
@@ -129,7 +139,7 @@ _READER_INDEX_HTML = """<!doctype html>
     margin: 0;
     background: var(--bg);
     color: var(--ink);
-    font-family: "Gentium Plus", "Ponomar Marks", "Georgia", "Times New Roman", "Lucida Grande", "Ponomar Unicode", serif;
+    font-family: "Gentium Plus", "Noto Serif", "Ponomar Marks", "Georgia", "Times New Roman", "Lucida Grande", "Ponomar Unicode", serif;
     display: flex;
     flex-direction: column;
     height: 100vh;
@@ -244,6 +254,7 @@ _READER_INDEX_HTML = """<!doctype html>
   .sp-superscript { vertical-align: super; font-size: 0.78em; line-height: 0; }
   .sp-cs { font-family: "Ponomar Unicode", "Monomakh Unicode", "Georgia", serif; }
   .sp-greek { font-family: "Gentium Plus", "Georgia", serif; }
+  html[data-script="belarusian-hist"] body { font-family: "Noto Serif", "Georgia", "Times New Roman", serif; }
   html[data-script="belarusian-hist"] .sp-cs { font-family: inherit; }
   html[data-script^="cu"] body { font-family: "Ponomar Unicode", "Gentium Plus", "Georgia", "Times New Roman", serif; }
   .overview-grid {

@@ -40,6 +40,7 @@ XHTML_NS = "http://www.w3.org/1999/xhtml"
 EPUB_NS = "http://www.idpf.org/2007/ops"
 FALLBACK_PAGES_PER_CHAPTER = 20
 FONT_FILE = "PonomarUnicode.ttf"
+CIVIL_FONT_FILE = "NotoSerif-Regular.ttf"
 
 _INVALID_XML_RE = re.compile("[\x00-\x08\x0b\x0c\x0e-\x1f\ufffe\uffff\ud800-\udfff]")
 _REF_ATTR_RE = re.compile(r' href="\x00ref:([^\x00]*)\x00"')
@@ -94,8 +95,11 @@ def language_for_profile(script_profile: str) -> str:
     return "und"
 
 
-def _font_path() -> Path | None:
-    cand = Path(__file__).resolve().parents[1] / "fonts" / FONT_FILE
+def _font_path(script_profile: str = "cu-synodal") -> Path | None:
+    fname = FONT_FILE if is_church_slavonic_profile(script_profile) else CIVIL_FONT_FILE
+    cand = Path(__file__).resolve().parents[1] / "fonts" / fname
+    if not cand.is_file() and fname != FONT_FILE:
+        cand = Path(__file__).resolve().parents[1] / "fonts" / FONT_FILE
     return cand if cand.is_file() else None
 
 
@@ -582,22 +586,24 @@ def _css(embed_font: bool, script_profile: str = "cu-synodal") -> str:
                 "  font-weight: normal;\n  font-style: normal;\n}\n"
             )
             body_font = '"Ponomar Unicode", Georgia, "Times New Roman", serif'
+        elif is_civil_historical_profile(script_profile):
+            font_face = (
+                '@font-face {\n  font-family: "Noto Serif";\n'
+                '  src: url("../fonts/NotoSerif-Regular.ttf") format("truetype");\n'
+                "  font-weight: normal;\n  font-style: normal;\n}\n"
+            )
+            body_font = '"Noto Serif", Georgia, "Times New Roman", serif'
         else:
             font_face = (
-                '@font-face {\n  font-family: "Ponomar Unicode";\n'
-                '  src: url("../fonts/PonomarUnicode.ttf") format("truetype");\n'
+                '@font-face {\n  font-family: "Noto Serif";\n'
+                '  src: url("../fonts/NotoSerif-Regular.ttf") format("truetype");\n'
                 "  font-weight: normal;\n  font-style: normal;\n}\n"
-                '@font-face {\n  font-family: "Ponomar Marks";\n'
-                '  src: url("../fonts/PonomarUnicode.ttf") format("truetype");\n'
-                "  font-weight: normal;\n  font-style: normal;\n"
-                "  unicode-range: U+030F, U+0311, U+033E, U+0460-0461, U+0464-0471, "
-                "U+0476-0489, U+1C80-1C8F, U+2DE0-2DFF, U+A640-A69F, U+FE2E-FE2F;\n}\n"
             )
-            body_font = 'Georgia, "Times New Roman", "Ponomar Marks", "Ponomar Unicode", serif'
+            body_font = '"Noto Serif", Georgia, "Times New Roman", serif'
     if is_civil_historical_profile(script_profile):
         cs_rule = ".cs { font-family: inherit; }\n"
     else:
-        cs_font = '"Ponomar Unicode", ' + body_font if embed_font else body_font
+        cs_font = '"Ponomar Unicode", ' + body_font if (embed_font and is_church_slavonic_profile(script_profile)) else body_font
         cs_rule = f".cs {{ font-family: {cs_font}; }}\n"
     return (
         f"{font_face}"
@@ -824,7 +830,7 @@ def export_epub3(
             pagebreak_files.append((c.filename, m.group(1), html.unescape(m.group(2))))
         chapter_docs.append(_chapter_xhtml(c.title or name, body, lang, i).encode("utf-8"))
 
-    font = _font_path() if embed_fonts else None
+    font = _font_path(project.manifest.script_profile) if embed_fonts else None
     identifier = "urn:uuid:" + str(uuid.uuid5(uuid.NAMESPACE_URL, name + "|" + "|".join(p.id for p in pages)))
     opf = _opf(identifier, name, lang, chapters, font.name if font else None)
     nav = _nav_xhtml(name, lang, chapters, pagebreak_files if include_pagebreaks else [])

@@ -215,7 +215,11 @@ def export_docx(
     out.parent.mkdir(parents=True, exist_ok=True)
 
     script_profile = project.manifest.script_profile
-    font_name = "Ponomar Unicode" if is_church_slavonic_profile(script_profile) else None
+    font_name = (
+        "Ponomar Unicode"
+        if is_church_slavonic_profile(script_profile)
+        else ("Noto Serif" if is_civil_historical_profile(script_profile) else None)
+    )
     doc = Document()
     doc.add_heading(project.manifest.name, level=0)
 
