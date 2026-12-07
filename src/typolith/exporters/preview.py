@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Any
 
 from lxml import etree
 
+from typolith.exporters._text import filter_spans_for_profile, normalize_text_and_spans
 from typolith.exporters.alto import build_alto_tree
 from typolith.exporters.markdown import export_markdown
 from typolith.exporters.tei import _slice_styles, export_tei_lex0, export_tei_xml
@@ -39,6 +40,16 @@ SUPPORTED_PREVIEW_FORMATS: tuple[str, ...] = (
 
 def _dump_styles(styles: list[ColorSpan]) -> list[dict[str, Any]]:
     return [sp.model_dump() for sp in styles]
+
+
+def _serialize_line_text_and_styles(
+    text: str,
+    styles: list[ColorSpan],
+    script_profile: str,
+) -> tuple[str, list[dict[str, Any]]]:
+    filtered = filter_spans_for_profile(styles, script_profile)
+    nfc_text, norm_styles = normalize_text_and_spans(text, filtered)
+    return nfc_text, _dump_styles(norm_styles)
 
 
 def _serialize_entry_lines(lines: list[TextLine], region_type: str) -> list[dict[str, Any]]:
@@ -83,8 +94,13 @@ def _build_lex0_structured(
                 region_id=cur_entry["id"],
                 region_type="paragraph",
             )
-            cur_entry["joined_text"] = joined["text"]
-            cur_entry["joined_styles"] = joined["styles"]
+            j_text, j_styles = _serialize_line_text_and_styles(
+                joined["text"],
+                [sp if isinstance(sp, ColorSpan) else ColorSpan(**sp) for sp in joined["styles"]],
+                script_profile,
+            )
+            cur_entry["joined_text"] = j_text
+            cur_entry["joined_styles"] = j_styles
         entries.append(cur_entry)
         cur_entry = None
         cur_raw_lines = []
@@ -112,10 +128,11 @@ def _build_lex0_structured(
             if hw is None:
                 if not ln.text.strip():
                     continue
+                ln_text, ln_styles = _serialize_line_text_and_styles(ln.text, ln.styles, script_profile)
                 item = {
                     "line_id": ln.id,
-                    "text": ln.text,
-                    "styles": _dump_styles(ln.styles),
+                    "text": ln_text,
+                    "styles": ln_styles,
                     "region_type": reg.region_type,
                 }
                 if cur_entry is None:
@@ -126,7 +143,10 @@ def _build_lex0_structured(
                 continue
 
             _finalize_entry()
-            norm_line = unicodedata.normalize("NFC", ln.text)
+            norm_line, norm_line_styles = normalize_text_and_spans(
+                ln.text,
+                filter_spans_for_profile(ln.styles, script_profile),
+            )
             hw_text = unicodedata.normalize("NFC", str(hw["headword"]))
             lstrip_len = len(norm_line) - len(norm_line.lstrip())
             pos = norm_line.find(hw_text, lstrip_len)
@@ -138,7 +158,7 @@ def _build_lex0_structured(
             rest_styles: list[ColorSpan] = []
             if rest_text:
                 rest_offset = len(norm_line) - len(rest_text)
-                rest_styles = _slice_styles(ln.styles, rest_offset, len(norm_line))
+                rest_styles = _slice_styles(norm_line_styles, rest_offset, len(norm_line))
                 cur_raw_lines.append(
                     TextLine(
                         id=ln.id,

@@ -29,6 +29,7 @@ _CS_EXCLUSIVE_RE = re.compile(
 
 _BUNDLED_PONOMAR_TTF = Path(__file__).resolve().parents[1] / "fonts" / "PonomarUnicode.ttf"
 _BUNDLED_NOTO_SERIF_TTF = Path(__file__).resolve().parents[1] / "fonts" / "NotoSerif-Regular.ttf"
+_BUNDLED_NOTO_SERIF_ITALIC_TTF = Path(__file__).resolve().parents[1] / "fonts" / "NotoSerif-Italic.ttf"
 
 _FONT_CANDIDATES: list[Path] = [
     _BUNDLED_PONOMAR_TTF,
@@ -170,14 +171,7 @@ def _slot_fs_scale(
     slot_idx: int,
     prefer_primary_clusters: bool,
 ) -> float:
-    """Scale Slavonic fallback glyphs down slightly in civil lines so tall ꙋ does not touch upper lines."""
-    if (
-        prefer_primary_clusters
-        and slot_idx > 0
-        and slot_idx < len(font_paths)
-        and _is_slavonic_font(font_paths[slot_idx])
-    ):
-        return 0.86
+    """Keep uniform font size across bundled historical and Slavonic font slots."""
     return 1.0
 
 
@@ -211,6 +205,51 @@ def _split_token_by_font(
         else:
             parts.append((cl, c_idx))
     return parts
+
+
+def _route_styled_token(
+    token: str,
+    font_paths: list[Path],
+    cmaps: list[set[int]],
+    *,
+    prefer_primary_clusters: bool,
+    is_cs: bool,
+    slavonic_slot_idx: int | None,
+) -> list[tuple[str, int]]:
+    """Route a non-whitespace token respecting explicit Church Slavonic spans."""
+    if (
+        is_cs
+        and slavonic_slot_idx is not None
+        and 0 <= slavonic_slot_idx < len(font_paths)
+        and token
+        and not token.isspace()
+    ):
+        sl_cmap = cmaps[slavonic_slot_idx]
+        if _font_covers_token(token, sl_cmap):
+            return [(token, slavonic_slot_idx)]
+        parts: list[tuple[str, int]] = []
+        for cl in _split_grapheme_clusters(token):
+            if _font_covers_token(cl, sl_cmap):
+                sub_parts = [(cl, slavonic_slot_idx)]
+            else:
+                sub_parts = _split_token_by_font(
+                    cl,
+                    font_paths,
+                    cmaps,
+                    prefer_primary_clusters=prefer_primary_clusters,
+                )
+            for seg, idx in sub_parts:
+                if parts and parts[-1][1] == idx:
+                    parts[-1] = (parts[-1][0] + seg, idx)
+                else:
+                    parts.append((seg, idx))
+        return parts or [(token, 0)]
+    return _split_token_by_font(
+        token,
+        font_paths,
+        cmaps,
+        prefer_primary_clusters=prefer_primary_clusters,
+    )
 
 
 def subset_font_for_text(font_path: Path, text: str, out_path: Path) -> Path:
@@ -595,8 +634,8 @@ def _split_line_runs(
     default_color: tuple[float, float, float],
     *,
     script_profile: str = "",
-) -> list[tuple[str, tuple[float, float, float], bool, bool, bool, bool]]:
-    """Split line.text by ColorSpan boundaries, preserving color and style flags before trimming."""
+) -> list[tuple[str, tuple[float, float, float], bool, bool, bool, bool, bool]]:
+    """Split line.text by ColorSpan boundaries, preserving color, style, and cs flags before trimming."""
     filtered_styles = filter_spans_for_profile(line.styles, script_profile)
     text, norm_styles = normalize_text_and_spans(line.text, filtered_styles)
     n = len(text)
@@ -604,7 +643,7 @@ def _split_line_runs(
         return []
 
     if not norm_styles:
-        return [(text.strip(), default_color, False, False, False, False)]
+        return [(text.strip(), default_color, False, False, False, False, False)]
 
     boundaries = {0, n}
     valid: list[ColorSpan] = []
@@ -617,10 +656,10 @@ def _split_line_runs(
             valid.append(sp)
 
     if not valid:
-        return [(text.strip(), default_color, False, False, False, False)]
+        return [(text.strip(), default_color, False, False, False, False, False)]
 
     pts = sorted(boundaries)
-    runs: list[tuple[str, tuple[float, float, float], bool, bool, bool, bool]] = []
+    runs: list[tuple[str, tuple[float, float, float], bool, bool, bool, bool, bool]] = []
     for a, b in zip(pts, pts[1:]):
         chunk = text[a:b]
         active = [sp for sp in valid if sp.offset <= a and (sp.offset + sp.length) >= b]
@@ -630,23 +669,24 @@ def _split_line_runs(
         is_italic = any(sp.kind == "italic" for sp in active)
         is_spaced = any(sp.kind == "spaced" for sp in active)
         is_superscript = any(sp.kind == "superscript" for sp in active)
-        if runs and runs[-1][1:] == (col, is_bold, is_italic, is_spaced, is_superscript):
-            runs[-1] = (runs[-1][0] + chunk, col, is_bold, is_italic, is_spaced, is_superscript)
+        is_cs = any(sp.kind == "cs" for sp in active)
+        if runs and runs[-1][1:] == (col, is_bold, is_italic, is_spaced, is_superscript, is_cs):
+            runs[-1] = (runs[-1][0] + chunk, col, is_bold, is_italic, is_spaced, is_superscript, is_cs)
         else:
-            runs.append((chunk, col, is_bold, is_italic, is_spaced, is_superscript))
+            runs.append((chunk, col, is_bold, is_italic, is_spaced, is_superscript, is_cs))
 
     # Strip leading/trailing whitespace safely without shifting ColorSpan offsets earlier
     while runs and not runs[0][0].strip():
         runs.pop(0)
     if runs:
-        t0, c0, b0, i0, s0, sup0 = runs[0]
-        runs[0] = (t0.lstrip(), c0, b0, i0, s0, sup0)
+        t0, c0, b0, i0, s0, sup0, cs0 = runs[0]
+        runs[0] = (t0.lstrip(), c0, b0, i0, s0, sup0, cs0)
     while runs and not runs[-1][0].strip():
         runs.pop()
     if runs:
-        tn, cn, bn, in_, sn, supn = runs[-1]
-        runs[-1] = (tn.rstrip(), cn, bn, in_, sn, supn)
-    return [(txt, col, bd, it, spc, sup) for txt, col, bd, it, spc, sup in runs if txt]
+        tn, cn, bn, in_, sn, supn, csn = runs[-1]
+        runs[-1] = (tn.rstrip(), cn, bn, in_, sn, supn, csn)
+    return [(txt, col, bd, it, spc, sup, cs) for txt, col, bd, it, spc, sup, cs in runs if txt]
 
 
 def _clamp_fontsize(val: float) -> float:
@@ -803,20 +843,40 @@ def export_reprint_pdf(
         script_profile=script_profile,
     )
     cmaps = [_load_font_cmap(fp) for fp in font_paths]
+    slavonic_slot_idx = next((i for i, fp in enumerate(font_paths) if _is_slavonic_font(fp)), None)
+    use_italic_bundle = bool(
+        font_paths
+        and font_paths[0].name == _BUNDLED_NOTO_SERIF_TTF.name
+        and _BUNDLED_NOTO_SERIF_ITALIC_TTF.is_file()
+    )
+    italic_cmap = _load_font_cmap(_BUNDLED_NOTO_SERIF_ITALIC_TTF) if use_italic_bundle else set()
     routed_chunks: list[list[str]] = [[] for _ in font_paths]
+    italic_chunks: list[str] = []
     if font_paths:
         for pg in pages:
             for reg in pg.regions:
                 for line in reg.lines:
-                    for tok in _TOKEN_WS_RE.findall(unicodedata.normalize("NFC", line.text)):
-                        if tok and not tok.isspace():
-                            for sub_tok, idx in _split_token_by_font(
-                                tok,
-                                font_paths,
-                                cmaps,
-                                prefer_primary_clusters=prefer_primary_clusters,
-                            ):
-                                routed_chunks[idx].append(sub_tok)
+                    if not line.text.strip():
+                        continue
+                    for r_txt, _rc, _bd, is_it, _spc, _sup, is_cs in _split_line_runs(
+                        line,
+                        _DEFAULT_INK_RGB,
+                        script_profile=script_profile,
+                    ):
+                        for tok in _TOKEN_WS_RE.findall(r_txt):
+                            if tok and not tok.isspace():
+                                for sub_tok, idx in _route_styled_token(
+                                    tok,
+                                    font_paths,
+                                    cmaps,
+                                    prefer_primary_clusters=prefer_primary_clusters,
+                                    is_cs=is_cs,
+                                    slavonic_slot_idx=slavonic_slot_idx,
+                                ):
+                                    if is_it and use_italic_bundle and idx == 0 and _font_covers_token(sub_tok, italic_cmap):
+                                        italic_chunks.append(sub_tok)
+                                    else:
+                                        routed_chunks[idx].append(sub_tok)
 
     with tempfile.TemporaryDirectory() as td:
         tmp_dir = Path(td)
@@ -835,6 +895,14 @@ def export_reprint_pdf(
                 sub_p,
                 pymupdf.Font(fontfile=str(sub_p)),
             )
+        slot_italic: tuple[str, Path, pymupdf.Font] | None = None
+        if italic_chunks and use_italic_bundle:
+            sub_it_p = subset_font_for_text(
+                _BUNDLED_NOTO_SERIF_ITALIC_TTF,
+                " ".join(italic_chunks),
+                tmp_dir / f"subset_it_{_BUNDLED_NOTO_SERIF_ITALIC_TTF.name}",
+            )
+            slot_italic = ("FI", sub_it_p, pymupdf.Font(fontfile=str(sub_it_p)))
 
         doc = pymupdf.open()
         page_segments: list[list[str]] = []
@@ -857,6 +925,8 @@ def export_reprint_pdf(
 
             for f_name, f_path, _f_obj in slot_fonts.values():
                 pdf_page.insert_font(fontname=f_name, fontfile=str(f_path))
+            if slot_italic is not None:
+                pdf_page.insert_font(fontname=slot_italic[0], fontfile=str(slot_italic[1]))
 
             img_path = project.page_image_path(pg.id)
             if include_ornaments and img_path.is_file():
@@ -911,31 +981,40 @@ def export_reprint_pdf(
                     target_w = max(8.0, float(x1 - x0) * scale)
 
                     tokenized_runs: list[
-                        tuple[str, tuple[float, float, float], bool, bool, bool, bool, list[tuple[str, int]]]
+                        tuple[str, tuple[float, float, float], bool, bool, bool, bool, list[tuple[str, int, bool]]]
                     ] = []
                     primary_fobj = slot_fonts[0][2] if slot_fonts else None
                     natural_w = 0.0
-                    for run_txt, run_color, is_bold, is_italic, is_spaced, is_superscript in runs:
+                    for run_txt, run_color, is_bold, is_italic, is_spaced, is_superscript, is_cs in runs:
                         run_fs = max(4.5, fs * 0.72) if is_superscript else fs
-                        tok_list: list[tuple[str, int]] = []
+                        tok_list: list[tuple[str, int, bool]] = []
                         for tok in _TOKEN_WS_RE.findall(run_txt):
                             if tok.isspace() or not slot_fonts:
                                 slot_idx = 0
+                                use_it = False
                                 fobj = primary_fobj
                                 natural_w += _measure_token_with_spacing(tok, fobj, run_fs, is_spaced)
-                                tok_list.append((tok, slot_idx))
+                                tok_list.append((tok, slot_idx, use_it))
                             else:
-                                for sub_tok, chosen in _split_token_by_font(
+                                for sub_tok, chosen in _route_styled_token(
                                     tok,
                                     font_paths,
                                     cmaps,
                                     prefer_primary_clusters=prefer_primary_clusters,
+                                    is_cs=is_cs,
+                                    slavonic_slot_idx=slavonic_slot_idx,
                                 ):
                                     slot_idx = chosen if chosen in slot_fonts else 0
-                                    fobj = slot_fonts[slot_idx][2]
+                                    use_it = bool(
+                                        is_italic
+                                        and slot_italic is not None
+                                        and slot_idx == 0
+                                        and _font_covers_token(sub_tok, italic_cmap)
+                                    )
+                                    fobj = slot_italic[2] if use_it and slot_italic is not None else slot_fonts[slot_idx][2]
                                     s_fs = run_fs * _slot_fs_scale(font_paths, slot_idx, prefer_primary_clusters)
                                     natural_w += _measure_token_with_spacing(sub_tok, fobj, s_fs, is_spaced)
-                                    tok_list.append((sub_tok, slot_idx))
+                                    tok_list.append((sub_tok, slot_idx, use_it))
                         tokenized_runs.append(
                             (run_txt, run_color, is_bold, is_italic, is_spaced, is_superscript, tok_list)
                         )
@@ -951,8 +1030,12 @@ def export_reprint_pdf(
                             new_w = 0.0
                             for _rt, _rc, _bd, _it, is_spc, is_sup, tok_list in tokenized_runs:
                                 run_active_fs = max(4.5, active_fs * 0.72) if is_sup else active_fs
-                                for tok, slot_idx in tok_list:
-                                    fobj = slot_fonts[slot_idx][2] if slot_fonts else None
+                                for tok, slot_idx, use_it in tok_list:
+                                    fobj = (
+                                        slot_italic[2]
+                                        if use_it and slot_italic is not None
+                                        else (slot_fonts[slot_idx][2] if slot_fonts else None)
+                                    )
                                     s_fs = run_active_fs * _slot_fs_scale(
                                         font_paths, slot_idx, prefer_primary_clusters
                                     )
@@ -968,7 +1051,7 @@ def export_reprint_pdf(
                         gap_tokens = [
                             tok
                             for _rt, _rc, _bd, _it, _spc, _sup, tok_list in tokenized_runs
-                            for tok, _si in tok_list
+                            for tok, _si, _ui in tok_list
                             if tok.isspace()
                         ]
                         if len(gap_tokens) >= 2:
@@ -979,21 +1062,28 @@ def export_reprint_pdf(
                     for _run_txt, run_color, is_bold, is_italic, is_spaced, is_superscript, tok_list in tokenized_runs:
                         draw_fs = max(4.5, active_fs * 0.72) if is_superscript else active_fs
                         draw_y = (pdf_y - 0.30 * active_fs) if is_superscript else pdf_y
-                        for tok, slot_idx in tok_list:
-                            fobj = slot_fonts[slot_idx][2] if slot_fonts else None
+                        for tok, slot_idx, use_it in tok_list:
+                            fobj = (
+                                slot_italic[2]
+                                if use_it and slot_italic is not None
+                                else (slot_fonts[slot_idx][2] if slot_fonts else None)
+                            )
                             tok_fs = draw_fs * _slot_fs_scale(font_paths, slot_idx, prefer_primary_clusters)
                             tok_w = _measure_token_with_spacing(tok, fobj, tok_fs, is_spaced) * sx
                             if tok.isspace():
                                 cursor_x += tok_w + extra_gap
                                 continue
-                            if slot_fonts:
+                            if use_it and slot_italic is not None:
+                                font_name = slot_italic[0]
+                                draw_arg = tok
+                            elif slot_fonts:
                                 font_name = slot_fonts[slot_idx][0]
                                 draw_arg = tok
                             else:
                                 font_name = "helv"
                                 draw_arg = "."
-                            shear = -0.20 if is_italic else 0.0
-                            need_morph = sx < 0.999 or is_italic
+                            shear = -0.20 if (is_italic and not use_it) else 0.0
+                            need_morph = sx < 0.999 or shear != 0.0
                             insert_kwargs: dict[str, object] = {}
                             if is_bold:
                                 # PyMuPDF border_width is a fraction of fontsize, not points
@@ -1063,6 +1153,6 @@ def export_reprint_pdf(
         "ornaments": exported_ornaments,
         "paper": paper_key,
         "subsetted_font": bool(slot_fonts),
-        "fonts_embedded": len(slot_fonts),
+        "fonts_embedded": len(slot_fonts) + (1 if slot_italic is not None else 0),
         "out_path": str(out),
     }

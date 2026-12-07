@@ -38,6 +38,9 @@ def _collect_reader_fonts() -> list[tuple[str, bytes]]:
         noto = root / "NotoSerif-Regular.woff"
         if noto.is_file():
             found.append(("fonts/NotoSerif-Regular.woff", noto.read_bytes()))
+        noto_it = root / "NotoSerif-Italic.woff"
+        if noto_it.is_file():
+            found.append(("fonts/NotoSerif-Italic.woff", noto_it.read_bytes()))
         gentium_dir = root / "gentium-plus"
         if gentium_dir.is_dir():
             for wf in sorted(gentium_dir.glob("*.woff2")):
@@ -59,6 +62,13 @@ _READER_INDEX_HTML = """<!doctype html>
     src: url("fonts/NotoSerif-Regular.woff") format("woff");
     font-weight: 400 700;
     font-style: normal;
+    font-display: swap;
+  }
+  @font-face {
+    font-family: "Noto Serif";
+    src: url("fonts/NotoSerif-Italic.woff") format("woff");
+    font-weight: 400 700;
+    font-style: italic;
     font-display: swap;
   }
   @font-face {
@@ -256,7 +266,7 @@ _READER_INDEX_HTML = """<!doctype html>
   .sp-greek { font-family: "Gentium Plus", "Georgia", serif; }
   html[data-script="belarusian-hist"] body { font-family: "Noto Serif", "Georgia", "Times New Roman", serif; }
   html[data-script="belarusian-hist"] .sp-cs { font-family: inherit; }
-  html[data-script^="cu"] body { font-family: "Ponomar Unicode", "Gentium Plus", "Georgia", "Times New Roman", serif; }
+  html[data-script^="cu"] body { font-family: "Ponomar Unicode", "Noto Serif", "Gentium Plus", "Georgia", "Times New Roman", serif; }
   .overview-grid {
     display: grid;
     grid-template-columns: repeat(auto-fill, minmax(180px, 1fr));

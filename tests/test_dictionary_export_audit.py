@@ -472,3 +472,105 @@ def test_hsbm_p240_zero_slavonic_fonts_and_pre1918_regression(tmp_path: Path) ->
             doc.close()
             for w in sample_words:
                 assert w in txt
+
+
+def test_multifont_italic_explicit_cs_preview_and_cu_fallback(tmp_path: Path) -> None:
+    from typolith.exporters.preview import build_page_preview
+
+    # 1. belarusian-hist: true NotoSerif-Italic in reprint-pdf/epub3, and preview strips spurious cs spans
+    hsbm = _build_hsbm_project(tmp_path)
+    hsbm_rep = tmp_path / "hsbm_it.pdf"
+    export_project(hsbm, "reprint-pdf", hsbm_rep, dpi=300)
+    d_hsbm = pymupdf.open(hsbm_rep)
+    hsbm_fonts = {f[3] for p in d_hsbm for f in p.get_fonts()}
+    d_hsbm.close()
+    assert any("Italic" in fn for fn in hsbm_fonts)
+
+    hsbm_ep = tmp_path / "hsbm_it.epub"
+    export_project(hsbm, "epub3", hsbm_ep, dictionary_mode=True)
+    with zipfile.ZipFile(hsbm_ep) as zf:
+        assert "OEBPS/fonts/NotoSerif-Italic.ttf" in zf.namelist()
+    prev_hsbm = build_page_preview(hsbm, "p001", "tei-lex0", dehyphenate=True)
+    for item in prev_hsbm.get("front_lines", []):
+        assert all(sp["kind"] != "cs" for sp in item["styles"])
+    for ent in prev_hsbm.get("entries", []):
+        for item in ent.get("lines", []):
+            assert all(sp["kind"] != "cs" for sp in item["styles"])
+
+    # 2. pre-1918: explicit cs span routes to PonomarUnicode while civil italic uses Noto Serif Italic
+    pre = TypolithProject.create_project(tmp_path / "pre_mix", name="Pre1918 Mix", script_profile="pre-1918")
+    _make_blank_image(pre.pages_dir / "p001.png")
+    pre_pg = Page(
+        id="p001",
+        index=0,
+        image_filename="p001.png",
+        width=1200,
+        height=400,
+        regions=[
+            TextRegion(
+                id="r1",
+                reading_order=0,
+                region_type="paragraph",
+                polygon=[(40, 40), (1100, 160), (1100, 160), (40, 160)],
+                lines=[
+                    TextLine(
+                        id="l1",
+                        reading_order=0,
+                        baseline=[(40, 100), (1100, 100)],
+                        polygon=[(40, 60), (1100, 60), (1100, 110), (40, 110)],
+                        text="Сѵнодъ читаетъ курсивъ: Бг҃ъ Гⷢ҇ла",
+                        status="verified",
+                        styles=[
+                            ColorSpan(offset=15, length=7, color="#111111", kind="italic"),
+                            ColorSpan(offset=24, length=9, color="#6B4F2A", kind="cs"),
+                        ],
+                    )
+                ],
+            )
+        ],
+        status="verified",
+    )
+    pre.manifest.pages.append("p001")
+    pre._write_manifest(pre.manifest)
+    pre.save_page(pre_pg)
+
+    pre_rep = tmp_path / "pre_mix.pdf"
+    export_project(pre, "reprint-pdf", pre_rep, dpi=300)
+    d_pre = pymupdf.open(pre_rep)
+    pre_fonts = {f[3] for p in d_pre for f in p.get_fonts()}
+    d_pre.close()
+    assert any("Noto Serif Italic" in fn for fn in pre_fonts)
+    assert any("Ponomar" in fn for fn in pre_fonts)
+
+    pre_ep = tmp_path / "pre_mix.epub"
+    export_project(pre, "epub3", pre_ep)
+    with zipfile.ZipFile(pre_ep) as zf:
+        ep_names = set(zf.namelist())
+        assert {"OEBPS/fonts/NotoSerif-Regular.ttf", "OEBPS/fonts/NotoSerif-Italic.ttf", "OEBPS/fonts/PonomarUnicode.ttf"}.issubset(ep_names)
+
+    # 3. cu-synodal EPUB embeds NotoSerif-Regular fallback alongside PonomarUnicode
+    cu = TypolithProject.create_project(tmp_path / "cu_ep", name="CU Ep", script_profile="cu-synodal")
+    _make_blank_image(cu.pages_dir / "p001.png")
+    cu_pg = Page(
+        id="p001",
+        index=0,
+        image_filename="p001.png",
+        width=1000,
+        height=300,
+        regions=[
+            TextRegion(
+                id="r1",
+                reading_order=0,
+                region_type="paragraph",
+                lines=[TextLine(id="l1", reading_order=0, text="Слꙋ́жба (ἀλφάβητον)", status="verified")],
+            )
+        ],
+        status="verified",
+    )
+    cu.manifest.pages.append("p001")
+    cu._write_manifest(cu.manifest)
+    cu.save_page(cu_pg)
+    cu_ep = tmp_path / "cu.epub"
+    export_project(cu, "epub3", cu_ep)
+    with zipfile.ZipFile(cu_ep) as zf:
+        assert {"OEBPS/fonts/PonomarUnicode.ttf", "OEBPS/fonts/NotoSerif-Regular.ttf"}.issubset(set(zf.namelist()))

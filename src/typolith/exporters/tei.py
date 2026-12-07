@@ -162,11 +162,22 @@ def _append_styled_segments(
     return prev_el
 
 
-def _append_line_content(parent: etree._Element, line: TextLine) -> None:
+def _append_line_content(
+    parent: etree._Element,
+    line: TextLine,
+    *,
+    script_profile: str = "",
+) -> None:
     container = parent.getparent()
     if container is None:
         return
-    _append_styled_segments(container, line.text, line.styles, after_el=parent)
+    _append_styled_segments(
+        container,
+        line.text,
+        line.styles,
+        after_el=parent,
+        script_profile=script_profile,
+    )
 
 
 def _slice_styles(styles: list[ColorSpan], start: int, end: int) -> list[ColorSpan]:

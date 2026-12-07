@@ -41,6 +41,7 @@ EPUB_NS = "http://www.idpf.org/2007/ops"
 FALLBACK_PAGES_PER_CHAPTER = 20
 FONT_FILE = "PonomarUnicode.ttf"
 CIVIL_FONT_FILE = "NotoSerif-Regular.ttf"
+CIVIL_ITALIC_FONT_FILE = "NotoSerif-Italic.ttf"
 
 _INVALID_XML_RE = re.compile("[\x00-\x08\x0b\x0c\x0e-\x1f\ufffe\uffff\ud800-\udfff]")
 _REF_ATTR_RE = re.compile(r' href="\x00ref:([^\x00]*)\x00"')
@@ -95,12 +96,26 @@ def language_for_profile(script_profile: str) -> str:
     return "und"
 
 
+def _font_paths(script_profile: str = "cu-synodal", *, include_cs_font: bool = False) -> list[Path]:
+    fonts_dir = Path(__file__).resolve().parents[1] / "fonts"
+    names: list[str] = []
+    if is_church_slavonic_profile(script_profile):
+        names.extend([FONT_FILE, CIVIL_FONT_FILE])
+    elif is_civil_historical_profile(script_profile):
+        names.extend([CIVIL_FONT_FILE, CIVIL_ITALIC_FONT_FILE])
+    else:
+        names.extend([CIVIL_FONT_FILE, CIVIL_ITALIC_FONT_FILE])
+        if include_cs_font:
+            names.append(FONT_FILE)
+    out = [fonts_dir / fn for fn in names if (fonts_dir / fn).is_file()]
+    if not out and (fonts_dir / FONT_FILE).is_file():
+        out.append(fonts_dir / FONT_FILE)
+    return out
+
+
 def _font_path(script_profile: str = "cu-synodal") -> Path | None:
-    fname = FONT_FILE if is_church_slavonic_profile(script_profile) else CIVIL_FONT_FILE
-    cand = Path(__file__).resolve().parents[1] / "fonts" / fname
-    if not cand.is_file() and fname != FONT_FILE:
-        cand = Path(__file__).resolve().parents[1] / "fonts" / FONT_FILE
-    return cand if cand.is_file() else None
+    paths = _font_paths(script_profile)
+    return paths[0] if paths else None
 
 
 @dataclass
@@ -575,36 +590,46 @@ def _render_dictionary(
 # --------------------------------------------------------------------------- documents
 
 
-def _css(embed_font: bool, script_profile: str = "cu-synodal") -> str:
-    font_face = ""
-    body_font = 'Georgia, "Times New Roman", serif'
-    if embed_font:
-        if is_church_slavonic_profile(script_profile):
-            font_face = (
-                '@font-face {\n  font-family: "Ponomar Unicode";\n'
-                '  src: url("../fonts/PonomarUnicode.ttf") format("truetype");\n'
-                "  font-weight: normal;\n  font-style: normal;\n}\n"
-            )
-            body_font = '"Ponomar Unicode", Georgia, "Times New Roman", serif'
-        elif is_civil_historical_profile(script_profile):
-            font_face = (
-                '@font-face {\n  font-family: "Noto Serif";\n'
-                '  src: url("../fonts/NotoSerif-Regular.ttf") format("truetype");\n'
-                "  font-weight: normal;\n  font-style: normal;\n}\n"
-            )
-            body_font = '"Noto Serif", Georgia, "Times New Roman", serif'
-        else:
-            font_face = (
-                '@font-face {\n  font-family: "Noto Serif";\n'
-                '  src: url("../fonts/NotoSerif-Regular.ttf") format("truetype");\n'
-                "  font-weight: normal;\n  font-style: normal;\n}\n"
-            )
-            body_font = '"Noto Serif", Georgia, "Times New Roman", serif'
+def _css(embed_fonts: list[Path] | bool, script_profile: str = "cu-synodal") -> str:
+    if isinstance(embed_fonts, bool):
+        embed_list = _font_paths(script_profile) if embed_fonts else []
+    else:
+        embed_list = list(embed_fonts)
+    embedded_names = {p.name for p in embed_list}
+    faces: list[str] = []
+    if FONT_FILE in embedded_names:
+        faces.append(
+            '@font-face {\n  font-family: "Ponomar Unicode";\n'
+            '  src: url("../fonts/PonomarUnicode.ttf") format("truetype");\n'
+            "  font-weight: normal;\n  font-style: normal;\n}\n"
+        )
+    if CIVIL_FONT_FILE in embedded_names:
+        faces.append(
+            '@font-face {\n  font-family: "Noto Serif";\n'
+            '  src: url("../fonts/NotoSerif-Regular.ttf") format("truetype");\n'
+            "  font-weight: 400 700;\n  font-style: normal;\n}\n"
+        )
+    if CIVIL_ITALIC_FONT_FILE in embedded_names:
+        faces.append(
+            '@font-face {\n  font-family: "Noto Serif";\n'
+            '  src: url("../fonts/NotoSerif-Italic.ttf") format("truetype");\n'
+            "  font-weight: 400 700;\n  font-style: italic;\n}\n"
+        )
+    font_face = "".join(faces)
+
+    if is_church_slavonic_profile(script_profile) and FONT_FILE in embedded_names:
+        body_font = '"Ponomar Unicode", "Noto Serif", Georgia, "Times New Roman", serif'
+    elif CIVIL_FONT_FILE in embedded_names:
+        body_font = '"Noto Serif", Georgia, "Times New Roman", serif'
+    else:
+        body_font = 'Georgia, "Times New Roman", serif'
+
     if is_civil_historical_profile(script_profile):
         cs_rule = ".cs { font-family: inherit; }\n"
+    elif FONT_FILE in embedded_names:
+        cs_rule = f'.cs {{ font-family: "Ponomar Unicode", {body_font}; }}\n'
     else:
-        cs_font = '"Ponomar Unicode", ' + body_font if (embed_font and is_church_slavonic_profile(script_profile)) else body_font
-        cs_rule = f".cs {{ font-family: {cs_font}; }}\n"
+        cs_rule = ".cs { font-family: inherit; }\n"
     return (
         f"{font_face}"
         f"body {{ font-family: {body_font}; line-height: 1.5; margin: 0 5%; }}\n"
@@ -688,7 +713,7 @@ def _opf(
     title: str,
     lang: str,
     chapters: list[_Chapter],
-    font_name: str | None,
+    font_names: list[str] | str | None,
 ) -> str:
     modified = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     items = [
@@ -697,8 +722,13 @@ def _opf(
     ]
     for i, c in enumerate(chapters, start=1):
         items.append(f'<item id="chap_{i:03d}" href="{c.filename}" media-type="application/xhtml+xml"/>')
-    if font_name:
-        items.append(f'<item id="font_main" href="fonts/{font_name}" media-type="font/ttf"/>')
+    if isinstance(font_names, str):
+        f_list = [font_names] if font_names else []
+    else:
+        f_list = list(font_names or [])
+    for fi, fn in enumerate(f_list):
+        fid = "font_main" if fi == 0 else f"font_{fi}"
+        items.append(f'<item id="{fid}" href="fonts/{fn}" media-type="font/ttf"/>')
     spine = "\n".join(f'<itemref idref="chap_{i:03d}"/>' for i in range(1, len(chapters) + 1))
     return (
         '<?xml version="1.0" encoding="utf-8"?>\n'
@@ -830,9 +860,14 @@ def export_epub3(
             pagebreak_files.append((c.filename, m.group(1), html.unescape(m.group(2))))
         chapter_docs.append(_chapter_xhtml(c.title or name, body, lang, i).encode("utf-8"))
 
-    font = _font_path(project.manifest.script_profile) if embed_fonts else None
+    has_cs_span = (
+        not is_civil_historical_profile(project.manifest.script_profile)
+        and not is_church_slavonic_profile(project.manifest.script_profile)
+        and any(re.search(rb'class="[^"]*\bcs\b', doc_b) for doc_b in chapter_docs)
+    )
+    fonts_to_embed = _font_paths(project.manifest.script_profile, include_cs_font=has_cs_span) if embed_fonts else []
     identifier = "urn:uuid:" + str(uuid.uuid5(uuid.NAMESPACE_URL, name + "|" + "|".join(p.id for p in pages)))
-    opf = _opf(identifier, name, lang, chapters, font.name if font else None)
+    opf = _opf(identifier, name, lang, chapters, [fp.name for fp in fonts_to_embed])
     nav = _nav_xhtml(name, lang, chapters, pagebreak_files if include_pagebreaks else [])
 
     out = Path(out_path)
@@ -847,12 +882,12 @@ def export_epub3(
             zf.writestr("OEBPS/nav.xhtml", nav.encode("utf-8"))
             zf.writestr(
                 "OEBPS/styles/book.css",
-                _css(font is not None, project.manifest.script_profile).encode("utf-8"),
+                _css(fonts_to_embed, project.manifest.script_profile).encode("utf-8"),
             )
             for c, doc in zip(chapters, chapter_docs):
                 zf.writestr(f"OEBPS/{c.filename}", doc)
-            if font is not None:
-                zf.writestr(f"OEBPS/fonts/{font.name}", font.read_bytes(), compress_type=zipfile.ZIP_STORED)
+            for fp in fonts_to_embed:
+                zf.writestr(f"OEBPS/fonts/{fp.name}", fp.read_bytes(), compress_type=zipfile.ZIP_STORED)
         os.replace(tmp_path, out)
     except BaseException:
         if tmp_path.exists():
@@ -869,7 +904,7 @@ def export_epub3(
         "entries": stats["entries"],
         "pagebreaks": len(pagebreak_files) if include_pagebreaks else 0,
         "language": lang,
-        "font_embedded": font is not None,
+        "font_embedded": bool(fonts_to_embed),
         "identifier": identifier,
         "bytes": out.stat().st_size,
     }

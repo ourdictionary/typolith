@@ -3,9 +3,9 @@
 :root,
 :root[data-theme="light"] {
   color-scheme: light;
-  --font-ui: "Inter", -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Roboto, "Lucida Grande", "Arial Unicode MS", "Ponomar Marks", "Gentium Plus", sans-serif;
+  --font-ui: "Inter", -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Roboto, "Lucida Grande", "Arial Unicode MS", "Noto Serif", "Ponomar Marks", "Gentium Plus", sans-serif;
   --font-archival: "Gentium Plus", "Noto Serif", "Ponomar Marks", "Charis SIL", "PT Serif", "DejaVu Serif", "Times New Roman", "Lucida Grande", "Ponomar Unicode", Georgia, serif;
-  --font-mono: ui-monospace, "SFMono-Regular", Menlo, Monaco, Consolas, "Ponomar Marks", "Gentium Plus", "Lucida Grande", "Ponomar Unicode", monospace;
+  --font-mono: ui-monospace, "SFMono-Regular", Menlo, Monaco, Consolas, "Noto Serif", "Ponomar Marks", "Gentium Plus", "Lucida Grande", "Ponomar Unicode", monospace;
   --sidebar-w: 264px;
 
   --surface-bg: #F3F2EE;
@@ -2766,7 +2766,7 @@ button:disabled {
 }
 
 .palette-grid-greek .glyph-btn {
-  font-family: "Gentium Plus", "Palatino Linotype", "Palatino", "Times New Roman", "Noto Serif", "DejaVu Serif", "Lucida Grande", serif;
+  font-family: "Gentium Plus", "Noto Serif", "Palatino Linotype", "Palatino", "Times New Roman", "DejaVu Serif", "Lucida Grande", serif;
 }
 
 .glyph-btn:hover:not(:disabled) {
