@@ -38,4 +38,4 @@ A separate **commercial license** is required for:
 
 Public libraries, archives, and grant-funded academic projects (such as DFG or Horizon Europe initiatives) that require written licensing confirmation or specific grant compatibility terms may request an institutional license waiver via the repository.
 
-For commercial licensing or institutional inquiries, please open an issue or contact the maintainer via <https://github.com/ourdictionary/typolith>.
+For commercial licensing or institutional inquiries, please open an issue or contact the maintainer via <https://github.com/typolith/typolith>.

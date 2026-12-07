@@ -6,7 +6,7 @@ type: software
 authors:
   - family-names: Masenkov
     given-names: Aleksandr
-repository-code: "https://github.com/ourdictionary/typolith"
+repository-code: "https://github.com/typolith/typolith"
 url: "https://huggingface.co/Typolith"
 license: AGPL-3.0-only
 version: "0.4.3"

@@ -78,10 +78,10 @@ all = [
 ]
 
 [project.urls]
-Homepage = "https://github.com/ourdictionary/typolith"
-Repository = "https://github.com/ourdictionary/typolith"
-Documentation = "https://github.com/ourdictionary/typolith/blob/main/docs/ARCHITECTURE.md"
-Issues = "https://github.com/ourdictionary/typolith/issues"
+Homepage = "https://github.com/typolith/typolith"
+Repository = "https://github.com/typolith/typolith"
+Documentation = "https://github.com/typolith/typolith/blob/main/docs/ARCHITECTURE.md"
+Issues = "https://github.com/typolith/typolith/issues"
 Models = "https://huggingface.co/Typolith"
 
 [project.scripts]

@@ -32,7 +32,7 @@ Requires Python `3.11–3.13` (for prebuilt `onnxruntime` and `pymupdf` wheels).
 
 ### macOS / Linux
 ```bash
-git clone https://github.com/ourdictionary/typolith.git
+git clone https://github.com/typolith/typolith.git
 cd typolith
 python3 -m venv .venv        # on Debian/Ubuntu, install python3-venv if missing
 source .venv/bin/activate
@@ -45,7 +45,7 @@ typolith serve ./my-book --open
 
 ### Windows (PowerShell)
 ```powershell
-git clone https://github.com/ourdictionary/typolith.git
+git clone https://github.com/typolith/typolith.git
 cd typolith
 py -3 -m venv .venv
 .venv\Scripts\python -m pip install -e ".[all]"
