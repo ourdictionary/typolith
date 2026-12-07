@@ -50,7 +50,7 @@ from typolith.engines.decoder import (
     selective_ctc_decode,
     selective_ctc_decode_detailed,
 )
-from typolith.engines.geometry import detect_rubric_spans
+from typolith.engines.geometry import CANONICAL_SPAN_COLORS, coalesce_color_spans, detect_rubric_spans, is_rubric_mask
 from typolith.engines.lex_checker import (
     CompactLexicon,
     DocumentLexiconPrior,
@@ -313,7 +313,8 @@ def prepare_onnx_line_tensor(
 ) -> np.ndarray:
     """Preprocess a cropped text line PIL image into a 4D float32 ONNX input tensor."""
     work_crop, _ = restore_line_crop(crop, mode=restore_scan)
-    work_crop, _ = enhance_cinnabar_crop(work_crop, mode=rubric_preprocess)
+    if rubric_preprocess == "cinnabar" or (rubric_preprocess == "auto" and meta.channels == 1):
+        work_crop, _ = enhance_cinnabar_crop(work_crop, mode=rubric_preprocess)
     if normalize_dark:
         work_crop, _ = normalize_dark_crop(work_crop)
     mode = "L" if meta.channels == 1 else "RGB"
@@ -1777,15 +1778,23 @@ class OnnxCtcOpticalEngine:
                     styles = self._transfer_aux_styles(tmp_stu, updated)
             if effective_detect_rubric:
                 rubrics = detect_rubric_spans(rgb_np, updated)
-                if styles:
-                    seen_keys = {(s.offset, s.length, s.kind) for s in styles}
-                    for rs in rubrics:
-                        if (rs.offset, rs.length, rs.kind) not in seen_keys:
-                            styles.append(rs)
-                else:
-                    styles = rubrics
+                if rubrics:
+                    styles.extend(rubrics)
             if styles or effective_detect_rubric or stu_aux is not None:
-                updated.styles = styles
+                # Gate neural rubric spans on B&W/yellowed lines without actual cinnabar ink
+                if any(sp.kind == "rubric" for sp in styles):
+                    pts_l = updated.polygon or updated.baseline
+                    if pts_l:
+                        xs_l = [p[0] for p in pts_l]
+                        ys_l = [p[1] for p in pts_l]
+                        x0_l = max(0, min(xs_l))
+                        y0_l = max(0, min(ys_l))
+                        x1_l = min(rgb_np.shape[1], max(xs_l) + 1)
+                        y1_l = min(rgb_np.shape[0], max(ys_l) + 1)
+                        if x1_l > x0_l and y1_l > y0_l:
+                            if int(is_rubric_mask(rgb_np[y0_l:y1_l, x0_l:x1_l]).sum()) < 8:
+                                styles = [sp for sp in styles if sp.kind != "rubric"]
+                updated.styles = coalesce_color_spans(styles, text=updated.text)
             if doc_prior is not None and line_text:
                 doc_prior.observe_line(line_text, mean_conf, min_ch_conf, verified=False)
             out[orig_idx] = updated
@@ -1828,16 +1837,7 @@ class OnnxCtcOpticalEngine:
         exps = np.exp(shifted)
         probs = exps / np.maximum(np.sum(exps, axis=-1, keepdims=True), 1e-12)
         valid_kinds: set[str] = {"rubric", "bold", "italic", "cs", "spaced", "greek", "latin", "superscript"}
-        default_colors = {
-            "rubric": "#B22222",
-            "bold": "#111111",
-            "italic": "#333333",
-            "cs": "#4A3A28",
-            "spaced": "#4A3A28",
-            "greek": "#2A4B7C",
-            "latin": "#3B5323",
-            "superscript": "#5B4B8A",
-        }
+        default_colors = CANONICAL_SPAN_COLORS
         t_steps = int(probs.shape[0])
         x0, x1 = float(content_x_span[0]), float(content_x_span[1])
         span_w = max(1e-6, x1 - x0)
@@ -2213,15 +2213,22 @@ class OnnxCtcOpticalEngine:
             )
         if detect_rubric:
             rubrics = detect_rubric_spans(rgb_np, updated)
-            if styles:
-                seen_keys = {(s.offset, s.length, s.kind) for s in styles}
-                for rs in rubrics:
-                    if (rs.offset, rs.length, rs.kind) not in seen_keys:
-                        styles.append(rs)
-            else:
-                styles = rubrics
+            if rubrics:
+                styles.extend(rubrics)
         if styles or detect_rubric or aux_style_logits is not None:
-            updated.styles = styles
+            if any(sp.kind == "rubric" for sp in styles):
+                pts_l = updated.polygon or updated.baseline
+                if pts_l:
+                    xs_l = [p[0] for p in pts_l]
+                    ys_l = [p[1] for p in pts_l]
+                    x0_l = max(0, min(xs_l))
+                    y0_l = max(0, min(ys_l))
+                    x1_l = min(rgb_np.shape[1], max(xs_l) + 1)
+                    y1_l = min(rgb_np.shape[0], max(ys_l) + 1)
+                    if x1_l > x0_l and y1_l > y0_l:
+                        if int(is_rubric_mask(rgb_np[y0_l:y1_l, x0_l:x1_l]).sum()) < 8:
+                            styles = [sp for sp in styles if sp.kind != "rubric"]
+            updated.styles = coalesce_color_spans(styles, text=updated.text)
         if doc_prior is not None and text:
             doc_prior.observe_line(text, mean_conf, min_char_conf, verified=False)
         return updated

@@ -662,6 +662,7 @@ def route_and_recognize_lines(
     models_used: dict[str, str] = {}
     line_scripts: dict[str, dict[str, Any]] = {}
     skipped_verified = 0
+    routed_conf_counts: Counter[str] = Counter()
 
     for ln in lines:
         if ln.status == "verified":
@@ -671,9 +672,59 @@ def route_and_recognize_lines(
         pred = preds.get(ln.id, {"script": "other", "confidence": 0.0})
         sc = str(pred.get("script", "other"))
         conf = float(pred.get("confidence", 0.0))
+        probs = pred.get("probs") or {}
+        if sc in norm_map and conf >= float(min_script_conf):
+            conf_page_counts_for_dom = sc
+        else:
+            conf_page_counts_for_dom = None
+        if conf_page_counts_for_dom is not None:
+            routed_conf_counts[conf_page_counts_for_dom] += 1
+
+    dominant_script: str | None = None
+    total_conf_routed = sum(routed_conf_counts.values())
+    if total_conf_routed >= 3:
+        ranked_conf = routed_conf_counts.most_common(2)
+        top_sc, top_cnt = ranked_conf[0]
+        second_cnt = ranked_conf[1][1] if len(ranked_conf) > 1 else 0
+        if top_cnt * 5 >= total_conf_routed * 3 and top_cnt >= second_cnt + 3 and top_sc in norm_map:
+            dominant_script = top_sc
+
+    for ln in lines:
+        if ln.status == "verified":
+            continue
+        pred = preds.get(ln.id, {"script": "other", "confidence": 0.0})
+        sc = str(pred.get("script", "other"))
+        conf = float(pred.get("confidence", 0.0))
+        probs = pred.get("probs") if isinstance(pred.get("probs"), dict) else {}
+        sorted_probs = sorted((float(v) for v in probs.values()), reverse=True)
+        second_prob = sorted_probs[1] if len(sorted_probs) >= 2 else 0.0
+        margin = conf - second_prob
         if sc in norm_map and conf >= float(min_script_conf):
             target_path = norm_map[sc]
             route_bucket = sc
+        elif (
+            sc in norm_map
+            and conf >= max(0.50, float(min_script_conf) - 0.15)
+            and margin >= 0.04
+        ):
+            target_path = norm_map[sc]
+            route_bucket = sc
+        elif (
+            sc in norm_map
+            and dominant_script is not None
+            and sc == dominant_script
+            and (conf >= max(0.45, float(min_script_conf) - 0.15) or margin >= 0.04)
+        ):
+            target_path = norm_map[sc]
+            route_bucket = sc
+        elif (
+            dominant_script is not None
+            and dominant_script in norm_map
+            and sc == "other"
+            and conf < float(min_script_conf)
+        ):
+            target_path = norm_map[dominant_script]
+            route_bucket = dominant_script
         else:
             target_path = default_resolved
             route_bucket = "default"

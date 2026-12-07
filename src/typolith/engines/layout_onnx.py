@@ -880,6 +880,7 @@ def vectorize_layout(
     labels, n_cc = connected_components_2d(base_mask)
 
     rubric_probs = region_probs[RUBRIC_CHANNEL_IDX]
+    ornament_probs = region_probs[REGION_CLASSES.index("ornament")]
     line_zone_channels = [0, 1, 2, 3, 4, 5, 8]
 
     raw_items: list[dict[str, Any]] = []
@@ -892,11 +893,18 @@ def vectorize_layout(
             gw_cc = int(sxs_.max()) - int(sxs_.min()) + 1
             if gw_cc < 2:
                 continue
-            grid_pts = _extract_polyline_from_component(sys_, sxs_, p_base)
             zone_scores = [float(region_probs[ch, sys_, sxs_].mean()) for ch in line_zone_channels]
             best_pos = int(np.argmax(zone_scores))
+            best_zone_score = zone_scores[best_pos]
+            orn_score = float(ornament_probs[sys_, sxs_].mean())
+            sep_score = float(sep_probs[sys_, sxs_].mean())
+            if orn_score >= 0.35 or (orn_score >= 0.28 and orn_score > best_zone_score):
+                continue
+            if sep_score >= 0.45 and sep_score > best_zone_score:
+                continue
+            grid_pts = _extract_polyline_from_component(sys_, sxs_, p_base)
             rtype = REGION_CLASSES[line_zone_channels[best_pos]]
-            if zone_scores[best_pos] < 0.15:
+            if best_zone_score < 0.15:
                 rtype = "paragraph"
             base_score = float(p_base[sys_, sxs_].mean())
             if gw_cc < 3 and rtype not in ("page-number", "drop-capital", "table"):

@@ -161,8 +161,11 @@ def is_rubric_mask(rgb: np.ndarray) -> np.ndarray:
     r = rgb[:, :, 0].astype(np.int16)
     g = rgb[:, :, 1].astype(np.int16)
     b = rgb[:, :, 2].astype(np.int16)
-    bright_red = (r > 130) & (g < 145) & (b < 145) & ((r - g) > 45) & ((r - b) > 40)
-    shaded_red = (r > 95) & (g < 115) & (b < 115) & ((r - g) > 35) & ((r - b) > 30)
+    # Require red excess relative to darkness so warm/sepia black ink never counts as cinnabar.
+    min_diff = np.minimum(r - g, r - b)
+    darkness = np.maximum(np.int16(40), np.int16(240) - np.minimum(g, b))
+    bright_red = (r > 130) & (g < 145) & (b < 145) & ((r - g) > 45) & ((r - b) > 40) & (min_diff * 4 >= darkness)
+    shaded_red = (r > 105) & (g < 120) & (b < 120) & ((r - g) > 38) & ((r - b) > 34) & (min_diff * 4 >= darkness)
     return bright_red | shaded_red
 
 
@@ -294,9 +297,14 @@ def detect_rubric_spans(
                 if snapped:
                     c0 = snapped[0][0]
                     c1 = snapped[-1][1]
+                    snapped_px = (c1 - c0) / float(max(1, text_len)) * ink_span
+                    if len(snapped) == 1 and run_px < 0.35 * max(1.0, snapped_px):
+                        continue
 
         char_intervals.append((c0, c1))
 
+    if not char_intervals:
+        return []
     char_intervals.sort()
     merged_chars: list[tuple[int, int]] = [char_intervals[0]]
     for c0, c1 in char_intervals[1:]:
@@ -306,8 +314,86 @@ def detect_rubric_spans(
         else:
             merged_chars.append((c0, c1))
 
-    return [
-        ColorSpan(offset=c0, length=c1 - c0, color=color_hex, kind="rubric")
-        for c0, c1 in merged_chars
-        if c1 > c0
-    ]
+    return coalesce_color_spans(
+        [
+            ColorSpan(offset=c0, length=c1 - c0, color=color_hex, kind="rubric")
+            for c0, c1 in merged_chars
+            if c1 > c0
+        ],
+        text=line.text,
+    )
+
+
+CANONICAL_SPAN_COLORS: dict[str, str] = {
+    "rubric": "#B22222",
+    "superscript": "#5B4B8A",
+    "bold": "#111111",
+    "italic": "#333333",
+    "spaced": "#4A3A28",
+    "cs": "#6B4F2A",
+    "greek": "#2B5B84",
+    "latin": "#3D5A80",
+}
+
+
+def coalesce_color_spans(spans: list[ColorSpan], text: str | None = None) -> list[ColorSpan]:
+    """Merge overlapping, touching, or punctuation-bridged spans of identical kind."""
+    if not spans:
+        return []
+
+    max_len = len(text) if text is not None else None
+    cleaned: list[ColorSpan] = []
+    for sp in spans:
+        s0 = max(0, int(sp.offset))
+        length = max(0, int(sp.length))
+        if length <= 0:
+            continue
+        s1 = s0 + length
+        if max_len is not None:
+            if s0 >= max_len:
+                continue
+            s1 = min(max_len, s1)
+        if s1 <= s0:
+            continue
+        col = str(sp.color or "").strip() or CANONICAL_SPAN_COLORS.get(sp.kind, "#333333")
+        cleaned.append(ColorSpan(offset=s0, length=s1 - s0, color=col, kind=sp.kind))
+
+    if not cleaned:
+        return []
+
+    by_kind: dict[str, list[ColorSpan]] = {}
+    for sp in cleaned:
+        by_kind.setdefault(sp.kind, []).append(sp)
+
+    merged: list[ColorSpan] = []
+    for kind, group in by_kind.items():
+        group.sort(key=lambda item: (item.offset, -item.length))
+        acc: list[ColorSpan] = []
+        for sp in group:
+            s0 = sp.offset
+            s1 = sp.offset + sp.length
+            if not acc:
+                acc.append(sp)
+                continue
+            prev = acc[-1]
+            p0 = prev.offset
+            p1 = prev.offset + prev.length
+            should_merge = s0 <= p1
+            if not should_merge and text is not None and kind == "rubric" and (s0 - p1) <= 3:
+                gap = text[p1:s0]
+                if not any(ch.isalnum() for ch in gap):
+                    should_merge = True
+            if should_merge:
+                u1 = max(p1, s1)
+                acc[-1] = ColorSpan(
+                    offset=p0,
+                    length=u1 - p0,
+                    color=prev.color,
+                    kind=prev.kind,
+                )
+            else:
+                acc.append(sp)
+        merged.extend(acc)
+
+    merged.sort(key=lambda item: (item.offset, item.kind))
+    return merged

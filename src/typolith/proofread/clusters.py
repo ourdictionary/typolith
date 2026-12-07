@@ -121,7 +121,7 @@ def tokenize_words(text: str) -> list[tuple[str, int, int]]:
             else:
                 break
         tok = text[start:i]
-        if any(_is_word_base(c) or _is_combining(c) for c in tok):
+        if any(_is_word_base(c) for c in tok):
             tokens.append((tok, start, i))
     return tokens
 

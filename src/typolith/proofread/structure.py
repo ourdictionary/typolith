@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, Any
 import numpy as np
 from PIL import Image
 
+from typolith.engines.geometry import CANONICAL_SPAN_COLORS, coalesce_color_spans
 from typolith.engines.preprocess import crop_masked_line
 from typolith.ir.models import ColorSpan, Page, SpanKind, TextLine
 from typolith.ir.text import normalize_text_and_spans
@@ -1793,17 +1794,9 @@ def detect_page_styles(
 
     applied_count = 0
     if apply and suggestions:
-        color_for_kind: dict[str, str] = {
-            "rubric": "#A82424",
-            "superscript": "#5B4B8A",
-            "bold": "#111111",
-            "italic": "#333333",
-            "spaced": "#4A3A28",
-            "cs": "#6B4F2A",
-            "greek": "#2B5B84",
-            "latin": "#3D5A80",
-        }
+        color_for_kind = {**CANONICAL_SPAN_COLORS, "rubric": "#A82424"}
         changed = False
+        touched_lines: list[TextLine] = []
         for item in suggestions:
             ln = lines_by_id.get(item["line_id"])
             if ln is None:
@@ -1821,8 +1814,11 @@ def detect_page_styles(
                     kind=kind,
                 )
             )
+            touched_lines.append(ln)
             applied_count += 1
             changed = True
+        for ln in touched_lines:
+            ln.styles = coalesce_color_spans(ln.styles, text=ln.text)
         if changed:
             project.save_page(page)
 

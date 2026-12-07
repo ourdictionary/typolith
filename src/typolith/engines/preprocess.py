@@ -232,6 +232,25 @@ def suppress_bleedthrough_crop(
     bg_lum = 0.299 * bg_map[:, :, 0] + 0.587 * bg_map[:, :, 1] + 0.114 * bg_map[:, :, 2]
 
     rgb_f = rgb_u8.astype(np.float32)
+    loc_dr = np.maximum(0.0, bg_map[:, :, 0] - rgb_f[:, :, 0])
+    loc_dg = np.maximum(0.0, bg_map[:, :, 1] - rgb_f[:, :, 1])
+    loc_db = np.maximum(0.0, bg_map[:, :, 2] - rgb_f[:, :, 2])
+    loc_min_gb = np.minimum(loc_dg, loc_db)
+    loc_max_gb = np.maximum(loc_dg, loc_db)
+    loc_ex = loc_min_gb - loc_dr
+    local_alpha_red = np.where(
+        (rgb_f[:, :, 0] > rgb_f[:, :, 1])
+        & (rgb_f[:, :, 0] > rgb_f[:, :, 2])
+        & (loc_max_gb > 14.0)
+        & (loc_ex >= 0.22 * np.maximum(loc_max_gb, 1.0)),
+        np.clip((loc_ex - 10.0) / 18.0, 0.0, 1.0),
+        0.0,
+    ).astype(np.float32)
+    prot_red = np.maximum(alpha_red, local_alpha_red)
+    if np.any(prot_red > 0.05):
+        prot_pil = Image.fromarray(np.clip(np.rint(prot_red * 255.0), 0, 255).astype(np.uint8), mode="L")
+        prot_red = np.asarray(prot_pil.filter(ImageFilter.MaxFilter(size=3)), dtype=np.float32) / 255.0
+
     lum = 0.299 * rgb_f[:, :, 0] + 0.587 * rgb_f[:, :, 1] + 0.114 * rgb_f[:, :, 2]
     ink_depth = np.maximum(0.0, bg_lum - lum)
 
@@ -243,14 +262,14 @@ def suppress_bleedthrough_crop(
     high_thr = float(np.clip(0.32 * ink_p98, 30.0, 64.0))
 
     if mode == "auto":
-        faint_mask = (ink_depth > 12.0) & (ink_depth < high_thr) & (alpha_red < 0.2) & fg
+        faint_mask = (ink_depth > 12.0) & (ink_depth < high_thr) & (prot_red < 0.2) & fg
         faint_frac = float(np.sum(faint_mask)) / float(max(1, int(np.sum(fg))))
         if faint_frac <= 0.05 or ink_p98 < 80.0:
             return crop, False
 
     t = np.clip((ink_depth - low_thr) / max(1.0, high_thr - low_thr), 0.0, 1.0)
     smooth = t * t * (3.0 - 2.0 * t)
-    keep = np.maximum(smooth, alpha_red)
+    keep = np.maximum(smooth, prot_red)
     blend = np.where(ink_depth > 8.0, float(strength) * (1.0 - keep), 0.0)[:, :, np.newaxis]
 
     out_f = rgb_f * (1.0 - blend) + bg_map * blend
@@ -312,11 +331,17 @@ def detect_cinnabar_strength(rgb: np.ndarray) -> tuple[np.ndarray, float, int, n
     d_g = np.maximum(0.0, bg_g - g)
     d_b = np.maximum(0.0, bg_b - b)
 
+    min_gb = np.minimum(d_g, d_b)
     max_gb = np.maximum(d_g, d_b)
-    excess_red = max_gb - d_r
+    excess_red = min_gb - d_r
+    red_ratio = excess_red / np.maximum(max_gb, 1.0)
 
     raw_alpha = np.clip((excess_red - 18.0) / 27.0, 0.0, 1.0)
-    alpha = np.where((r > g) & (r > b) & (max_gb > 20.0), raw_alpha, 0.0).astype(np.float32)
+    alpha = np.where(
+        (r > g) & (r > b) & (max_gb > 20.0) & (red_ratio >= 0.25),
+        raw_alpha,
+        0.0,
+    ).astype(np.float32)
 
     rubric_pixel_count = int((alpha > 0.35).sum())
     rubric_fraction = float(rubric_pixel_count) / float(max(1, alpha.size))
@@ -360,7 +385,15 @@ def enhance_cinnabar_crop(
 
     bg_l = 0.299 * float(bg_rgb[0]) + 0.587 * float(bg_rgb[1]) + 0.114 * float(bg_rgb[2])
     ink_abs = np.maximum(d_r, np.maximum(d_g, d_b))
-    cinnabar_l = np.clip(bg_l - ink_abs, 0.0, 255.0)
+    cinnabar_gain = 1.0
+    red_fg = alpha > 0.25
+    dark_fg = (alpha < 0.08) & (ink_abs >= 20.0)
+    if np.any(red_fg) and np.any(dark_fg):
+        red_p90 = float(np.percentile(ink_abs[red_fg], 90.0))
+        dark_p95 = float(np.percentile(ink_abs[dark_fg], 95.0))
+        if dark_p95 >= 85.0 and red_p90 < 0.72 * dark_p95:
+            cinnabar_gain = float(np.clip((0.78 * dark_p95) / max(red_p90, 24.0), 1.0, 1.75))
+    cinnabar_l = np.clip(bg_l - ink_abs * cinnabar_gain, 0.0, 255.0)
 
     a3 = alpha[:, :, np.newaxis]
     blended = rgb_f * (1.0 - a3) + cinnabar_l[:, :, np.newaxis] * a3

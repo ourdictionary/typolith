@@ -343,6 +343,35 @@ def _inject_actualtext(pdf_path: Path, page_words: list[list[str]], out_path: Pa
         os.replace(tmp, out_path)
 
 
+def _insert_page_image_safe(pdf_page: Any, rect: Any, img_path: Path) -> None:
+    """Embed a scan image safely, stripping 1-bit / mismatched ICC profiles before MuPDF insert."""
+    try:
+        from PIL import Image
+
+        with Image.open(img_path) as im:
+            icc = im.info.get("icc_profile")
+            icc_cs = icc[16:20] if isinstance(icc, (bytes, bytearray)) and len(icc) >= 20 else None
+            has_bad_icc = bool(
+                icc
+                and (
+                    (im.mode in ("RGB", "RGBA") and icc_cs != b"RGB ")
+                    or (im.mode in ("L", "LA") and icc_cs != b"GRAY")
+                    or im.mode not in ("RGB", "RGBA", "L", "LA")
+                )
+            )
+            if im.mode == "1" or has_bad_icc:
+                safe_mode = "L" if im.mode in ("1", "L", "I", "F") else ("LA" if im.mode == "LA" else "RGB")
+                converted = im.convert(safe_mode) if im.mode != safe_mode else im.copy()
+                converted.info.pop("icc_profile", None)
+                buf = io.BytesIO()
+                converted.save(buf, format="PNG")
+                pdf_page.insert_image(rect, stream=buf.getvalue())
+                return
+    except Exception:
+        pass
+    pdf_page.insert_image(rect, filename=str(img_path))
+
+
 def export_searchable_pdf(
     project: TypolithProject,
     out_pdf: Path,
@@ -425,7 +454,7 @@ def export_searchable_pdf(
             pdf_page = doc.new_page(width=pdf_w, height=pdf_h)
             img_path = project.page_image_path(pg.id)
             if img_path.is_file():
-                pdf_page.insert_image(pymupdf.Rect(0, 0, pdf_w, pdf_h), filename=str(img_path))
+                _insert_page_image_safe(pdf_page, pymupdf.Rect(0, 0, pdf_w, pdf_h), img_path)
 
             words_for_page: list[str] = []
             for f_name, f_path, _f_obj in slot_fonts.values():
