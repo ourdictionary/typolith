@@ -1599,8 +1599,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_ex.add_argument(
         "--format",
         required=True,
-        choices=["pdf", "reprint-pdf", "alto", "tei", "tei-lex0", "dict-json", "dict-sqlite", "docx", "markdown", "pagexml", "html-reader", "train-bundle", "epub3"],
-        help="Target export format",
+        help="Target export format (pdf, reprint-pdf, alto, tei, tei-lex0, dict-json, dict-sqlite, docx, markdown, dual-layer, pagexml, html-reader, train-bundle, epub3, or an installed export plugin ID)",
     )
     p_ex.add_argument("--out", required=True, help="Output file or directory path")
     p_ex.add_argument("--dpi", type=int, default=300, help="Target DPI for PDF coordinates")

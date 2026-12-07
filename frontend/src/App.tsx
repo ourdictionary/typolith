@@ -1369,7 +1369,7 @@ export default function App() {
         setActivity(null);
       }
     },
-    [activePageId, vlmBaseUrl, vlmModel, vlmThreshold, loadOverview, showNotice, t.activityVerifying, lang]
+    [activePageId, vlmBaseUrl, vlmModel, vlmThreshold, engines?.export_plugins, loadOverview, showNotice, t.activityVerifying, lang]
   );
 
   const handleExportDownload = useCallback(
@@ -1412,8 +1412,10 @@ export default function App() {
         const blob = await res.blob();
         const disp = res.headers.get("Content-Disposition") ?? "";
         const match = /filename="?([^";\r\n]+)"?/.exec(disp);
+        const matchedPlugin = engines?.export_plugins?.find((p) => p.id === fmt);
         const fallbackFilename =
-          fmt === "epub3" ? "document.epub" : `typolith_export_${fmt}`;
+          matchedPlugin?.default_filename ??
+          (fmt === "epub3" ? "document.epub" : `typolith_export_${fmt}`);
         const filename = match?.[1] ?? fallbackFilename;
         const url = URL.createObjectURL(blob);
         const anchor = document.createElement("a");
@@ -2506,6 +2508,7 @@ export default function App() {
           activePageId={activePageId}
           selectedPageIds={selectedPageIds}
           totalPages={pages.length}
+          exportPlugins={engines?.export_plugins ?? []}
           onClose={() => setActiveModal(null)}
           onExport={handleExportDownload}
         />

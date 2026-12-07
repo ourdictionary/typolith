@@ -218,6 +218,17 @@ export interface ModelInstallJob {
   error: string | null;
 }
 
+export interface ExportPluginInfo {
+  id: string;
+  label: string;
+  label_ru: string;
+  description: string;
+  description_ru: string;
+  ext: string;
+  default_filename: string;
+  media_type: string;
+}
+
 export interface EnginesInfo {
   layout: {
     "onnx-layout"?: boolean;
@@ -237,6 +248,7 @@ export interface EnginesInfo {
   local_models: string[];
   restore_model_available?: boolean;
   style_model_available?: boolean;
+  export_plugins?: ExportPluginInfo[];
 }
 
 export interface SegmentResponse {
@@ -602,7 +614,7 @@ export interface WordClusterBatchApplyResponse {
   stats: ProjectStats;
 }
 
-export type ExportFormat =
+export type BuiltinExportFormat =
   | "pdf"
   | "reprint-pdf"
   | "alto"
@@ -617,6 +629,8 @@ export type ExportFormat =
   | "pagexml"
   | "html-reader"
   | "train-bundle";
+
+export type ExportFormat = BuiltinExportFormat | (string & {});
 
 export type PagePreviewFormat =
   | "reprint-pdf"

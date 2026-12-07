@@ -35,7 +35,12 @@ from typolith.engines.restore_onnx import resolve_default_restore_model_path
 from typolith.engines.router import is_companion_optical_artifact
 from typolith.engines.style_onnx import resolve_default_style_model_path
 from typolith.eval import compare_models_ab, evaluate_against_reference, evaluate_verified_lines
-from typolith.exporters import build_page_preview, export_project
+from typolith.exporters import (
+    build_page_preview,
+    discover_export_plugins,
+    export_project,
+    get_export_plugin,
+)
 from typolith.ir.models import ColorSpan, LineStatus, PageStatus, Point, TextRegion
 from typolith.proofread import (
     analyze_word_clusters,
@@ -267,23 +272,7 @@ class VerifyRequest(BaseModel):
 
 
 class ExportRequest(BaseModel):
-    format: Literal[
-        "pdf",
-        "reprint-pdf",
-        "alto",
-        "tei",
-        "tei-lex0",
-        "dict-json",
-        "dict-sqlite",
-        "docx",
-        "markdown",
-        "dual-layer",
-        "pagexml",
-        "html-reader",
-        "train-bundle",
-        "epub3",
-        "epub",
-    ]
+    format: str
     out_path: str | None = None
     page_ids: list[str] | None = None
     dpi: int = 300
@@ -766,6 +755,9 @@ def create_app(
             "local_models": ordered_models,
             "restore_model_available": resolve_default_restore_model_path() is not None,
             "style_model_available": resolve_default_style_model_path() is not None,
+            "export_plugins": [
+                p.to_public_dict() for p in discover_export_plugins(project_root=resolved_dir)
+            ],
         }
 
     @app.post("/api/pages/{page_id}/segment")
@@ -901,7 +893,7 @@ def create_app(
     @app.post("/api/export")
     def export_endpoint(body: ExportRequest) -> Response:
         proj = _project()
-        fmt = body.format
+        fmt = body.format.strip().lower()
         ext_map = {
             "pdf": ("document.pdf", "application/pdf"),
             "reprint-pdf": ("document_reprint.pdf", "application/pdf"),
@@ -922,9 +914,15 @@ def create_app(
             "epub3": ("document.epub", "application/epub+zip"),
             "epub": ("document.epub", "application/epub+zip"),
         }
-        default_name, media_type = ext_map[fmt]
-        if fmt == "epub":
-            fmt = "epub3"
+        if fmt in ext_map:
+            default_name, media_type = ext_map[fmt]
+            if fmt == "epub":
+                fmt = "epub3"
+        else:
+            plugin = get_export_plugin(fmt, project_root=proj.root)
+            if plugin is None:
+                raise HTTPException(status_code=400, detail=f"Unsupported export format: {body.format!r}")
+            default_name, media_type = plugin.default_filename, plugin.media_type
 
         if body.out_path:
             out_file = _confine_path(body.out_path, "out_path")

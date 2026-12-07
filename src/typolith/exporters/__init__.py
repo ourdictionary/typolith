@@ -13,6 +13,7 @@ from .html_reader import export_html_reader
 from .markdown import export_markdown, format_line_markdown
 from .pagexml_bundle import export_pagexml_bundle
 from .pdf import export_reprint_pdf, export_searchable_pdf, find_unicode_font, subset_font_for_text
+from .plugins import ExportPlugin, discover_export_plugins, get_export_plugin, invoke_export_plugin
 from .preview import SUPPORTED_PREVIEW_FORMATS, build_page_preview
 from .tei import export_tei_lex0, export_tei_xml
 
@@ -94,6 +95,21 @@ def export_project(
             only_verified=only_verified,
             page_ids=page_ids,
         )
+    plugin = get_export_plugin(key, project_root=getattr(project, "root", None))
+    if plugin is not None:
+        return invoke_export_plugin(
+            plugin,
+            project,
+            out_path,
+            page_ids=page_ids,
+            dpi=dpi,
+            font_path=font_path,
+            only_verified=only_verified,
+            paper=paper,
+            include_ornaments=include_ornaments,
+            dehyphenate=dehyphenate,
+            dictionary_mode=dictionary_mode,
+        )
     raise ValueError(f"Unsupported export format: {fmt!r}")
 
 
@@ -142,9 +158,11 @@ def export_dual_layer(
 
 
 __all__ = [
+    "ExportPlugin",
     "SUPPORTED_PREVIEW_FORMATS",
     "build_alto_tree",
     "build_page_preview",
+    "discover_export_plugins",
     "export_alto",
     "export_dictionary_json",
     "export_dictionary_sqlite",
@@ -161,5 +179,7 @@ __all__ = [
     "export_tei_xml",
     "find_unicode_font",
     "format_line_markdown",
+    "get_export_plugin",
+    "invoke_export_plugin",
     "subset_font_for_text",
 ]

@@ -35,6 +35,7 @@ import type {
   CorrectionsDatasetDryRun,
   EnginesInfo,
   ExportFormat,
+  ExportPluginInfo,
   FontPreset,
   LangCode,
   ModelInstallJob,
@@ -231,6 +232,7 @@ interface ExportModalProps {
   activePageId: string | null;
   selectedPageIds: string[];
   totalPages: number;
+  exportPlugins?: ExportPluginInfo[];
   onClose: () => void;
   onExport: (
     fmt: ExportFormat,
@@ -370,6 +372,7 @@ export function ExportModal({
   activePageId,
   selectedPageIds,
   totalPages,
+  exportPlugins = [],
   onClose,
   onExport,
 }: ExportModalProps) {
@@ -454,6 +457,33 @@ export function ExportModal({
           );
         })}
       </div>
+
+      {exportPlugins.length > 0 && (
+        <>
+          <p className="modal-sub">{t.exportPluginsHeading}</p>
+          <div className="export-grid">
+            {exportPlugins.map((plugin) => (
+              <button
+                key={plugin.id}
+                type="button"
+                className={selected === plugin.id ? "export-card active" : "export-card"}
+                onClick={() => setSelected(plugin.id)}
+              >
+                <div className="export-card-top">
+                  <Code2 size={17} />
+                  <strong>{isRu ? plugin.label_ru || plugin.label : plugin.label}</strong>
+                  <span className="export-ext mono-num">{plugin.ext}</span>
+                </div>
+                <p>
+                  {isRu
+                    ? plugin.description_ru || plugin.description
+                    : plugin.description || t.exportPluginBadge}
+                </p>
+              </button>
+            ))}
+          </div>
+        </>
+      )}
 
       <label className="field">
         <span>{t.exportScopeLabel}</span>
