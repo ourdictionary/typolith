@@ -423,3 +423,45 @@ def test_assess_page_degradation_cinnabar_sharp_bleed_guard() -> None:
     bleed_deg = assess_page_degradation(_make_bleed_scan(640, 480))
     assert bleed_deg["has_cinnabar"] is False
     assert bleed_deg["recommended_mode"] == "deep"
+
+
+def test_analyze_page_scan_quality_cinnabar_guard_and_api_auto(tmp_path: Path) -> None:
+    """analyze_page_scan_quality mirrors cinnabar bleed guard and API supports mode='auto'."""
+    w, h = 640, 480
+    yy, xx = np.meshgrid(np.arange(h), np.arange(w), indexing="ij")
+    bg_grad = 165.0 + 68.0 * (xx / float(w - 1)) + 8.0 * np.sin(yy / 40.0)
+    arr = np.stack([bg_grad, bg_grad * 0.97, bg_grad * 0.92], axis=-1)
+    for y in range(40, 260, 40):
+        arr[y : y + 10, 40:590] = np.array([24.0, 22.0, 20.0])
+    arr[290:320, 40:420] = np.array([165.0, 32.0, 28.0])
+    for x0 in range(40, 560, 44):
+        arr[330:458, x0 : x0 + 22] -= 30.0
+    cin_img = Image.fromarray(np.clip(arr, 0, 255).astype(np.uint8), mode="RGB")
+
+    q_cin = analyze_page_scan_quality(cin_img)
+    assert "bleedthrough" not in q_cin["issues"]
+    assert q_cin["recommended_mode"] == "light"
+
+    proj_dir = tmp_path / "proj"
+    shared_models = tmp_path / "shared_models"
+    shared_models.mkdir(parents=True, exist_ok=True)
+    proj = TypolithProject.create_project(proj_dir, name="ApiAuto", script_profile="cu-synodal")
+
+    clean_src = tmp_path / "clean.png"
+    dark_src = tmp_path / "dark.png"
+    _make_clean_scan(640, 480).save(clean_src)
+    _make_dark_shadow_cinnabar_scan(640, 480).save(dark_src)
+    p_clean = proj.import_source(clean_src)[0].id
+    p_dark = proj.import_source(dark_src)[0].id
+
+    client = TestClient(create_app(project_dir=proj_dir, shared_models_dir=shared_models))
+
+    res_clean = client.post(f"/api/pages/{p_clean}/enhance", json={"mode": "auto"})
+    assert res_clean.status_code == 200
+    assert res_clean.json()["enhanced"] is False
+    assert res_clean.json()["mode"] is None
+
+    res_dark = client.post(f"/api/pages/{p_dark}/enhance", json={"mode": "auto"})
+    assert res_dark.status_code == 200
+    assert res_dark.json()["enhanced"] is True
+    assert res_dark.json()["mode"] in ("light", "deep")

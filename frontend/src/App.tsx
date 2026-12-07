@@ -1028,6 +1028,7 @@ export default function App() {
       setError(null);
 
       let processed = 0;
+      let enhancedCount = 0;
       let stoppedEarly = false;
 
       try {
@@ -1070,9 +1071,10 @@ export default function App() {
           }
           const statusData = (await res.json()) as PageScanStatus;
           processed += 1;
+          if (statusData.enhanced) enhancedCount += 1;
           if (pid === activePageId) {
             setActiveScanStatus(statusData);
-            setCanvasImageView(mode === "off" ? "auto" : "enhanced");
+            setCanvasImageView(mode === "off" || !statusData.enhanced ? "auto" : "enhanced");
           }
         }
 
@@ -1080,6 +1082,14 @@ export default function App() {
         await loadOverview();
         if (stoppedEarly) {
           showNotice(`${t.activityStoppedNotice} (${processed}/${targetIds.length})`);
+        } else if (mode === "auto") {
+          showNotice(
+            isSingle
+              ? enhancedCount > 0
+                ? t.scanEnhancedNotice
+                : t.scanAutoNoopNotice
+              : `${t.scanAutoSummaryNotice}: ${enhancedCount}/${processed} ${t.pagesCount}`
+          );
         } else {
           const baseMsg = mode === "off" ? t.scanRevertedNotice : t.scanEnhancedNotice;
           showNotice(isSingle ? baseMsg : `${baseMsg}: ${processed} ${t.pagesCount}`);

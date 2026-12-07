@@ -498,20 +498,18 @@ def analyze_page_scan_quality(image: Image.Image) -> dict[str, Any]:
     else:
         bleed_fraction = 0.0
 
+    deg = assess_page_degradation(rgb_img)
+    bleed_thr = 0.14 if (has_cinnabar and deg["edge_sharpness"] >= 0.50 and deg["ink_contrast"] >= 75.0) else 0.075
+
     issues: list[str] = []
     if float(bg_p90) < 165.0:
         issues.append("dark")
     if uneven_span >= 32.0:
         issues.append("uneven_light")
-    if bleed_fraction >= 0.075:
+    if bleed_fraction >= bleed_thr:
         issues.append("bleedthrough")
 
-    if "bleedthrough" in issues or ("dark" in issues and "uneven_light" in issues):
-        recommended_mode = "deep"
-    elif "dark" in issues or "uneven_light" in issues:
-        recommended_mode = "light"
-    else:
-        recommended_mode = "none"
+    recommended_mode = deg["recommended_mode"]
 
     return {
         "issues": issues,

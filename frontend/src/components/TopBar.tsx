@@ -427,6 +427,21 @@ export function TopBar({
                 type="button"
                 className="popover-item popover-item-with-eta"
                 disabled={!canEnhanceScope || busyAction !== null}
+                title={t.scanEnhanceAutoTip}
+                onClick={() => {
+                  setOpenMenu(null);
+                  onEnhancePages(scanScope, "auto");
+                }}
+              >
+                <span className="popover-item-icon">
+                  <Wand2 size={15} />
+                  <span>{t.scanEnhanceAuto}</span>
+                </span>
+              </button>
+              <button
+                type="button"
+                className="popover-item popover-item-with-eta"
+                disabled={!canEnhanceScope || busyAction !== null}
                 title={t.scanEnhanceLightTip}
                 onClick={() => {
                   setOpenMenu(null);
