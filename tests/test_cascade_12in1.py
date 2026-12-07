@@ -17,15 +17,24 @@ from typolith.engines.cascade_12in1 import (
     BookVisualPrototypeBank,
     MondrianConformalGate,
     align_tier1_words,
+    ctc_sequence_log_prob,
     decode_ctc_word_metrics,
     detect_alphabet_norm_mode,
     encode_text_for_alphabet,
     extract_center_span,
+    generate_micro_tta_views,
     recrop_word_window,
     run_book_retro_pass,
+    score_arbiter_candidates,
+    select_best_dual_view,
 )
 from typolith.engines.decoder import selective_ctc_decode_detailed
-from typolith.engines.optical import OnnxCtcOpticalEngine, warm_up_optical_model
+from typolith.engines.optical import (
+    OnnxCtcOpticalEngine,
+    OnnxModelMeta,
+    prepare_onnx_line_tensor,
+    warm_up_optical_model,
+)
 from typolith.engines.registry import validate_safe_filename
 from typolith.engines.vlm import (
     ContactSheetItem,
@@ -836,4 +845,185 @@ def test_detect_alphabet_norm_mode_and_smart_encode() -> None:
         ids = encode_text_for_alphabet(word, c_map, norm_mode=mode)
         decoded = "".join(nfc_alpha[i] for i in ids)
         assert decoded == word
+
+
+def test_ctc_sequence_log_prob_replaces_fake_greedy_score() -> None:
+    alphabet = ["", "а", "б", "в"]
+    probs = _make_probs(
+        [
+            {1: 0.55, 2: 0.40},
+            {0: 0.90},
+            {3: 0.92},
+        ],
+        len(alphabet),
+    )
+    log_probs = np.log(probs)
+    lp_ab = ctc_sequence_log_prob(log_probs, "ав", alphabet, blank_index=0)
+    lp_bv = ctc_sequence_log_prob(log_probs, "бв", alphabet, blank_index=0)
+    assert lp_ab < -0.1
+    assert lp_ab > lp_bv
+    dec = decode_ctc_word_metrics(log_probs, alphabet, with_beam=True, beam_width=2, top_k_per_step=2)
+    for cand_txt, cand_lp in dec["candidates"]:
+        assert cand_lp < -1e-2, f"Unexpected fake score {cand_lp} for {cand_txt}"
+
+
+def test_score_arbiter_candidates_anti_deletion_skeptic_and_lm_lexicon() -> None:
+    # 1. Anti-deletion + length normalization prevents dropping chars ("боꙗръ" vs "боръ")
+    # Even when shorter "боръ" has less negative raw AED sum (-3.2 vs -4.8), length normalization + anti-deletion wins for "боꙗръ".
+    winner1, _, _ = score_arbiter_candidates(
+        ["боꙗръ", "боръ"],
+        [-4.8, -3.2],
+        ctc_lp_map={"боꙗръ": -0.5, "боръ": -1.4},
+        tea_win_greedy="боꙗръ",
+        stu_win="боꙗръ",
+        skep_win="боꙗръ",
+    )
+    assert winner1 == "боꙗръ"
+
+    winner2, _, _ = score_arbiter_candidates(
+        ["ПАДРЫХТОЎКІ", "ПАДЫХТОЎКІ"],
+        [-8.0, -7.1],
+        ctc_lp_map={"ПАДРЫХТОЎКІ": -0.6, "ПАДЫХТОЎКІ": -1.5},
+        tea_win_greedy="ПАДРЫХТОЎКІ",
+        stu_win="ПАДРЫХТОЎКІ",
+        skep_win="ПАДРЫХТОЎКІ",
+    )
+    assert winner2 == "ПАДРЫХТОЎКІ"
+
+    # 2. Low-contrast Skeptic boost + Lexicon tie-breaker
+    class _FakeLexicon:
+        def contains(self, w: str) -> bool:
+            return w == "добро"
+
+    winner3, _, _ = score_arbiter_candidates(
+        ["дѡбро", "добро"],
+        [-2.5, -2.55],
+        ctc_lp_map={"дѡбро": -0.8, "добро": -0.9},
+        tea_win_greedy="дѡбро",
+        stu_win="дѡбро",
+        skep_win="добро",
+        stu_cc=0.70,
+        skep_cc=0.92,
+        low_contrast=True,
+        lexicon=_FakeLexicon(),
+    )
+    assert winner3 == "добро"
+
+
+def test_select_best_dual_view_length_guard_and_pad_mode_edge_bg() -> None:
+    raw_dec = {"text": "добрословие", "min_char_conf": 0.72, "mean_conf": 0.85}
+    collapsed_alt = {"text": "дбр", "min_char_conf": 0.99, "mean_conf": 0.99}
+    chosen, src = select_best_dual_view(raw_dec, collapsed_alt)
+    assert src == "raw"
+    assert chosen["text"] == "добрословие"
+
+    # High contrast should omit UnsharpMask when include_sharpen=False
+    img_flat = Image.new("RGB", (60, 32), (120, 120, 120))
+    assert len(generate_micro_tta_views(img_flat, include_sharpen=False)) == 2
+    assert len(generate_micro_tta_views(img_flat, include_sharpen=True)) == 3
+
+    meta_edge = OnnxModelMeta(
+        model_id="m_edge",
+        alphabet=["", "а", "б"],
+        input_height=32,
+        channels=3,
+        mean=0.5,
+        std=0.5,
+        pad_x=16,
+        pad_mode="edge_bg",
+    )
+    meta_const = meta_edge.model_copy(update={"pad_mode": "constant"})
+    t_edge = prepare_onnx_line_tensor(img_flat, meta_edge, rubric_preprocess="off", restore_scan="off")
+    t_const = prepare_onnx_line_tensor(img_flat, meta_const, rubric_preprocess="off", restore_scan="off")
+    # Constant padding produces normalized 1.0 (= pixel 255) on left border, edge_bg produces ~ (120/255 - 0.5)/0.5 ~= -0.059
+    assert float(t_const[0, 0, 16, 2]) == pytest.approx(1.0, abs=1e-4)
+    assert float(t_edge[0, 0, 16, 2]) == pytest.approx((120.0 / 255.0 - 0.5) / 0.5, abs=0.02)
+
+
+def test_dense_line_full_teacher_fast_path(monkeypatch, tmp_path: Path) -> None:
+    import onnxruntime as ort
+    from typolith.engines.cascade_12in1 import _fold_nfd_clusters_to_nfc
+
+    alphabet = ["", "а", "б", "в", "г", " "]
+    dummy = tmp_path / "t.onnx"
+    dummy.write_bytes(b"0")
+    meta = OnnxModelMeta(model_id="t", alphabet=alphabet, input_height=32, channels=1, pad_x=4)
+    meta_path = tmp_path / "t.typolith-model.json"
+    meta_path.write_text(meta.model_dump_json(), encoding="utf-8")
+
+    class _FakeSess:
+        def get_inputs(self):
+            return [type("I", (), {"name": "x", "shape": [1, 1, 32, None]})()]
+
+        def get_outputs(self):
+            return [type("O", (), {"name": "logits"})()]
+
+        def run(self, *_args, **_kwargs):
+            return [np.zeros((1, 16, len(alphabet)), dtype=np.float32)]
+
+    monkeypatch.setattr(ort, "InferenceSession", lambda *a, **kw: _FakeSess())
+    monkeypatch.setattr("typolith.engines.optical.resolve_companion_student_path", lambda *a, **kw: None)
+    monkeypatch.setattr("typolith.engines.optical.resolve_companion_skeptic_path", lambda *a, **kw: None)
+    monkeypatch.setattr("typolith.engines.optical.resolve_companion_arbiter_path", lambda *a, **kw: None)
+    monkeypatch.setattr("typolith.engines.optical.resolve_companion_gate_path", lambda *a, **kw: None)
+    monkeypatch.setattr("typolith.engines.optical.resolve_companion_lexicon_path", lambda *a, **kw: None)
+    monkeypatch.setattr("typolith.engines.optical.resolve_char_lm_path", lambda *a, **kw: None)
+
+    eng_stu = OnnxCtcOpticalEngine(dummy, meta_path)
+    eng_skep = OnnxCtcOpticalEngine(dummy, meta_path)
+    eng_tea = OnnxCtcOpticalEngine(dummy, meta_path)
+    eng_tea._student_engine = eng_stu
+    eng_tea._skeptic_engine = eng_skep
+
+    # Construct 6-word Student/Skeptic logits where all 6 words have blank_ambiguity / disagreement -> all Stratum B
+    words = ["а", "б", "в", "а", "б", "г"]
+    t_tot = 72
+    stu_logits = np.full((t_tot, len(alphabet)), -6.0, dtype=np.float32)
+    skep_logits = np.full((t_tot, len(alphabet)), -6.0, dtype=np.float32)
+    for wi, w in enumerate(words):
+        t0 = wi * 12 + 2
+        idx_c = alphabet.index(w)
+        alt_c = 2 if idx_c == 1 else 1
+        stu_logits[t0, idx_c] = 4.0
+        skep_logits[t0, alt_c] = 4.0  # force disagreement on every word
+        if wi < len(words) - 1:
+            stu_logits[t0 + 6, alphabet.index(" ")] = 4.0
+            skep_logits[t0 + 6, alphabet.index(" ")] = 4.0
+    for mat in (stu_logits, skep_logits):
+        for t in range(t_tot):
+            if np.max(mat[t, 1:]) < 0:
+                mat[t, 0] = 4.0
+
+    monkeypatch.setattr(
+        eng_stu,
+        "_collect_raw_outputs_for_crops",
+        lambda items, *_a, **_kw: {ln.id: (stu_logits, None, (0.05, 0.95)) for _, ln in items},
+    )
+    monkeypatch.setattr(
+        eng_skep,
+        "_collect_raw_outputs_for_crops",
+        lambda items, *_a, **_kw: {ln.id: (skep_logits, None, (0.05, 0.95)) for _, ln in items},
+    )
+
+    teacher_calls: list[int] = []
+    full_tea_lg = stu_logits.copy()
+
+    def _fake_tea_run(ten: np.ndarray):
+        teacher_calls.append(int(ten.shape[-1]))
+        return full_tea_lg, None
+
+    monkeypatch.setattr(eng_tea, "_run_teacher_with_enc", _fake_tea_run)
+    monkeypatch.setenv("TYPOLITH_DISABLE_MICRO_TTA", "1")
+
+    page_path = tmp_path / "p.png"
+    page_arr = np.full((60, 400, 3), 245, dtype=np.uint8)
+    page_arr[20:42, 20:380] = 20  # High contrast ink region so low-contrast dual-view stays off
+    page_img = Image.fromarray(page_arr, mode="RGB")
+    page_img.save(page_path)
+    ln = TextLine(id="l1", baseline=[(10, 42), (390, 42)], polygon=[(10, 10), (390, 10), (390, 50), (10, 50)])
+    out_lines = eng_tea.recognize_lines(page_path, [ln], page_image=page_img, restore_scan="off")
+    assert len(out_lines) == 1
+    # 1 full-line call + 2 edge-expanded span calls (spans 0 and 5), skipping 4 interior recrop calls!
+    assert len(teacher_calls) == 3
+
 

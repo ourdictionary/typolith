@@ -120,6 +120,70 @@ def encode_text_for_alphabet(
     return ids
 
 
+def _logsumexp2(a: float, b: float) -> float:
+    if a == -float("inf"):
+        return b
+    if b == -float("inf"):
+        return a
+    m = a if a >= b else b
+    return m + math.log1p(math.exp(-abs(a - b)))
+
+
+def ctc_sequence_log_prob(
+    log_probs: np.ndarray,
+    text: str,
+    alphabet: list[str],
+    *,
+    blank_index: int = 0,
+    normalize_unicode: str = "NFC",
+) -> float:
+    """Compute exact CTC ``log P(text | log_probs)`` in log-space for fair greedy vs beam ranking."""
+    arr = np.asarray(log_probs, dtype=np.float32)
+    if arr.ndim == 3:
+        arr = arr[0]
+    if arr.ndim != 2 or arr.shape[0] == 0 or not text:
+        return -1e9
+    char_to_idx: dict[str, int] = {}
+    for idx, ch in enumerate(alphabet):
+        if idx != blank_index and ch:
+            char_to_idx.setdefault(ch, idx)
+    ids = encode_text_for_alphabet(text, char_to_idx, norm_mode=normalize_unicode)
+    if not ids:
+        return -1e9
+
+    t_len, vocab = int(arr.shape[0]), int(arr.shape[1])
+    if any(cid < 0 or cid >= vocab for cid in ids):
+        return -1e9
+    s_len = len(ids) * 2 + 1
+    ext = [blank_index] * s_len
+    for pos, cid in enumerate(ids):
+        ext[2 * pos + 1] = cid
+
+    neg_inf = -float("inf")
+    dp = [neg_inf] * s_len
+    dp[0] = float(arr[0, blank_index])
+    if s_len > 1:
+        dp[1] = float(arr[0, ext[1]])
+
+    for t in range(1, t_len):
+        row = arr[t]
+        ndp = [neg_inf] * s_len
+        for s in range(s_len):
+            val = dp[s]
+            if s > 0:
+                val = _logsumexp2(val, dp[s - 1])
+            if s > 1 and ext[s] != blank_index and ext[s] != ext[s - 2]:
+                val = _logsumexp2(val, dp[s - 2])
+            if math.isfinite(val):
+                ndp[s] = val + float(row[ext[s]])
+        dp = ndp
+
+    ans = dp[-1]
+    if s_len > 1:
+        ans = _logsumexp2(ans, dp[-2])
+    return float(ans) if math.isfinite(ans) else -1e9
+
+
 def word_spans(text: str) -> list[tuple[str, int, int]]:
     """Split text into whitespace-delimited ``(word, start, end)`` spans."""
     spans: list[tuple[str, int, int]] = []
@@ -322,7 +386,15 @@ def decode_ctc_word_metrics(
             top_k_per_step=top_k_per_step,
         )[:6]
         if text and all(cand_t != text for cand_t, _ in beam_cands):
-            beam_cands.insert(0, (text, -1e-4))
+            g_lp = ctc_sequence_log_prob(
+                log_probs,
+                text,
+                alphabet,
+                blank_index=blank_index,
+                normalize_unicode=normalize_unicode,
+            )
+            beam_cands.append((text, g_lp))
+            beam_cands.sort(key=lambda item: item[1], reverse=True)
             beam_cands = beam_cands[:6]
 
     return {
@@ -661,13 +733,18 @@ def select_best_dual_view(
     *,
     min_conf_gain: float = 0.03,
 ) -> tuple[dict[str, Any], str]:
-    """Choose between raw and restored CTC decodes using structural sanity and confidence."""
+    """Choose between raw and restored CTC decodes using structural sanity, length guard, and confidence."""
     raw_txt = str(raw_dec.get("text") or "")
     alt_txt = str(alt_dec.get("text") or "")
     if not alt_txt:
         return raw_dec, "raw"
     if not raw_txt:
         return alt_dec, "restored"
+
+    raw_stripped = raw_txt.strip()
+    alt_stripped = alt_txt.strip()
+    if raw_stripped and len(alt_stripped) < max(1, int(0.80 * len(raw_stripped))):
+        return raw_dec, "raw"
 
     raw_pen = word_structural_penalty(raw_txt)
     alt_pen = word_structural_penalty(alt_txt)
@@ -684,6 +761,106 @@ def select_best_dual_view(
         if alt_min >= raw_min and alt_mean >= raw_mean + float(min_conf_gain):
             return alt_dec, "restored"
     return raw_dec, "raw"
+
+
+def score_arbiter_candidates(
+    unique_wins: list[str],
+    mean_lps: list[float],
+    *,
+    ctc_lp_map: dict[str, float],
+    tea_win_greedy: str,
+    stu_win: str,
+    skep_win: str,
+    stu_cc: float = 0.0,
+    skep_cc: float = 0.0,
+    low_contrast: bool = False,
+    token_lens: list[int] | None = None,
+    aed_len_alpha: float = 0.75,
+    aed_scale: float = 3.5,
+    char_lm: Any = None,
+    lexicon: Any = None,
+) -> tuple[str, float, list[tuple[float, str]]]:
+    """Rank Stratum-B window candidates with length-normalized AED, Skeptic boost, anti-deletion, and LM/lexicon tie-break."""
+    if not unique_wins:
+        return "", 2.0, []
+    if len(unique_wins) == 1 or len(mean_lps) != len(unique_wins):
+        top = unique_wins[0]
+        return top, 2.0, [(1.0, top)]
+
+    norm_lps: list[float] = []
+    for idx, (cand_txt, a_lp) in enumerate(zip(unique_wins, mean_lps)):
+        if token_lens is not None and idx < len(token_lens) and token_lens[idx] > 0:
+            tl = int(token_lens[idx])
+        else:
+            tl = max(1, len(unicodedata.normalize("NFD", cand_txt)) + 1)
+        norm_lps.append(float(a_lp) / (float(tl) ** float(aed_len_alpha)))
+
+    max_norm_lp = max(norm_lps)
+    max_ctc_lp = max(ctc_lp_map.values(), default=0.0)
+
+    w_tea = 0.24 if low_contrast else 0.32
+    w_skep = 0.24 if (low_contrast or float(skep_cc) >= float(stu_cc) + 0.05) else 0.14
+    w_stu = 0.10
+
+    len_tea = len(_norm_nfc(tea_win_greedy).strip())
+    len_skep = len(_norm_nfc(skep_win).strip())
+    len_stu = len(_norm_nfc(stu_win).strip())
+    len_agreed = len_tea >= 4 and (len_tea == len_skep or len_tea == len_stu)
+
+    tea_norm_lp: float | None = None
+    tea_nfc = _norm_nfc(tea_win_greedy)
+    for cand_txt, n_lp in zip(unique_wins, norm_lps):
+        if _norm_nfc(cand_txt) == tea_nfc:
+            tea_norm_lp = n_lp
+            break
+
+    lm_per_char: list[float] | None = None
+    if char_lm is not None:
+        try:
+            vals = [float(char_lm.score_text(c)) / float(max(1, len(c))) for c in unique_wins]
+            lm_per_char = vals
+        except Exception:
+            lm_per_char = None
+    max_lm_pc = max(lm_per_char) if lm_per_char else 0.0
+
+    scored: list[tuple[float, str]] = []
+    for idx, (cand_txt, n_lp) in enumerate(zip(unique_wins, norm_lps)):
+        d_aed = math.exp(max(-6.0, float(aed_scale) * (n_lp - max_norm_lp)))
+        ctc_bonus = 0.0
+        if cand_txt in ctc_lp_map:
+            ctc_bonus = w_tea * math.exp(max(-5.0, float(ctc_lp_map[cand_txt]) - max_ctc_lp))
+        if cand_txt == stu_win:
+            ctc_bonus += w_stu
+        if cand_txt == skep_win:
+            ctc_bonus += w_skep
+
+        anti_del_pen = 0.0
+        if len_agreed:
+            len_c = len(_norm_nfc(cand_txt).strip())
+            if len_tea - 2 <= len_c < len_tea:
+                if tea_norm_lp is None or (n_lp - tea_norm_lp) <= 0.25:
+                    anti_del_pen = -0.12
+
+        lm_bonus = 0.0
+        if lm_per_char is not None:
+            lm_bonus = 0.03 * math.exp(max(-4.0, (lm_per_char[idx] - max_lm_pc) * 2.0))
+
+        lex_bonus = 0.0
+        if lexicon is not None:
+            try:
+                words = [w for w, _, _ in word_spans(cand_txt) if any(ch.isalpha() for ch in w)]
+                if words:
+                    hits = sum(1 for w in words if lexicon.contains(w))
+                    lex_bonus = 0.03 * (float(hits) / float(len(words)))
+            except Exception:
+                lex_bonus = 0.0
+
+        total_score = 0.48 * d_aed + ctc_bonus + lm_bonus + lex_bonus + anti_del_pen
+        scored.append((float(total_score), cand_txt))
+
+    scored.sort(key=lambda item: item[0], reverse=True)
+    margin = float(scored[0][0] - scored[1][0]) if len(scored) >= 2 else 2.0
+    return scored[0][1], margin, scored
 
 
 def recrop_word_window(
@@ -752,10 +929,16 @@ def recrop_word_window(
     return base_crop.crop((px0_crop, 0, px1_crop, ch))
 
 
-def generate_micro_tta_views(crop: Image.Image) -> list[Image.Image]:
-    """Generate 3 lightweight local views for uncertain Stratum B word windows."""
+def generate_micro_tta_views(
+    crop: Image.Image,
+    *,
+    include_sharpen: bool = True,
+) -> list[Image.Image]:
+    """Generate lightweight local views for uncertain Stratum B word windows."""
     rgb = crop if crop.mode == "RGB" else crop.convert("RGB")
     v2 = ImageEnhance.Contrast(rgb).enhance(1.12)
+    if not include_sharpen:
+        return [rgb, v2]
     v3 = rgb.filter(ImageFilter.UnsharpMask(radius=0.9, percent=110, threshold=3))
     return [rgb, v2, v3]
 

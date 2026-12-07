@@ -36,6 +36,7 @@ from typolith.engines.cascade_12in1 import (
     measure_crop_contrast,
     needs_edge_expansion,
     recrop_word_window,
+    score_arbiter_candidates,
     select_best_dual_view,
     word_structural_penalty,
 )
@@ -63,6 +64,7 @@ from typolith.engines.preprocess import (
     crop_masked_line,
     dewarp_baseline_crop,
     enhance_cinnabar_crop,
+    flatten_illumination_crop,
     normalize_dark_crop,
     restore_line_crop,
 )
@@ -89,6 +91,7 @@ class OnnxModelMeta(BaseModel):
     pad_x: int = Field(default=0, ge=0)
     pad_y: int = Field(default=0, ge=0)
     pad_value: float | None = None
+    pad_mode: Literal["constant", "edge_bg"] = "constant"
     width_multiple: int = Field(default=1, ge=1)
     temperature: float = Field(default=1.0, gt=0.0)
     preferred_batch_size: int | None = Field(default=None, ge=1)
@@ -337,13 +340,28 @@ def prepare_onnx_line_tensor(
         if rem != 0:
             right_extra = meta.width_multiple - rem
     if pad_x > 0 or pad_y > 0 or right_extra > 0:
-        fill = _compute_line_pad_value(meta)
-        pad_spec = (
-            ((pad_y, pad_y), (pad_x, pad_x + right_extra))
-            if meta.channels == 1
-            else ((pad_y, pad_y), (pad_x, pad_x + right_extra), (0, 0))
-        )
-        arr = np.pad(arr, pad_spec, mode="constant", constant_values=fill)
+        pad_mode = getattr(meta, "pad_mode", "constant")
+        if pad_mode == "edge_bg" and arr.size > 0:
+            q = 20.0 if meta.invert else 80.0
+            if meta.channels == 1:
+                fill_val = float(np.percentile(arr, q))
+                arr = np.pad(arr, ((pad_y, pad_y), (pad_x, pad_x + right_extra)), mode="constant", constant_values=fill_val)
+            else:
+                bg_vec = np.percentile(arr.reshape(-1, arr.shape[2]), q, axis=0).astype(np.float32)
+                out_h = arr.shape[0] + 2 * pad_y
+                out_w = arr.shape[1] + 2 * pad_x + right_extra
+                padded = np.empty((out_h, out_w, arr.shape[2]), dtype=np.float32)
+                padded[:, :, :] = bg_vec[None, None, :]
+                padded[pad_y : pad_y + arr.shape[0], pad_x : pad_x + arr.shape[1], :] = arr
+                arr = padded
+        else:
+            fill = _compute_line_pad_value(meta)
+            pad_spec = (
+                ((pad_y, pad_y), (pad_x, pad_x + right_extra))
+                if meta.channels == 1
+                else ((pad_y, pad_y), (pad_x, pad_x + right_extra), (0, 0))
+            )
+            arr = np.pad(arr, pad_spec, mode="constant", constant_values=fill)
     if meta.channels == 1:
         if meta.input_layout == "NCHW":
             return arr[np.newaxis, np.newaxis, :, :]
@@ -1417,18 +1435,90 @@ class OnnxCtcOpticalEngine:
                 continue
 
             total_frames = max(1, len(stu_dec["blank_amb_frames"]), len(skep_dec["blank_amb_frames"]))
+            line_contrast = measure_crop_contrast(base_crop)
+            line_low_contrast = line_contrast < 90.0
+            stratum_a_flags = [
+                bool(
+                    sp["agree"]
+                    and sp["stu_cc"] >= 0.85
+                    and sp["skep_cc"] >= 0.85
+                    and sp["b_amb"] <= 0.35
+                )
+                for sp in spans
+            ]
+            n_stratum_b_est = sum(1 for ok in stratum_a_flags if not ok)
+
+            full_tea_lg_raw_2d: np.ndarray | None = None
+            full_tea_lg_2d: np.ndarray | None = None
+            full_tea_enc_2d: np.ndarray | None = None
+            full_tea_x_span: tuple[float, float] = (0.0, 1.0)
+            if (
+                not fast_draft
+                and len(spans) >= 4
+                and (n_stratum_b_est >= 3 or n_stratum_b_est / float(len(spans)) >= 0.45)
+            ):
+                full_tea_x_span = _compute_tensor_content_span(base_crop.size[0], base_crop.size[1], self.meta)
+                ft_ten = self._prepare_tensor(
+                    base_crop,
+                    rubric_preprocess=effective_rubric_preprocess,
+                    normalize_dark=normalize_dark,
+                    restore_scan=restore_scan,
+                )
+                ft_lg_raw, ft_enc = self._run_teacher_with_enc(ft_ten)
+                full_tea_lg_raw_2d = ft_lg_raw[0] if ft_lg_raw.ndim == 3 else ft_lg_raw
+                full_tea_enc_2d = (ft_enc[0] if ft_enc.ndim == 3 else ft_enc) if ft_enc is not None else None
+                full_tea_lg_2d = (
+                    self._book_adapter.adapt_logits(full_tea_enc_2d, full_tea_lg_raw_2d)
+                    if (self._book_adapter is not None and full_tea_enc_2d is not None)
+                    else full_tea_lg_raw_2d
+                )
+                if restore_scan == "off" and line_low_contrast:
+                    flat_base, flat_ok = flatten_illumination_crop(base_crop, mode="restore")
+                    if flat_ok:
+                        aft_ten = self._prepare_tensor(
+                            flat_base,
+                            rubric_preprocess=effective_rubric_preprocess,
+                            normalize_dark=normalize_dark,
+                            restore_scan="off",
+                        )
+                        aft_lg_raw, aft_enc = self._run_teacher_with_enc(aft_ten)
+                        aft_lg_raw_2d = aft_lg_raw[0] if aft_lg_raw.ndim == 3 else aft_lg_raw
+                        aft_enc_2d = (aft_enc[0] if aft_enc.ndim == 3 else aft_enc) if aft_enc is not None else None
+                        aft_lg_2d = (
+                            self._book_adapter.adapt_logits(aft_enc_2d, aft_lg_raw_2d)
+                            if (self._book_adapter is not None and aft_enc_2d is not None)
+                            else aft_lg_raw_2d
+                        )
+                        raw_f_dec = decode_ctc_word_metrics(
+                            full_tea_lg_2d,
+                            self.meta.alphabet,
+                            blank_index=self.meta.blank_index,
+                            normalize_unicode=self.meta.normalize_unicode,
+                            temperature=float(self.meta.temperature),
+                            with_beam=False,
+                        )
+                        alt_f_dec = decode_ctc_word_metrics(
+                            aft_lg_2d,
+                            self.meta.alphabet,
+                            blank_index=self.meta.blank_index,
+                            normalize_unicode=self.meta.normalize_unicode,
+                            temperature=float(self.meta.temperature),
+                            with_beam=False,
+                        )
+                        _, f_src = select_best_dual_view(raw_f_dec, alt_f_dec)
+                        if f_src == "restored":
+                            full_tea_lg_raw_2d = aft_lg_raw_2d
+                            full_tea_lg_2d = aft_lg_2d
+                            full_tea_enc_2d = aft_enc_2d
+                            dual_view_restored_wins += 1
+
             line_escalated = False
             line_crc_flagged = False
             pred_words: list[str] = []
             span_confs: list[float] = []
 
             for si, sp in enumerate(spans):
-                is_stratum_a = (
-                    sp["agree"]
-                    and sp["stu_cc"] >= 0.85
-                    and sp["skep_cc"] >= 0.85
-                    and sp["b_amb"] <= 0.35
-                )
+                is_stratum_a = stratum_a_flags[si]
                 if is_stratum_a:
                     stratum_a_spans += 1
                     st_word = sp["stu_text"]
@@ -1476,96 +1566,132 @@ class OnnxCtcOpticalEngine:
                 if exp_l or exp_r or exp_t:
                     edge_expanded_spans += 1
 
-                win_crop = recrop_word_window(
-                    rgb_img,
-                    orig_line,
-                    base_crop,
-                    f_lo,
-                    f_hi,
-                    total_frames,
-                    stu_x_span,
-                    num_spans=len(spans),
-                    expand_left_px=16 if exp_l else 0,
-                    expand_right_px=16 if exp_r else 0,
-                    expand_top_px=exp_t,
-                )
-                win_ten = self._prepare_tensor(
-                    win_crop,
-                    rubric_preprocess=effective_rubric_preprocess,
-                    normalize_dark=normalize_dark,
-                    restore_scan=restore_scan,
-                )
-                tea_w_lg_raw, tea_w_enc = self._run_teacher_with_enc(win_ten)
-                tea_w_lg = (
-                    self._book_adapter.adapt_logits(tea_w_enc, tea_w_lg_raw)
-                    if (self._book_adapter is not None and tea_w_enc is not None)
-                    else tea_w_lg_raw
-                )
-                tea_w_dec = decode_ctc_word_metrics(
-                    tea_w_lg,
-                    self.meta.alphabet,
-                    blank_index=self.meta.blank_index,
-                    normalize_unicode=self.meta.normalize_unicode,
-                    temperature=float(self.meta.temperature),
-                    with_beam=True,
-                )
+                used_full_slice = False
+                if (
+                    full_tea_lg_2d is not None
+                    and full_tea_lg_raw_2d is not None
+                    and not exp_l
+                    and not exp_r
+                    and exp_t == 0
+                ):
+                    full_t = int(full_tea_lg_2d.shape[0])
+                    span_w_stu = max(1e-6, float(stu_x_span[1] - stu_x_span[0]))
+                    rel_lo = max(0.0, min(1.0, (float(f_lo) / float(total_frames) - float(stu_x_span[0])) / span_w_stu))
+                    rel_hi = max(rel_lo, min(1.0, (float(f_hi + 1) / float(total_frames) - float(stu_x_span[0])) / span_w_stu))
+                    tx_span_w = max(1e-6, float(full_tea_x_span[1] - full_tea_x_span[0]))
+                    tf_lo = max(0, int(math.floor((float(full_tea_x_span[0]) + rel_lo * tx_span_w) * float(full_t))) - 4)
+                    tf_hi = min(full_t, int(math.ceil((float(full_tea_x_span[0]) + rel_hi * tx_span_w) * float(full_t))) + 4)
+                    if tf_hi - tf_lo >= 8:
+                        tea_w_lg_raw = full_tea_lg_raw_2d[tf_lo:tf_hi]
+                        tea_w_lg = full_tea_lg_2d[tf_lo:tf_hi]
+                        tea_w_enc = full_tea_enc_2d[tf_lo:tf_hi] if full_tea_enc_2d is not None else None
+                        tea_w_dec = decode_ctc_word_metrics(
+                            tea_w_lg,
+                            self.meta.alphabet,
+                            blank_index=self.meta.blank_index,
+                            normalize_unicode=self.meta.normalize_unicode,
+                            temperature=float(self.meta.temperature),
+                            with_beam=True,
+                        )
+                        used_full_slice = True
 
-                if restore_scan == "off" and measure_crop_contrast(win_crop) < 90.0:
-                    alt_ten = self._prepare_tensor(
+                if not used_full_slice:
+                    win_crop = recrop_word_window(
+                        rgb_img,
+                        orig_line,
+                        base_crop,
+                        f_lo,
+                        f_hi,
+                        total_frames,
+                        stu_x_span,
+                        num_spans=len(spans),
+                        expand_left_px=16 if exp_l else 0,
+                        expand_right_px=16 if exp_r else 0,
+                        expand_top_px=exp_t,
+                    )
+                    win_ten = self._prepare_tensor(
                         win_crop,
                         rubric_preprocess=effective_rubric_preprocess,
                         normalize_dark=normalize_dark,
-                        restore_scan="restore",
+                        restore_scan=restore_scan,
                     )
-                    alt_lg_raw, alt_enc = self._run_teacher_with_enc(alt_ten)
-                    alt_lg = (
-                        self._book_adapter.adapt_logits(alt_enc, alt_lg_raw)
-                        if (self._book_adapter is not None and alt_enc is not None)
-                        else alt_lg_raw
+                    tea_w_lg_raw, tea_w_enc = self._run_teacher_with_enc(win_ten)
+                    tea_w_lg = (
+                        self._book_adapter.adapt_logits(tea_w_enc, tea_w_lg_raw)
+                        if (self._book_adapter is not None and tea_w_enc is not None)
+                        else tea_w_lg_raw
                     )
-                    alt_dec = decode_ctc_word_metrics(
-                        alt_lg,
+                    tea_w_dec = decode_ctc_word_metrics(
+                        tea_w_lg,
                         self.meta.alphabet,
                         blank_index=self.meta.blank_index,
                         normalize_unicode=self.meta.normalize_unicode,
                         temperature=float(self.meta.temperature),
                         with_beam=True,
                     )
-                    chosen_dec, view_src = select_best_dual_view(tea_w_dec, alt_dec)
-                    if view_src == "restored":
-                        tea_w_dec = chosen_dec
-                        tea_w_lg_raw = alt_lg_raw
-                        tea_w_lg = alt_lg
-                        tea_w_enc = alt_enc
-                        dual_view_restored_wins += 1
 
-                if not disable_tta and tea_w_dec["min_char_conf"] < 0.90:
-                    tta_views = generate_micro_tta_views(win_crop)
-                    p_base, _ = _to_probs_and_log_probs(tea_w_lg, temperature=float(self.meta.temperature))
-                    prob_acc = p_base.copy()
-                    n_tta = 1
-                    for view_img in tta_views[1:]:
-                        v_ten = self._prepare_tensor(
-                            view_img,
-                            rubric_preprocess=effective_rubric_preprocess,
-                            normalize_dark=normalize_dark,
-                            restore_scan=restore_scan,
+                    win_contrast = measure_crop_contrast(win_crop)
+                    if restore_scan == "off" and win_contrast < 90.0:
+                        flat_win, flat_applied = flatten_illumination_crop(win_crop, mode="restore")
+                        if flat_applied:
+                            alt_ten = self._prepare_tensor(
+                                flat_win,
+                                rubric_preprocess=effective_rubric_preprocess,
+                                normalize_dark=normalize_dark,
+                                restore_scan="off",
+                            )
+                            alt_lg_raw, alt_enc = self._run_teacher_with_enc(alt_ten)
+                            alt_lg = (
+                                self._book_adapter.adapt_logits(alt_enc, alt_lg_raw)
+                                if (self._book_adapter is not None and alt_enc is not None)
+                                else alt_lg_raw
+                            )
+                            alt_dec = decode_ctc_word_metrics(
+                                alt_lg,
+                                self.meta.alphabet,
+                                blank_index=self.meta.blank_index,
+                                normalize_unicode=self.meta.normalize_unicode,
+                                temperature=float(self.meta.temperature),
+                                with_beam=True,
+                            )
+                            chosen_dec, view_src = select_best_dual_view(tea_w_dec, alt_dec)
+                            if view_src == "restored":
+                                tea_w_dec = chosen_dec
+                                tea_w_lg_raw = alt_lg_raw
+                                tea_w_lg = alt_lg
+                                tea_w_enc = alt_enc
+                                dual_view_restored_wins += 1
+
+                    if not disable_tta and tea_w_dec["min_char_conf"] < 0.82:
+                        tta_views = generate_micro_tta_views(
+                            win_crop,
+                            include_sharpen=(win_contrast < 130.0),
                         )
-                        v_lg = self._run_logits(v_ten)
-                        p_v, _ = _to_probs_and_log_probs(v_lg, temperature=float(self.meta.temperature))
-                        if p_v.shape == prob_acc.shape:
-                            prob_acc += p_v
-                            n_tta += 1
-                    if n_tta > 1:
-                        avg_log_logits = np.log(np.clip(prob_acc / float(n_tta), 1e-7, 1.0)).astype(np.float32)
-                        tea_w_dec = decode_ctc_word_metrics(
-                            avg_log_logits,
-                            self.meta.alphabet,
-                            blank_index=self.meta.blank_index,
-                            normalize_unicode=self.meta.normalize_unicode,
-                            temperature=1.0,
-                            with_beam=True,
-                        )
+                        p_base, _ = _to_probs_and_log_probs(tea_w_lg, temperature=float(self.meta.temperature))
+                        prob_acc = p_base.copy()
+                        n_tta = 1
+                        for view_img in tta_views[1:]:
+                            v_ten = self._prepare_tensor(
+                                view_img,
+                                rubric_preprocess=effective_rubric_preprocess,
+                                normalize_dark=normalize_dark,
+                                restore_scan=restore_scan,
+                            )
+                            v_lg = self._run_logits(v_ten)
+                            p_v, _ = _to_probs_and_log_probs(v_lg, temperature=float(self.meta.temperature))
+                            if p_v.shape == prob_acc.shape:
+                                prob_acc += p_v
+                                n_tta += 1
+                        if n_tta > 1:
+                            avg_log_logits = np.log(np.clip(prob_acc / float(n_tta), 1e-7, 1.0)).astype(np.float32)
+                            tea_w_dec = decode_ctc_word_metrics(
+                                avg_log_logits,
+                                self.meta.alphabet,
+                                blank_index=self.meta.blank_index,
+                                normalize_unicode=self.meta.normalize_unicode,
+                                temperature=1.0,
+                                with_beam=True,
+                            )
 
                 left_ctx = (
                     pred_words[-1].strip()
@@ -1594,7 +1720,6 @@ class OnnxCtcOpticalEngine:
                 tea_win_greedy = tea_w_dec["text"]
                 cands_raw = tea_w_dec["candidates"][:4]
                 ctc_lp_map = {t: lp for t, lp in cands_raw}
-                max_ctc_lp = max((lp for _, lp in cands_raw), default=0.0)
 
                 unique_wins: list[str] = []
                 for cand_txt in [tea_win_greedy, stu_win, skep_win] + [c for c, _ in cands_raw]:
@@ -1608,7 +1733,6 @@ class OnnxCtcOpticalEngine:
                 l2r_disagree = 0.0
                 if self._arbiter is not None and tea_w_enc is not None and len(unique_wins) >= 2:
                     mean_lps, l2r_lps, r2l_lps = self._arbiter.score_candidates(tea_w_enc, unique_wins)
-                    max_aed_lp = max(mean_lps)
                     l2r_top = unique_wins[int(np.argmax(l2r_lps))]
                     r2l_top = unique_wins[int(np.argmax(r2l_lps))]
                     l2r_disagree = (
@@ -1616,20 +1740,21 @@ class OnnxCtcOpticalEngine:
                         if unicodedata.normalize("NFC", l2r_top) != unicodedata.normalize("NFC", r2l_top)
                         else 0.0
                     )
-                    scored: list[tuple[float, str]] = []
-                    for cand_txt, a_lp in zip(unique_wins, mean_lps):
-                        ctc_bonus = 0.0
-                        if cand_txt in ctc_lp_map:
-                            ctc_bonus = 0.35 * math.exp(max(-5.0, ctc_lp_map[cand_txt] - max_ctc_lp))
-                        if cand_txt == stu_win:
-                            ctc_bonus += 0.075
-                        if cand_txt == skep_win:
-                            ctc_bonus += 0.075
-                        d_aed = math.exp(max(-5.0, a_lp - max_aed_lp))
-                        scored.append((0.50 * d_aed + ctc_bonus, cand_txt))
-                    scored.sort(reverse=True)
-                    winner_win = scored[0][1]
-                    aed_margin = float(scored[0][0] - scored[1][0])
+                    token_lens = [len(self._arbiter._encode_nfd(c)) + 1 for c in unique_wins]
+                    winner_win, aed_margin, _ = score_arbiter_candidates(
+                        unique_wins,
+                        mean_lps,
+                        ctc_lp_map=ctc_lp_map,
+                        tea_win_greedy=tea_win_greedy,
+                        stu_win=stu_win,
+                        skep_win=skep_win,
+                        stu_cc=float(sp["stu_cc"]),
+                        skep_cc=float(sp["skep_cc"]),
+                        low_contrast=line_low_contrast,
+                        token_lens=token_lens,
+                        char_lm=eff_lm,
+                        lexicon=eff_lexicon,
+                    )
 
                 tea_center = extract_center_span(
                     tea_win_greedy,
