@@ -1458,6 +1458,7 @@ class TypolithProject:
         route_min_conf: float = 0.65,
         use_book_lm: bool = True,
         device: str = "auto",
+        fast_draft: bool = False,
     ) -> tuple[Page, str]:
         """Run optical CTC recognition (with optional 2-model arbitration or per-line script routing)."""
         from typolith.engines.decoder import BlendedCharLM
@@ -1558,6 +1559,8 @@ class TypolithProject:
                 extra_kw["doc_prior"] = shared_doc_prior
             if page_image is not None and _accepts_kwarg(engine.recognize_lines, "page_image"):
                 extra_kw["page_image"] = page_image
+            if fast_draft and _accepts_kwarg(engine.recognize_lines, "fast_draft"):
+                extra_kw["fast_draft"] = True
             extra_kw.update(_book_lm_extra(engine))
             recognized = engine.recognize_lines(
                 image_path=image_path,
@@ -1946,6 +1949,7 @@ class TypolithProject:
         auto_route_scripts: bool = False,
         route_min_conf: float = 0.65,
         use_book_lm: bool = True,
+        fast_draft: bool = False,
     ) -> list[tuple[Page, str]]:
         """Run layout segmentation and OCR across pages with 3-stage layout/OCR/save overlap."""
         from concurrent.futures import ThreadPoolExecutor
@@ -2015,6 +2019,9 @@ class TypolithProject:
         )
         optical_accepts_doc_prior = (
             False if optical_engine is None else _accepts_kwarg(optical_engine.recognize_lines, "doc_prior")
+        )
+        optical_accepts_fast_draft = (
+            False if optical_engine is None else _accepts_kwarg(optical_engine.recognize_lines, "fast_draft")
         )
 
         from typolith.engines.lex_checker import DocumentLexiconPrior
@@ -2143,6 +2150,8 @@ class TypolithProject:
                     )
                 if optical_accepts_doc_prior:
                     extra_kw["doc_prior"] = shared_doc_prior
+                if fast_draft and optical_accepts_fast_draft:
+                    extra_kw["fast_draft"] = True
                 recognized = optical_engine.recognize_lines(
                     image_path=self.effective_page_image_path(page.id),
                     lines=lines,

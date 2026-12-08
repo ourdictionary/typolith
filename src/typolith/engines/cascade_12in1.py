@@ -21,7 +21,7 @@ import re
 import unicodedata
 from collections import Counter, defaultdict
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import numpy as np
 from PIL import Image, ImageEnhance, ImageFilter
@@ -32,7 +32,11 @@ from typolith.engines.decoder import (
     _to_probs_only,
     compute_structural_penalty,
 )
-from typolith.engines.quantize import configure_ort_session_options
+from typolith.engines.quantize import (
+    build_ort_provider_specs,
+    configure_ort_session_options,
+    resolve_requested_device,
+)
 from typolith.ir.models import Page, TextLine
 
 STRATUM_A_NAMES: list[str] = [
@@ -1060,6 +1064,9 @@ class MondrianConformalGate:
         tau_b: float,
         target_cer_pct: float = 0.10,
         used_ucb95: bool = False,
+        tier0_min_char_conf: float = TIER0_MIN_CHAR_CONF,
+        tier0_max_blank_amb: float = TIER0_MAX_BLANK_AMB,
+        tier0_min_margin: float = TIER0_MIN_MARGIN,
     ) -> None:
         self.weights_a = np.asarray(weights_a, dtype=np.float64)
         self.weights_b = np.asarray(weights_b, dtype=np.float64)
@@ -1067,6 +1074,9 @@ class MondrianConformalGate:
         self.tau_b = float(tau_b)
         self.target_cer_pct = float(target_cer_pct)
         self.used_ucb95 = bool(used_ucb95)
+        self.tier0_min_char_conf = float(tier0_min_char_conf)
+        self.tier0_max_blank_amb = float(tier0_max_blank_amb)
+        self.tier0_min_margin = float(tier0_min_margin)
 
     @classmethod
     def from_json(cls, path: Path, target_cer: float = 0.10) -> "MondrianConformalGate":
@@ -1141,6 +1151,8 @@ class MondrianConformalGate:
             }
             used_ucb = False
 
+        tier0_cfg = raw.get("tier0")
+        tier0_map = tier0_cfg if isinstance(tier0_cfg, dict) else {}
         return cls(
             weights_a=w_a,
             weights_b=w_b,
@@ -1148,6 +1160,9 @@ class MondrianConformalGate:
             tau_b=max(0.02, float(chosen.get("tau_b", 0.25))),
             target_cer_pct=float(entry.get("target_cer_pct", target_cer)),
             used_ucb95=used_ucb,
+            tier0_min_char_conf=float(tier0_map.get("min_char_conf", TIER0_MIN_CHAR_CONF)),
+            tier0_max_blank_amb=float(tier0_map.get("max_blank_amb", TIER0_MAX_BLANK_AMB)),
+            tier0_min_margin=float(tier0_map.get("min_margin", TIER0_MIN_MARGIN)),
         )
 
     def evaluate_stratum_a(self, u_feats: list[float] | np.ndarray) -> tuple[float, bool]:
@@ -1172,8 +1187,10 @@ class BidirAedRescorer:
         meta_path: Path | None = None,
         *,
         intra_threads: int = 2,
+        device: str | None = None,
     ) -> None:
         import onnxruntime as ort
+        from typolith.engines.optical import select_onnx_providers
 
         self.model_path = Path(model_path)
         if meta_path is None:
@@ -1204,26 +1221,46 @@ class BidirAedRescorer:
                 self.char_to_idx.setdefault(ch, idx)
         self._norm_mode: str = detect_alphabet_norm_mode(self.alphabet)
 
+        self.requested_device = resolve_requested_device(device)
+        raw_providers = select_onnx_providers(list(ort.get_available_providers()), device=self.requested_device)
+        resolved_providers = [p for p in raw_providers if p != "CoreMLExecutionProvider"] or ["CPUExecutionProvider"]
+        has_gpu_ep = any(p in resolved_providers for p in ("CUDAExecutionProvider", "DmlExecutionProvider"))
+
         active_path = self.model_path
+        self.precision: Literal["fp32", "int8"] = "fp32"
         prec_mode = os.environ.get("TYPOLITH_ONNX_PRECISION", "").strip().lower()
         int8_name = str(meta.get("int8_model") or "").strip()
-        if prec_mode != "fp32" and not str(active_path).endswith(".int8.onnx"):
+        if not has_gpu_ep and prec_mode != "fp32" and not str(active_path).endswith(".int8.onnx"):
             if int8_name:
                 cand_i8 = active_path.parent / int8_name
                 if cand_i8.is_file():
                     active_path = cand_i8
+                    self.precision = "int8"
             else:
                 cand_i8 = active_path.with_suffix(".int8.onnx")
                 if cand_i8.is_file():
                     active_path = cand_i8
+                    self.precision = "int8"
 
-        so = ort.SessionOptions()
-        configure_ort_session_options(so, ["CPUExecutionProvider"], max(1, int(intra_threads)), 1)
-        self.session = ort.InferenceSession(
-            str(active_path),
-            sess_options=so,
-            providers=["CPUExecutionProvider"],
-        )
+        try:
+            so = ort.SessionOptions()
+            configure_ort_session_options(so, resolved_providers, max(1, int(intra_threads)), 1)
+            self.session = ort.InferenceSession(
+                str(active_path),
+                sess_options=so,
+                providers=build_ort_provider_specs(resolved_providers, device=self.requested_device),
+            )
+        except Exception:
+            self.precision = "fp32"
+            cpu_only = ["CPUExecutionProvider"]
+            so_cpu = ort.SessionOptions()
+            configure_ort_session_options(so_cpu, cpu_only, max(1, int(intra_threads)), 1)
+            self.session = ort.InferenceSession(
+                str(self.model_path),
+                sess_options=so_cpu,
+                providers=cpu_only,
+            )
+        self.providers: list[str] = list(self.session.get_providers())
         self.output_name = self.session.get_outputs()[0].name
 
     def _encode_nfd(self, text: str) -> list[int]:

@@ -26,6 +26,9 @@ from pydantic import BaseModel, Field
 
 from typolith.engines.base import OpticalEngine
 from typolith.engines.cascade_12in1 import (
+    TIER0_MAX_BLANK_AMB,
+    TIER0_MIN_CHAR_CONF,
+    TIER0_MIN_MARGIN,
     BidirAedRescorer,
     BookRidgeHeadAdapter,
     MondrianConformalGate,
@@ -1042,6 +1045,7 @@ class OnnxCtcOpticalEngine:
                     self._arbiter = BidirAedRescorer(
                         model_path=arb_path,
                         intra_threads=eff_intra_threads,
+                        device=self.requested_device,
                     )
                 except Exception:
                     self._arbiter = None
@@ -1076,6 +1080,8 @@ class OnnxCtcOpticalEngine:
             info["student_providers"] = list(self._student_engine.providers)
         if self._skeptic_engine is not None:
             info["skeptic_providers"] = list(self._skeptic_engine.providers)
+        if self._arbiter is not None:
+            info["arbiter_providers"] = list(getattr(self._arbiter, "providers", []))
         return info
 
     def _get_coreml_bucket_session(
@@ -1587,9 +1593,29 @@ class OnnxCtcOpticalEngine:
         ] * len(pending_items)
         skep_pending_positions: list[int] = []
         tier0_skipped_cnt = 0
+        t0_min_cc = (
+            self._conformal_gate.tier0_min_char_conf
+            if self._conformal_gate is not None
+            else TIER0_MIN_CHAR_CONF
+        )
+        t0_max_ba = (
+            self._conformal_gate.tier0_max_blank_amb
+            if self._conformal_gate is not None
+            else TIER0_MAX_BLANK_AMB
+        )
+        t0_min_m = (
+            self._conformal_gate.tier0_min_margin
+            if self._conformal_gate is not None
+            else TIER0_MIN_MARGIN
+        )
         for line_pos, (_, orig_line) in enumerate(pending_items):
             stu_dec = stu_decs[orig_line.id]
-            if tier0_enabled and is_tier0_student_confident(stu_dec):
+            if tier0_enabled and is_tier0_student_confident(
+                stu_dec,
+                min_char_conf=t0_min_cc,
+                max_blank_amb=t0_max_ba,
+                min_margin=t0_min_m,
+            ):
                 spans = build_tier0_student_spans(stu_dec)
                 stratum_a_flags = [True] * len(spans)
                 t1_decoded_opt[line_pos] = (stu_dec, stu_dec, spans, stratum_a_flags, 0, False)
