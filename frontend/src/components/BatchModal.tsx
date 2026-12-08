@@ -13,6 +13,7 @@ import type {
   LayoutBackend,
   PowerMode,
   RestoreScanMode,
+  ReviewStrictness,
 } from "../types";
 import { CustomSelect, type SelectOption } from "./CustomSelect";
 import { ModalFrame } from "./Modals";
@@ -29,6 +30,7 @@ interface BatchModalProps {
   defaultModel: string;
   defaultPowerMode: PowerMode;
   defaultRestoreScan: RestoreScanMode;
+  defaultReviewStrictness: ReviewStrictness;
   defaultAutoRouteScripts?: boolean;
   onAfterRun: () => Promise<void>;
   onClose: () => void;
@@ -46,6 +48,7 @@ export function BatchModal({
   defaultModel,
   defaultPowerMode,
   defaultRestoreScan,
+  defaultReviewStrictness,
   defaultAutoRouteScripts = false,
   onAfterRun,
   onClose,
@@ -63,6 +66,8 @@ export function BatchModal({
   const [modelPath, setModelPath] = useState<string>(defaultModel);
   const [powerMode, setPowerMode] = useState<PowerMode>(defaultPowerMode);
   const [restoreScan, setRestoreScan] = useState<RestoreScanMode>(defaultRestoreScan);
+  const [reviewStrictness, setReviewStrictness] =
+    useState<ReviewStrictness>(defaultReviewStrictness);
   const [twoPass, setTwoPass] = useState(totalPages > 1);
   const [autoRouteScripts, setAutoRouteScripts] = useState(defaultAutoRouteScripts);
   const [overwriteVerified, setOverwriteVerified] = useState(false);
@@ -184,6 +189,15 @@ export function BatchModal({
     [t, engines]
   );
 
+  const strictnessOptions = useMemo<Array<SelectOption<ReviewStrictness>>>(
+    () => [
+      { value: "strict", label: t.reviewStrictnessStrict },
+      { value: "standard", label: t.reviewStrictnessStandard },
+      { value: "fast", label: t.reviewStrictnessFast },
+    ],
+    [t]
+  );
+
   const needsOcr = steps === "segment_and_ocr" || steps === "ocr_only";
   const needsLayout = steps === "segment_and_ocr" || steps === "segment_only";
 
@@ -213,6 +227,7 @@ export function BatchModal({
           overwrite_verified: overwriteVerified,
           model_path: needsOcr ? modelPath : null,
           restore_scan: restoreScan,
+          review_strictness: needsOcr ? reviewStrictness : undefined,
           power_mode: powerMode,
           detect_styles: true,
           two_pass: needsOcr ? twoPass : false,
@@ -307,6 +322,7 @@ export function BatchModal({
             device !== defaultDevice ||
             powerMode !== defaultPowerMode ||
             restoreScan !== defaultRestoreScan ||
+            reviewStrictness !== defaultReviewStrictness ||
             overwriteVerified ||
             autoRouteScripts ||
             (totalPages > 1 && !twoPass)) && (
@@ -408,6 +424,17 @@ export function BatchModal({
                   options={restoreOptions}
                   onChange={setRestoreScan}
                   ariaLabel={t.restoreScanLabel}
+                />
+              </label>
+
+              <label className="field">
+                <span>{t.reviewStrictnessLabel}</span>
+                <CustomSelect
+                  size="md"
+                  value={reviewStrictness}
+                  options={strictnessOptions}
+                  onChange={setReviewStrictness}
+                  ariaLabel={t.reviewStrictnessLabel}
                 />
               </label>
             </div>

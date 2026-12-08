@@ -2902,10 +2902,50 @@ button:disabled {
   padding: 0 1px;
 }
 
-.diff-hl-vlm {
+  .diff-hl-vlm {
   background: var(--rubric-soft);
   border-bottom: 2px solid var(--rubric);
   padding: 0 1px;
+}
+
+.cm-review-letter,
+.review-span-letter {
+  background: rgba(217, 119, 6, 0.16);
+  border-bottom: 2px solid rgba(217, 119, 6, 0.85);
+  border-radius: 2px;
+}
+
+.cm-review-minor,
+.review-span-minor {
+  background: rgba(120, 113, 108, 0.11);
+  border-bottom: 1.5px dotted rgba(120, 113, 108, 0.72);
+  border-radius: 2px;
+}
+
+.review-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11.5px;
+  font-weight: 600;
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--border-strong);
+  background: var(--surface-subtle);
+  color: var(--ink-secondary);
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.review-badge-letter {
+  border-color: rgba(217, 119, 6, 0.45);
+  background: rgba(217, 119, 6, 0.12);
+  color: var(--warning);
+}
+
+.review-badge-minor {
+  border-color: var(--border-strong);
+  color: var(--ink-secondary);
 }
 
 .lexical-edits-bar {

@@ -389,6 +389,23 @@ const RU = {
     "Усиленная: выпрямляет строки, выравнивает освещённость и приглушает просвечивание оборота, сохраняя киноварь.",
   restoreScanNeuralTip:
     "Глубокое восстановление (бета): очищает сложные фоны, тени и просвечивание с помощью локальной модели; при её отсутствии мягко переключается на усиленный режим.",
+  reviewStrictnessLabel: "Строгость проверки",
+  reviewStrictnessStrict: "Строгая (0.05%)",
+  reviewStrictnessStrictTip:
+    "Строгая (допущение ≤ 0.05%): выделяет больше пограничных слов, минимум пропущенных ошибок.",
+  reviewStrictnessStandard: "Обычная (0.10%)",
+  reviewStrictnessStandardTip:
+    "Обычная (допущение ≤ 0.10%): сбалансированная проверка по умолчанию.",
+  reviewStrictnessFast: "Быстрая (0.15%)",
+  reviewStrictnessFastTip:
+    "Быстрая (допущение ≤ 0.15%): подсвечивает только самые сомнительные слова для ускоренной вычитки.",
+  showMinorReviewsBtn: "Мелочи (знаки)",
+  showMinorReviewsTitle:
+    "Показывать или скрывать слова со слабыми сомнениями только в диакритике и пунктуации",
+  reviewSpansLetterShort: "буквы",
+  reviewSpansMinorShort: "знаки",
+  reviewSpansBadgeTitle:
+    "Подсвеченные слова в строке: сомнения в буквах / только в диакритике и знаках",
   presetsSectionLabel: "Быстрые профили книги",
   presetsSectionHint: "В один клик настраивает профиль письма, верхний запас полигона и предобработку скана.",
   presetSynodalTitle: "Синодальная (XVIII–XX вв.)",
@@ -1238,6 +1255,23 @@ const EN: typeof RU = {
     "Strong: dewarps curved baselines, flattens uneven lighting, and softens verso bleed-through while keeping cinnabar.",
   restoreScanNeuralTip:
     "Deep restoration (beta): cleans heavy shadows, uneven paper, and bleed-through with a local model; falls back to Strong if the model is missing.",
+  reviewStrictnessLabel: "Review sensitivity",
+  reviewStrictnessStrict: "Strict (0.05%)",
+  reviewStrictnessStrictTip:
+    "Strict (≤ 0.05% target CER): flags more borderline words so fewer errors can slip through.",
+  reviewStrictnessStandard: "Standard (0.10%)",
+  reviewStrictnessStandardTip:
+    "Standard (≤ 0.10% target CER): balanced default sensitivity.",
+  reviewStrictnessFast: "Fast (0.15%)",
+  reviewStrictnessFastTip:
+    "Fast (≤ 0.15% target CER): highlights only the most uncertain words for faster proofreading.",
+  showMinorReviewsBtn: "Minor (marks)",
+  showMinorReviewsTitle:
+    "Show or hide words flagged only for diacritics or punctuation",
+  reviewSpansLetterShort: "letters",
+  reviewSpansMinorShort: "marks",
+  reviewSpansBadgeTitle:
+    "Highlighted words in this line: letter doubts / diacritic or punctuation doubts only",
   presetsSectionLabel: "Quick Book Presets",
   presetsSectionHint: "One-click setup for script profile, upper polygon padding, and scan preprocessing.",
   presetSynodalTitle: "Synodal Liturgical (18–20th c.)",

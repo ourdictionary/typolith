@@ -14,9 +14,14 @@ from typolith.engines.cascade_12in1 import (
     TIER0_MIN_MARGIN,
     BidirAedRescorer,
     MondrianConformalGate,
+    classify_review_span_severity,
+    compute_lexical_risk_multiplier,
+    extract_center_char_metrics,
     is_tier0_student_confident,
+    resolve_review_target_cer,
 )
-from typolith.ir.models import TextLine, TextRegion
+from typolith.ir.models import Page, ReviewSpan, TextLine, TextRegion
+from typolith.storage.pagexml import read_page_xml, write_page_xml
 from typolith.storage.project import TypolithProject
 
 
@@ -215,3 +220,179 @@ def test_cli_fast_draft_and_project_forwarding(tmp_path: Path, monkeypatch) -> N
     monkeypatch.setattr(optical_mod, "load_optical_engine", lambda **kw: _LegacyEngine())
     rec_page, _ = proj.recognize_page(page.id, model_path=fake_model, fast_draft=True, use_book_lm=False)
     assert rec_page.regions[0].lines[0].text == "старое"
+
+
+def test_review_span_helpers_and_strictness_gate(tmp_path: Path) -> None:
+    # extract_center_char_metrics slices strictly to the center word closest to midpoint
+    tea_dec = {
+        "text": "слово мире слово",
+        "char_confs": [0.40, 0.99, 0.99, 0.99, 0.99, 1.0, 0.96, 0.97, 0.98, 0.95, 1.0, 0.91, 0.92, 0.93, 0.94, 0.95],
+        "char_margins": [0.2, 5.0, 5.0, 5.0, 5.0, 9.0, 4.0, 4.1, 4.2, 3.8, 9.0, 3.1, 3.2, 3.3, 3.4, 3.5],
+        "min_char_conf": 0.40,
+    }
+    cc_mid, m12_mid, sub_c, _, sub_txt = extract_center_char_metrics(tea_dec, "мире")
+    assert sub_txt == "мире"
+    assert abs(cc_mid - 0.95) < 1e-6
+    assert abs(m12_mid - 3.8) < 1e-6
+    assert len(sub_c) == 4
+
+    # Duplicate word nearest to midpoint (first at [2..7) center 4.5, second at [13..18) center 15.5 vs mid 12.0)
+    tea_dup = {
+        "text": "а слово мире слово бвгде",
+        "char_confs": [0.99, 1.0] + [0.40, 0.99, 0.99, 0.99, 0.99] + [1.0, 0.96, 0.97, 0.98, 0.95, 1.0] + [0.91, 0.92, 0.93, 0.94, 0.95] + [1.0] + [0.99] * 5,
+        "char_margins": [5.0, 9.0] + [0.2, 5.0, 5.0, 5.0, 5.0] + [9.0, 4.0, 4.1, 4.2, 3.8, 9.0] + [3.1, 3.2, 3.3, 3.4, 3.5] + [9.0] + [5.0] * 5,
+        "min_char_conf": 0.20,
+    }
+    cc_dup, m12_dup, _, _, dup_txt = extract_center_char_metrics(tea_dup, "слово")
+    assert dup_txt == "слово"
+    assert abs(cc_dup - 0.91) < 1e-6
+    assert abs(m12_dup - 3.1) < 1e-6
+
+    # Base-letter skeleton fallback when diacritics differ
+    tea_dec_skel = {
+        "text": "слева сло́во справа",
+        "char_confs": [0.99] * 6 + [0.95, 0.94, 0.71, 0.96, 0.97, 0.98] + [0.99] * 7,
+        "char_margins": [5.0] * 6 + [4.0, 4.0, 0.8, 4.0, 4.0, 4.0] + [5.0] * 7,
+        "min_char_conf": 0.71,
+    }
+    cc_sk, _, _, _, sk_txt = extract_center_char_metrics(tea_dec_skel, "слово")
+    assert sk_txt == "сло́во"
+    assert abs(cc_sk - 0.71) < 1e-6
+
+    # classify_review_span_severity distinguishes letter vs minor
+    assert classify_review_span_severity("сло́во", ("слово",), [0.98] * 6, "сло́во") == "minor"
+    assert classify_review_span_severity("слово.", ("слово",), [0.98] * 6, "слово.") == "minor"
+    assert classify_review_span_severity("слово", ("славо",), [0.98] * 5, "слово") == "letter"
+    assert classify_review_span_severity("сло́во", ("слово",), [0.75, 0.99, 0.99, 0.99, 0.99, 0.99], "сло́во") == "letter"
+    assert classify_review_span_severity("слово", (), [0.95] * 5, "слово") == "letter"
+
+    # compute_lexical_risk_multiplier: skips <3 letters and penalised words, discounts known words
+    class _Lex:
+        def contains(self, w: str) -> bool:
+            return w == "правда"
+
+    class _Prior:
+        def count(self, w: str) -> int:
+            return 4 if w == "правда" else 1
+
+    assert compute_lexical_risk_multiplier("и", lexicon=_Lex(), doc_prior=_Prior()) == 1.0
+    assert compute_lexical_risk_multiplier("правда", lexicon=_Lex(), doc_prior=None) == 0.85
+    assert compute_lexical_risk_multiplier("правда", lexicon=_Lex(), doc_prior=_Prior()) == 0.80
+
+    # MondrianConformalGate.with_target_cer switches targets in-memory without re-reading JSON
+    payload = _sample_gate_payload()
+    payload["by_target"]["0.05"] = {
+        "target_cer_pct": 0.05,
+        "chosen_robust": {"tau_a": 0.10, "tau_b": 0.16},
+    }
+    payload["by_target"]["0.15"] = {
+        "target_cer_pct": 0.15,
+        "chosen_robust": {"tau_a": 0.25, "tau_b": 0.36},
+    }
+    gate_p = tmp_path / "strictness.gate.json"
+    gate_p.write_text(json.dumps(payload), encoding="utf-8")
+    g_std = MondrianConformalGate.from_json(gate_p, target_cer=resolve_review_target_cer("standard"))
+    g_strict = g_std.with_target_cer(resolve_review_target_cer("strict"))
+    g_fast = g_std.with_target_cer(resolve_review_target_cer("fast"))
+    assert abs(g_std.tau_a - 0.18) < 1e-6
+    assert abs(g_strict.tau_a - 0.10) < 1e-6
+    assert abs(g_fast.tau_a - 0.25) < 1e-6
+
+
+def test_pagexml_review_spans_roundtrip_and_cli_strictness(tmp_path: Path, monkeypatch) -> None:
+    page = Page(
+        id="p1",
+        index=0,
+        image_filename="p1.png",
+        width=200,
+        height=100,
+        regions=[
+            TextRegion(
+                id="r1",
+                lines=[
+                    TextLine(
+                        id="l1",
+                        baseline=[(0, 50), (190, 50)],
+                        polygon=[(0, 10), (190, 10), (190, 60), (0, 60)],
+                        text="первое второе",
+                        review_spans=[
+                            ReviewSpan(offset=7, length=6, severity="letter", risk=0.412, stratum="B"),
+                            ReviewSpan(offset=0, length=6, severity="minor", risk=0.195, stratum="A"),
+                        ],
+                    ),
+                    TextLine(
+                        id="l2",
+                        baseline=[(0, 80), (190, 80)],
+                        polygon=[(0, 65), (190, 65), (190, 95), (0, 95)],
+                        text="чистая строка",
+                        review_spans=[],
+                    ),
+                ],
+            )
+        ],
+    )
+    xml_p = tmp_path / "p1.xml"
+    write_page_xml(page, xml_p)
+    raw_xml = xml_p.read_text(encoding="utf-8")
+    assert raw_xml.count("typolith_review_span") == 2
+    parsed = read_page_xml(xml_p, page_id="p1", index=0)
+    l1_out = parsed.regions[0].lines[0]
+    l2_out = parsed.regions[0].lines[1]
+    assert len(l1_out.review_spans) == 2
+    assert l1_out.review_spans[0].offset == 7 and l1_out.review_spans[0].severity == "letter"
+    assert l1_out.review_spans[1].offset == 0 and l1_out.review_spans[1].severity == "minor"
+    assert l2_out.review_spans == []
+
+    parser = build_parser()
+    ns_ocr = parser.parse_args(["ocr", str(tmp_path), "--model", "m.onnx", "--review-strictness", "strict"])
+    ns_bat = parser.parse_args(["batch", str(tmp_path), "--model", "m.onnx", "--review-strictness", "fast"])
+    assert ns_ocr.review_strictness == "strict"
+    assert ns_bat.review_strictness == "fast"
+
+    proj = TypolithProject.create_project(tmp_path / "proj", name="StrictnessProj")
+    img_p = tmp_path / "p1.png"
+    Image.new("RGB", (120, 60), color=(255, 255, 255)).save(img_p)
+    pg = proj.get_page(proj.import_source(img_p)[0].id)
+    pg.regions = [
+        TextRegion(
+            id="r1",
+            lines=[
+                TextLine(
+                    id="l1",
+                    baseline=[(5, 40), (110, 40)],
+                    polygon=[(5, 10), (110, 10), (110, 50), (5, 50)],
+                    text="",
+                )
+            ],
+        )
+    ]
+    pg.status = "segmented"
+    proj.save_page(pg)
+
+    seen_strictness: list[str | float | None] = []
+
+    class _StrictEngine:
+        name = "fake-12in1"
+        last_aux_styled_line_ids: set[str] = set()
+
+        def recognize_lines(
+            self,
+            image_path: Path,
+            lines: list[TextLine],
+            low_conf_threshold: float = 0.85,
+            detect_rubric: bool = True,
+            rubric_preprocess: str = "auto",
+            normalize_dark: bool = False,
+            restore_scan: str = "off",
+            review_strictness: str | float | None = None,
+        ) -> list[TextLine]:
+            seen_strictness.append(review_strictness)
+            return [ln.model_copy(update={"text": "слово", "conf": 0.99, "status": "ok"}) for ln in lines]
+
+    fake_model = tmp_path / "fake.onnx"
+    fake_model.write_bytes(b"x")
+    import typolith.engines.optical as optical_mod
+
+    monkeypatch.setattr(optical_mod, "load_optical_engine", lambda **kw: _StrictEngine())
+    proj.recognize_page(pg.id, model_path=fake_model, review_strictness="strict", use_book_lm=False)
+    assert seen_strictness == ["strict"]

@@ -58,6 +58,7 @@ import type {
   ReplaceResponse,
   ReprintPaper,
   RestoreScanMode,
+  ReviewStrictness,
   RubricPreprocessMode,
   RuntimeInfo,
   ScanEnhanceMode,
@@ -127,6 +128,14 @@ export default function App() {
     if (saved === "off" || saved === "auto" || saved === "restore" || saved === "neural") return saved;
     return "off";
   });
+  const [reviewStrictness, setReviewStrictness] = useState<ReviewStrictness>(() => {
+    const saved = localStorage.getItem("typolith_review_strictness");
+    if (saved === "strict" || saved === "standard" || saved === "fast") return saved;
+    return "standard";
+  });
+  const [showMinorReviews, setShowMinorReviews] = useState<boolean>(
+    () => localStorage.getItem("typolith_show_minor_reviews") !== "0"
+  );
   const [rubricPreprocess, setRubricPreprocess] = useState<RubricPreprocessMode>(() => {
     const saved = localStorage.getItem("typolith_rubric_preprocess");
     if (saved === "auto" || saved === "off" || saved === "cinnabar") return saved;
@@ -161,6 +170,14 @@ export default function App() {
   useEffect(() => {
     localStorage.setItem("typolith_restore_scan", restoreScan);
   }, [restoreScan]);
+
+  useEffect(() => {
+    localStorage.setItem("typolith_review_strictness", reviewStrictness);
+  }, [reviewStrictness]);
+
+  useEffect(() => {
+    localStorage.setItem("typolith_show_minor_reviews", showMinorReviews ? "1" : "0");
+  }, [showMinorReviews]);
 
   useEffect(() => {
     localStorage.setItem("typolith_rubric_preprocess", rubricPreprocess);
@@ -952,6 +969,7 @@ export default function App() {
             device: computeDevice,
             power_mode: powerMode,
             restore_scan: restoreScan,
+            review_strictness: reviewStrictness,
             rubric_preprocess: rubricPreprocess,
             detect_styles: true,
             use_book_grammar: true,
@@ -1046,6 +1064,7 @@ export default function App() {
       autoVerifyAgree,
       powerMode,
       restoreScan,
+      reviewStrictness,
       rubricPreprocess,
       pages,
       engines,
@@ -1361,6 +1380,7 @@ export default function App() {
         device: computeDevice,
         power_mode: powerMode,
         restore_scan: restoreScan,
+        review_strictness: reviewStrictness,
         rubric_preprocess: rubricPreprocess,
         detect_styles: true,
         use_book_grammar: true,
@@ -1415,6 +1435,7 @@ export default function App() {
     autoVerifyAgree,
     powerMode,
     restoreScan,
+    reviewStrictness,
     rubricPreprocess,
     loadOverview,
     showNotice,
@@ -2320,6 +2341,7 @@ export default function App() {
         autoRouteScripts={autoRouteScripts}
         powerMode={powerMode}
         restoreScan={restoreScan}
+        reviewStrictness={reviewStrictness}
         activeScanStatus={activeScanStatus}
         busyAction={busyAction}
         workspaceMode={workspaceMode}
@@ -2348,6 +2370,7 @@ export default function App() {
         onChangeAutoRouteScripts={handleChangeAutoRouteScripts}
         onChangePowerMode={setPowerMode}
         onChangeRestoreScan={setRestoreScan}
+        onChangeReviewStrictness={setReviewStrictness}
         onEnhancePages={(scope, mode) => void handleEnhancePages(scope, mode)}
         onDetectStylesScope={(scope) => void handleDetectStylesScope(scope)}
         onSegmentCurrent={() => void handleSegmentCurrent()}
@@ -2496,6 +2519,7 @@ export default function App() {
                     selectedLineId={selectedLineId}
                     onlyFlagged={onlyFlagged}
                     flaggedSort={flaggedSort}
+                    showMinorReviews={showMinorReviews}
                     verifiableCount={verifiablePageCount}
                     busy={busyAction !== null}
                     t={t}
@@ -2503,6 +2527,7 @@ export default function App() {
                     onToggleFlaggedSort={() =>
                       setFlaggedSort((prev) => (prev === "order" ? "worst" : "order"))
                     }
+                    onToggleShowMinorReviews={() => setShowMinorReviews((v) => !v)}
                     onSelectLine={setSelectedLineId}
                     onReorderLine={handleReorderLine}
                     onVerifyPage={handleVerifyPageLines}
@@ -2528,9 +2553,11 @@ export default function App() {
             editorFontSize={editorFontSize}
             imageVersion={imageVersion}
             modalOpen={activeModal !== null || Boolean(pendingDeletePageIds?.length)}
+            showMinorReviews={showMinorReviews}
             t={t}
             onChangeFontPreset={setFontPreset}
             onChangeFontSize={handleChangeFontSize}
+            onToggleShowMinorReviews={() => setShowMinorReviews((v) => !v)}
             onSave={handleSaveLine}
             onRevertLexicalEdit={handleRevertLexicalEdit}
             onConfirmAndAdvance={handleConfirmAndAdvance}
@@ -2603,6 +2630,7 @@ export default function App() {
           defaultModel={selectedModel}
           defaultPowerMode={powerMode}
           defaultRestoreScan={restoreScan}
+          defaultReviewStrictness={reviewStrictness}
           defaultAutoRouteScripts={autoRouteScripts}
           onAfterRun={async () => {
             await loadOverview();

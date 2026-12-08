@@ -230,6 +230,7 @@ class RecognizeRequest(BaseModel):
     script_models: dict[str, str] | None = None
     route_min_conf: float = 0.65
     two_pass: bool = False
+    review_strictness: Literal["strict", "standard", "fast"] | None = None
 
 
 class DisputedCardOccurrenceRef(BaseModel):
@@ -257,6 +258,7 @@ class RecognizeTwoPassRequest(BaseModel):
     restore_scan: RestoreMode = DEFAULT_RESTORE_MODE
     power_mode: Literal["quiet", "normal", "max"] = "normal"
     use_book_lm: bool = True
+    review_strictness: Literal["strict", "standard", "fast"] | None = None
 
 
 class ExportCorrectionsDatasetRequest(BaseModel):
@@ -464,6 +466,7 @@ class BatchProcessRequest(BaseModel):
     script_models: dict[str, str] | None = None
     route_min_conf: float = 0.65
     two_pass: bool = False
+    review_strictness: Literal["strict", "standard", "fast"] | None = None
 
 
 _MODEL_VERSION_RE = re.compile(r"_v(\d+)(?:\D|$)")
@@ -804,6 +807,7 @@ def create_app(
                 auto_route_scripts=body.auto_route_scripts,
                 route_min_conf=body.route_min_conf,
                 device=body.device,
+                review_strictness=body.review_strictness,
             )
         except (KeyError, FileNotFoundError) as exc:
             raise HTTPException(status_code=404, detail=_exc_message(exc)) from exc
@@ -1094,6 +1098,7 @@ def create_app(
                     auto_route_scripts=body.auto_route_scripts,
                     route_min_conf=body.route_min_conf,
                     device=body.device,
+                    review_strictness=body.review_strictness,
                 )
                 used_engine = engine_name
                 processed += 1
@@ -1266,6 +1271,7 @@ def create_app(
                             normalize_dark=body.normalize_dark,
                             restore_scan=body.restore_scan,
                             power_mode=body.power_mode,
+                            review_strictness=body.review_strictness,
                         )
                     except (KeyError, FileNotFoundError) as exc:
                         raise HTTPException(status_code=404, detail=_exc_message(exc)) from exc
@@ -1297,6 +1303,7 @@ def create_app(
                         script_models=body.script_models,
                         auto_route_scripts=body.auto_route_scripts,
                         route_min_conf=body.route_min_conf,
+                        review_strictness=body.review_strictness,
                     )
                 except (KeyError, FileNotFoundError) as exc:
                     raise HTTPException(status_code=404, detail=_exc_message(exc)) from exc
@@ -1354,6 +1361,7 @@ def create_app(
                             auto_route_scripts=body.auto_route_scripts,
                             route_min_conf=body.route_min_conf,
                             device=body.device,
+                            review_strictness=body.review_strictness,
                         )
                     except FileNotFoundError as exc:
                         raise HTTPException(status_code=404, detail=_exc_message(exc)) from exc
@@ -1487,6 +1495,7 @@ def create_app(
                 restore_scan=req.restore_scan,
                 power_mode=req.power_mode,
                 use_book_lm=req.use_book_lm,
+                review_strictness=req.review_strictness,
             )
         except (KeyError, FileNotFoundError) as exc:
             raise HTTPException(status_code=404, detail=_exc_message(exc)) from exc

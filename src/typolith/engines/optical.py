@@ -34,7 +34,10 @@ from typolith.engines.cascade_12in1 import (
     MondrianConformalGate,
     align_tier1_words,
     build_tier0_student_spans,
+    classify_review_span_severity,
+    compute_lexical_risk_multiplier,
     decode_ctc_word_metrics,
+    extract_center_char_metrics,
     extract_center_span,
     generate_micro_tta_views,
     is_tier0_student_confident,
@@ -42,8 +45,10 @@ from typolith.engines.cascade_12in1 import (
     needs_edge_expansion,
     normalize_profile_script_homoglyphs,
     recrop_word_window,
+    resolve_review_target_cer,
     score_arbiter_candidates,
     select_best_dual_view,
+    word_spans,
     word_structural_penalty,
 )
 from typolith.engines.decoder import (
@@ -80,7 +85,7 @@ from typolith.engines.preprocess import (
     normalize_dark_crop,
     restore_line_crop,
 )
-from typolith.ir.models import ColorSpan, Hypothesis, LexicalEdit, Page, SpanKind, TextLine, TextRegion
+from typolith.ir.models import ColorSpan, Hypothesis, LexicalEdit, Page, ReviewSpan, SpanKind, TextLine, TextRegion
 from typolith.storage.pagexml import read_page_xml, write_page_xml
 
 PowerMode = Literal["quiet", "normal", "max"]
@@ -1444,6 +1449,7 @@ class OnnxCtcOpticalEngine:
         enable_lexical_checker: bool,
         lexicon_override: CompactLexicon | None,
         fast_draft: bool = False,
+        review_strictness: str | float | None = None,
     ) -> list[TextLine]:
         """Run full 12-in-1 v2 cascade: multi-core Student||Skeptic -> parallel Word-Window Teacher+AED -> Mondrian CRC."""
         stu = self._student_engine
@@ -1580,6 +1586,19 @@ class OnnxCtcOpticalEngine:
         checker = VisualLexicalChecker(lexicon=eff_lexicon, char_lm=eff_lm, doc_prior=doc_prior) if use_checker else None
         disable_tta = bool(os.environ.get("TYPOLITH_DISABLE_MICRO_TTA", "").strip().lower() in {"1", "true", "on"})
 
+        active_gate = self._conformal_gate
+        if active_gate is not None and review_strictness is not None:
+            req_target_cer = resolve_review_target_cer(
+                review_strictness,
+                default_target=float(active_gate.target_cer_pct),
+            )
+            active_gate = active_gate.with_target_cer(req_target_cer)
+        active_target_cer = (
+            float(active_gate.target_cer_pct)
+            if active_gate is not None
+            else float(self.meta.crc_target_cer)
+        )
+
         # Ensure analytical adapter head is finalized before read-only concurrent Tier-2 reads.
         if (
             self._book_adapter is not None
@@ -1594,18 +1613,18 @@ class OnnxCtcOpticalEngine:
         skep_pending_positions: list[int] = []
         tier0_skipped_cnt = 0
         t0_min_cc = (
-            self._conformal_gate.tier0_min_char_conf
-            if self._conformal_gate is not None
+            active_gate.tier0_min_char_conf
+            if active_gate is not None
             else TIER0_MIN_CHAR_CONF
         )
         t0_max_ba = (
-            self._conformal_gate.tier0_max_blank_amb
-            if self._conformal_gate is not None
+            active_gate.tier0_max_blank_amb
+            if active_gate is not None
             else TIER0_MAX_BLANK_AMB
         )
         t0_min_m = (
-            self._conformal_gate.tier0_min_margin
-            if self._conformal_gate is not None
+            active_gate.tier0_min_margin
+            if active_gate is not None
             else TIER0_MIN_MARGIN
         )
         for line_pos, (_, orig_line) in enumerate(pending_items):
@@ -2109,7 +2128,10 @@ class OnnxCtcOpticalEngine:
         escalated_lines = 0
         stratum_a_spans = 0
         stratum_b_spans = 0
+        total_words = 0
         crc_flagged_spans = 0
+        crc_flagged_letter_spans = 0
+        crc_flagged_minor_spans = 0
         crc_flagged_lines = 0
         edge_expanded_spans = 0
         dual_view_restored_wins = 0
@@ -2131,6 +2153,7 @@ class OnnxCtcOpticalEngine:
                     upd_draft.text = draft_txt
                     upd_draft.conf = round(max(0.0, min(1.0, draft_conf)), 4)
                     upd_draft.status = "disagree" if draft_txt else "low_conf"
+                    upd_draft.review_spans = []
                     out[orig_idx] = upd_draft
                     crc_flagged_lines += 1
                     continue
@@ -2160,6 +2183,20 @@ class OnnxCtcOpticalEngine:
             line_had_disagreement = False
             pred_words: list[str] = []
             span_confs: list[float] = []
+            word_review_meta: list[tuple[Literal["letter", "minor"], float, Literal["A", "B"]] | None] = []
+            stu_ws_list = word_spans(stu_dec["text"])
+            stu_ws_cursor = 0
+
+            def _slice_student_word_confs(w_txt: str) -> tuple[list[float], str]:
+                nonlocal stu_ws_cursor
+                target_nfc = unicodedata.normalize("NFC", w_txt or "")
+                for w_idx in range(stu_ws_cursor, len(stu_ws_list)):
+                    cand_w, a0, a1 = stu_ws_list[w_idx]
+                    if unicodedata.normalize("NFC", cand_w) == target_nfc:
+                        stu_ws_cursor = w_idx + 1
+                        return [float(x) for x in stu_dec["char_confs"][a0:a1]], cand_w
+                _, _, sub_c, _, sub_txt = extract_center_char_metrics(stu_dec, w_txt)
+                return sub_c, sub_txt
 
             for si, sp in enumerate(spans):
                 if not sp["agree"]:
@@ -2167,7 +2204,9 @@ class OnnxCtcOpticalEngine:
                 is_stratum_a = stratum_a_flags[si]
                 if is_stratum_a:
                     stratum_a_spans += 1
+                    total_words += 1
                     st_word = sp["stu_text"]
+                    stu_w_confs, stu_w_txt = _slice_student_word_confs(st_word)
                     u_a = [
                         max(0.0, 1.0 - sp["stu_cc"]),
                         max(0.0, 1.0 - sp["skep_cc"]),
@@ -2176,18 +2215,40 @@ class OnnxCtcOpticalEngine:
                         word_structural_penalty(st_word),
                         1.0 if len(st_word) <= 2 else 0.0,
                     ]
-                    if self._conformal_gate is not None:
-                        _, span_ok = self._conformal_gate.evaluate_stratum_a(u_a)
+                    lex_mult = compute_lexical_risk_multiplier(
+                        st_word,
+                        lexicon=eff_lexicon,
+                        doc_prior=doc_prior,
+                    )
+                    if active_gate is not None:
+                        raw_risk_a, _ = active_gate.evaluate_stratum_a(u_a)
+                        eff_risk_a = float(raw_risk_a) * lex_mult
+                        span_ok = eff_risk_a <= active_gate.tau_a
                     else:
+                        eff_risk_a = 0.0
                         span_ok = True
                     if not span_ok:
+                        sev = classify_review_span_severity(
+                            st_word,
+                            (),
+                            stu_w_confs,
+                            stu_w_txt,
+                        )
                         crc_flagged_spans += 1
+                        if sev == "letter":
+                            crc_flagged_letter_spans += 1
+                        else:
+                            crc_flagged_minor_spans += 1
                         line_crc_flagged = True
+                        word_review_meta.append((sev, round(eff_risk_a, 5), "A"))
+                    else:
+                        word_review_meta.append(None)
                     pred_words.append(st_word)
                     span_confs.append(max(float(sp["stu_cc"]), float(sp["skep_cc"])))
                     continue
 
                 stratum_b_spans += 1
+                total_words += 1
                 line_escalated = True
                 if fast_draft:
                     line_crc_flagged = True
@@ -2195,11 +2256,22 @@ class OnnxCtcOpticalEngine:
                     st_txt = str(sp["stu_text"] or "").strip()
                     sk_txt = str(sp["skep_text"] or "").strip()
                     if st_txt and (not sk_txt or float(sp["stu_cc"]) >= float(sp["skep_cc"])):
-                        pred_words.append(st_txt)
-                        span_confs.append(float(sp["stu_cc"]))
+                        chosen_txt = st_txt
+                        chosen_conf = float(sp["stu_cc"])
                     else:
-                        pred_words.append(sk_txt or st_txt)
-                        span_confs.append(float(sp["skep_cc"]))
+                        chosen_txt = sk_txt or st_txt
+                        chosen_conf = float(sp["skep_cc"])
+                    sev = classify_review_span_severity(
+                        chosen_txt,
+                        tuple(w for w in (st_txt, sk_txt) if w),
+                    )
+                    if sev == "letter":
+                        crc_flagged_letter_spans += 1
+                    else:
+                        crc_flagged_minor_spans += 1
+                    word_review_meta.append((sev, 1.0, "B"))
+                    pred_words.append(chosen_txt)
+                    span_confs.append(chosen_conf)
                     continue
 
                 exp_l, exp_r, exp_t = span_edge_flags[(line_pos, si)]
@@ -2301,8 +2373,10 @@ class OnnxCtcOpticalEngine:
                     right_alts=right_alts,
                     center_alts=center_alts,
                 )
-                tea_win_cc = float(tea_w_dec["min_char_conf"])
-                tea_win_m12 = float(min(tea_w_dec["char_margins"] or [0.0]))
+                tea_win_cc, tea_win_m12, center_confs, _center_margs, center_txt_for_confs = extract_center_char_metrics(
+                    tea_w_dec,
+                    pred_center or tea_center,
+                )
                 tea_differs_winner = (
                     unicodedata.normalize("NFC", tea_win_greedy) != unicodedata.normalize("NFC", winner_win)
                 )
@@ -2319,24 +2393,46 @@ class OnnxCtcOpticalEngine:
                     1.0 if tea_differs_winner else 0.0,
                     max(0.0, 1.0 - min(sp["stu_cc"], sp["skep_cc"])),
                 ]
-                if self._conformal_gate is not None:
-                    _, span_ok = self._conformal_gate.evaluate_stratum_b(u_b)
+                lex_mult = compute_lexical_risk_multiplier(
+                    pred_center,
+                    lexicon=eff_lexicon,
+                    doc_prior=doc_prior,
+                )
+                if active_gate is not None:
+                    raw_risk_b, _ = active_gate.evaluate_stratum_b(u_b)
+                    eff_risk_b = float(raw_risk_b) * lex_mult
+                    span_ok = eff_risk_b <= active_gate.tau_b
                 else:
+                    eff_risk_b = max(0.0, 1.0 - tea_win_cc) * lex_mult
                     span_ok = tea_win_cc >= 0.85
                 if not span_ok:
-                    crc_flagged_spans += 1
-                    line_crc_flagged = True
-                elif (
-                    self._book_adapter is not None
-                    and tea_w_enc is not None
-                    and tea_win_cc >= 0.92
-                ):
-                    self._book_adapter.observe_ctc_aligned(
-                        tea_w_enc,
-                        tea_w_lg_raw,
-                        min_frame_prob=0.92,
-                        weight=1.0,
+                    alt_words = tuple(w for w in (sp["stu_text"], sp["skep_text"], tea_center) if w)
+                    sev = classify_review_span_severity(
+                        pred_center,
+                        alt_words,
+                        center_confs,
+                        center_txt_for_confs,
                     )
+                    crc_flagged_spans += 1
+                    if sev == "letter":
+                        crc_flagged_letter_spans += 1
+                    else:
+                        crc_flagged_minor_spans += 1
+                    line_crc_flagged = True
+                    word_review_meta.append((sev, round(eff_risk_b, 5), "B"))
+                else:
+                    word_review_meta.append(None)
+                    if (
+                        self._book_adapter is not None
+                        and tea_w_enc is not None
+                        and tea_win_cc >= 0.92
+                    ):
+                        self._book_adapter.observe_ctc_aligned(
+                            tea_w_enc,
+                            tea_w_lg_raw,
+                            min_frame_prob=0.92,
+                            weight=1.0,
+                        )
                 pred_words.append(pred_center)
                 span_confs.append(tea_win_cc if tea_win_cc > 0.0 else float(sp["stu_cc"]))
 
@@ -2347,9 +2443,23 @@ class OnnxCtcOpticalEngine:
             if line_crc_flagged:
                 crc_flagged_lines += 1
 
-            line_text = unicodedata.normalize(
-                self.meta.normalize_unicode, " ".join(w for w in pred_words if w)
-            )
+            joined_chunks: list[str] = []
+            raw_review_items: list[tuple[int, int, Literal["letter", "minor"], float, Literal["A", "B"]]] = []
+            cursor_pos = 0
+            for raw_w, r_meta in zip(pred_words, word_review_meta):
+                w_norm = unicodedata.normalize(self.meta.normalize_unicode, raw_w or "")
+                if not w_norm:
+                    continue
+                if joined_chunks:
+                    cursor_pos += 1
+                s_off = cursor_pos
+                e_off = s_off + len(w_norm)
+                joined_chunks.append(w_norm)
+                cursor_pos = e_off
+                if r_meta is not None:
+                    raw_review_items.append((s_off, e_off, r_meta[0], r_meta[1], r_meta[2]))
+            raw_joined_text = " ".join(joined_chunks)
+            line_text = unicodedata.normalize(self.meta.normalize_unicode, raw_joined_text)
             mean_conf = float(sum(span_confs) / len(span_confs)) if span_confs else 0.0
             min_ch_conf = float(min(span_confs)) if span_confs else 0.0
             max_b_amb = float(max(stu_dec["max_blank_ambiguity"], skep_dec["max_blank_ambiguity"]))
@@ -2371,6 +2481,57 @@ class OnnxCtcOpticalEngine:
                     line_text = checked_text
 
             line_text = normalize_profile_script_homoglyphs(line_text, self.meta.script_profile)
+
+            final_review_spans: list[ReviewSpan] = []
+            if raw_review_items and line_text:
+                if line_text == raw_joined_text:
+                    for s_off, e_off, sev, r_val, strat in raw_review_items:
+                        s_c = max(0, min(len(line_text), s_off))
+                        e_c = max(s_c, min(len(line_text), e_off))
+                        if e_c > s_c:
+                            final_review_spans.append(
+                                ReviewSpan(
+                                    offset=s_c,
+                                    length=e_c - s_c,
+                                    severity=sev,
+                                    risk=r_val,
+                                    stratum=strat,
+                                )
+                            )
+                else:
+                    n_raw = len(raw_joined_text)
+                    n_fin = len(line_text)
+                    c_map: list[int | None] = [None] * n_raw
+                    sm_rev = difflib.SequenceMatcher(a=raw_joined_text, b=line_text, autojunk=False)
+                    for tag, i1, i2, j1, j2 in sm_rev.get_opcodes():
+                        if tag == "equal":
+                            for k in range(i2 - i1):
+                                c_map[i1 + k] = j1 + k
+                        elif tag == "replace" and i2 > i1 and j2 > j1:
+                            s_len = i2 - i1
+                            t_len = j2 - j1
+                            for k in range(s_len):
+                                c_map[i1 + k] = j1 + min(t_len - 1, (k * t_len) // max(1, s_len))
+                    for s_off, e_off, sev, r_val, strat in raw_review_items:
+                        mapped_pts = [
+                            c_map[p]
+                            for p in range(max(0, s_off), min(n_raw, e_off))
+                            if c_map[p] is not None
+                        ]
+                        if not mapped_pts:
+                            continue
+                        ns = max(0, min(n_fin, min(mapped_pts)))
+                        ne = max(ns, min(n_fin, max(mapped_pts) + 1))
+                        if ne > ns:
+                            final_review_spans.append(
+                                ReviewSpan(
+                                    offset=ns,
+                                    length=ne - ns,
+                                    severity=sev,
+                                    risk=r_val,
+                                    stratum=strat,
+                                )
+                            )
 
             updated = orig_line.model_copy(deep=True)
             _upsert_optical_hypothesis(updated, text=line_text, conf=mean_conf, model_id=self.meta.model_id)
@@ -2396,6 +2557,7 @@ class OnnxCtcOpticalEngine:
             updated.text = line_text
             updated.conf = round(max(0.0, min(1.0, mean_conf)), 4)
             updated.lexical_edits = lexical_edits
+            updated.review_spans = final_review_spans
             updated.char_positions = (
                 ctc_align_char_positions(
                     stu_lg,
@@ -2468,10 +2630,14 @@ class OnnxCtcOpticalEngine:
             "tier0_skipped_skeptic": tier0_skipped_cnt,
             "teacher_escalated": escalated_lines,
             "total": len(pending_items),
+            "total_words": total_words,
             "stratum_a_spans": stratum_a_spans,
             "stratum_b_spans": stratum_b_spans,
             "crc_flagged_spans": crc_flagged_spans,
+            "crc_flagged_letter_spans": crc_flagged_letter_spans,
+            "crc_flagged_minor_spans": crc_flagged_minor_spans,
             "crc_flagged_lines": crc_flagged_lines,
+            "review_target_cer": round(active_target_cer, 4),
             "edge_expanded_spans": edge_expanded_spans,
             "dual_view_restored_wins": dual_view_restored_wins,
             "fast_draft": int(bool(fast_draft)),
@@ -2996,6 +3162,7 @@ class OnnxCtcOpticalEngine:
         _track_blank_ambiguity: bool = False,
         fast_draft: bool = False,
         only_line_ids: set[str] | None = None,
+        review_strictness: str | float | None = None,
     ) -> list[TextLine]:
         rgb_img, rgb_np = _load_page_rgb(image_path, page_image)
         min_char_confs: dict[str, float] = {}
@@ -3049,6 +3216,7 @@ class OnnxCtcOpticalEngine:
                 enable_lexical_checker=enable_lexical_checker,
                 lexicon_override=lexicon_override,
                 fast_draft=fast_draft,
+                review_strictness=review_strictness,
             )
 
         if self._student_engine is not None and pending_items:

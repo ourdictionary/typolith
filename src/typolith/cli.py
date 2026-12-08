@@ -415,6 +415,7 @@ def _cmd_ocr(args: argparse.Namespace) -> int:
                     route_min_conf=args.route_min_conf,
                     device=getattr(args, "device", "auto"),
                     fast_draft=bool(getattr(args, "fast_draft", False)),
+                    review_strictness=getattr(args, "review_strictness", None),
                 )
                 used_engine = engine_name
                 total_lines += sum(len(r.lines) for r in page.regions)
@@ -441,6 +442,7 @@ def _cmd_ocr(args: argparse.Namespace) -> int:
                 route_min_conf=args.route_min_conf,
                 device=getattr(args, "device", "auto"),
                 fast_draft=bool(getattr(args, "fast_draft", False)),
+                review_strictness=getattr(args, "review_strictness", None),
             )
             used_engine = engine_name
             total_lines += sum(len(r.lines) for r in page.regions)
@@ -752,6 +754,7 @@ def _cmd_batch(args: argparse.Namespace) -> int:
                 auto_route_scripts=args.auto_route_scripts,
                 route_min_conf=args.route_min_conf,
                 fast_draft=bool(getattr(args, "fast_draft", False)),
+                review_strictness=getattr(args, "review_strictness", None),
             )
             processed_pages = [pg.id for pg, _ in results]
         elif steps == "segment_only":
@@ -778,6 +781,7 @@ def _cmd_batch(args: argparse.Namespace) -> int:
                         auto_route_scripts=args.auto_route_scripts,
                         route_min_conf=args.route_min_conf,
                         fast_draft=bool(getattr(args, "fast_draft", False)),
+                        review_strictness=getattr(args, "review_strictness", None),
                     )
                     processed_pages.append(pg.id)
                 except ValueError:
@@ -1630,6 +1634,12 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Run fast draft mode on 12-in-1 packs (skip heavy teacher/arbiter escalation)",
     )
+    p_ocr.add_argument(
+        "--review-strictness",
+        choices=["strict", "standard", "fast"],
+        default=None,
+        help="Proofreading sensitivity preset for conformal flagging: strict (0.05%%), standard (0.10%%), or fast (0.15%%)",
+    )
     p_ocr.set_defaults(func=_cmd_ocr)
 
     p_exp = sub.add_parser("export-onnx", help="Convert a Kraken checkpoint (.safetensors) to ONNX + metadata JSON")
@@ -1791,6 +1801,12 @@ def build_parser() -> argparse.ArgumentParser:
         "--fast-draft",
         action="store_true",
         help="Run fast draft mode on 12-in-1 packs (skip heavy teacher/arbiter escalation)",
+    )
+    p_bat.add_argument(
+        "--review-strictness",
+        choices=["strict", "standard", "fast"],
+        default=None,
+        help="Proofreading sensitivity preset for conformal flagging: strict (0.05%%), standard (0.10%%), or fast (0.15%%)",
     )
     p_bat.add_argument(
         "--auto-route-scripts",

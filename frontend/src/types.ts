@@ -74,6 +74,17 @@ export interface LexicalEdit {
   score_gain?: number;
 }
 
+export type ReviewSpanSeverity = "letter" | "minor";
+export type ReviewStrictness = "strict" | "standard" | "fast";
+
+export interface ReviewSpan {
+  offset: number;
+  length: number;
+  severity: ReviewSpanSeverity;
+  risk: number;
+  stratum: "A" | "B";
+}
+
 export interface TextLine {
   id: string;
   reading_order: number;
@@ -86,6 +97,7 @@ export interface TextLine {
   hypotheses: Hypothesis[];
   styles: ColorSpan[];
   lexical_edits?: LexicalEdit[];
+  review_spans?: ReviewSpan[];
 }
 
 export interface TextRegion {

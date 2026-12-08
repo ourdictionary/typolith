@@ -1459,6 +1459,7 @@ class TypolithProject:
         use_book_lm: bool = True,
         device: str = "auto",
         fast_draft: bool = False,
+        review_strictness: str | float | None = None,
     ) -> tuple[Page, str]:
         """Run optical CTC recognition (with optional 2-model arbitration or per-line script routing)."""
         from typolith.engines.decoder import BlendedCharLM
@@ -1561,6 +1562,8 @@ class TypolithProject:
                 extra_kw["page_image"] = page_image
             if fast_draft and _accepts_kwarg(engine.recognize_lines, "fast_draft"):
                 extra_kw["fast_draft"] = True
+            if review_strictness is not None and _accepts_kwarg(engine.recognize_lines, "review_strictness"):
+                extra_kw["review_strictness"] = review_strictness
             extra_kw.update(_book_lm_extra(engine))
             recognized = engine.recognize_lines(
                 image_path=image_path,
@@ -1715,6 +1718,7 @@ class TypolithProject:
         restore_scan: Literal["off", "auto", "restore", "neural"] | None = None,
         power_mode: Literal["quiet", "normal", "max"] = "normal",
         use_book_lm: bool = True,
+        review_strictness: str | float | None = None,
     ) -> dict[str, Any]:
         """Run 2-pass book recognition: Pass 1 fast draft builds full-book prior -> Pass 2 refines only flagged lines."""
         import time
@@ -1739,6 +1743,7 @@ class TypolithProject:
         supports_only_ids = _accepts_kwarg(engine.recognize_lines, "only_line_ids")
         supports_doc_prior = _accepts_kwarg(engine.recognize_lines, "doc_prior")
         supports_page_img = _accepts_kwarg(engine.recognize_lines, "page_image")
+        supports_review_strictness = _accepts_kwarg(engine.recognize_lines, "review_strictness")
 
         active_book_lm = load_active_book_lm(self) if use_book_lm else None
         extra_lm: dict[str, Any] = {}
@@ -1770,6 +1775,8 @@ class TypolithProject:
                 kw["restore_scan"] = p_restore
             if supports_fast_draft:
                 kw["fast_draft"] = True
+            if review_strictness is not None and supports_review_strictness:
+                kw["review_strictness"] = review_strictness
             recognized = engine.recognize_lines(
                 image_path=self.effective_page_image_path(pid),
                 lines=lines,
@@ -1832,6 +1839,8 @@ class TypolithProject:
                 kw["doc_prior"] = full_doc_prior
             if supports_fast_draft:
                 kw["fast_draft"] = False
+            if review_strictness is not None and supports_review_strictness:
+                kw["review_strictness"] = review_strictness
             if supports_page_img:
                 with Image.open(self.effective_page_image_path(pid)) as im:
                     rgb = im.convert("RGB")
@@ -1950,6 +1959,7 @@ class TypolithProject:
         route_min_conf: float = 0.65,
         use_book_lm: bool = True,
         fast_draft: bool = False,
+        review_strictness: str | float | None = None,
     ) -> list[tuple[Page, str]]:
         """Run layout segmentation and OCR across pages with 3-stage layout/OCR/save overlap."""
         from concurrent.futures import ThreadPoolExecutor
@@ -2022,6 +2032,9 @@ class TypolithProject:
         )
         optical_accepts_fast_draft = (
             False if optical_engine is None else _accepts_kwarg(optical_engine.recognize_lines, "fast_draft")
+        )
+        optical_accepts_review_strictness = (
+            False if optical_engine is None else _accepts_kwarg(optical_engine.recognize_lines, "review_strictness")
         )
 
         from typolith.engines.lex_checker import DocumentLexiconPrior
@@ -2152,6 +2165,8 @@ class TypolithProject:
                     extra_kw["doc_prior"] = shared_doc_prior
                 if fast_draft and optical_accepts_fast_draft:
                     extra_kw["fast_draft"] = True
+                if review_strictness is not None and optical_accepts_review_strictness:
+                    extra_kw["review_strictness"] = review_strictness
                 recognized = optical_engine.recognize_lines(
                     image_path=self.effective_page_image_path(page.id),
                     lines=lines,

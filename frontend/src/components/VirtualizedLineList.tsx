@@ -2,7 +2,7 @@ import { useVirtualizer } from "@tanstack/react-virtual";
 import { ArrowDown, ArrowUp, ArrowUpDown, CheckCheck, ScanText } from "lucide-react";
 import { type CSSProperties, type ReactNode, useEffect, useMemo, useRef } from "react";
 import type { Messages } from "../i18n";
-import type { ColorSpan, FlaggedSortMode, TextLine } from "../types";
+import type { ColorSpan, FlaggedSortMode, ReviewSpan, ReviewSpanSeverity, TextLine } from "../types";
 import { splitScriptRuns } from "../utils/scriptShaping";
 
 interface VirtualizedLineListProps {
@@ -10,11 +10,13 @@ interface VirtualizedLineListProps {
   selectedLineId: string | null;
   onlyFlagged: boolean;
   flaggedSort: FlaggedSortMode;
+  showMinorReviews?: boolean;
   verifiableCount?: number;
   busy?: boolean;
   t: Messages;
   onToggleOnlyFlagged: (onlyFlagged: boolean) => void;
   onToggleFlaggedSort: () => void;
+  onToggleShowMinorReviews?: () => void;
   onSelectLine: (lineId: string) => void;
   onReorderLine: (lineId: string, direction: "up" | "down") => Promise<void>;
   onVerifyPage: () => Promise<void>;
@@ -49,63 +51,99 @@ function renderShapedText(chunk: string, keyPrefix: string): ReactNode {
 export function renderStyledLineText(
   text: string,
   styles: ColorSpan[],
-  emptyLabel = "(empty line)"
+  emptyLabel = "(empty line)",
+  reviewSpans: ReviewSpan[] = [],
+  showMinorReviews = true
 ): ReactNode {
   if (!text) {
     return <span className="muted-placeholder">{emptyLabel}</span>;
   }
-  const activeSpans = styles
+  const activeStyles = styles
     .filter((s) => s.length > 0 && s.offset < text.length)
     .slice()
     .sort((a, b) => a.offset - b.offset);
 
-  if (activeSpans.length === 0) {
+  const activeReviews = reviewSpans
+    .filter((s) => s.length > 0 && s.offset < text.length && (showMinorReviews || s.severity !== "minor"))
+    .slice()
+    .sort((a, b) => a.offset - b.offset);
+
+  if (activeStyles.length === 0 && activeReviews.length === 0) {
     return renderShapedText(text, "plain");
   }
 
+  const cuts = new Set<number>([0, text.length]);
+  for (const s of activeStyles) {
+    cuts.add(Math.max(0, Math.min(text.length, s.offset)));
+    cuts.add(Math.max(0, Math.min(text.length, s.offset + s.length)));
+  }
+  for (const r of activeReviews) {
+    cuts.add(Math.max(0, Math.min(text.length, r.offset)));
+    cuts.add(Math.max(0, Math.min(text.length, r.offset + r.length)));
+  }
+  const sortedCuts = Array.from(cuts).sort((a, b) => a - b);
+
   const parts: ReactNode[] = [];
-  let cursor = 0;
-  for (let i = 0; i < activeSpans.length; i += 1) {
-    const span = activeSpans[i];
-    const start = Math.max(cursor, span.offset);
-    const end = Math.min(text.length, span.offset + span.length);
-    if (start > cursor) {
-      parts.push(renderShapedText(text.slice(cursor, start), `pre-${i}`));
+  for (let idx = 0; idx < sortedCuts.length - 1; idx += 1) {
+    const start = sortedCuts[idx];
+    const end = sortedCuts[idx + 1];
+    if (end <= start) continue;
+
+    const matchStyle = activeStyles.find((s) => s.offset <= start && s.offset + s.length >= end);
+    let revSev: ReviewSpanSeverity | null = null;
+    for (const r of activeReviews) {
+      if (r.offset <= start && r.offset + r.length >= end) {
+        if (r.severity === "letter" || revSev === null) {
+          revSev = r.severity;
+        }
+      }
     }
-    if (end > start) {
-      let spanStyle: CSSProperties | undefined;
-      let spanClass = "";
-      if (span.kind === "italic") {
+
+    const chunk = text.slice(start, end);
+    if (!matchStyle && !revSev) {
+      parts.push(renderShapedText(chunk, `seg-${idx}-${start}`));
+      continue;
+    }
+
+    let spanStyle: CSSProperties | undefined;
+    const classes: string[] = [];
+    if (matchStyle) {
+      if (matchStyle.kind === "italic") {
         spanStyle = { fontStyle: "italic" };
-      } else if (span.kind === "bold") {
+      } else if (matchStyle.kind === "bold") {
         spanStyle = { fontWeight: 700 };
-      } else if (span.kind === "spaced") {
+      } else if (matchStyle.kind === "spaced") {
         spanStyle = { letterSpacing: "0.14em" };
-      } else if (span.kind === "superscript") {
+      } else if (matchStyle.kind === "superscript") {
         spanStyle = { verticalAlign: "super", fontSize: "0.78em" };
-      } else if (span.kind === "greek" || span.kind === "latin" || span.kind === "cs") {
-        spanClass = `span-script-${span.kind}`;
+      } else if (matchStyle.kind === "greek" || matchStyle.kind === "latin" || matchStyle.kind === "cs") {
+        classes.push(`span-script-${matchStyle.kind}`);
       } else {
-        const rawCol = (span.color || "").trim().toLowerCase();
+        const rawCol = (matchStyle.color || "").trim().toLowerCase();
         const rubricColor =
-          !rawCol || STANDARD_RUBRIC_COLORS.has(rawCol) ? "var(--rubric)" : span.color;
+          !rawCol || STANDARD_RUBRIC_COLORS.has(rawCol) ? "var(--rubric)" : matchStyle.color;
         spanStyle = { color: rubricColor, fontWeight: 600 };
       }
-      const chunk = text.slice(start, end);
-      const inner =
-        span.kind === "cs" || span.kind === "greek"
-          ? chunk
-          : renderShapedText(chunk, `sp-${i}-${start}`);
-      parts.push(
-        <span key={`span-${i}-${start}`} className={spanClass || undefined} style={spanStyle}>
-          {inner}
-        </span>
-      );
-      cursor = end;
     }
-  }
-  if (cursor < text.length) {
-    parts.push(renderShapedText(text.slice(cursor), "tail"));
+    if (revSev === "letter") {
+      classes.push("review-span-letter");
+    } else if (revSev === "minor") {
+      classes.push("review-span-minor");
+    }
+
+    const inner =
+      matchStyle && (matchStyle.kind === "cs" || matchStyle.kind === "greek")
+        ? chunk
+        : renderShapedText(chunk, `sp-${idx}-${start}`);
+    parts.push(
+      <span
+        key={`span-${idx}-${start}`}
+        className={classes.length > 0 ? classes.join(" ") : undefined}
+        style={spanStyle}
+      >
+        {inner}
+      </span>
+    );
   }
   return parts;
 }
@@ -115,17 +153,23 @@ export function VirtualizedLineList({
   selectedLineId,
   onlyFlagged,
   flaggedSort,
+  showMinorReviews = true,
   verifiableCount = 0,
   busy = false,
   t,
   onToggleOnlyFlagged,
   onToggleFlaggedSort,
+  onToggleShowMinorReviews,
   onSelectLine,
   onReorderLine,
   onVerifyPage,
   onSegmentCurrent,
 }: VirtualizedLineListProps) {
   const scrollRef = useRef<HTMLDivElement | null>(null);
+  const hasMinorReviews = useMemo(
+    () => lines.some((l) => (l.review_spans ?? []).some((s) => s.severity === "minor")),
+    [lines]
+  );
 
   const visibleLines = useMemo(() => {
     if (!onlyFlagged) return lines;
@@ -208,6 +252,16 @@ export function VirtualizedLineList({
           >
             <ArrowUpDown size={13} />
             <span>{flaggedSort === "worst" ? t.sortWorst : t.sortOrder}</span>
+          </button>
+        )}
+        {hasMinorReviews && onToggleShowMinorReviews && (
+          <button
+            type="button"
+            className={showMinorReviews ? "mini-action-btn active" : "mini-action-btn"}
+            onClick={onToggleShowMinorReviews}
+            title={t.showMinorReviewsTitle}
+          >
+            <span>{t.showMinorReviewsBtn}</span>
           </button>
         )}
       </div>
@@ -298,7 +352,13 @@ export function VirtualizedLineList({
                     )}
                   </div>
                   <div className="line-row-text archival-text">
-                    {renderStyledLineText(item.text, item.styles, t.emptyLinePlaceholder)}
+                    {renderStyledLineText(
+                      item.text,
+                      item.styles,
+                      t.emptyLinePlaceholder,
+                      item.review_spans ?? [],
+                      showMinorReviews
+                    )}
                   </div>
                 </div>
               );

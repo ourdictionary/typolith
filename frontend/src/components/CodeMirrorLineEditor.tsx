@@ -6,7 +6,7 @@ import {
 import { EditorState, RangeSetBuilder, StateEffect, StateField } from "@codemirror/state";
 import { Decoration, type DecorationSet, EditorView, keymap, placeholder as cmPlaceholder } from "@codemirror/view";
 import { forwardRef, useEffect, useImperativeHandle, useRef } from "react";
-import type { ColorSpan } from "../types";
+import type { ColorSpan, ReviewSpan } from "../types";
 
 export interface CodeMirrorLineEditorHandle {
   insertText: (snippet: string) => void;
@@ -17,6 +17,8 @@ export interface CodeMirrorLineEditorHandle {
 interface CodeMirrorLineEditorProps {
   value: string;
   styles?: ColorSpan[];
+  reviewSpans?: ReviewSpan[];
+  showMinorReviews?: boolean;
   placeholder?: string;
   onChange: (nextValue: string) => void;
   onSave: () => void;
@@ -30,6 +32,7 @@ interface CodeMirrorLineEditorProps {
 }
 
 const setStyleSpansEffect = StateEffect.define<ColorSpan[]>();
+const setReviewSpansEffect = StateEffect.define<{ spans: ReviewSpan[]; showMinor: boolean }>();
 
 function buildStyleDecorations(docLength: number, spans: ColorSpan[]): DecorationSet {
   const ranges: Array<{ from: number; to: number; kind: ColorSpan["kind"] }> = [];
@@ -45,6 +48,33 @@ function buildStyleDecorations(docLength: number, spans: ColorSpan[]): Decoratio
   const builder = new RangeSetBuilder<Decoration>();
   for (const r of ranges) {
     builder.add(r.from, r.to, Decoration.mark({ class: `cm-span-${r.kind}` }));
+  }
+  return builder.finish();
+}
+
+function buildReviewDecorations(
+  docLength: number,
+  spans: ReviewSpan[],
+  showMinor: boolean
+): DecorationSet {
+  const ranges: Array<{ from: number; to: number; severity: ReviewSpan["severity"] }> = [];
+  for (const s of spans) {
+    if (!s || s.length <= 0) continue;
+    if (s.severity === "minor" && !showMinor) continue;
+    const from = Math.max(0, Math.min(docLength, s.offset));
+    const to = Math.max(0, Math.min(docLength, s.offset + s.length));
+    if (to > from) {
+      ranges.push({ from, to, severity: s.severity });
+    }
+  }
+  ranges.sort((a, b) => (a.from !== b.from ? a.from - b.from : a.to - b.to));
+  const builder = new RangeSetBuilder<Decoration>();
+  for (const r of ranges) {
+    builder.add(
+      r.from,
+      r.to,
+      Decoration.mark({ class: r.severity === "letter" ? "cm-review-letter" : "cm-review-minor" })
+    );
   }
   return builder.finish();
 }
@@ -65,6 +95,26 @@ const styleSpansField = StateField.define<DecorationSet>({
   provide: (f) => EditorView.decorations.from(f),
 });
 
+const reviewSpansField = StateField.define<DecorationSet>({
+  create() {
+    return Decoration.none;
+  },
+  update(decos, tr) {
+    let next = tr.docChanged ? decos.map(tr.changes) : decos;
+    for (const ef of tr.effects) {
+      if (ef.is(setReviewSpansEffect)) {
+        next = buildReviewDecorations(
+          tr.state.doc.length,
+          ef.value.spans,
+          ef.value.showMinor
+        );
+      }
+    }
+    return next;
+  },
+  provide: (f) => EditorView.decorations.from(f),
+});
+
 export const CodeMirrorLineEditor = forwardRef<
   CodeMirrorLineEditorHandle,
   CodeMirrorLineEditorProps
@@ -72,6 +122,8 @@ export const CodeMirrorLineEditor = forwardRef<
   {
     value,
     styles,
+    reviewSpans,
+    showMinorReviews = true,
     placeholder = "Unicode transcription...",
     onChange,
     onSave,
@@ -271,6 +323,7 @@ export const CodeMirrorLineEditor = forwardRef<
       doc: value,
       extensions: [
         styleSpansField,
+        reviewSpansField,
         customKeys,
         history(),
         keymap.of([...defaultKeymap, ...historyKeymap]),
@@ -290,7 +343,10 @@ export const CodeMirrorLineEditor = forwardRef<
       parent: hostRef.current,
     });
     view.dispatch({
-      effects: setStyleSpansEffect.of(styles ?? []),
+      effects: [
+        setStyleSpansEffect.of(styles ?? []),
+        setReviewSpansEffect.of({ spans: reviewSpans ?? [], showMinor: showMinorReviews }),
+      ],
     });
     viewRef.current = view;
 
@@ -312,9 +368,12 @@ export const CodeMirrorLineEditor = forwardRef<
       suppressingExternalRef.current = false;
     }
     view.dispatch({
-      effects: setStyleSpansEffect.of(styles ?? []),
+      effects: [
+        setStyleSpansEffect.of(styles ?? []),
+        setReviewSpansEffect.of({ spans: reviewSpans ?? [], showMinor: showMinorReviews }),
+      ],
     });
-  }, [value, styles]);
+  }, [value, styles, reviewSpans, showMinorReviews]);
 
   useImperativeHandle(
     ref,

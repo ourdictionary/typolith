@@ -38,9 +38,11 @@ interface LineStripEditorProps {
   editorFontSize: number;
   imageVersion?: number;
   modalOpen?: boolean;
+  showMinorReviews?: boolean;
   t: Messages;
   onChangeFontPreset: (preset: FontPreset) => void;
   onChangeFontSize: (delta: number) => void;
+  onToggleShowMinorReviews?: () => void;
   onSave: (
     lineId: string,
     text: string,
@@ -76,9 +78,11 @@ export function LineStripEditor({
   editorFontSize,
   imageVersion = 0,
   modalOpen = false,
+  showMinorReviews = true,
   t,
   onChangeFontPreset,
   onChangeFontSize,
+  onToggleShowMinorReviews,
   onSave,
   onRevertLexicalEdit,
   onConfirmAndAdvance,
@@ -409,6 +413,9 @@ export function LineStripEditor({
   const hasRubric = rubricCount > 0;
   const onlyRubric = hasRubric && rubricCount === draftStyles.length;
   const styleKindsSummary = Array.from(new Set(draftStyles.map((s) => s.kind))).join(", ");
+  const reviewSpans = line.review_spans ?? [];
+  const letterReviewCount = reviewSpans.filter((s) => s.severity === "letter").length;
+  const minorReviewCount = reviewSpans.filter((s) => s.severity === "minor").length;
 
   return (
     <div className="strip-pane" style={{ minHeight: `${heightPx}px` }}>
@@ -457,6 +464,31 @@ export function LineStripEditor({
             <span className="conf-pill mono-num">
               {t.confLabel} {(line.conf * 100).toFixed(1)}%
             </span>
+          )}
+          {(letterReviewCount > 0 || minorReviewCount > 0) && (
+            <button
+              type="button"
+              className={
+                letterReviewCount > 0
+                  ? "review-badge review-badge-letter mono-num"
+                  : "review-badge review-badge-minor mono-num"
+              }
+              onClick={() => minorReviewCount > 0 && onToggleShowMinorReviews?.()}
+              title={t.reviewSpansBadgeTitle}
+            >
+              {letterReviewCount > 0 && (
+                <span>
+                  {t.reviewSpansLetterShort}: {letterReviewCount}
+                </span>
+              )}
+              {minorReviewCount > 0 && (
+                <span>
+                  {letterReviewCount > 0 ? " · " : ""}
+                  {t.reviewSpansMinorShort}: {minorReviewCount}
+                  {!showMinorReviews ? " (скрыто)" : ""}
+                </span>
+              )}
+            </button>
           )}
           {draftStyles.length > 0 &&
             (onlyRubric ? (
@@ -619,6 +651,8 @@ export function LineStripEditor({
         ref={editorRef}
         value={draft}
         styles={draftStyles}
+        reviewSpans={line.review_spans}
+        showMinorReviews={showMinorReviews}
         onChange={setDraft}
         onSave={() => void commit(draftStatus, false)}
         onConfirmAndNext={() => void commit("verified", true)}

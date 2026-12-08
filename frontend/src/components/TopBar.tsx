@@ -48,6 +48,7 @@ import type {
   PowerMode,
   ProjectInfo,
   RestoreScanMode,
+  ReviewStrictness,
   RuntimeInfo,
   ScanEnhanceMode,
   ScanScope,
@@ -76,6 +77,7 @@ interface TopBarProps {
   autoRouteScripts: boolean;
   powerMode: PowerMode;
   restoreScan: RestoreScanMode;
+  reviewStrictness: ReviewStrictness;
   activeScanStatus: PageScanStatus | null;
   busyAction: string | null;
   workspaceMode: WorkspaceMode;
@@ -97,6 +99,7 @@ interface TopBarProps {
   onChangeAutoRouteScripts: (enabled: boolean) => void;
   onChangePowerMode: (mode: PowerMode) => void;
   onChangeRestoreScan: (mode: RestoreScanMode) => void;
+  onChangeReviewStrictness: (mode: ReviewStrictness) => void;
   onEnhancePages: (scope: ScanScope, mode: ScanEnhanceMode) => void;
   onDetectStylesScope: (scope: ScanScope) => void;
   onSegmentCurrent: () => void;
@@ -144,6 +147,7 @@ export function TopBar({
   autoRouteScripts,
   powerMode,
   restoreScan,
+  reviewStrictness,
   activeScanStatus,
   busyAction,
   workspaceMode,
@@ -165,6 +169,7 @@ export function TopBar({
   onChangeAutoRouteScripts,
   onChangePowerMode,
   onChangeRestoreScan,
+  onChangeReviewStrictness,
   onEnhancePages,
   onDetectStylesScope,
   onSegmentCurrent,
@@ -318,6 +323,15 @@ export function TopBar({
       },
     ],
     [t, engines]
+  );
+
+  const strictnessOptions = useMemo<Array<SelectOption<ReviewStrictness>>>(
+    () => [
+      { value: "strict", label: t.reviewStrictnessStrict, description: t.reviewStrictnessStrictTip },
+      { value: "standard", label: t.reviewStrictnessStandard, description: t.reviewStrictnessStandardTip },
+      { value: "fast", label: t.reviewStrictnessFast, description: t.reviewStrictnessFastTip },
+    ],
+    [t]
   );
 
   const dualActive =
@@ -817,6 +831,7 @@ export function TopBar({
                         autoRouteScripts ||
                         powerMode !== "normal" ||
                         restoreScan !== "off" ||
+                        reviewStrictness !== "standard" ||
                         computeDevice !== "auto") && (
                         <span className="tb-btn-dot" aria-hidden="true" />
                       )}
@@ -903,6 +918,16 @@ export function TopBar({
                           options={restoreOptions}
                           onChange={onChangeRestoreScan}
                           ariaLabel={t.restoreScanLabel}
+                        />
+                      </div>
+                      <div className="popover-power-row">
+                        <span className="popover-power-label">{t.reviewStrictnessLabel}</span>
+                        <CustomSelect
+                          size="sm"
+                          value={reviewStrictness}
+                          options={strictnessOptions}
+                          onChange={onChangeReviewStrictness}
+                          ariaLabel={t.reviewStrictnessLabel}
                         />
                       </div>
                       {engines?.style_model_available && (engines?.local_models?.length ?? 0) >= 2 && (
