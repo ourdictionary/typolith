@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import html
 import os
+import re
+import tempfile
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -150,7 +152,8 @@ def export_markdown(
         fn_defs: list[tuple[str, str]] = []
         for idx, fn in enumerate(links["footnotes"], start=1):
             if fn["matched"] and fn.get("anchor_line_id"):
-                ref_id = f"fn-{page.id}-{idx}"
+                safe_pid = re.sub(r"[^A-Za-z0-9_-]+", "_", str(page.id)).strip("_") or "p"
+                ref_id = f"fn-{safe_pid}-{idx}"
                 callouts_by_line.setdefault(str(fn["anchor_line_id"]), []).append(
                     (int(fn["anchor_offset"]), int(fn["anchor_offset"]) + int(fn["anchor_length"]), ref_id)
                 )
@@ -178,7 +181,7 @@ def export_markdown(
         for page in pages:
             sections.append(f"## {page.id}")
             sections.append("")
-            _callouts_by_line, matched_fn_lines, fn_defs, marg_side_by_reg = _page_note_maps(page)
+            callouts_by_line, matched_fn_lines, fn_defs, marg_side_by_reg = _page_note_maps(page)
             p_entry = dehyph_by_page.get(page.id, {"regions": []})
             reg_by_id = {r.id: r for r in page.regions}
             for reg_entry in p_entry["regions"]:
@@ -192,6 +195,29 @@ def export_markdown(
                         sections.append("")
                     continue
                 if reg_type == "footnote" and src_reg and src_reg.lines and all(ln.id in matched_fn_lines for ln in src_reg.lines):
+                    continue
+                if src_reg is not None and any(ln.id in callouts_by_line for ln in src_reg.lines):
+                    lines_out = []
+                    for line in sorted(src_reg.lines, key=lambda ln: ln.reading_order):
+                        if reg_type == "footnote" and line.id in matched_fn_lines:
+                            continue
+                        rendered_ln = _render_line_with_footnote_refs(
+                            line,
+                            callouts_by_line.get(line.id, []),
+                            include_rubric_html=include_rubric_html,
+                        )
+                        if rendered_ln.strip():
+                            lines_out.append(rendered_ln)
+                    if lines_out:
+                        if reg_type == "heading":
+                            sections.append(f"### {' '.join(lines_out)}")
+                        elif reg_type == "marginalia":
+                            side = marg_side_by_reg.get(reg_id, "left")
+                            side_tag = "Margin L" if side == "left" else "Margin R"
+                            sections.append(f"> *{side_tag}:* {' '.join(lines_out)}")
+                        else:
+                            sections.append("\n".join(lines_out))
+                        sections.append("")
                     continue
                 merged_line = reg_entry["merged_line"]
                 if merged_line.text.strip():
@@ -256,9 +282,18 @@ def export_markdown(
             if fn_defs:
                 sections.append("")
 
-    tmp = out.with_name(f".{out.name}.tmp")
-    tmp.write_text("\n".join(sections).rstrip() + "\n", encoding="utf-8")
-    os.replace(tmp, out)
+    text_out = "\n".join(sections).rstrip() + "\n"
+    with tempfile.NamedTemporaryFile(
+        dir=out.parent, prefix=f".{out.name}.", suffix=".tmp", delete=False
+    ) as tf:
+        tmp_path = Path(tf.name)
+    try:
+        tmp_path.write_text(text_out, encoding="utf-8")
+        os.replace(tmp_path, out)
+    except BaseException:
+        if tmp_path.exists():
+            tmp_path.unlink()
+        raise
     res: dict[str, int | str] = {"pages": len(targets), "lines": exported_lines, "out_path": str(out)}
     if dehyphenate:
         res["joins_merged"] = joins_merged

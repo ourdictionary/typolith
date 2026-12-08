@@ -456,40 +456,6 @@ class BatchProcessRequest(BaseModel):
     two_pass: bool = False
 
 
-class DisputedCardOccurrenceRef(BaseModel):
-    page_id: str
-    line_id: str
-
-
-class DisputedCardApplyRequest(BaseModel):
-    target_word: str
-    replacement: str
-    occurrences: list[DisputedCardOccurrenceRef] | None = None
-    mark_verified: bool = True
-    include_verified: bool = False
-
-
-class RecognizeTwoPassRequest(BaseModel):
-    page_ids: list[str] | None = None
-    model_path: str | None = None
-    backend: str = "auto"
-    device: str = "auto"
-    low_conf_threshold: float = 0.85
-    detect_rubric: bool = True
-    rubric_preprocess: Literal["auto", "off", "cinnabar"] = "auto"
-    normalize_dark: bool = False
-    restore_scan: RestoreMode = DEFAULT_RESTORE_MODE
-    power_mode: Literal["quiet", "normal", "max"] = "normal"
-    use_book_lm: bool = True
-
-
-class ExportCorrectionsDatasetRequest(BaseModel):
-    only_changed: bool = True
-    include_images: bool = True
-    anonymize_ids: bool = True
-    dry_run: bool = False
-
-
 _MODEL_VERSION_RE = re.compile(r"_v(\d+)(?:\D|$)")
 
 
@@ -997,10 +963,13 @@ def create_app(
                 raise HTTPException(status_code=400, detail=_exc_message(exc)) from exc
             payload = out_file.read_bytes()
 
+        safe_disp_name = Path(
+            re.sub(r'[\r\n"]+', "_", str(default_name)).replace("\\", "/")
+        ).name or "export.bin"
         return Response(
             content=payload,
             media_type=media_type,
-            headers={"Content-Disposition": f'attachment; filename="{default_name}"'},
+            headers={"Content-Disposition": f'attachment; filename="{safe_disp_name}"'},
         )
 
     @app.get("/api/project")
@@ -1151,9 +1120,11 @@ def create_app(
             except FileNotFoundError as exc:
                 raise HTTPException(status_code=404, detail=_exc_message(exc)) from exc
             except ValueError as exc:
-                if body.secondary_model_path and "Secondary optical model" in str(exc):
-                    raise HTTPException(status_code=400, detail=_exc_message(exc)) from exc
-                skipped += 1
+                msg = _exc_message(exc)
+                if "no segmented lines" in msg.lower():
+                    skipped += 1
+                else:
+                    raise HTTPException(status_code=400, detail=msg) from exc
             except RuntimeError as exc:
                 raise HTTPException(status_code=400, detail=_exc_message(exc)) from exc
         payload: dict = {
@@ -1376,9 +1347,12 @@ def create_app(
                         )
                     except FileNotFoundError as exc:
                         raise HTTPException(status_code=404, detail=_exc_message(exc)) from exc
-                    except ValueError:
-                        skipped_empty.append(pid)
-                        continue
+                    except ValueError as exc:
+                        msg = _exc_message(exc)
+                        if "no segmented lines" in msg.lower():
+                            skipped_empty.append(pid)
+                            continue
+                        raise HTTPException(status_code=400, detail=msg) from exc
                     except RuntimeError as exc:
                         raise HTTPException(status_code=400, detail=_exc_message(exc)) from exc
                     if agg_routing is not None and proj.last_routing_report is not None:
@@ -1476,14 +1450,26 @@ def create_app(
         proj = _project()
         req = body or RecognizeTwoPassRequest()
         try:
-            resolved_model = _resolve_installed_model(req.model_path or "")
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=_exc_message(exc)) from exc
-        try:
+            raw_model = (req.model_path or "").strip()
+            if raw_model:
+                resolved_model = _resolve_installed_model(raw_model)
+            else:
+                local_models = _discover_local_models()
+                registry = load_model_registry(proj_models_dir, repo_models_dir, local_models)
+                ordered = _sort_models_for_profile(
+                    local_models, registry, proj.manifest.script_profile
+                )
+                if not ordered:
+                    raise HTTPException(
+                        status_code=400,
+                        detail="No local optical model installed",
+                    )
+                resolved_model = Path(ordered[0]).resolve()
             return proj.recognize_book_two_pass(
                 page_ids=req.page_ids,
                 model_path=resolved_model,
                 backend=req.backend,
+                device=req.device,
                 low_conf_threshold=req.low_conf_threshold,
                 detect_rubric=req.detect_rubric,
                 rubric_preprocess=req.rubric_preprocess,

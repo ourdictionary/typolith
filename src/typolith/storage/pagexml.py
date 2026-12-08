@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import math
 import os
 import re
+import tempfile
 import unicodedata
 from pathlib import Path
 from typing import Iterable
@@ -62,11 +64,46 @@ _VALID_LEXICAL_EDIT_SOURCES: set[str] = {"lexicon", "doc_prior", "lm"}
 
 
 _ILLEGAL_XML_CHARS_RE = re.compile(r"[\x00-\x08\x0B\x0C\x0E-\x1F\x7F-\x84\x86-\x9F]")
+_XML_ID_BAD_CHARS_RE = re.compile(r"[^A-Za-z0-9._-]+")
 
 
 def _sanitize_xml_text(text: str) -> str:
     """Strip characters that are illegal or discouraged in XML 1.0 documents."""
     return _ILLEGAL_XML_CHARS_RE.sub("", text)
+
+
+def _safe_ncname(raw: str, prefix: str = "id") -> str:
+    cleaned = _XML_ID_BAD_CHARS_RE.sub("_", _sanitize_xml_text(raw or "").strip())
+    if not cleaned:
+        return prefix
+    if not (cleaned[0].isalpha() or cleaned[0] == "_"):
+        return f"{prefix}_{cleaned}"
+    return cleaned
+
+
+def _unique_ir_id(candidate: str, seen: set[str]) -> str:
+    base = candidate or "item"
+    if base not in seen:
+        seen.add(base)
+        return base
+    idx = 2
+    while f"{base}_{idx}" in seen:
+        idx += 1
+    unique = f"{base}_{idx}"
+    seen.add(unique)
+    return unique
+
+
+def _parse_dim(raw: str | None, default: int = 1) -> int:
+    if raw is None:
+        return default
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        return default
+    if not math.isfinite(val):
+        return default
+    return max(1, int(round(val)))
 
 
 def _tag(name: str) -> str:
@@ -82,10 +119,18 @@ def _decode_points(raw: str | None) -> list[Point]:
         return []
     pts: list[Point] = []
     for token in raw.strip().split():
-        if "," not in token:
+        parts = token.split(",")
+        if len(parts) != 2:
             continue
-        x_s, y_s = token.split(",", 1)
-        pts.append((int(round(float(x_s))), int(round(float(y_s)))))
+        x_s, y_s = parts
+        try:
+            fx = float(x_s)
+            fy = float(y_s)
+        except ValueError:
+            continue
+        if not (math.isfinite(fx) and math.isfinite(fy)):
+            continue
+        pts.append((int(round(fx)), int(round(fy))))
     return pts
 
 
@@ -199,7 +244,7 @@ def write_page_xml(page: Page, path: Path) -> None:
     regions = sorted(page.regions, key=lambda r: r.reading_order)
     if regions:
         ro_el = etree.SubElement(page_el, _tag("ReadingOrder"))
-        og_el = etree.SubElement(ro_el, _tag("OrderedGroup"), id=_sanitize_xml_text(f"ro_{page.id}"))
+        og_el = etree.SubElement(ro_el, _tag("OrderedGroup"), id=_safe_ncname(f"ro_{page.id}", "ro"))
         for idx, region in enumerate(regions):
             etree.SubElement(
                 og_el,
@@ -262,9 +307,17 @@ def write_page_xml(page: Page, path: Path) -> None:
         pretty_print=True,
     )
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = path.with_name(f".{path.name}.tmp")
-    tmp_path.write_bytes(xml_bytes)
-    os.replace(tmp_path, path)
+    with tempfile.NamedTemporaryFile(
+        dir=path.parent, prefix=f".{path.name}.", suffix=".tmp", delete=False
+    ) as tf:
+        tmp_path = Path(tf.name)
+    try:
+        tmp_path.write_bytes(xml_bytes)
+        os.replace(tmp_path, path)
+    except BaseException:
+        if tmp_path.exists():
+            tmp_path.unlink()
+        raise
 
 
 def _parse_textequiv_comments(comments: str | None) -> tuple[str | None, str | None]:
@@ -285,7 +338,8 @@ def _parse_textequiv_comments(comments: str | None) -> tuple[str | None, str | N
 
 def read_page_xml(path: Path, page_id: str | None = None, index: int = 0) -> Page:
     """Parse a PAGE XML 2019-07-15 file into Typolith Document IR."""
-    tree = etree.parse(str(path))
+    parser = etree.XMLParser(resolve_entities=False, no_network=True)
+    tree = etree.parse(str(path), parser=parser)
     root = tree.getroot()
     page_el = root.find(f".//{_tag('Page')}")
     if page_el is None:
@@ -296,8 +350,8 @@ def read_page_xml(path: Path, page_id: str | None = None, index: int = 0) -> Pag
 
     resolved_id = page_id or path.stem
     image_filename = page_el.get("imageFilename") or f"{resolved_id}.png"
-    width = int(page_el.get("imageWidth") or 1)
-    height = int(page_el.get("imageHeight") or 1)
+    width = _parse_dim(page_el.get("imageWidth"), 1)
+    height = _parse_dim(page_el.get("imageHeight"), 1)
 
     page_status: PageStatus = "new"
     for name, kv in _parse_custom_attr(page_el.get("custom")):
@@ -317,16 +371,19 @@ def read_page_xml(path: Path, page_id: str | None = None, index: int = 0) -> Pag
                     pass
 
     regions: list[TextRegion] = []
+    seen_reg_ids: set[str] = set()
+    seen_line_ids: set[str] = set()
     for r_idx, reg_el in enumerate(page_el.findall(".//{*}TextRegion")):
         direct_lines = reg_el.findall("{*}TextLine")
         has_nested_regions = reg_el.find("{*}TextRegion") is not None
         if has_nested_regions and not direct_lines:
             continue
 
-        reg_id = reg_el.get("id") or f"{resolved_id}_r{r_idx + 1}"
+        raw_reg_id = reg_el.get("id") or f"{resolved_id}_r{r_idx + 1}"
+        reg_id = _unique_ir_id(raw_reg_id, seen_reg_ids)
         raw_rtype = reg_el.get("type") or "paragraph"
         rtype: RegionType = raw_rtype if raw_rtype in _VALID_REGION_TYPES else "other"  # type: ignore[assignment]
-        reg_order = region_order_map.get(reg_id, len(regions))
+        reg_order = region_order_map.get(raw_reg_id, len(regions))
         for name, kv in _parse_custom_attr(reg_el.get("custom")):
             if name == "readingOrder" and "index" in kv:
                 try:
@@ -343,7 +400,8 @@ def read_page_xml(path: Path, page_id: str | None = None, index: int = 0) -> Pag
 
         lines: list[TextLine] = []
         for l_idx, tl_el in enumerate(direct_lines):
-            line_id = tl_el.get("id") or f"{resolved_id}_l{l_idx + 1}"
+            raw_line_id = tl_el.get("id") or f"{resolved_id}_l{len(seen_line_ids) + 1}"
+            line_id = _unique_ir_id(raw_line_id, seen_line_ids)
             line_order = l_idx
             line_status: LineStatus = "ok"
             raw_poly: list[Point] | None = None

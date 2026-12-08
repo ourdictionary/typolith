@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+import tempfile
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -121,7 +123,7 @@ def export_dual_layer(
 ) -> dict[str, Any]:
     """Write paired diplomatic and normalized modern-search text per page to a UTF-8 file."""
     data = project.export_dual_layer_text()
-    wanted = set(page_ids) if page_ids else None
+    wanted = set(page_ids) if page_ids is not None else None
     blocks: list[str] = []
     pages_written = 0
     lines_written = 0
@@ -147,7 +149,18 @@ def export_dual_layer(
         )
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_text("\n\n".join(blocks) + ("\n" if blocks else ""), encoding="utf-8")
+    text_out = "\n\n".join(blocks) + ("\n" if blocks else "")
+    with tempfile.NamedTemporaryFile(
+        dir=out_path.parent, prefix=f".{out_path.name}.", suffix=".tmp", delete=False
+    ) as tf:
+        tmp_path = Path(tf.name)
+    try:
+        tmp_path.write_text(text_out, encoding="utf-8")
+        os.replace(tmp_path, out_path)
+    except BaseException:
+        if tmp_path.exists():
+            tmp_path.unlink()
+        raise
     return {
         "format": "dual-layer",
         "domain_profile_id": data.get("domain_profile_id"),

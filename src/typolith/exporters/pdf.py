@@ -379,9 +379,17 @@ def _inject_actualtext(pdf_path: Path, page_words: list[list[str]], out_path: Pa
             parts.append(raw[last:])
             pg.Contents = pdf.make_stream("".join(parts).encode("latin1"))
 
-        tmp = out_path.with_name(f".{out_path.name}.tmp")
-        pdf.save(tmp)
-        os.replace(tmp, out_path)
+        with tempfile.NamedTemporaryFile(
+            dir=out_path.parent, prefix=f".{out_path.name}.", suffix=".tmp", delete=False
+        ) as tf:
+            tmp = Path(tf.name)
+        try:
+            pdf.save(tmp)
+            os.replace(tmp, out_path)
+        except BaseException:
+            if tmp.exists():
+                tmp.unlink()
+            raise
 
 
 def _insert_page_image_safe(pdf_page: Any, rect: Any, img_path: Path) -> None:
@@ -431,6 +439,8 @@ def export_searchable_pdf(
         ) from exc
 
     targets = list(page_ids) if page_ids is not None else list(project.manifest.pages)
+    if not targets:
+        raise ValueError("No pages to export")
     out = Path(out_pdf)
     out.parent.mkdir(parents=True, exist_ok=True)
     scale = 72.0 / float(max(72, dpi))
@@ -748,7 +758,13 @@ def _clean_ornament_png(
 
     x0, y0, x1, y1 = bbox
     with Image.open(img_path) as im:
-        crop = im.convert("RGB").crop((x0, y0, x1, y1))
+        cx0 = max(0, min(im.width, x0))
+        cy0 = max(0, min(im.height, y0))
+        cx1 = max(cx0, min(im.width, x1))
+        cy1 = max(cy0, min(im.height, y1))
+        if cx1 <= cx0 + 1 or cy1 <= cy0 + 1:
+            return None
+        crop = im.convert("RGB").crop((cx0, cy0, cx1, cy1))
     if crop.width <= 1 or crop.height <= 1:
         return None
 
@@ -862,6 +878,8 @@ def export_reprint_pdf(
     paper_rgb_f, paper_rgb_u8 = _PAPER_COLORS[paper_key]
 
     targets = list(page_ids) if page_ids is not None else list(project.manifest.pages)
+    if not targets:
+        raise ValueError("No pages to export")
     out = Path(out_pdf)
     out.parent.mkdir(parents=True, exist_ok=True)
     scale = 72.0 / float(max(72, dpi))

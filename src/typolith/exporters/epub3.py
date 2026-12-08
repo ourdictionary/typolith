@@ -72,6 +72,13 @@ def _safe_id(raw: str) -> str:
     return out or "x"
 
 
+def _safe_xml_id(raw: str, prefix: str = "x") -> str:
+    out = _safe_id(raw)
+    if not (out[0].isalpha() or out[0] == "_"):
+        return f"{prefix}-{out}"
+    return out
+
+
 def _ref(target_id: str) -> str:
     return f"\x00ref:{target_id}\x00"
 
@@ -227,6 +234,19 @@ class _Builder:
         self.pagebreaks: list[tuple[str, str]] = []  # (anchor id, label)
         self.pending_pagebreak: tuple[str, str] | None = None
         self.cur_label = ""
+        self._used_ids: set[str] = set()
+
+    def alloc_id(self, candidate: str) -> str:
+        base = candidate or "x"
+        if base not in self._used_ids:
+            self._used_ids.add(base)
+            return base
+        idx = 2
+        while f"{base}_{idx}" in self._used_ids:
+            idx += 1
+        uid = f"{base}_{idx}"
+        self._used_ids.add(uid)
+        return uid
 
     @property
     def cur(self) -> _Chapter:
@@ -243,7 +263,7 @@ class _Builder:
         if not self.cur.first_label:
             self.cur.first_label = label
         self.cur.last_label = label
-        self.pending_pagebreak = (f"page-{_safe_id(page_id)}", label)
+        self.pending_pagebreak = (self.alloc_id(f"page-{_safe_id(page_id)}"), label)
 
     def flush_pagebreak(self) -> None:
         if self.pending_pagebreak is None:
@@ -375,25 +395,34 @@ def _render_page(
     marg_by_region = {m["marginalia_region_id"]: m for m in links["marginalia"]}
 
     anchors_by_line: dict[str, list[_Anchor]] = {}
+    emitted_fnrefs: set[str] = set()
+    fn_pair_by_idx: dict[int, tuple[str, str]] = {}
     for i, fn in enumerate(footnotes, start=1):
+        fn_id = b.alloc_id(f"fn-{pid}-{i}")
+        fnref_id = b.alloc_id(f"fnref-{pid}-{i}")
+        fn_pair_by_idx[i] = (fn_id, fnref_id)
         if not fn.get("matched") or fn.get("anchor_offset") is None:
             continue
         lst = anchors_by_line.setdefault(fn["anchor_line_id"], [])
         off, ln_ = int(fn["anchor_offset"]), int(fn["anchor_length"] or 1)
         if any(off < a.offset + a.length and a.offset < off + ln_ for a in lst):
             continue
-        lst.append(_Anchor(off, ln_, f"fn-{pid}-{i}", f"fnref-{pid}-{i}"))
+        lst.append(_Anchor(off, ln_, fn_id, fnref_id))
+        emitted_fnrefs.add(fnref_id)
 
     tables = {t["region_id"]: t for t in extract_page_tables(page)["tables"]} if any(
         r.region_type == "table" for r in page.regions
     ) else {}
 
+    sorted_regions = sorted(page.regions, key=lambda r: r.reading_order)
+    reg_id_map = {reg.id: b.alloc_id(f"r-{pid}-{_safe_id(reg.id)}") for reg in sorted_regions}
+
     dropcap: str | None = None
-    for reg in sorted(page.regions, key=lambda r: r.reading_order):
+    for reg in sorted_regions:
         rt = reg.region_type
         if rt in _SKIP_TYPES:
             continue
-        rid = f"r-{pid}-{_safe_id(reg.id)}"
+        rid = reg_id_map[reg.id]
         if rt == "separator":
             b.add_block(f'<hr class="separator" id="{_attr(rid)}"/>')
             continue
@@ -420,7 +449,9 @@ def _render_page(
             side = (m or {}).get("side", "left")
             back = ""
             if m and m.get("matched") and m.get("anchor_region_id"):
-                target = f"r-{pid}-{_safe_id(m['anchor_region_id'])}"
+                target = reg_id_map.get(
+                    m["anchor_region_id"], f"r-{pid}-{_safe_id(m['anchor_region_id'])}"
+                )
                 back = f' <a class="backref" epub:type="backlink" href="{_ref(target)}">\u2191</a>'
             b.add_block(
                 f'<aside class="marginalia side-{side}" epub:type="annotation" id="{_attr(rid)}">'
@@ -439,11 +470,12 @@ def _render_page(
         text = _esc(fn.get("text") or "")
         if not text.strip():
             continue
+        fn_id, fnref_id = fn_pair_by_idx[i]
         back = ""
-        if fn.get("matched") and fn.get("anchor_offset") is not None and fn["anchor_line_id"] in anchors_by_line:
-            back = f'<a class="backref" epub:type="backlink" href="{_ref(f"fnref-{pid}-{i}")}">\u2191</a> '
+        if fnref_id in emitted_fnrefs:
+            back = f'<a class="backref" epub:type="backlink" href="{_ref(fnref_id)}">\u2191</a> '
         b.add_block(
-            f'<aside class="footnote" epub:type="footnote" role="doc-footnote" id="fn-{pid}-{i}">'
+            f'<aside class="footnote" epub:type="footnote" role="doc-footnote" id="{_attr(fn_id)}">'
             f"<p>{back}{text}</p></aside>"
         )
         stats["footnotes"] += 1
@@ -489,7 +521,7 @@ def _render_entry(
     *,
     script_profile: str = "",
 ) -> str:
-    eid = _safe_id(entry["id"])
+    eid = _safe_xml_id(entry["id"], "e")
     parts = [f'<article class="entry" id="{eid}">']
     parts.append(f'<h2 class="headword">{_esc(entry["headword"])}</h2>')
     if entry.get("variants"):
@@ -555,7 +587,7 @@ def _render_dictionary(
     entries = parsed["entries"]
     by_key: dict[str, str] = {}
     for e in entries:
-        by_key.setdefault(str(e["normalized_headword"]), _safe_id(e["id"]))
+        by_key.setdefault(str(e["normalized_headword"]), _safe_xml_id(e["id"], "e"))
     page_pos = {p.id: i for i, p in enumerate(pages)}
     next_page = 0
     letter: str | None = None

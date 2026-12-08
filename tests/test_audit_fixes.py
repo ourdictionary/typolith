@@ -607,3 +607,189 @@ def test_move_file_safe_exdev_fallback_and_html_reader_no_unescaped_selector(tmp
         html_src = zf.read("index.html").decode("utf-8")
     assert "querySelector('.line-poly[data-lid=\"" not in html_src
     assert 'polys[pIdx].getAttribute("data-lid") === lineId' in html_src
+
+
+def test_pagexml_duplicate_missing_ids_float_dims_and_bad_points(tmp_path: Path) -> None:
+    xml_path = tmp_path / "ext_001.xml"
+    xml_path.write_text(
+        f'''<?xml version="1.0" encoding="UTF-8"?>
+<PcGts xmlns="{PAGE_NS}">
+  <Page imageFilename="ext_001.png" imageWidth="800.0" imageHeight="1200.0">
+    <TextRegion id="dup_r" type="paragraph">
+      <Coords points="0,0 800,0 badpoint 800,300 0,300"/>
+      <TextLine>
+        <Coords points="10,10 200,10 x,y,z 200,40 10,40"/>
+        <TextEquiv><Unicode>Первая</Unicode></TextEquiv>
+      </TextLine>
+    </TextRegion>
+    <TextRegion id="dup_r" type="paragraph">
+      <Coords points="0,310 800,310 800,600 0,600"/>
+      <TextLine>
+        <Coords points="10,320 200,320 200,350 10,350"/>
+        <TextEquiv><Unicode>Вторая</Unicode></TextEquiv>
+      </TextLine>
+    </TextRegion>
+  </Page>
+</PcGts>''',
+        encoding="utf-8",
+    )
+    parsed = read_page_xml(xml_path, page_id="001 recto")
+    assert parsed.width == 800 and parsed.height == 1200
+    reg_ids = [r.id for r in parsed.regions]
+    line_ids = [ln.id for r in parsed.regions for ln in r.lines]
+    assert len(reg_ids) == 2 and len(set(reg_ids)) == 2
+    assert len(line_ids) == 2 and len(set(line_ids)) == 2
+
+    proj = TypolithProject.create_project(tmp_path / "px_proj", name="PX", script_profile="cu-synodal")
+    img = tmp_path / "ext_001.png"
+    Image.new("RGB", (800, 1200), (255, 255, 255)).save(img)
+    reg_page = proj._register_pil_image(Image.new("RGB", (800, 1200), (255, 255, 255)), page_id="001 recto")
+    parsed.id = reg_page.id
+    parsed.image_filename = reg_page.image_filename
+    proj.save_page(parsed)
+
+    ro_root = etree.parse(str(proj.page_xml_dir / f"{reg_page.id}.xml")).getroot()
+    og = ro_root.find(f".//{{{PAGE_NS}}}OrderedGroup")
+    assert og is not None
+    og_id = og.get("id") or ""
+    assert og_id and (og_id[0].isalpha() or og_id[0] == "_")
+
+
+def test_epub3_markdown_pdf_and_dual_layer_edge_cases(tmp_path: Path) -> None:
+    import pytest
+    from typolith.exporters import export_dual_layer
+    from typolith.exporters.epub3 import _render_entry, export_epub3
+    from typolith.exporters.markdown import export_markdown
+    from typolith.exporters.pdf import _clean_ornament_png, export_reprint_pdf, export_searchable_pdf
+
+    # EPUB3: entry NCName, deduplicated page/region IDs, and no dead footnote backref
+    entry_html = _render_entry(
+        {"id": "123 entry", "headword": "Аз", "senses": [], "cross_refs": [], "is_cross_ref_only": False},
+        {},
+    )
+    assert 'id="e-123_entry"' in entry_html
+
+    proj = TypolithProject.create_project(tmp_path / "pub_proj", name="Pub", script_profile="pre-1918")
+    for pid, txt in [("page 1", "Текст перенесе-\nние со сноской1 и второй2."), ("page:1", "Далѣе слово.")]:
+        pg = proj._register_pil_image(Image.new("RGB", (400, 500), (255, 255, 255)), page_id=pid)
+        if pid == "page 1":
+            pg.regions = [
+                TextRegion(
+                    id="r 1",
+                    reading_order=0,
+                    region_type="paragraph",
+                    polygon=[(10, 10), (390, 10), (390, 120), (10, 120)],
+                    lines=[
+                        TextLine(id="l1", reading_order=0, polygon=[(10, 20), (300, 20), (300, 50), (10, 50)], text="Слово перенесе-"),
+                        TextLine(id="l2", reading_order=1, polygon=[(10, 60), (300, 60), (300, 90), (10, 90)], text="ние¹ и повтор¹ въ концѣ."),
+                    ],
+                ),
+                TextRegion(
+                    id="r:1",
+                    reading_order=1,
+                    region_type="ornament",
+                    polygon=[(10, 130), (600, 700)],
+                    lines=[],
+                ),
+                TextRegion(
+                    id="fn1",
+                    reading_order=2,
+                    region_type="footnote",
+                    polygon=[(10, 400), (390, 480)],
+                    lines=[
+                        TextLine(id="fl1", reading_order=0, text="1) Первое примѣчаніе."),
+                    ],
+                ),
+            ]
+        else:
+            pg.regions = [
+                TextRegion(
+                    id="r_p2",
+                    reading_order=0,
+                    region_type="paragraph",
+                    polygon=[(10, 10), (390, 100)],
+                    lines=[TextLine(id="lp2", reading_order=0, text="Вторая страница.")],
+                )
+            ]
+        proj.save_page(pg)
+
+    epub_out = tmp_path / "edge.epub"
+    export_epub3(proj, epub_out, dehyphenate=True)
+    with zipfile.ZipFile(epub_out, "r") as zf:
+        all_ids: list[str] = []
+        for n in zf.namelist():
+            if n.endswith(".xhtml"):
+                root = etree.fromstring(zf.read(n))
+                for el in root.iter():
+                    if el.get("id"):
+                        all_ids.append(el.get("id"))
+                    if el.tag.endswith("}a"):
+                        assert el.get("href")
+    assert len(all_ids) == len(set(all_ids))
+
+    # Markdown dehyphenate=True preserves inline footnote callouts and sanitizes page ID
+    md_out = tmp_path / "edge.md"
+    export_markdown(proj, md_out, dehyphenate=True)
+    md_txt = md_out.read_text(encoding="utf-8")
+    assert "[^fn-page_1-1]:" in md_txt
+    assert "[^fn-page_1-1]" in md_txt.split("[^fn-page_1-1]:", 1)[0]
+
+    # PDF empty page_ids guard & ornament bbox clamping
+    with pytest.raises(ValueError, match="No pages to export"):
+        export_searchable_pdf(proj, tmp_path / "empty_s.pdf", page_ids=[])
+    with pytest.raises(ValueError, match="No pages to export"):
+        export_reprint_pdf(proj, tmp_path / "empty_r.pdf", page_ids=[])
+    orn_bytes = _clean_ornament_png(proj.page_image_path("page 1"), (10, 130, 600, 700), (255, 255, 255))
+    assert orn_bytes is None or isinstance(orn_bytes, bytes)
+    if orn_bytes is not None:
+        from io import BytesIO
+        im = Image.open(BytesIO(orn_bytes))
+        assert im.size == (390, 370)
+
+    # Dual-layer empty page_ids=[] writes 0 pages
+    dl_out = tmp_path / "dual_empty.txt"
+    dl_res = export_dual_layer(proj, out_path=dl_out, page_ids=[])
+    assert dl_res["pages"] == 0 and dl_out.read_text(encoding="utf-8") == ""
+
+
+def test_api_two_pass_batch_errors_and_export_header(tmp_path: Path) -> None:
+    proj_dir = tmp_path / "api_proj"
+    proj = TypolithProject.create_project(proj_dir, name="API Edge", script_profile="cu-synodal")
+    pg = proj._register_pil_image(Image.new("RGB", (200, 100), (255, 255, 255)), page_id="p1")
+    pg.regions = [
+        TextRegion(
+            id="r1",
+            reading_order=0,
+            region_type="paragraph",
+            polygon=[(0, 0), (200, 100)],
+            lines=[TextLine(id="l1", reading_order=0, polygon=[(5, 10), (190, 10), (190, 50), (5, 50)], text="")],
+        )
+    ]
+    proj.save_page(pg)
+
+    models_dir = tmp_path / "models"
+    models_dir.mkdir()
+    alphabet = ["<blank>", "а", "б"]
+    onnx_p = _build_synthetic_ctc_onnx(models_dir / "cu_synodal_demo_v1.onnx", alphabet, [1, 2])
+    _write_meta(onnx_p, "cu_synodal_demo_v1", alphabet)
+
+    app = create_app(project_dir=proj_dir, shared_models_dir=models_dir)
+    client = TestClient(app)
+
+    # recognize-two-pass without model_path auto-selects installed model and passes device
+    r2p = client.post("/api/project/recognize-two-pass", json={"device": "cpu"})
+    assert r2p.status_code == 200, r2p.text
+    assert r2p.json()["pass1_pages"] == 1
+
+    # Unknown optical backend on ocr_only batch-process returns HTTP 400 (not swallowed as skipped_empty)
+    r_bad_backend = client.post(
+        "/api/project/batch-process",
+        json={
+            "scope": "all",
+            "steps": "ocr_only",
+            "model_path": str(onnx_p),
+            "ocr_backend": "bad_backend_xyz",
+        },
+    )
+    assert r_bad_backend.status_code == 400
+    assert "Unknown optical backend" in r_bad_backend.json()["detail"]
