@@ -91,7 +91,7 @@ def resolve_default_layout_model_path(model_path: Path | None = None) -> Path | 
 
 
 def discover_layout_models(project_root: Path | None = None) -> list[dict[str, Any]]:
-    """Discover available ONNX layout models across env, project, repo, and bundled directories."""
+    """Discover available ONNX layout models across env, project, bundled, repo, and cwd directories."""
     default_resolved = resolve_default_layout_model_path()
     default_res = default_resolved.resolve() if default_resolved is not None else None
     search_dirs: list[tuple[str, Path]] = []
@@ -99,14 +99,15 @@ def discover_layout_models(project_root: Path | None = None) -> list[dict[str, A
         search_dirs.append(("project", Path(project_root) / "models"))
     search_dirs.extend(
         [
+            ("bundled", Path(__file__).resolve().parent.parent / "assets" / "models"),
             ("repo", Path(__file__).resolve().parents[3] / "models"),
             ("cwd", Path.cwd() / "models"),
-            ("bundled", Path(__file__).resolve().parent.parent / "assets" / "models"),
         ]
     )
 
     found: list[dict[str, Any]] = []
     seen_paths: set[str] = set()
+    seen_ids: set[str] = set()
 
     def _maybe_add(cand: Path, source: str) -> None:
         if not cand.is_file() or cand.suffix.lower() != ".onnx":
@@ -117,14 +118,35 @@ def discover_layout_models(project_root: Path | None = None) -> list[dict[str, A
             return
         meta = _load_layout_meta(res)
         low_name = res.name.lower()
-        is_layout = "layout" in low_name or ("out_stride" in meta or "max_side" in meta)
+        arch_low = str(meta.get("arch") or "").lower()
+        if (
+            "style" in low_name
+            or "restore" in low_name
+            or "style_classes" in meta
+            or "script_classes" in meta
+            or arch_low.startswith(("style", "restore"))
+        ):
+            return
+        is_layout = (
+            "layout" in low_name
+            or "region_classes" in meta
+            or "line_channels" in meta
+            or "max_side" in meta
+        )
         if not is_layout:
             return
+        model_id = str(meta.get("model_id") or res.stem).strip()
+        dedup_keys = {res.stem.lower()}
+        if model_id:
+            dedup_keys.add(model_id.lower())
+        if any(k in seen_ids for k in dedup_keys):
+            return
         seen_paths.add(s)
+        seen_ids.update(dedup_keys)
         found.append(
             {
                 "id": res.stem,
-                "name": str(meta.get("model_id") or res.stem),
+                "name": model_id or res.stem,
                 "path": s,
                 "source": source,
                 "is_default": default_res is not None and res == default_res,
@@ -139,6 +161,7 @@ def discover_layout_models(project_root: Path | None = None) -> list[dict[str, A
             continue
         for item in sorted(d.iterdir()):
             _maybe_add(item, source)
+    found.sort(key=lambda m: (not bool(m["is_default"]),))
     return found
 
 

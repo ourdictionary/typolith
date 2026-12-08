@@ -293,8 +293,32 @@ def test_eynollah_and_discover_layout_models(monkeypatch, tmp_path: Path) -> Non
         json.dumps({"model_id": "Custom Layout v9", "out_stride": 4}),
         encoding="utf-8",
     )
+    style_probe = models_dir / "custom_style_probe.onnx"
+    style_probe.write_bytes(b"fake-onnx")
+    style_probe.with_name("custom_style_probe.meta.json").write_text(
+        json.dumps(
+            {
+                "model_id": "typolith-style-probe",
+                "arch": "style_strip_net_v1",
+                "out_stride": 4,
+                "style_classes": ["bold"],
+            }
+        ),
+        encoding="utf-8",
+    )
+    dup_layout = models_dir / "typolith_layout_v2.onnx"
+    dup_layout.write_bytes(b"fake-onnx")
+    dup_layout.with_name("typolith_layout_v2.meta.json").write_text(
+        json.dumps({"model_id": "typolith-layout-v2", "max_side": 1280}),
+        encoding="utf-8",
+    )
+
     found = discover_layout_models(project_root=tmp_path)
     assert any(m["id"] == "custom_layout_v9" and m["name"] == "Custom Layout v9" for m in found)
+    assert not any("style" in m["id"].lower() or "style" in m["name"].lower() for m in found)
+    assert sum(1 for m in found if m["id"] == "typolith_layout_v2") == 1
+    assert any(m["id"] == "typolith_layout_v3" and m["is_default"] for m in found)
+    assert found[0]["is_default"] is True
 
     monkeypatch.setenv("TYPOLITH_LAYOUT_MODEL", str(custom_layout))
     try:
