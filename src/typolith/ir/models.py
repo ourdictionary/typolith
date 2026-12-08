@@ -73,6 +73,22 @@ class ReviewSpan(BaseModel):
     severity: ReviewSpanSeverity = "letter"
     risk: float = Field(default=0.0, ge=0.0)
     stratum: Literal["A", "B"] = "A"
+    candidates: list[str] = Field(default_factory=list)
+
+    @field_validator("candidates")
+    @classmethod
+    def _clean_candidates(cls, value: list[str]) -> list[str]:
+        out: list[str] = []
+        seen: set[str] = set()
+        for item in value:
+            norm = unicodedata.normalize("NFC", item or "").strip()
+            if not norm or norm in seen:
+                continue
+            seen.add(norm)
+            out.append(norm)
+            if len(out) >= 4:
+                break
+        return out
 
 
 class TextLine(BaseModel):

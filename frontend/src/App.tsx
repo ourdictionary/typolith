@@ -58,6 +58,7 @@ import type {
   ReplaceResponse,
   ReprintPaper,
   RestoreScanMode,
+  ReviewSpan,
   ReviewStrictness,
   RubricPreprocessMode,
   RuntimeInfo,
@@ -499,13 +500,20 @@ export default function App() {
       text: string,
       status: LineStatus,
       styles?: ColorSpan[],
-      preserveSelection = false
+      preserveSelection = false,
+      reviewSpans?: ReviewSpan[]
     ) => {
-      const payload: { text: string; status: LineStatus; styles?: ColorSpan[] } = {
+      const payload: {
+        text: string;
+        status: LineStatus;
+        styles?: ColorSpan[];
+        review_spans?: ReviewSpan[];
+      } = {
         text,
         status,
       };
       if (styles !== undefined) payload.styles = styles;
+      if (reviewSpans !== undefined) payload.review_spans = reviewSpans;
       const res = await fetch(
         apiUrl(`/api/pages/${encodeURIComponent(pageId)}/lines/${encodeURIComponent(lineId)}`),
         {
@@ -539,14 +547,23 @@ export default function App() {
       status: LineStatus,
       styles?: ColorSpan[],
       preserveSelection = false,
-      overridePageId?: string
+      overridePageId?: string,
+      reviewSpans?: ReviewSpan[]
     ) => {
       const targetPageId = overridePageId ?? activePage?.id;
       if (!targetPageId) return;
       const isSameActivePage = targetPageId === activePage?.id;
       const existing = isSameActivePage ? pageLines.find((l) => l.id === lineId) : undefined;
       if (isSameActivePage) setRevertedUnsavedDraft(null);
-      await applyLineUpdate(targetPageId, lineId, text, status, styles, preserveSelection);
+      await applyLineUpdate(
+        targetPageId,
+        lineId,
+        text,
+        status,
+        styles,
+        preserveSelection,
+        reviewSpans
+      );
       if (existing) {
         setHistoryStack((prev) =>
           pushCommand(prev, {

@@ -972,6 +972,26 @@ def compute_lexical_risk_multiplier(
     return float(mult)
 
 
+def collect_review_candidates(
+    pred_word: str,
+    raw_candidates: Sequence[str],
+    max_items: int = 4,
+) -> list[str]:
+    """Return up to ``max_items`` clean NFC candidate alternatives distinct from ``pred_word``."""
+    pred_nfc = _norm_nfc(pred_word).strip()
+    out: list[str] = []
+    seen: set[str] = set()
+    for raw in raw_candidates:
+        cand = _norm_nfc(raw).strip()
+        if not cand or cand == pred_nfc or cand in seen:
+            continue
+        seen.add(cand)
+        out.append(cand)
+        if len(out) >= max_items:
+            break
+    return out
+
+
 def measure_crop_contrast(img: Image.Image) -> float:
     """Measure luminance spread (p95 - p05) of a crop to detect faded/low-contrast lines."""
     gray = np.asarray(img.convert("L"), dtype=np.float32)

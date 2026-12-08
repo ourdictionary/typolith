@@ -218,18 +218,16 @@ def _encode_line_custom(line: TextLine) -> str:
             )
         )
     for rspan in line.review_spans:
-        blocks.append(
-            (
-                "typolith_review_span",
-                {
-                    "offset": str(rspan.offset),
-                    "length": str(rspan.length),
-                    "sev": rspan.severity,
-                    "risk": f"{float(rspan.risk):.4f}",
-                    "stratum": rspan.stratum,
-                },
-            )
-        )
+        r_kv: dict[str, str] = {
+            "offset": str(rspan.offset),
+            "length": str(rspan.length),
+            "sev": rspan.severity,
+            "risk": f"{float(rspan.risk):.4f}",
+            "stratum": rspan.stratum,
+        }
+        if rspan.candidates:
+            r_kv["cands"] = ",".join(quote(c, safe="") for c in rspan.candidates[:4])
+        blocks.append(("typolith_review_span", r_kv))
     return _format_custom_attr(blocks)
 
 
@@ -523,6 +521,8 @@ def read_page_xml(path: Path, page_id: str | None = None, index: int = 0) -> Pag
                         rs_stratum = kv.get("stratum", "A")
                         if rs_stratum not in _VALID_REVIEW_STRATA:
                             rs_stratum = "A"
+                        raw_cands = kv.get("cands", "")
+                        rs_cands = [unquote(tok) for tok in raw_cands.split(",") if tok]
                         if rs_offset >= 0 and rs_length > 0:
                             review_spans.append(
                                 ReviewSpan(
@@ -531,6 +531,7 @@ def read_page_xml(path: Path, page_id: str | None = None, index: int = 0) -> Pag
                                     severity=rs_sev,  # type: ignore[arg-type]
                                     risk=rs_risk,
                                     stratum=rs_stratum,  # type: ignore[arg-type]
+                                    candidates=rs_cands,
                                 )
                             )
                     except (TypeError, ValueError):

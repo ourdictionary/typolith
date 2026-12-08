@@ -2913,6 +2913,7 @@ button:disabled {
   background: rgba(217, 119, 6, 0.16);
   border-bottom: 2px solid rgba(217, 119, 6, 0.85);
   border-radius: 2px;
+  cursor: pointer;
 }
 
 .cm-review-minor,
@@ -2920,6 +2921,104 @@ button:disabled {
   background: rgba(120, 113, 108, 0.11);
   border-bottom: 1.5px dotted rgba(120, 113, 108, 0.72);
   border-radius: 2px;
+  cursor: pointer;
+}
+
+.review-suggestions-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+}
+
+.review-span-chip {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+  padding: 3px 7px;
+  border-radius: 7px;
+  border: 1px solid rgba(217, 119, 6, 0.35);
+  background: rgba(217, 119, 6, 0.08);
+  font-size: 13px;
+}
+
+.review-span-chip.minor {
+  border-color: var(--border-strong);
+  background: var(--surface-subtle);
+}
+
+.review-span-word {
+  font-weight: 600;
+  color: var(--ink-primary);
+}
+
+.review-cand-btn {
+  display: inline-flex;
+  align-items: center;
+  border: 1px solid var(--btn-border);
+  background: var(--btn-bg);
+  color: var(--ink-primary);
+  border-radius: 5px;
+  padding: 1px 7px;
+  font-family: var(--font-archival);
+  font-size: 14px;
+  cursor: pointer;
+  transition: background 110ms ease, border-color 110ms ease;
+}
+
+.review-cand-btn:hover:not(:disabled) {
+  border-color: var(--accent);
+  background: var(--btn-bg-hover);
+}
+
+.review-dismiss-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  border: 1px solid var(--border-strong);
+  background: transparent;
+  color: var(--ink-secondary);
+  border-radius: 5px;
+  padding: 2px 6px;
+  font-size: 11.5px;
+  cursor: pointer;
+}
+
+.review-dismiss-btn:hover:not(:disabled) {
+  border-color: var(--verified);
+  color: var(--verified);
+  background: var(--surface-hover);
+}
+
+.review-popover {
+  position: fixed;
+  z-index: 1200;
+  min-width: 200px;
+  max-width: 340px;
+  padding: 10px 12px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-strong);
+  background: var(--surface-card, var(--surface-raised));
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.24);
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.review-popover-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--ink-secondary);
+}
+
+.review-popover-cands {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
 }
 
 .review-badge {

@@ -5,8 +5,10 @@ import sys
 import types
 from pathlib import Path
 
+from fastapi.testclient import TestClient
 from PIL import Image
 
+from typolith.api.app import create_app
 from typolith.cli import build_parser
 from typolith.engines.cascade_12in1 import (
     TIER0_MAX_BLANK_AMB,
@@ -15,6 +17,7 @@ from typolith.engines.cascade_12in1 import (
     BidirAedRescorer,
     MondrianConformalGate,
     classify_review_span_severity,
+    collect_review_candidates,
     compute_lexical_risk_multiplier,
     extract_center_char_metrics,
     is_tier0_student_confident,
@@ -396,3 +399,106 @@ def test_pagexml_review_spans_roundtrip_and_cli_strictness(tmp_path: Path, monke
     monkeypatch.setattr(optical_mod, "load_optical_engine", lambda **kw: _StrictEngine())
     proj.recognize_page(pg.id, model_path=fake_model, review_strictness="strict", use_book_lm=False)
     assert seen_strictness == ["strict"]
+
+
+def test_review_span_candidates_roundtrip_and_api_update(tmp_path: Path) -> None:
+    # 1. ReviewSpan NFC normalization, deduplication, and 4-item cap
+    sp = ReviewSpan(
+        offset=0,
+        length=5,
+        severity="letter",
+        risk=0.45,
+        stratum="B",
+        candidates=["  сло\u0301во ", "сло́во", "", "слава", "слышу", "словы", "лишнее"],
+    )
+    assert sp.candidates == ["сло́во", "слава", "слышу", "словы"]
+
+    # 2. collect_review_candidates excludes chosen word and empties preserving order
+    collected = collect_review_candidates(
+        "бг҃ꙋ",
+        [" бг҃ꙋ ", "бг҃а", "", "бг҃ꙋ", "бг҃о", "бз҃ѣ", "бг҃и", "еще"],
+    )
+    assert collected == ["бг҃а", "бг҃о", "бз҃ѣ", "бг҃и"]
+
+    # 3. PAGE-XML round-trip with Church Slavonic diacritics and punctuation
+    page = Page(
+        id="p1",
+        index=0,
+        image_filename="p1.png",
+        width=220,
+        height=100,
+        regions=[
+            TextRegion(
+                id="r1",
+                lines=[
+                    TextLine(
+                        id="l1",
+                        baseline=[(0, 50), (210, 50)],
+                        polygon=[(0, 10), (210, 10), (210, 60), (0, 60)],
+                        text="бг҃ꙋ, и҆ сло́во",
+                        conf=0.81,
+                        status="disagree",
+                        review_spans=[
+                            ReviewSpan(
+                                offset=0,
+                                length=5,
+                                severity="letter",
+                                risk=0.48,
+                                stratum="B",
+                                candidates=["бг҃а,", "бг҃о,"],
+                            )
+                        ],
+                    )
+                ],
+            )
+        ],
+    )
+    xml_p = tmp_path / "p1.xml"
+    write_page_xml(page, xml_p)
+    parsed = read_page_xml(xml_p, page_id="p1", index=0)
+    parsed_spans = parsed.regions[0].lines[0].review_spans
+    assert len(parsed_spans) == 1
+    assert parsed_spans[0].candidates == ["бг҃а,", "бг҃о,"]
+
+    # 4. API PUT /api/pages/{page_id}/lines/{line_id} updates and clears review_spans
+    proj_dir = tmp_path / "proj_api"
+    src_img = tmp_path / "scan.png"
+    Image.new("RGB", (220, 100), (255, 255, 255)).save(src_img)
+    proj = TypolithProject.create_project(proj_dir, name="CandAPI")
+    proj.import_source(src_img)
+    p1 = proj.get_page("p0001")
+    p1.regions = page.regions
+    p1.status = "ocr"
+    proj.save_page(p1)
+
+    client = TestClient(create_app(project_dir=proj_dir))
+    r1 = client.put(
+        "/api/pages/p0001/lines/l1",
+        json={
+            "text": "бг҃а, и҆ сло́во",
+            "status": "ok",
+            "review_spans": [],
+        },
+    )
+    assert r1.status_code == 200
+    assert r1.json()["line"]["review_spans"] == []
+
+    # Re-add a review span, then mark verified without explicit review_spans -> auto-clears
+    r2 = client.put(
+        "/api/pages/p0001/lines/l1",
+        json={
+            "text": "бг҃а, и҆ сло́во",
+            "status": "low_conf",
+            "review_spans": [
+                {"offset": 9, "length": 5, "severity": "minor", "risk": 0.2, "stratum": "A", "candidates": ["слово"]}
+            ],
+        },
+    )
+    assert r2.status_code == 200 and len(r2.json()["line"]["review_spans"]) == 1
+
+    r3 = client.put(
+        "/api/pages/p0001/lines/l1",
+        json={"text": "бг҃а, и҆ сло́во", "status": "verified"},
+    )
+    assert r3.status_code == 200
+    assert r3.json()["line"]["review_spans"] == []

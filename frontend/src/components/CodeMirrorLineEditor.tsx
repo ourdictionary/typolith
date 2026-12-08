@@ -29,6 +29,10 @@ interface CodeMirrorLineEditorProps {
   onPrevLine?: () => void;
   onNextLine?: () => void;
   onToggleStyle?: (kind: ColorSpan["kind"]) => void;
+  onClickReviewSpan?: (
+    spanIndex: number,
+    anchorRect: { left: number; top: number; bottom: number }
+  ) => void;
 }
 
 const setStyleSpansEffect = StateEffect.define<ColorSpan[]>();
@@ -57,14 +61,15 @@ function buildReviewDecorations(
   spans: ReviewSpan[],
   showMinor: boolean
 ): DecorationSet {
-  const ranges: Array<{ from: number; to: number; severity: ReviewSpan["severity"] }> = [];
-  for (const s of spans) {
+  const ranges: Array<{ idx: number; from: number; to: number; severity: ReviewSpan["severity"] }> = [];
+  for (let idx = 0; idx < spans.length; idx++) {
+    const s = spans[idx];
     if (!s || s.length <= 0) continue;
     if (s.severity === "minor" && !showMinor) continue;
     const from = Math.max(0, Math.min(docLength, s.offset));
     const to = Math.max(0, Math.min(docLength, s.offset + s.length));
     if (to > from) {
-      ranges.push({ from, to, severity: s.severity });
+      ranges.push({ idx, from, to, severity: s.severity });
     }
   }
   ranges.sort((a, b) => (a.from !== b.from ? a.from - b.from : a.to - b.to));
@@ -73,7 +78,10 @@ function buildReviewDecorations(
     builder.add(
       r.from,
       r.to,
-      Decoration.mark({ class: r.severity === "letter" ? "cm-review-letter" : "cm-review-minor" })
+      Decoration.mark({
+        class: r.severity === "letter" ? "cm-review-letter" : "cm-review-minor",
+        attributes: { "data-review-idx": String(r.idx) },
+      })
     );
   }
   return builder.finish();
@@ -134,6 +142,7 @@ export const CodeMirrorLineEditor = forwardRef<
     onPrevLine,
     onNextLine,
     onToggleStyle,
+    onClickReviewSpan,
   },
   ref
 ) {
@@ -151,6 +160,7 @@ export const CodeMirrorLineEditor = forwardRef<
     onPrevLine,
     onNextLine,
     onToggleStyle,
+    onClickReviewSpan,
   });
   callbacksRef.current = {
     onChange,
@@ -162,6 +172,7 @@ export const CodeMirrorLineEditor = forwardRef<
     onPrevLine,
     onNextLine,
     onToggleStyle,
+    onClickReviewSpan,
   };
 
   useEffect(() => {
@@ -330,6 +341,24 @@ export const CodeMirrorLineEditor = forwardRef<
         EditorView.lineWrapping,
         cmPlaceholder(placeholder),
         theme,
+        EditorView.domEventHandlers({
+          click(event) {
+            const target = (event.target as HTMLElement | null)?.closest?.(
+              "[data-review-idx]"
+            ) as HTMLElement | null;
+            if (!target) return false;
+            const rawIdx = target.getAttribute("data-review-idx");
+            const idx = rawIdx !== null ? Number.parseInt(rawIdx, 10) : Number.NaN;
+            if (!Number.isFinite(idx) || idx < 0) return false;
+            const rect = target.getBoundingClientRect();
+            callbacksRef.current.onClickReviewSpan?.(idx, {
+              left: rect.left,
+              top: rect.top,
+              bottom: rect.bottom,
+            });
+            return false;
+          },
+        }),
         EditorView.updateListener.of((update) => {
           if (update.docChanged && !suppressingExternalRef.current) {
             callbacksRef.current.onChange(update.state.doc.toString());

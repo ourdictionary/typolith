@@ -1,4 +1,5 @@
 import {
+  Check,
   CheckCircle2,
   ChevronLeft,
   ChevronRight,
@@ -8,13 +9,14 @@ import {
   MoonStar,
   RotateCcw,
   Type,
+  X,
   ZoomIn,
 } from "lucide-react";
 import { type MutableRefObject, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { computeSideDiff } from "../diff";
 import type { Messages } from "../i18n";
 import { lineCropUrl } from "../platform";
-import type { ColorSpan, FontPreset, LangCode, LineStatus, TextLine } from "../types";
+import type { ColorSpan, FontPreset, LangCode, LineStatus, ReviewSpan, TextLine } from "../types";
 import { CodeMirrorLineEditor, type CodeMirrorLineEditorHandle } from "./CodeMirrorLineEditor";
 import { CustomSelect, type SelectOption } from "./CustomSelect";
 import { GraphemePalette } from "./GraphemePalette";
@@ -49,7 +51,8 @@ interface LineStripEditorProps {
     status: LineStatus,
     styles?: ColorSpan[],
     preserveSelection?: boolean,
-    overridePageId?: string
+    overridePageId?: string,
+    reviewSpans?: ReviewSpan[]
   ) => Promise<void>;
   onRevertLexicalEdit?: (lineId: string, editIndex?: number) => Promise<void>;
   onConfirmAndAdvance: (
@@ -95,8 +98,15 @@ export function LineStripEditor({
 }: LineStripEditorProps) {
   const [draft, setDraft] = useState("");
   const [draftStyles, setDraftStyles] = useState<ColorSpan[]>([]);
+  const [draftReviewSpans, setDraftReviewSpans] = useState<ReviewSpan[]>([]);
   const [draftStatus, setDraftStatus] = useState<LineStatus>("ok");
   const [saving, setSaving] = useState(false);
+  const [activeReview, setActiveReview] = useState<{
+    idx: number;
+    left: number;
+    top: number;
+    bottom: number;
+  } | null>(null);
 
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [cropScale, setCropScale] = useState<1 | 1.5 | 2>(() => {
@@ -142,6 +152,10 @@ export function LineStripEditor({
   } | null>(null);
 
   const stylesKey = useMemo(() => JSON.stringify(line?.styles ?? []), [line?.styles]);
+  const reviewSpansKey = useMemo(
+    () => JSON.stringify(line?.review_spans ?? []),
+    [line?.review_spans]
+  );
 
   useEffect(() => {
     const prev = snapshotRef.current;
@@ -160,9 +174,12 @@ export function LineStripEditor({
     const nextText = line?.text ?? "";
     const nextStatus = line?.status ?? "ok";
     const nextStyles = line?.styles ?? [];
+    const nextReviewSpans = line?.review_spans ?? [];
     setDraft(nextText);
     setDraftStyles(nextStyles);
+    setDraftReviewSpans(nextReviewSpans);
     setDraftStatus(nextStatus);
+    setActiveReview(null);
     snapshotRef.current = line
       ? {
           pageId,
@@ -173,7 +190,86 @@ export function LineStripEditor({
           draftStyles: nextStyles,
         }
       : null;
-  }, [pageId, line?.id, line?.text, line?.status, stylesKey]);
+  }, [pageId, line?.id, line?.text, line?.status, stylesKey, reviewSpansKey]);
+
+  useEffect(() => {
+    if (!activeReview) return;
+    const onDocClick = (e: MouseEvent) => {
+      const el = e.target as HTMLElement | null;
+      if (el?.closest(".review-popover") || el?.closest("[data-review-idx]")) return;
+      setActiveReview(null);
+    };
+    const onEsc = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setActiveReview(null);
+    };
+    document.addEventListener("mousedown", onDocClick);
+    window.addEventListener("keydown", onEsc);
+    return () => {
+      document.removeEventListener("mousedown", onDocClick);
+      window.removeEventListener("keydown", onEsc);
+    };
+  }, [activeReview]);
+
+  const applyReviewCandidate = useCallback(
+    async (spanIdx: number, replacement: string | null) => {
+      if (!line) return;
+      const span = draftReviewSpans[spanIdx];
+      if (!span) return;
+      const start = span.offset;
+      const end = span.offset + span.length;
+      if (start < 0 || end > draft.length || span.length <= 0) return;
+
+      let nextText = draft;
+      let nextStyles = draftStyles;
+      let nextReviewSpans: ReviewSpan[];
+      if (replacement !== null) {
+        const delta = replacement.length - span.length;
+        nextText = draft.slice(0, start) + replacement + draft.slice(end);
+        nextStyles = draftStyles
+          .map((s) => {
+            const sEnd = s.offset + s.length;
+            if (s.offset >= end) {
+              return { ...s, offset: s.offset + delta };
+            }
+            if (sEnd <= start) {
+              return s;
+            }
+            const newLen = Math.max(0, s.length + delta);
+            return newLen > 0 ? { ...s, length: newLen } : null;
+          })
+          .filter((s): s is ColorSpan => s !== null);
+        nextReviewSpans = draftReviewSpans
+          .filter((_, idx) => idx !== spanIdx)
+          .map((r) => (r.offset >= end ? { ...r, offset: r.offset + delta } : r));
+      } else {
+        nextReviewSpans = draftReviewSpans.filter((_, idx) => idx !== spanIdx);
+      }
+
+      const nextStatus: LineStatus =
+        nextReviewSpans.length === 0 && (draftStatus === "low_conf" || draftStatus === "disagree")
+          ? "ok"
+          : draftStatus;
+
+      setDraft(nextText);
+      setDraftStyles(nextStyles);
+      setDraftReviewSpans(nextReviewSpans);
+      setDraftStatus(nextStatus);
+      setActiveReview(null);
+      if (snapshotRef.current && snapshotRef.current.lineId === line.id) {
+        snapshotRef.current.originalText = nextText;
+        snapshotRef.current.draft = nextText;
+        snapshotRef.current.draftStatus = nextStatus;
+        snapshotRef.current.draftStyles = nextStyles;
+      }
+      setSaving(true);
+      try {
+        await onSave(line.id, nextText, nextStatus, nextStyles, true, undefined, nextReviewSpans);
+      } finally {
+        setSaving(false);
+      }
+    },
+    [line, draft, draftStyles, draftReviewSpans, draftStatus, onSave]
+  );
 
   useEffect(() => {
     if (snapshotRef.current && line && snapshotRef.current.lineId === line.id) {
@@ -413,9 +509,16 @@ export function LineStripEditor({
   const hasRubric = rubricCount > 0;
   const onlyRubric = hasRubric && rubricCount === draftStyles.length;
   const styleKindsSummary = Array.from(new Set(draftStyles.map((s) => s.kind))).join(", ");
-  const reviewSpans = line.review_spans ?? [];
-  const letterReviewCount = reviewSpans.filter((s) => s.severity === "letter").length;
-  const minorReviewCount = reviewSpans.filter((s) => s.severity === "minor").length;
+  const visibleReviewEntries = draftReviewSpans
+    .map((sp, idx) => ({ sp, idx }))
+    .filter(({ sp }) => showMinorReviews || sp.severity === "letter");
+  const letterReviewCount = draftReviewSpans.filter((s) => s.severity === "letter").length;
+  const minorReviewCount = draftReviewSpans.filter((s) => s.severity === "minor").length;
+  const activeSpan = activeReview ? draftReviewSpans[activeReview.idx] : undefined;
+  const activeWord =
+    activeSpan && activeSpan.offset >= 0 && activeSpan.offset + activeSpan.length <= draft.length
+      ? draft.slice(activeSpan.offset, activeSpan.offset + activeSpan.length)
+      : "";
 
   return (
     <div className="strip-pane" style={{ minHeight: `${heightPx}px` }}>
@@ -651,7 +754,7 @@ export function LineStripEditor({
         ref={editorRef}
         value={draft}
         styles={draftStyles}
-        reviewSpans={line.review_spans}
+        reviewSpans={draftReviewSpans}
         showMinorReviews={showMinorReviews}
         onChange={setDraft}
         onSave={() => void commit(draftStatus, false)}
@@ -666,7 +769,109 @@ export function LineStripEditor({
         onPrevLine={onPrevLine}
         onNextLine={onNextLine}
         onToggleStyle={handleToggleStyle}
+        onClickReviewSpan={(idx, rect) => {
+          setActiveReview((prev) => (prev?.idx === idx ? null : { idx, ...rect }));
+        }}
       />
+
+      {activeReview && activeSpan && (
+        <div
+          className="review-popover"
+          style={{
+            left: `${Math.max(12, Math.min((typeof window !== "undefined" ? window.innerWidth : 1000) - 340, activeReview.left))}px`,
+            top: `${Math.max(12, Math.min((typeof window !== "undefined" ? window.innerHeight : 800) - 140, activeReview.bottom + 6))}px`,
+          }}
+        >
+          <div className="review-popover-head">
+            <span className="archival-text review-span-word">{activeWord}</span>
+            <button
+              type="button"
+              className="mini-action-btn"
+              onClick={() => setActiveReview(null)}
+              aria-label="Close"
+            >
+              <X size={13} />
+            </button>
+          </div>
+          {activeSpan.candidates && activeSpan.candidates.length > 0 ? (
+            <div className="review-popover-cands">
+              {activeSpan.candidates.map((cand) => (
+                <button
+                  key={cand}
+                  type="button"
+                  disabled={saving}
+                  className="review-cand-btn"
+                  title={t.reviewApplyCandidateTitle}
+                  onClick={() => void applyReviewCandidate(activeReview.idx, cand)}
+                >
+                  {cand}
+                </button>
+              ))}
+            </div>
+          ) : (
+            <span className="review-popover-head">{t.reviewNoCandidates}</span>
+          )}
+          <div>
+            <button
+              type="button"
+              disabled={saving}
+              className="review-dismiss-btn"
+              title={t.reviewDismissTitle}
+              onClick={() => void applyReviewCandidate(activeReview.idx, null)}
+            >
+              <Check size={12} />
+              <span>{t.reviewKeepAsIs}</span>
+            </button>
+          </div>
+        </div>
+      )}
+
+      {visibleReviewEntries.length > 0 && (
+        <div className="review-suggestions-bar">
+          <span className="hyp-tag">{t.reviewSuggestionsHeading}:</span>
+          {visibleReviewEntries.map(({ sp, idx }) => {
+            const wordSlice =
+              sp.offset >= 0 && sp.offset + sp.length <= draft.length
+                ? draft.slice(sp.offset, sp.offset + sp.length)
+                : "";
+            if (!wordSlice) return null;
+            return (
+              <span
+                key={`${sp.offset}-${idx}`}
+                className={sp.severity === "minor" ? "review-span-chip minor" : "review-span-chip"}
+              >
+                <span className="archival-text review-span-word">{wordSlice}</span>
+                {sp.candidates && sp.candidates.length > 0 && (
+                  <>
+                    <span aria-hidden="true">→</span>
+                    {sp.candidates.map((cand) => (
+                      <button
+                        key={cand}
+                        type="button"
+                        disabled={saving}
+                        className="review-cand-btn"
+                        title={t.reviewApplyCandidateTitle}
+                        onClick={() => void applyReviewCandidate(idx, cand)}
+                      >
+                        {cand}
+                      </button>
+                    ))}
+                  </>
+                )}
+                <button
+                  type="button"
+                  disabled={saving}
+                  className="review-dismiss-btn"
+                  title={t.reviewDismissTitle}
+                  onClick={() => void applyReviewCandidate(idx, null)}
+                >
+                  <Check size={12} />
+                </button>
+              </span>
+            );
+          })}
+        </div>
+      )}
 
       {paletteOpen && (
         <GraphemePalette

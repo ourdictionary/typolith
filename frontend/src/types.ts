@@ -83,6 +83,7 @@ export interface ReviewSpan {
   severity: ReviewSpanSeverity;
   risk: number;
   stratum: "A" | "B";
+  candidates?: string[];
 }
 
 export interface TextLine {

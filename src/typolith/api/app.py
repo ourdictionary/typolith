@@ -43,7 +43,7 @@ from typolith.exporters import (
     export_project,
     get_export_plugin,
 )
-from typolith.ir.models import ColorSpan, LineStatus, PageStatus, Point, TextRegion
+from typolith.ir.models import ColorSpan, LineStatus, PageStatus, Point, ReviewSpan, TextRegion
 from typolith.proofread import (
     analyze_word_clusters,
     apply_book_lexicon,
@@ -105,6 +105,7 @@ class LineUpdateRequest(BaseModel):
     text: str | None = None
     status: LineStatus | None = None
     styles: list[ColorSpan] | None = None
+    review_spans: list[ReviewSpan] | None = None
 
 
 class RevertLexicalEditRequest(BaseModel):
@@ -2096,6 +2097,7 @@ def create_app(
                 text=body.text,
                 status=body.status,
                 styles=body.styles,
+                review_spans=body.review_spans,
             )
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=_exc_message(exc)) from exc

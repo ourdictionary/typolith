@@ -35,6 +35,7 @@ from typolith.engines.cascade_12in1 import (
     align_tier1_words,
     build_tier0_student_spans,
     classify_review_span_severity,
+    collect_review_candidates,
     compute_lexical_risk_multiplier,
     decode_ctc_word_metrics,
     extract_center_char_metrics,
@@ -2183,7 +2184,7 @@ class OnnxCtcOpticalEngine:
             line_had_disagreement = False
             pred_words: list[str] = []
             span_confs: list[float] = []
-            word_review_meta: list[tuple[Literal["letter", "minor"], float, Literal["A", "B"]] | None] = []
+            word_review_meta: list[tuple[Literal["letter", "minor"], float, Literal["A", "B"], list[str]] | None] = []
             stu_ws_list = word_spans(stu_dec["text"])
             stu_ws_cursor = 0
 
@@ -2234,13 +2235,14 @@ class OnnxCtcOpticalEngine:
                             stu_w_confs,
                             stu_w_txt,
                         )
+                        cands_a = collect_review_candidates(st_word, (str(sp.get("skep_text") or ""),))
                         crc_flagged_spans += 1
                         if sev == "letter":
                             crc_flagged_letter_spans += 1
                         else:
                             crc_flagged_minor_spans += 1
                         line_crc_flagged = True
-                        word_review_meta.append((sev, round(eff_risk_a, 5), "A"))
+                        word_review_meta.append((sev, round(eff_risk_a, 5), "A", cands_a))
                     else:
                         word_review_meta.append(None)
                     pred_words.append(st_word)
@@ -2265,11 +2267,12 @@ class OnnxCtcOpticalEngine:
                         chosen_txt,
                         tuple(w for w in (st_txt, sk_txt) if w),
                     )
+                    cands_fd = collect_review_candidates(chosen_txt, (st_txt, sk_txt))
                     if sev == "letter":
                         crc_flagged_letter_spans += 1
                     else:
                         crc_flagged_minor_spans += 1
-                    word_review_meta.append((sev, 1.0, "B"))
+                    word_review_meta.append((sev, 1.0, "B", cands_fd))
                     pred_words.append(chosen_txt)
                     span_confs.append(chosen_conf)
                     continue
@@ -2326,6 +2329,7 @@ class OnnxCtcOpticalEngine:
                 winner_win = tea_win_greedy or sp["stu_text"] or sp["skep_text"]
                 aed_margin = 2.0
                 l2r_disagree = 0.0
+                ranked_wins: list[str] = list(unique_wins)
                 if self._arbiter is not None and tea_w_enc is not None and len(unique_wins) >= 2:
                     if arb_scores is not None and left_ctx == left_stu:
                         mean_lps, l2r_lps, r2l_lps = arb_scores
@@ -2339,7 +2343,7 @@ class OnnxCtcOpticalEngine:
                         else 0.0
                     )
                     token_lens = [len(self._arbiter._encode_nfd(c)) + 1 for c in unique_wins]
-                    winner_win, aed_margin, _ = score_arbiter_candidates(
+                    winner_win, aed_margin, scored_wins = score_arbiter_candidates(
                         unique_wins,
                         mean_lps,
                         ctc_lp_map=ctc_lp_map,
@@ -2354,6 +2358,8 @@ class OnnxCtcOpticalEngine:
                         lexicon=eff_lexicon,
                         doc_prior=doc_prior,
                     )
+                    if scored_wins:
+                        ranked_wins = [cand_txt for _, cand_txt in scored_wins]
 
                 tea_center = extract_center_span(
                     tea_win_greedy,
@@ -2413,13 +2419,28 @@ class OnnxCtcOpticalEngine:
                         center_confs,
                         center_txt_for_confs,
                     )
+                    raw_word_cands: list[str] = []
+                    for cand_win in ranked_wins:
+                        cw = extract_center_span(
+                            cand_win,
+                            left_ctx,
+                            right_ctx,
+                            tea_center,
+                            left_alts=left_alts,
+                            right_alts=right_alts,
+                            center_alts=center_alts,
+                        )
+                        if cw:
+                            raw_word_cands.append(cw)
+                    raw_word_cands.extend([tea_center, sp["stu_text"], sp["skep_text"]])
+                    cands_b = collect_review_candidates(pred_center, raw_word_cands, max_items=4)
                     crc_flagged_spans += 1
                     if sev == "letter":
                         crc_flagged_letter_spans += 1
                     else:
                         crc_flagged_minor_spans += 1
                     line_crc_flagged = True
-                    word_review_meta.append((sev, round(eff_risk_b, 5), "B"))
+                    word_review_meta.append((sev, round(eff_risk_b, 5), "B", cands_b))
                 else:
                     word_review_meta.append(None)
                     if (
@@ -2444,7 +2465,7 @@ class OnnxCtcOpticalEngine:
                 crc_flagged_lines += 1
 
             joined_chunks: list[str] = []
-            raw_review_items: list[tuple[int, int, Literal["letter", "minor"], float, Literal["A", "B"]]] = []
+            raw_review_items: list[tuple[int, int, Literal["letter", "minor"], float, Literal["A", "B"], list[str]]] = []
             cursor_pos = 0
             for raw_w, r_meta in zip(pred_words, word_review_meta):
                 w_norm = unicodedata.normalize(self.meta.normalize_unicode, raw_w or "")
@@ -2457,7 +2478,7 @@ class OnnxCtcOpticalEngine:
                 joined_chunks.append(w_norm)
                 cursor_pos = e_off
                 if r_meta is not None:
-                    raw_review_items.append((s_off, e_off, r_meta[0], r_meta[1], r_meta[2]))
+                    raw_review_items.append((s_off, e_off, r_meta[0], r_meta[1], r_meta[2], r_meta[3]))
             raw_joined_text = " ".join(joined_chunks)
             line_text = unicodedata.normalize(self.meta.normalize_unicode, raw_joined_text)
             mean_conf = float(sum(span_confs) / len(span_confs)) if span_confs else 0.0
@@ -2485,7 +2506,7 @@ class OnnxCtcOpticalEngine:
             final_review_spans: list[ReviewSpan] = []
             if raw_review_items and line_text:
                 if line_text == raw_joined_text:
-                    for s_off, e_off, sev, r_val, strat in raw_review_items:
+                    for s_off, e_off, sev, r_val, strat, r_cands in raw_review_items:
                         s_c = max(0, min(len(line_text), s_off))
                         e_c = max(s_c, min(len(line_text), e_off))
                         if e_c > s_c:
@@ -2496,6 +2517,7 @@ class OnnxCtcOpticalEngine:
                                     severity=sev,
                                     risk=r_val,
                                     stratum=strat,
+                                    candidates=r_cands,
                                 )
                             )
                 else:
@@ -2512,7 +2534,7 @@ class OnnxCtcOpticalEngine:
                             t_len = j2 - j1
                             for k in range(s_len):
                                 c_map[i1 + k] = j1 + min(t_len - 1, (k * t_len) // max(1, s_len))
-                    for s_off, e_off, sev, r_val, strat in raw_review_items:
+                    for s_off, e_off, sev, r_val, strat, r_cands in raw_review_items:
                         mapped_pts = [
                             c_map[p]
                             for p in range(max(0, s_off), min(n_raw, e_off))
@@ -2530,6 +2552,7 @@ class OnnxCtcOpticalEngine:
                                     severity=sev,
                                     risk=r_val,
                                     stratum=strat,
+                                    candidates=r_cands,
                                 )
                             )
 

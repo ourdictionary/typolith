@@ -406,6 +406,11 @@ const RU = {
   reviewSpansMinorShort: "знаки",
   reviewSpansBadgeTitle:
     "Подсвеченные слова в строке: сомнения в буквах / только в диакритике и знаках",
+  reviewSuggestionsHeading: "Варианты по клику",
+  reviewKeepAsIs: "Оставить как есть",
+  reviewNoCandidates: "Альтернативных вариантов нет",
+  reviewApplyCandidateTitle: "Заменить слово на этот вариант в 1 клик",
+  reviewDismissTitle: "Снять пометку сомнительного слова",
   presetsSectionLabel: "Быстрые профили книги",
   presetsSectionHint: "В один клик настраивает профиль письма, верхний запас полигона и предобработку скана.",
   presetSynodalTitle: "Синодальная (XVIII–XX вв.)",
@@ -1272,6 +1277,11 @@ const EN: typeof RU = {
   reviewSpansMinorShort: "marks",
   reviewSpansBadgeTitle:
     "Highlighted words in this line: letter doubts / diacritic or punctuation doubts only",
+  reviewSuggestionsHeading: "1-click suggestions",
+  reviewKeepAsIs: "Keep as is",
+  reviewNoCandidates: "No alternative candidates",
+  reviewApplyCandidateTitle: "Replace highlighted word in 1 click",
+  reviewDismissTitle: "Dismiss uncertainty highlight",
   presetsSectionLabel: "Quick Book Presets",
   presetsSectionHint: "One-click setup for script profile, upper polygon padding, and scan preprocessing.",
   presetSynodalTitle: "Synodal Liturgical (18–20th c.)",

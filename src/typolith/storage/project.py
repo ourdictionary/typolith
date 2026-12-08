@@ -1086,6 +1086,7 @@ class TypolithProject:
         text: str | None = None,
         status: LineStatus | None = None,
         styles: list[ColorSpan] | None = None,
+        review_spans: list[ReviewSpan] | None = None,
     ):
         page = self.get_page(page_id)
         for region in page.regions:
@@ -1097,6 +1098,10 @@ class TypolithProject:
                         line.status = status
                     if styles is not None:
                         line.styles = styles
+                    if review_spans is not None:
+                        line.review_spans = review_spans
+                    elif status == "verified":
+                        line.review_spans = []
                     self.save_page(page)
                     return line
         raise KeyError(f"Line {line_id} not found on page {page_id}")
