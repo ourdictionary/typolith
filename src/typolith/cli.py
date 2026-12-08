@@ -80,8 +80,27 @@ def _cmd_init(args: argparse.Namespace) -> int:
 
 def _cmd_import(args: argparse.Namespace) -> int:
     proj = TypolithProject.open_project(Path(args.project))
-    src_path = Path(args.source)
-    if args.pagexml:
+    raw_src = str(args.source).strip()
+    is_remote_iiif = raw_src.lower().startswith(("http://", "https://"))
+    is_json_iiif = raw_src.lower().endswith(".json")
+    if args.iiif or is_remote_iiif or (is_json_iiif and not args.pagexml and not args.alto):
+        res = proj.import_iiif(
+            raw_src,
+            page_range=args.range,
+            max_pages=args.max_pages,
+            max_width=args.max_width,
+            split_spreads=args.split_spreads,
+            reading_direction="rtl" if args.rtl else "ltr",
+        )
+        print(
+            f"Imported {len(res['imported'])} IIIF {res['iiif_version']} page(s) "
+            f"({res['title']}) into {proj.root}: {res['imported']}"
+        )
+        return 0
+    src_path = Path(raw_src)
+    if args.alto:
+        pages = proj.import_alto_bundle(src_path, mark_verified=args.mark_verified)
+    elif args.pagexml:
         pages = proj.import_pagexml_bundle(src_path, mark_verified=args.mark_verified)
     else:
         pages = proj.import_source(
@@ -1452,9 +1471,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_init.set_defaults(func=_cmd_init)
 
-    p_imp = sub.add_parser("import", help="Import image(s), PAGE XML folder/ZIP (Kraken/Transkribus), PDF, or DjVu into project")
+    p_imp = sub.add_parser("import", help="Import image(s), PAGE/ALTO XML folder/ZIP, IIIF manifest, PDF, or DjVu into project")
     p_imp.add_argument("project", help="Existing Typolith project directory")
-    p_imp.add_argument("source", help="Image, image/PAGE XML folder, ZIP archive, PDF, or DjVu path")
+    p_imp.add_argument("source", help="Image, XML folder/ZIP, IIIF manifest URL/JSON, PDF, or DjVu path")
     p_imp.add_argument("--dpi", type=int, default=300, help="Rasterization DPI for PDF")
     p_imp.add_argument(
         "--pagexml",
@@ -1462,9 +1481,22 @@ def build_parser() -> argparse.ArgumentParser:
         help="Require PAGE XML + image bundle import (fail if no PAGE XML pairs found)",
     )
     p_imp.add_argument(
+        "--alto",
+        action="store_true",
+        help="Require ALTO XML + image bundle import (fail if no ALTO XML pairs found)",
+    )
+    p_imp.add_argument(
+        "--iiif",
+        action="store_true",
+        help="Import canvases from a IIIF Presentation API v2/v3 manifest URL or JSON file",
+    )
+    p_imp.add_argument("--range", default=None, help="1-based canvas range for IIIF import (e.g. '1-5,10')")
+    p_imp.add_argument("--max-pages", type=int, default=None, help="Maximum canvases to import from IIIF manifest")
+    p_imp.add_argument("--max-width", type=int, default=None, help="Optional IIIF Image API width parameter (e.g. 1600)")
+    p_imp.add_argument(
         "--mark-verified",
         action="store_true",
-        help="Mark imported non-empty PAGE XML lines as verified",
+        help="Mark imported non-empty PAGE/ALTO XML lines as verified",
     )
     p_imp.add_argument(
         "--split-spreads",

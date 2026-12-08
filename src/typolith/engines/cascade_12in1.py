@@ -1333,6 +1333,21 @@ class BookVisualPrototypeBank:
             return None
         return float(np.dot(proto, unit))
 
+    def pair_similarity(self, ch_a: str, ch_b: str) -> float | None:
+        """Return cosine similarity between learned character prototypes for ``ch_a`` and ``ch_b``."""
+        if (
+            self._counts.get(ch_a, 0) < self.min_count
+            or self._counts.get(ch_b, 0) < self.min_count
+            or ch_a not in self._sums
+            or ch_b not in self._sums
+        ):
+            return None
+        proto_a = self._l2_norm(self._sums[ch_a])
+        proto_b = self._l2_norm(self._sums[ch_b])
+        if proto_a.shape != proto_b.shape:
+            return None
+        return float(np.dot(proto_a, proto_b))
+
     def proto_delta(
         self,
         feat: np.ndarray,
@@ -1406,13 +1421,13 @@ def run_book_retro_pass(
             "proto_delta": None,
         }
         if proto_bank is not None and len(tok) == len(best):
-            deltas = [
-                d
+            sims = [
+                sim
                 for a, b in zip(tok, best)
-                if a != b and (d := proto_bank.similarity(b, np.zeros((1,), dtype=np.float32))) is not None
+                if a != b and (sim := proto_bank.pair_similarity(a, b)) is not None
             ]
-            if deltas:
-                item["proto_delta"] = round(float(deltas[0]), 4)
+            if sims:
+                item["proto_delta"] = round(float(sum(sims) / len(sims)), 4)
         proposals.append(item)
     return proposals
 

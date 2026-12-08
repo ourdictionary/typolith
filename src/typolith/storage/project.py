@@ -38,6 +38,8 @@ from typolith.ir.models import (
 
 if TYPE_CHECKING:
     from typolith.engines.base import OpenAIVLMConfig
+from typolith.storage.alto_import import is_alto_xml, read_alto_xml
+from typolith.storage.iiif import fetch_iiif_image_rgb, load_iiif_manifest
 from typolith.storage.index import ProjectIndex
 from typolith.storage.pagexml import read_page_xml, write_page_xml
 from typolith.storage.processing_log import (
@@ -385,6 +387,31 @@ class TypolithProject:
     def _register_images(self, img_path: Path) -> list[Page]:
         return [self._register_pil_image(rgb) for rgb in self._load_rgb_frames(img_path)]
 
+    def _register_pil_maybe_split(
+        self,
+        rgb: Image.Image,
+        *,
+        split_spreads: bool = False,
+        reading_direction: Literal["ltr", "rtl"] = "ltr",
+        min_aspect: float = 1.25,
+    ) -> list[Page]:
+        if split_spreads:
+            from typolith.engines.spread import detect_spread_gutter, split_spread_image
+
+            det = detect_spread_gutter(rgb, min_aspect=min_aspect)
+            if det.is_spread:
+                first_img, second_img, _ = split_spread_image(
+                    rgb,
+                    split_x=det.split_x,
+                    reading_direction=reading_direction,
+                    min_aspect=min_aspect,
+                )
+                return [
+                    self._register_pil_image(first_img),
+                    self._register_pil_image(second_img),
+                ]
+        return [self._register_pil_image(rgb)]
+
     def _register_image_maybe_split(
         self,
         img_path: Path,
@@ -394,23 +421,16 @@ class TypolithProject:
         min_aspect: float = 1.25,
     ) -> list[Page]:
         frames = self._load_rgb_frames(img_path)
-        if split_spreads:
-            from typolith.engines.spread import detect_spread_gutter, split_spread_image
         pages: list[Page] = []
         for rgb in frames:
-            if split_spreads:
-                det = detect_spread_gutter(rgb, min_aspect=min_aspect)
-                if det.is_spread:
-                    first_img, second_img, _ = split_spread_image(
-                        rgb,
-                        split_x=det.split_x,
-                        reading_direction=reading_direction,
-                        min_aspect=min_aspect,
-                    )
-                    pages.append(self._register_pil_image(first_img))
-                    pages.append(self._register_pil_image(second_img))
-                    continue
-            pages.append(self._register_pil_image(rgb))
+            pages.extend(
+                self._register_pil_maybe_split(
+                    rgb,
+                    split_spreads=split_spreads,
+                    reading_direction=reading_direction,
+                    min_aspect=min_aspect,
+                )
+            )
         return pages
 
     def import_source(
@@ -436,10 +456,11 @@ class TypolithProject:
                 for p in src.rglob("*.xml")
             )
             if has_candidate_xml:
-                try:
-                    return self.import_pagexml_bundle(src, mark_verified=mark_verified)
-                except ValueError:
-                    pass
+                for xml_importer in (self.import_pagexml_bundle, self.import_alto_bundle):
+                    try:
+                        return xml_importer(src, mark_verified=mark_verified)
+                    except ValueError:
+                        pass
             for child in sorted(src.iterdir(), key=lambda p: _natural_sort_key(p.name)):
                 if child.is_file() and child.suffix.lower() in _IMAGE_EXTS:
                     imported.extend(
@@ -462,11 +483,21 @@ class TypolithProject:
             )
             return imported
 
+        if suffix == ".json":
+            res = self.import_iiif(
+                src,
+                split_spreads=split_spreads,
+                reading_direction=reading_direction,
+            )
+            return [self.get_page(pid) for pid in res["imported"]]
+
         if suffix == ".zip":
-            try:
-                return self.import_pagexml_bundle(src, mark_verified=mark_verified)
-            except ValueError:
-                with tempfile.TemporaryDirectory() as td:
+            for xml_importer in (self.import_pagexml_bundle, self.import_alto_bundle):
+                try:
+                    return xml_importer(src, mark_verified=mark_verified)
+                except ValueError:
+                    pass
+            with tempfile.TemporaryDirectory() as td:
                     td_path = Path(td)
                     _extract_zip_safely(src, td_path)
                     for img_p in sorted(
@@ -486,9 +517,9 @@ class TypolithProject:
                                     reading_direction=reading_direction,
                                 )
                             )
-                if not imported:
-                    raise ValueError(f"No images or PAGE XML pairs found in ZIP archive: {src}")
-                return imported
+            if not imported:
+                raise ValueError(f"No images or XML pairs found in ZIP archive: {src}")
+            return imported
 
         if suffix == ".pdf":
             with tempfile.TemporaryDirectory() as td:
@@ -2941,8 +2972,15 @@ class TypolithProject:
             "stats": self.index.get_stats(),
         }
 
-    def import_pagexml_bundle(self, source: Path, mark_verified: bool = False) -> list[Page]:
-        """Import a folder or ZIP containing page images and matching PAGE XML files (e.g. Transkribus export)."""
+    def _import_xml_image_bundle(
+        self,
+        source: Path,
+        *,
+        format_label: str,
+        parse_fn: Callable[[Path], Page],
+        mark_verified: bool = False,
+    ) -> list[Page]:
+        """Import a folder or ZIP containing page images and matching PAGE XML or ALTO XML files."""
         src = Path(source).resolve()
         if not src.exists():
             raise FileNotFoundError(f"Bundle source not found: {src}")
@@ -2978,12 +3016,12 @@ class TypolithProject:
                     xml_files.append(p)
 
             if not xml_files:
-                raise ValueError("No PAGE XML files found in bundle")
+                raise ValueError(f"No {format_label} files found in bundle")
 
             imported: list[Page] = []
             for xml_path in xml_files:
                 try:
-                    parsed = read_page_xml(xml_path)
+                    parsed = parse_fn(xml_path)
                 except Exception:
                     continue
                 raw_img = (parsed.image_filename or "").replace("\\", "/")
@@ -3003,12 +3041,13 @@ class TypolithProject:
                     or images_by_lower_stem.get(img_unquoted_stem.lower())
                     or images_by_stem.get(xml_path.stem)
                     or images_by_lower_stem.get(xml_path.stem.lower())
+                    or (images_by_stem.get(xml_path.stem[:-5]) if xml_path.stem.lower().endswith(".alto") else None)
+                    or (images_by_lower_stem.get(xml_path.stem[:-5].lower()) if xml_path.stem.lower().endswith(".alto") else None)
                 )
                 if img_cand is None:
                     continue
 
                 page = self._register_image(img_cand)
-                # Remap parsed regions/lines onto canonical page id and dimensions
                 re_idx = 1
                 for region in parsed.regions:
                     for line in region.lines:
@@ -3032,8 +3071,124 @@ class TypolithProject:
                 imported.append(self.save_page(page))
 
             if not imported:
-                raise ValueError("No matching (image + PAGE XML) page pairs found in bundle")
+                raise ValueError(f"No matching (image + {format_label}) page pairs found in bundle")
             return imported
+
+    def import_pagexml_bundle(self, source: Path, mark_verified: bool = False) -> list[Page]:
+        """Import a folder or ZIP containing page images and matching PAGE XML files (e.g. Transkribus export)."""
+        def _parse_pagexml(p: Path) -> Page:
+            if is_alto_xml(p):
+                raise ValueError("ALTO XML file should be handled by import_alto_bundle")
+            return read_page_xml(p)
+
+        return self._import_xml_image_bundle(
+            source,
+            format_label="PAGE XML",
+            parse_fn=_parse_pagexml,
+            mark_verified=mark_verified,
+        )
+
+    def import_alto_bundle(self, source: Path, mark_verified: bool = False) -> list[Page]:
+        """Import a folder or ZIP containing page images and matching ALTO XML files."""
+        def _parse_alto(p: Path) -> Page:
+            if not is_alto_xml(p):
+                raise ValueError("Not an ALTO XML file")
+            return read_alto_xml(p)
+
+        return self._import_xml_image_bundle(
+            source,
+            format_label="ALTO XML",
+            parse_fn=_parse_alto,
+            mark_verified=mark_verified,
+        )
+
+    def import_iiif(
+        self,
+        source: str | Path,
+        *,
+        page_range: str | None = None,
+        max_pages: int | None = None,
+        max_width: int | None = None,
+        split_spreads: bool = False,
+        reading_direction: Literal["ltr", "rtl"] = "ltr",
+        timeout_s: float = 30.0,
+        transport: Any = None,
+    ) -> dict[str, Any]:
+        """Import canvases from a IIIF Presentation API v2 or v3 manifest."""
+        import httpx
+
+        t0 = time.perf_counter()
+        info, base_dir = load_iiif_manifest(
+            source,
+            max_width=max_width,
+            timeout_s=timeout_s,
+            transport=transport,
+        )
+        total_canvases = len(info.canvases)
+        if page_range and page_range.strip():
+            idxs = parse_page_range(page_range.strip(), total_canvases)
+            selected = [info.canvases[i] for i in idxs]
+        else:
+            selected = list(info.canvases)
+        if max_pages is not None and max_pages > 0:
+            selected = selected[: int(max_pages)]
+        if not selected:
+            raise ValueError("No IIIF canvases selected for import")
+
+        imported: list[Page] = []
+        skipped: list[dict[str, str]] = []
+        last_http_err: Exception | None = None
+
+        timeout = httpx.Timeout(connect=15.0, read=timeout_s, write=15.0, pool=15.0)
+        client_kwargs: dict[str, Any] = {"follow_redirects": True, "timeout": timeout}
+        if transport is not None:
+            client_kwargs["transport"] = transport
+
+        with httpx.Client(**client_kwargs) as client:
+            for canvas in selected:
+                try:
+                    rgb = fetch_iiif_image_rgb(canvas.image_url, base_dir=base_dir, client=client)
+                except (httpx.HTTPError, OSError) as exc:
+                    last_http_err = exc
+                    skipped.append({"canvas_id": canvas.canvas_id, "error": str(exc)})
+                    continue
+                pages_created = self._register_pil_maybe_split(
+                    rgb,
+                    split_spreads=split_spreads,
+                    reading_direction=reading_direction,
+                )
+                imported.extend(pages_created)
+
+        if not imported:
+            if last_http_err is not None:
+                raise last_http_err
+            raise ValueError("No pages could be imported from IIIF manifest")
+
+        imported_ids = [p.id for p in imported]
+        append_processing_log(
+            self.root,
+            make_log_entry(
+                operation="import",
+                engine=f"iiif-{info.version}",
+                elapsed_sec=time.perf_counter() - t0,
+                page_ids=imported_ids,
+                details={
+                    "title": info.title,
+                    "total_canvases": total_canvases,
+                    "selected_canvases": len(selected),
+                    "max_width": max_width,
+                    "skipped_count": len(skipped),
+                },
+            ),
+        )
+        return {
+            "title": info.title,
+            "iiif_version": info.version,
+            "total_canvases": total_canvases,
+            "selected_canvases": len(selected),
+            "imported": imported_ids,
+            "skipped": skipped,
+        }
 
     def import_uploaded_files(
         self,
@@ -3064,7 +3219,14 @@ class TypolithProject:
             )
             zip_files = [p for p in saved if p.suffix.lower() == ".zip"]
             if has_xml:
-                return self.import_pagexml_bundle(td_path, mark_verified=mark_verified)
+                last_val_err: ValueError | None = None
+                for xml_importer in (self.import_pagexml_bundle, self.import_alto_bundle):
+                    try:
+                        return xml_importer(td_path, mark_verified=mark_verified)
+                    except ValueError as exc:
+                        last_val_err = exc
+                if last_val_err is not None:
+                    raise last_val_err
 
             imported: list[Page] = []
             for zf_path in zip_files:

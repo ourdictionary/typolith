@@ -14,6 +14,7 @@ import zipfile
 from pathlib import Path
 from typing import Literal
 
+import httpx
 from fastapi import FastAPI, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
@@ -172,6 +173,15 @@ class ReplaceRequest(BaseModel):
 class ImportRequest(BaseModel):
     source_path: str
     dpi: int = 300
+    split_spreads: bool = False
+    reading_direction: Literal["ltr", "rtl"] = "ltr"
+
+
+class ImportIIIFRequest(BaseModel):
+    source: str
+    page_range: str | None = None
+    max_pages: int | None = Field(default=None, ge=1)
+    max_width: int | None = Field(default=None, ge=1)
     split_spreads: bool = False
     reading_direction: Literal["ltr", "rtl"] = "ltr"
 
@@ -2369,6 +2379,27 @@ def create_app(
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=_exc_message(exc)) from exc
         return {"imported": [p.id for p in pages], "stats": proj.index.get_stats()}
+
+    @app.post("/api/import-iiif")
+    async def import_iiif_manifest(body: ImportIIIFRequest) -> dict:
+        proj = _project()
+        try:
+            res = await run_in_threadpool(
+                proj.import_iiif,
+                body.source,
+                page_range=body.page_range,
+                max_pages=body.max_pages,
+                max_width=body.max_width,
+                split_spreads=body.split_spreads,
+                reading_direction=body.reading_direction,
+            )
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=_exc_message(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=_exc_message(exc)) from exc
+        except httpx.HTTPError as exc:
+            raise HTTPException(status_code=502, detail=_exc_message(exc)) from exc
+        return {**res, "stats": proj.index.get_stats()}
 
     @app.post("/api/upload")
     async def upload_files(
