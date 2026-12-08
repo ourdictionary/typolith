@@ -2,48 +2,76 @@
   "version": "2",
   "models": [
     {
-      "id": "hsbm-v2",
-      "title": "Historical Belarusian & Archival Dictionaries (HSBM v2.2, 64px RGB)",
-      "title_ru": "Исторические словари и старобелорусский (ГСБМ v2.2, 64px RGB)",
-      "tagline": "Flagship 16.2 MB ONNX model for HSBM dictionaries: 0.55% CER overall (0.45% letters), ~0.85 s/page on Mac CoreML or ~1.80 s/page INT8 CPU.",
-      "tagline_ru": "Флагманская лёгкая 64px RGB ONNX-модель для ГСБМ и исторических словарей: 0,55% ошибок (0,45% без диакритики) и ~0,85 с/стр. на Mac CoreML.",
-      "description": "64px RGB hybrid ConvNeXt+SVTR+Conformer optical architecture (stride=2). Covers modern Belarusian, Old Belarusian / Church Slavonic with titlos and superscripts, Polish-Latin citations, letter-spaced words, and all-caps headings.",
-      "description_ru": "Цветная архитектура 64 px RGB: уверенно читает старобелорусскую и церковнославянскую кириллицу с титлами и выносными, современный белорусский текст, польско-латинские цитаты, разрядку и прописные заголовки.",
+      "id": "hsbm",
+      "title": "Historical Belarusian & Archival Dictionaries (HSBM v3)",
+      "title_ru": "Исторические словари и старобелорусский (ГСБМ v3)",
+      "tagline": "Compact 36.25 MB local ONNX package: 0.47% CER overall (0.42% letters), 83.9% exact lines, ~2.38 s/page on CPU.",
+      "tagline_ru": "Компактный локальный ONNX-пакет (36,25 МБ): 0,47% ошибок всего (0,42% по буквам), 83,9% точных строк, ~2,38 с/стр. на CPU.",
+      "description": "Portable local ONNX recognition package for the Historical Dictionary of the Belarusian Language (HSBM) and multilingual Eastern European archival dictionaries. Recognizes Old Belarusian, Church Slavonic with titlos and superscripts, modern Belarusian, and Polish-Latin citations with word-level confidence highlighting and inline typographic styles.",
+      "description_ru": "Портативный локальный ONNX-пакет для ГСБМ и исторических словарей: читает старобелорусскую и церковнославянскую кириллицу с титлами и выносными, современный белорусский текст и польско-латинские цитаты, подсвечивает сомнительные слова и сохраняет типографику.",
       "script_profile": "belarusian-hist",
-      "format": "onnx",
+      "format": "typolith-pack",
       "status": "available",
       "recommended": true,
       "raise_top_px": 36,
-      "size_mb": 16.2,
+      "size_mb": 36.25,
       "license": "CC BY-NC-SA 4.0",
-      "source_url": "https://huggingface.co/Typolith/hsbm-v2",
-      "local_filename": "hsbm_v2.onnx",
+      "source_url": "https://huggingface.co/Typolith/hsbm",
+      "local_filename": "hsbm.onnx",
       "files": [
         {
-          "filename": "hsbm_v2.onnx",
+          "filename": "hsbm.typolith-pack",
           "mirrors": [
-            "https://huggingface.co/Typolith/hsbm-v2/resolve/main/hsbm_v2.onnx"
+            "https://huggingface.co/Typolith/hsbm/resolve/main/hsbm.typolith-pack"
           ],
-          "sha256": "b08075fb5e12347e032f2380dbfc9877e55442b8f7f04688a5c9aa8200137b26",
-          "size_bytes": 16975641
-        },
-        {
-          "filename": "hsbm_v2.typolith-model.json",
-          "mirrors": [
-            "https://huggingface.co/Typolith/hsbm-v2/resolve/main/hsbm_v2.typolith-model.json"
-          ],
-          "sha256": "c46851f930488797edf7c30b518511d5ff8d8c16d22c5070c73a3af4b719b0c1",
-          "size_bytes": 2346
+          "sha256": "f049da777b9b47a855fe855e7272fc55b6f1e34563546925c685e812da5e5bba",
+          "size_bytes": 38006893
         }
       ],
       "metrics": {
-        "cer_label": "0.55% CER overall (0.45% letters), 79.7% exact lines, 0.53% preface",
-        "cer_label_ru": "0,55% ошибок всего (0,45% без диакритики), 79,7% точных строк, 0,53% предисловие",
-        "speed_label": "Mac CoreML pipelined ~0.85 s/page full (~19–20 ms/line), INT8 CPU ~1.80 s/page",
-        "speed_label_ru": "Mac CoreML (конвейер) ~0,85 с/стр. целиком (~19–20 мс/строка), INT8 CPU ~1,80 с/стр."
+        "cer_label": "0.47% CER overall (0.42% letters), 83.9% exact lines",
+        "cer_label_ru": "0,47% ошибок всего (0,42% по буквам), 83,9% точных строк",
+        "speed_label": "CPU ~2.38 s/page (~85 ms/line)",
+        "speed_label_ru": "CPU ~2,38 с/стр. (~85 мс/строка)"
       },
       "notes": "Recommended raise_top_px >= 36 for 300 dpi dictionary scans with dense baselines.",
       "notes_ru": "Для 300 dpi плотных словарей оптимальный запас полигона raise_top_px = 36 px."
+    },
+    {
+      "id": "cu-synodal",
+      "title": "Church Slavonic Synodal Print (XVIII–XXI c.)",
+      "title_ru": "Церковнославянская синодальная печать (XVIII–XXI вв.)",
+      "tagline": "Compact 38.55 MB local ONNX package: 0.52% CER overall (0.47% letters), 88.9% exact lines, ~1.47 s/page on CPU.",
+      "tagline_ru": "Компактный локальный ONNX-пакет (38,55 МБ): 0,52% ошибок всего (0,47% по буквам), 88,9% точных строк, ~1,47 с/стр. на CPU.",
+      "description": "Portable local ONNX recognition package for Synodal-era and modern Church Slavonic printed books. Handles full Church Slavonic orthography with titlos, breathings, accents, superscripts, and liturgical punctuation, with word-level confidence highlighting and inline typographic styles.",
+      "description_ru": "Портативный локальный ONNX-пакет для синодальных и современных церковнославянских печатных изданий: читает титла, надстрочные знаки, ударения и выносные буквы, подсвечивает сомнительные слова и сохраняет типографику.",
+      "script_profile": "cu-synodal",
+      "format": "typolith-pack",
+      "status": "available",
+      "recommended": true,
+      "raise_top_px": 52,
+      "size_mb": 38.55,
+      "license": "CC BY-NC-SA 4.0",
+      "source_url": "https://huggingface.co/Typolith/cu-synodal",
+      "local_filename": "cu_synodal.onnx",
+      "files": [
+        {
+          "filename": "cu_synodal.typolith-pack",
+          "mirrors": [
+            "https://huggingface.co/Typolith/cu-synodal/resolve/main/cu_synodal.typolith-pack"
+          ],
+          "sha256": "e9fcd97ea3dc36b52f3e1a7c202cdacd2bcc29e8592dae8a48ee560eba48f08a",
+          "size_bytes": 40419481
+        }
+      ],
+      "metrics": {
+        "cer_label": "0.52% CER overall (0.47% letters), 88.9% exact lines",
+        "cer_label_ru": "0,52% ошибок всего (0,47% по буквам), 88,9% точных строк",
+        "speed_label": "CPU ~1.47 s/page (~53 ms/line)",
+        "speed_label_ru": "CPU ~1,47 с/стр. (~53 мс/строка)"
+      },
+      "notes": "Recommended raise_top_px >= 52 for Church Slavonic prints with tall superscripts and titlos.",
+      "notes_ru": "Для церковнославянской печати с высокими титлами и выносными рекомендуется raise_top_px = 52 px."
     }
   ]
 }

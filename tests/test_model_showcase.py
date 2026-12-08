@@ -411,7 +411,23 @@ def test_load_model_registry_falls_back_to_bundled_assets(tmp_path: Path) -> Non
     empty_proj = tmp_path / "proj_models"
     empty_repo = tmp_path / "repo_models"
     reg = load_model_registry(empty_proj, empty_repo, [])
-    assert any(m.id == "hsbm-v2" for m in reg.models)
+    ids = {m.id for m in reg.models}
+    assert {"hsbm", "cu-synodal"}.issubset(ids)
+    assert "hsbm-v2" not in ids
+    for m in reg.models:
+        assert m.format == "typolith-pack"
+        assert m.downloadable is True
+        assert len(m.files) == 1
+        assert len(m.files[0].sha256) == 64
+        assert all(url.startswith("https://huggingface.co/Typolith/") for url in m.files[0].mirrors)
+
+    repo_root = Path(__file__).resolve().parents[1]
+    repo_reg_raw = json.loads((repo_root / "models" / "registry.json").read_text(encoding="utf-8"))
+    assets_reg_raw = json.loads(
+        (repo_root / "src" / "typolith" / "assets" / "registry.json").read_text(encoding="utf-8")
+    )
+    assert repo_reg_raw == assets_reg_raw
+
     no_fallback = load_model_registry(empty_proj, empty_repo, [], fallback_bundled=False)
     assert no_fallback.models == []
 
@@ -583,4 +599,44 @@ def test_install_12in1_typolith_pack_from_catalog(tmp_path: Path) -> None:
     by_id = {m["id"]: m for m in engines["registry"]["models"]}
     assert by_id["demo-12in1"]["installed"] is True
     assert by_id["demo-12in1"]["installed_path"] == job["installed_path"]
+
+
+def test_bundled_registry_matches_installed_packs_and_hides_companions(tmp_path: Path) -> None:
+    proj_dir = tmp_path / "proj_bundled"
+    shared_dir = tmp_path / "shared_bundled"
+    shared_dir.mkdir(parents=True, exist_ok=True)
+    TypolithProject.create_project(proj_dir, name="Bundled Pack Test", script_profile="belarusian-hist")
+
+    repo_registry = Path(__file__).resolve().parents[1] / "models" / "registry.json"
+    (shared_dir / "registry.json").write_text(
+        repo_registry.read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+
+    for stem in ("hsbm", "cu_synodal"):
+        (shared_dir / f"{stem}.onnx").write_bytes(b"ONNX")
+        for suffix in (
+            ".int8.onnx",
+            ".student_bigru.onnx",
+            ".student_bigru.int8.onnx",
+            ".skeptic_conv.onnx",
+            ".skeptic_conv.int8.onnx",
+            ".aed.onnx",
+            ".aed.int8.onnx",
+        ):
+            (shared_dir / f"{stem}{suffix}").write_bytes(b"COMPANION")
+
+    client = TestClient(create_app(project_dir=proj_dir, shared_models_dir=shared_dir))
+    res = client.get("/api/engines")
+    assert res.status_code == 200
+    payload = res.json()
+
+    local_names = sorted(Path(p).name for p in payload["local_models"])
+    assert local_names == ["cu_synodal.onnx", "hsbm.onnx"]
+
+    by_id = {m["id"]: m for m in payload["registry"]["models"]}
+    assert by_id["hsbm"]["installed"] is True
+    assert by_id["hsbm"]["installed_path"] == str((shared_dir / "hsbm.onnx").resolve())
+    assert by_id["cu-synodal"]["installed"] is True
+    assert by_id["cu-synodal"]["installed_path"] == str((shared_dir / "cu_synodal.onnx").resolve())
 

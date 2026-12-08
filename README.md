@@ -3,7 +3,7 @@
 [![License: AGPL-3.0](https://img.shields.io/badge/License-AGPL--3.0-blue.svg)](LICENSE)
 [![Models: CC BY-NC-SA 4.0](https://img.shields.io/badge/Models-CC%20BY--NC--SA%204.0-teal.svg)](MODELS_LICENSE.md)
 [![Python 3.11–3.13](https://img.shields.io/badge/Python-3.11%E2%80%933.13-3776AB.svg)](pyproject.toml)
-[![Hugging Face](https://img.shields.io/badge/Hugging%20Face-Typolith%2Fhsbm--v2-FFD21E.svg)](https://huggingface.co/Typolith/hsbm-v2)
+[![Hugging Face](https://img.shields.io/badge/Hugging%20Face-Typolith-FFD21E.svg)](https://huggingface.co/Typolith)
 
 Compact open-source (`AGPL-3.0`) local OCR/HTR studio and batch pipeline for historical, Church Slavonic, Old Belarusian, pre-1918 Cyrillic, and polytonic Greek books and dictionaries. Built for 100% local and portable archival workflows — no Docker, PostgreSQL, or cloud lock-in required.
 
@@ -27,7 +27,8 @@ Core layout, style, and scan-restoration models ship directly inside the Python 
 | **Typolith-Layout v3** | `11.7 MB` ONNX | Bundled (`MobileNetV3-Large FPN`) | Baseline, body/start/end channels, adaptive `roof_up`/`desc_down` geometry, and 12 semantic region classes (`paragraph`, `heading`, `header`, `page-number`, `marginalia`, `footnote`, `drop-capital`, `ornament`, `table`, `separator`, `rubric`, `page_frame`). Fallback: `Typolith-Layout v2` (`5.2 MB`). |
 | **Typolith-Style v2** | `2.3 MB` ONNX | Bundled | Line-level formatting (`bold`, `italic`, `spaced`, `rubric`, `superscript`) and inline script routing (`cu`, `ru`, `el`, `la`) with `99.5%` script accuracy on real lines (`99.2%` macro span F1 on validation). |
 | **Typolith-Restore v2** | `3.0 MB` ONNX | Bundled (opt-in, `NAFNet-Lite`) | Scan restoration for bleed-through, shadows, and creases while preserving cinnabar rubrication (`39.1 dB` clean-identity PSNR). |
-| **[`HSBM v2.2`](https://huggingface.co/Typolith/hsbm-v2)** | `16.2 MB` ONNX | 1-click download (`Typolith/hsbm-v2`) | Historical Belarusian & archival dictionaries (`belarusian-hist`): **`0.55% CER`** overall (`0.45%` letters), **`79.7%`** exact lines, `0.53%` preface; `~0.85 s/page` on Mac CoreML or `~1.80 s/page` INT8 CPU. |
+| **[`HSBM v3`](https://huggingface.co/Typolith/hsbm)** | `36.25 MB` `.typolith-pack` | 1-click download (`Typolith/hsbm`) | Historical Belarusian & archival dictionaries (`belarusian-hist`): **`0.47% CER`** overall (`0.42%` letters), **`83.9%`** exact lines, word-level uncertainty highlighting & inline styles; `~2.38 s/page` on CPU. |
+| **[`Church Slavonic Synodal`](https://huggingface.co/Typolith/cu-synodal)** | `38.55 MB` `.typolith-pack` | 1-click download (`Typolith/cu-synodal`) | Synodal & modern Church Slavonic prints (`cu-synodal`): **`0.52% CER`** overall (`0.47%` letters), **`88.9%`** exact lines, word-level uncertainty highlighting & inline styles; `~1.47 s/page` on CPU. |
 
 ## Core Capabilities
 
@@ -78,20 +79,20 @@ typolith segment ./my-book --raise-top 36 --device auto
 typolith segment ./my-book --backend eynollah --device cpu
 
 # 2. Run optical CTC recognition via ONNX Runtime (.onnx + .typolith-model.json) or Kraken weights
-typolith ocr ./my-book --model ./models/hsbm_v2.onnx --device auto
+typolith ocr ./my-book --model ./models/hsbm.onnx --device auto
 
 # Inspect per-page provenance (models, active hardware, timings)
 typolith history ./my-book
 
 # Extract a standalone component from a 12-in-1 pack or run outside Typolith
-typolith extract-model ./models/hsbm_v2.onnx --component teacher --out ./export/hsbm_teacher.onnx
-python examples/standalone_ocr.py --model ./models/hsbm_v2.onnx --device cpu --pagexml page/p0001.xml --image pages/p0001.png --out page/p0001_ocr.xml
+typolith extract-model ./models/hsbm.onnx --component teacher --out ./export/hsbm_teacher.onnx
+python examples/standalone_ocr.py --model ./models/hsbm.onnx --device cpu --pagexml page/p0001.xml --image pages/p0001.png --out page/p0001_ocr.xml
 
 # Optional: quantize FP32 ONNX weights to INT8/UINT8 for faster pure-CPU execution
-typolith quantize-onnx ./models/hsbm_v2.onnx
+typolith quantize-onnx ./models/hsbm.onnx
 
 # 3. Manage portable .typolith-pack bundles
-typolith pack install ./hsbm_v2.typolith-pack
+typolith pack install ./hsbm.typolith-pack
 typolith pack list
 
 # 4. Multi-model verification, QA & book-wide quality audit
@@ -110,7 +111,7 @@ typolith export ./my-book --format alto --out ./exports/alto.zip
 typolith export ./my-book --format train-bundle --out ./exports/typolith-train-bundle.zip
 
 # 6. Headless batch pipeline, honest CER evaluation & collaborative quire workflow
-typolith batch ./my-book --source ./scans/ --model ./models/hsbm_v2.onnx --export-pdf ./book.pdf
+typolith batch ./my-book --source ./scans/ --model ./models/hsbm.onnx --export-pdf ./book.pdf
 typolith eval ./refs.tsv ./preds.tsv
 typolith quire-split ./my-book ./quires/
 typolith quire-merge ./my-book ./quires/quire_01/
