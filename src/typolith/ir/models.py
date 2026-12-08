@@ -12,6 +12,8 @@ LineStatus = Literal["ok", "low_conf", "disagree", "verified"]
 PageStatus = Literal["new", "segmented", "ocr", "verified"]
 HypothesisSource = Literal["active", "optical", "optical_alt", "vlm", "manual"]
 LexicalEditSource = Literal["lexicon", "doc_prior", "lm"]
+ReviewSpanSeverity = Literal["letter", "minor"]
+ReviewStrictness = Literal["strict", "standard", "fast"]
 RegionType = Literal[
     "paragraph",
     "heading",
@@ -63,6 +65,16 @@ class LexicalEdit(BaseModel):
     score_gain: float = 0.0
 
 
+class ReviewSpan(BaseModel):
+    """Word-level uncertain or disputed span flagged for proofreading."""
+
+    offset: int = Field(ge=0)
+    length: int = Field(gt=0)
+    severity: ReviewSpanSeverity = "letter"
+    risk: float = Field(default=0.0, ge=0.0)
+    stratum: Literal["A", "B"] = "A"
+
+
 class TextLine(BaseModel):
     """Single physical line with geometry, active text, hypotheses, and inline styles."""
 
@@ -77,6 +89,7 @@ class TextLine(BaseModel):
     hypotheses: list[Hypothesis] = Field(default_factory=list)
     styles: list[ColorSpan] = Field(default_factory=list)
     lexical_edits: list[LexicalEdit] = Field(default_factory=list)
+    review_spans: list[ReviewSpan] = Field(default_factory=list)
     char_positions: list[float] | None = None
 
     @field_validator("text")

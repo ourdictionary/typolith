@@ -23,6 +23,7 @@ from typolith.ir.models import (
     PageStatus,
     Point,
     RegionType,
+    ReviewSpan,
     TextLine,
     TextRegion,
 )
@@ -61,6 +62,8 @@ _PAGEXML_TEXT_TYPES: frozenset[str] = frozenset(
 )
 _VALID_SPAN_KINDS: set[str] = {"rubric", "bold", "italic", "cs", "spaced", "greek", "latin", "superscript"}
 _VALID_LEXICAL_EDIT_SOURCES: set[str] = {"lexicon", "doc_prior", "lm"}
+_VALID_REVIEW_SEVERITIES: set[str] = {"letter", "minor"}
+_VALID_REVIEW_STRATA: set[str] = {"A", "B"}
 
 
 _ILLEGAL_XML_CHARS_RE = re.compile(r"[\x00-\x08\x0B\x0C\x0E-\x1F\x7F-\x84\x86-\x9F]")
@@ -211,6 +214,19 @@ def _encode_line_custom(line: TextLine) -> str:
                     "src": edit.source,
                     "vdelta": f"{float(edit.visual_delta):.4f}",
                     "gain": f"{float(edit.score_gain):.4f}",
+                },
+            )
+        )
+    for rspan in line.review_spans:
+        blocks.append(
+            (
+                "typolith_review_span",
+                {
+                    "offset": str(rspan.offset),
+                    "length": str(rspan.length),
+                    "sev": rspan.severity,
+                    "risk": f"{float(rspan.risk):.4f}",
+                    "stratum": rspan.stratum,
                 },
             )
         )
@@ -408,6 +424,7 @@ def read_page_xml(path: Path, page_id: str | None = None, index: int = 0) -> Pag
             parsed_char_pos: list[float] | None = None
             styles: list[ColorSpan] = []
             lexical_edits: list[LexicalEdit] = []
+            review_spans: list[ReviewSpan] = []
 
             for name, kv in _parse_custom_attr(tl_el.get("custom")):
                 if name == "readingOrder" and "index" in kv:
@@ -495,6 +512,29 @@ def read_page_xml(path: Path, page_id: str | None = None, index: int = 0) -> Pag
                             )
                     except (TypeError, ValueError):
                         pass
+                elif name == "typolith_review_span":
+                    try:
+                        rs_offset = int(kv.get("offset", "-1"))
+                        rs_length = int(kv.get("length", "0"))
+                        rs_sev = kv.get("sev", "letter")
+                        if rs_sev not in _VALID_REVIEW_SEVERITIES:
+                            rs_sev = "letter"
+                        rs_risk = max(0.0, float(kv.get("risk", "0.0")))
+                        rs_stratum = kv.get("stratum", "A")
+                        if rs_stratum not in _VALID_REVIEW_STRATA:
+                            rs_stratum = "A"
+                        if rs_offset >= 0 and rs_length > 0:
+                            review_spans.append(
+                                ReviewSpan(
+                                    offset=rs_offset,
+                                    length=rs_length,
+                                    severity=rs_sev,  # type: ignore[arg-type]
+                                    risk=rs_risk,
+                                    stratum=rs_stratum,  # type: ignore[arg-type]
+                                )
+                            )
+                    except (TypeError, ValueError):
+                        pass
 
             coords_el = tl_el.find("{*}Coords")
             poly = _decode_points(coords_el.get("points") if coords_el is not None else None)
@@ -569,6 +609,7 @@ def read_page_xml(path: Path, page_id: str | None = None, index: int = 0) -> Pag
                     hypotheses=hyps,
                     styles=styles,
                     lexical_edits=lexical_edits,
+                    review_spans=review_spans,
                     char_positions=valid_char_pos,
                 )
             )

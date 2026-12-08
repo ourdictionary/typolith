@@ -20,6 +20,7 @@ import os
 import re
 import unicodedata
 from collections import Counter, defaultdict
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, Literal
 
@@ -615,6 +616,32 @@ TIER0_MIN_CHAR_CONF: float = 0.97
 TIER0_MAX_BLANK_AMB: float = 0.20
 TIER0_MIN_MARGIN: float = 4.0
 
+REVIEW_STRICTNESS_TARGETS: dict[str, float] = {
+    "strict": 0.05,
+    "publishing": 0.05,
+    "standard": 0.10,
+    "fast": 0.15,
+    "relaxed": 0.15,
+}
+
+
+def resolve_review_target_cer(
+    strictness: str | float | None,
+    default_target: float = 0.10,
+) -> float:
+    """Resolve a user-facing strictness preset or numeric target CER percentage."""
+    if strictness is None:
+        return float(default_target)
+    if isinstance(strictness, (int, float)):
+        return max(0.01, min(2.0, float(strictness)))
+    raw = str(strictness).strip().lower()
+    if raw in REVIEW_STRICTNESS_TARGETS:
+        return float(REVIEW_STRICTNESS_TARGETS[raw])
+    try:
+        return max(0.01, min(2.0, float(raw)))
+    except ValueError:
+        return float(default_target)
+
 
 def is_tier0_student_confident(
     stu_dec: dict[str, Any],
@@ -796,6 +823,153 @@ def extract_center_span(
                     break
 
     return " ".join(t for t in out_toks if t)
+
+
+_REVIEW_PUNCT_STRIP = ".,;:!?()[]«»\"'’—–-·•"
+
+
+def _base_alnum_skeleton(text: str) -> str:
+    return "".join(
+        ch
+        for ch in unicodedata.normalize("NFD", text or "")
+        if unicodedata.category(ch)[0] in ("L", "N")
+    )
+
+
+def extract_center_char_metrics(
+    tea_dec: dict[str, Any],
+    center_text: str,
+) -> tuple[float, float, list[float], list[float], str]:
+    """Slice per-character confidences and margins strictly to the center word span."""
+    full_text = str(tea_dec.get("text") or "")
+    confs = [float(x) for x in (tea_dec.get("char_confs") or [])]
+    margins = [float(x) for x in (tea_dec.get("char_margins") or [])]
+    fallback_cc = float(tea_dec.get("min_char_conf", 0.0))
+    fallback_m12 = float(min(margins)) if margins else 0.0
+
+    target = _norm_nfc(center_text).strip()
+    if not full_text or len(confs) != len(full_text) or not target:
+        return fallback_cc, fallback_m12, confs, margins, full_text
+
+    mid = len(full_text) / 2.0
+    ws = word_spans(full_text)
+    has_margins = len(margins) == len(full_text)
+
+    def _slice(s: int, e: int) -> tuple[float, float, list[float], list[float], str]:
+        sub_c = confs[s:e]
+        sub_m = margins[s:e] if has_margins else margins
+        min_c = float(min(sub_c)) if sub_c else fallback_cc
+        min_m = float(min(sub_m)) if sub_m else fallback_m12
+        return min_c, min_m, sub_c, sub_m, full_text[s:e]
+
+    # Step A: exact NFC word match closest to window midpoint.
+    exact_ws = [(s, e) for w, s, e in ws if _norm_nfc(w) == target]
+    if exact_ws:
+        s, e = min(exact_ws, key=lambda item: abs(((item[0] + item[1]) * 0.5) - mid))
+        return _slice(s, e)
+
+    # Step B: exact substring match closest to window midpoint.
+    norm_full = _norm_nfc(full_text)
+    if len(norm_full) == len(full_text):
+        hits: list[tuple[int, int]] = []
+        pos = 0
+        while True:
+            idx = norm_full.find(target, pos)
+            if idx < 0:
+                break
+            hits.append((idx, idx + len(target)))
+            pos = idx + 1
+        if hits:
+            s, e = min(hits, key=lambda item: abs(((item[0] + item[1]) * 0.5) - mid))
+            return _slice(s, e)
+
+    # Step C: base-letter skeleton match against word spans (ignoring diacritics/outer punct).
+    tgt_key = _base_alnum_skeleton(target.strip(_REVIEW_PUNCT_STRIP))
+    if tgt_key:
+        skel_ws = [
+            (s, e)
+            for w, s, e in ws
+            if _base_alnum_skeleton(w.strip(_REVIEW_PUNCT_STRIP)) == tgt_key
+        ]
+        if skel_ws:
+            s, e = min(skel_ws, key=lambda item: abs(((item[0] + item[1]) * 0.5) - mid))
+            return _slice(s, e)
+
+    return fallback_cc, fallback_m12, confs, margins, full_text
+
+
+def classify_review_span_severity(
+    pred_word: str,
+    alt_words: Sequence[str] = (),
+    char_confs: Sequence[float] = (),
+    text_for_confs: str = "",
+    *,
+    letter_conf_threshold: float = 0.88,
+) -> Literal["letter", "minor"]:
+    """Classify a flagged word as 'letter' (base character doubt) or 'minor' (diacritic/punct only)."""
+    pred_skel = _base_alnum_skeleton(pred_word)
+    for alt in alt_words:
+        if alt and _base_alnum_skeleton(alt) != pred_skel:
+            return "letter"
+
+    if text_for_confs and len(char_confs) == len(text_for_confs):
+        for ch, conf in zip(text_for_confs, char_confs):
+            nfd_ch = unicodedata.normalize("NFD", ch)
+            if any(unicodedata.category(piece)[0] in ("L", "N") for piece in nfd_ch):
+                if float(conf) < float(letter_conf_threshold):
+                    return "letter"
+    elif char_confs:
+        if min(float(c) for c in char_confs) < float(letter_conf_threshold):
+            return "letter"
+
+    # If the word has neither combining marks nor punctuation, any uncertainty concerns letters.
+    has_non_base = any(
+        unicodedata.category(ch) == "Mn" or unicodedata.category(ch).startswith("P")
+        for ch in unicodedata.normalize("NFD", pred_word or "")
+    )
+    if not has_non_base:
+        return "letter"
+    return "minor"
+
+
+def compute_lexical_risk_multiplier(
+    word: str,
+    *,
+    lexicon: Any = None,
+    doc_prior: Any = None,
+    lex_discount: float = 0.85,
+    doc_discount: float = 0.80,
+    min_doc_count: int = 3,
+) -> float:
+    """Return conservative CRC risk discount (< 1.0) only for clean multi-letter known words."""
+    nfd = unicodedata.normalize("NFD", word or "")
+    base_letters = sum(1 for ch in nfd if unicodedata.category(ch).startswith("L"))
+    if base_letters < 3:
+        return 1.0
+    if word_structural_penalty(word) > 0.0:
+        return 1.0
+    clean = (word or "").strip(_REVIEW_PUNCT_STRIP)
+    if not clean:
+        return 1.0
+
+    mult = 1.0
+    if lexicon is not None:
+        contains_fn = getattr(lexicon, "contains", None)
+        if callable(contains_fn):
+            try:
+                if contains_fn(clean) or contains_fn(clean.lower()):
+                    mult = min(mult, float(lex_discount))
+            except Exception:
+                pass
+    if doc_prior is not None:
+        count_fn = getattr(doc_prior, "count", None)
+        if callable(count_fn):
+            try:
+                if int(count_fn(clean)) >= int(min_doc_count):
+                    mult = min(mult, float(doc_discount))
+            except Exception:
+                pass
+    return float(mult)
 
 
 def measure_crop_contrast(img: Image.Image) -> float:
@@ -1067,6 +1241,7 @@ class MondrianConformalGate:
         tier0_min_char_conf: float = TIER0_MIN_CHAR_CONF,
         tier0_max_blank_amb: float = TIER0_MAX_BLANK_AMB,
         tier0_min_margin: float = TIER0_MIN_MARGIN,
+        raw_json: dict[str, Any] | None = None,
     ) -> None:
         self.weights_a = np.asarray(weights_a, dtype=np.float64)
         self.weights_b = np.asarray(weights_b, dtype=np.float64)
@@ -1077,11 +1252,11 @@ class MondrianConformalGate:
         self.tier0_min_char_conf = float(tier0_min_char_conf)
         self.tier0_max_blank_amb = float(tier0_max_blank_amb)
         self.tier0_min_margin = float(tier0_min_margin)
+        self._raw_json = dict(raw_json) if raw_json is not None else None
 
     @classmethod
-    def from_json(cls, path: Path, target_cer: float = 0.10) -> "MondrianConformalGate":
-        """Load weights and thresholds from a `mondrian_2stratum_clopper_pearson` JSON file."""
-        raw = json.loads(Path(path).read_text(encoding="utf-8"))
+    def _from_dict(cls, raw: dict[str, Any], target_cer: float = 0.10) -> "MondrianConformalGate":
+        """Construct gate from parsed JSON dict for a given target CER%."""
         w_a = np.array(
             (raw.get("stratum_a") or {}).get("weights") or PRIOR_WEIGHTS_A.tolist(),
             dtype=np.float64,
@@ -1163,7 +1338,20 @@ class MondrianConformalGate:
             tier0_min_char_conf=float(tier0_map.get("min_char_conf", TIER0_MIN_CHAR_CONF)),
             tier0_max_blank_amb=float(tier0_map.get("max_blank_amb", TIER0_MAX_BLANK_AMB)),
             tier0_min_margin=float(tier0_map.get("min_margin", TIER0_MIN_MARGIN)),
+            raw_json=raw,
         )
+
+    @classmethod
+    def from_json(cls, path: Path, target_cer: float = 0.10) -> "MondrianConformalGate":
+        """Load weights and thresholds from a `mondrian_2stratum_clopper_pearson` JSON file."""
+        raw = json.loads(Path(path).read_text(encoding="utf-8"))
+        return cls._from_dict(raw, target_cer=target_cer)
+
+    def with_target_cer(self, target_cer: float) -> "MondrianConformalGate":
+        """Return a gate calibrated for `target_cer` without re-reading JSON from disk."""
+        if abs(float(target_cer) - float(self.target_cer_pct)) < 1e-6 or self._raw_json is None:
+            return self
+        return type(self)._from_dict(self._raw_json, target_cer=float(target_cer))
 
     def evaluate_stratum_a(self, u_feats: list[float] | np.ndarray) -> tuple[float, bool]:
         """Return ``(risk_score, accepted)`` for a Stratum A agreed Tier-1 word."""
