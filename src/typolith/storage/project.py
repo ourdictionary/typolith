@@ -1167,11 +1167,12 @@ class TypolithProject:
         effective_raise = self.manifest.raise_top_px if raise_top_px is None else raise_top_px
         effective_auto = self.manifest.auto_raise_top if auto_raise_top is None else auto_raise_top
         t0 = time.perf_counter()
-        engine = get_layout_engine(
-            backend=backend,
-            layout_model_path=layout_model_path,
-            device=device,
-        )
+        layout_kw: dict[str, Any] = {"backend": backend}
+        if _accepts_kwarg(get_layout_engine, "layout_model_path"):
+            layout_kw["layout_model_path"] = layout_model_path
+        if _accepts_kwarg(get_layout_engine, "device"):
+            layout_kw["device"] = device
+        engine = get_layout_engine(**layout_kw)
         regions = engine.segment_page(
             image_path=self.effective_page_image_path(page.id),
             page_id=page.id,
@@ -1951,11 +1952,12 @@ class TypolithProject:
             else None
         )
 
-        layout_engine = get_layout_engine(
-            backend=layout_backend,
-            layout_model_path=layout_model_path,
-            device=device,
-        )
+        layout_kw: dict[str, Any] = {"backend": layout_backend}
+        if _accepts_kwarg(get_layout_engine, "layout_model_path"):
+            layout_kw["layout_model_path"] = layout_model_path
+        if _accepts_kwarg(get_layout_engine, "device"):
+            layout_kw["device"] = device
+        layout_engine = get_layout_engine(**layout_kw)
         optical_engine = (
             None
             if use_routing

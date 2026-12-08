@@ -639,7 +639,7 @@ def route_and_recognize_lines(
     has_distinct_target = any(p != default_resolved for p in norm_map.values())
     if not norm_map or not style_engine.available or not has_distinct_target:
         reason = "style_model_unavailable" if not style_engine.available else "single_model_only"
-        recognized, runtime_info = _run_single_engine(
+        raw_res = _run_single_engine(
             default_resolved,
             image_path=image_path,
             lines=lines,
@@ -654,6 +654,10 @@ def route_and_recognize_lines(
             page_image=page_image,
             book_char_lm=book_char_lm,
         )
+        if isinstance(raw_res, tuple) and len(raw_res) == 2:
+            recognized, runtime_info = raw_res
+        else:
+            recognized, runtime_info = raw_res, None
         return recognized, {
             "enabled": False,
             "reason": reason,
@@ -751,7 +755,7 @@ def route_and_recognize_lines(
 
     runtimes: list[dict[str, Any]] = []
     for target_path, bucket_lines in buckets.items():
-        recognized_bucket, bucket_rt = _run_single_engine(
+        raw_res = _run_single_engine(
             target_path,
             image_path=image_path,
             lines=bucket_lines,
@@ -766,6 +770,10 @@ def route_and_recognize_lines(
             page_image=rgb_img,
             book_char_lm=book_char_lm,
         )
+        if isinstance(raw_res, tuple) and len(raw_res) == 2:
+            recognized_bucket, bucket_rt = raw_res
+        else:
+            recognized_bucket, bucket_rt = raw_res, None
         if bucket_rt is not None:
             runtimes.append(bucket_rt)
         for rec in recognized_bucket:
