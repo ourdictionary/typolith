@@ -289,6 +289,18 @@ class VerifyRequest(BaseModel):
     force_all: bool = False
 
 
+class VerifyHardSpansRequest(BaseModel):
+    base_url: str = "http://127.0.0.1:8000/v1"
+    model: str = "Qwen/Qwen3-VL-8B-Instruct"
+    api_key: str | None = None
+    page_ids: list[str] | None = None
+    max_fraction: float = 0.01
+    max_items: int = 64
+    min_risk: float = 0.25
+    batch_size: int = 16
+    apply_changes: bool = True
+
+
 class ExportRequest(BaseModel):
     format: str
     out_path: str | None = None
@@ -904,6 +916,29 @@ def create_app(
         except (ValueError, RuntimeError) as exc:
             raise HTTPException(status_code=400, detail=_exc_message(exc)) from exc
         return {"page": page.model_dump(), "report": report, "stats": proj.index.get_stats()}
+
+    @app.post("/api/project/vlm/verify-hard-spans")
+    def verify_hard_spans_endpoint(body: VerifyHardSpansRequest) -> dict:
+        proj = _project()
+        cfg = OpenAIVLMConfig(
+            base_url=body.base_url,
+            model=body.model,
+            api_key=body.api_key,
+        )
+        try:
+            return proj.verify_hard_review_spans_vlm(
+                cfg,
+                page_ids=body.page_ids,
+                max_fraction=body.max_fraction,
+                max_items=body.max_items,
+                min_risk=body.min_risk,
+                batch_size=body.batch_size,
+                apply_changes=body.apply_changes,
+            )
+        except (KeyError, FileNotFoundError) as exc:
+            raise HTTPException(status_code=404, detail=_exc_message(exc)) from exc
+        except (ValueError, RuntimeError) as exc:
+            raise HTTPException(status_code=400, detail=_exc_message(exc)) from exc
 
     @app.post("/api/export")
     def export_endpoint(body: ExportRequest) -> Response:

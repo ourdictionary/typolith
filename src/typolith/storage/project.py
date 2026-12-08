@@ -188,6 +188,114 @@ def _shift_spans_after_replace(
     return next_styles, next_reviews
 
 
+def _crop_review_span_window(
+    rgb_img: Image.Image,
+    line: TextLine,
+    span: ReviewSpan,
+    *,
+    pad_y: int = 8,
+) -> Image.Image:
+    """Crop a padded word-window around ``span`` from the page image using char positions or proportional bounds."""
+    w, h = rgb_img.size
+    pts = line.polygon or line.baseline
+    if not pts:
+        return rgb_img.copy()
+
+    xs = [int(p[0]) for p in pts]
+    ys = [int(p[1]) for p in pts]
+    lx0, lx1 = max(0, min(xs)), min(w, max(xs))
+    ly0, ly1 = max(0, min(ys) - pad_y), min(h, max(ys) + pad_y)
+    if lx1 <= lx0:
+        lx0, lx1 = 0, w
+    if ly1 <= ly0:
+        ly0, ly1 = 0, h
+
+    lw = max(1, lx1 - lx0)
+    nfc_text = unicodedata.normalize("NFC", line.text or "")
+    n_ch = max(1, len(nfc_text))
+    s_off = max(0, min(n_ch, int(span.offset)))
+    s_end = max(s_off + 1, min(n_ch, int(span.offset + span.length)))
+
+    if (
+        line.char_positions is not None
+        and len(line.char_positions) == len(nfc_text)
+        and s_end <= len(line.char_positions)
+    ):
+        sub_pos = line.char_positions[s_off:s_end]
+        f0 = max(0.0, min(1.0, float(min(sub_pos))))
+        f1 = max(f0, min(1.0, float(max(sub_pos))))
+        # Account for single-character or tight center-aligned spans by expanding half a char step.
+        char_pad = 0.5 / float(n_ch)
+        f0 = max(0.0, f0 - char_pad)
+        f1 = min(1.0, f1 + char_pad)
+    else:
+        f0 = max(0.0, float(s_off) / float(n_ch))
+        f1 = min(1.0, float(s_end) / float(n_ch))
+
+    wx0 = int(round(lx0 + f0 * lw))
+    wx1 = int(round(lx0 + f1 * lw))
+    if wx1 <= wx0:
+        wx1 = wx0 + max(16, int(round(lw / float(n_ch))))
+    span_w = max(20, wx1 - wx0)
+    pad_x = max(28, int(round(0.9 * span_w)))
+    x0 = max(lx0, wx0 - pad_x)
+    x1 = min(lx1, wx1 + pad_x)
+    if x1 <= x0:
+        x0, x1 = lx0, lx1
+    return rgb_img.crop((x0, y0 := ly0, max(x0 + 1, x1), max(y0 + 1, ly1)))
+
+
+def _build_span_context(
+    lines_in_region: list[TextLine],
+    line_idx: int,
+    span: ReviewSpan,
+    *,
+    max_chars: int = 180,
+) -> str:
+    """Build compact surrounding context around ``[[word]]`` with previous and next non-empty lines."""
+    cur_raw = unicodedata.normalize("NFC", lines_in_region[line_idx].text or "")
+    s0 = max(0, min(len(cur_raw), int(span.offset)))
+    s1 = max(s0, min(len(cur_raw), int(span.offset + span.length)))
+    marked = f"{cur_raw[:s0]}[[{cur_raw[s0:s1]}]]{cur_raw[s1:]}"
+    marked = _WS_COLLAPSE_RE.sub(" ", marked).strip()
+
+    prev_tail = ""
+    for j in range(line_idx - 1, -1, -1):
+        ptxt = _WS_COLLAPSE_RE.sub(" ", unicodedata.normalize("NFC", lines_in_region[j].text or "")).strip()
+        if ptxt:
+            prev_tail = ptxt[-35:] if len(ptxt) > 35 else ptxt
+            break
+
+    next_head = ""
+    for j in range(line_idx + 1, len(lines_in_region)):
+        ntxt = _WS_COLLAPSE_RE.sub(" ", unicodedata.normalize("NFC", lines_in_region[j].text or "")).strip()
+        if ntxt:
+            next_head = ntxt[:35] if len(ntxt) > 35 else ntxt
+            break
+
+    parts: list[str] = []
+    if prev_tail:
+        parts.append(prev_tail)
+    parts.append(marked)
+    if next_head:
+        parts.append(next_head)
+    joined = " / ".join(parts)
+    if len(joined) <= max_chars:
+        return joined
+
+    # Trim symmetrically around [[word]] so the bracketed target always survives.
+    anchor_start = joined.find("[[")
+    anchor_end = joined.find("]]", max(0, anchor_start)) + 2 if anchor_start >= 0 else len(joined)
+    if anchor_start < 0 or (anchor_end - anchor_start) >= max_chars:
+        return marked[:max_chars]
+    slack = max_chars - (anchor_end - anchor_start)
+    left_keep = slack // 2
+    right_keep = slack - left_keep
+    lo = max(0, anchor_start - left_keep)
+    hi = min(len(joined), anchor_end + right_keep)
+    return joined[lo:hi].strip()
+
+
 def parse_page_range(spec: str, total_pages: int) -> list[int]:
     """Parse 1-based page range spec like '1-5, 8, 12-15' into sorted unique 0-based indices."""
     if total_pages <= 0:
@@ -2666,6 +2774,272 @@ class TypolithProject:
             region.lines = [by_id.get(line.id, line) for line in region.lines]
 
         return self._commit_ocr_result(page, xml_mtime_before, snapshot), dict(verifier.last_report)
+
+    def verify_hard_review_spans_vlm(
+        self,
+        config: OpenAIVLMConfig,
+        *,
+        page_ids: list[str] | None = None,
+        max_fraction: float = 0.01,
+        max_items: int = 64,
+        min_risk: float = 0.25,
+        batch_size: int = 16,
+        apply_changes: bool = True,
+        client: Any = None,
+    ) -> dict[str, Any]:
+        """Verify top-risk ``letter`` review spans across the project using batched VLM contact sheets."""
+        from typolith.engines.vlm import ContactSheetItem, OpenAIVLMVerifier
+
+        eff_fraction = max(0.001, min(0.25, float(max_fraction)))
+        eff_max_items = max(1, min(256, int(max_items)))
+        eff_min_risk = max(0.0, min(1.0, float(min_risk)))
+        eff_batch_size = max(1, min(16, int(batch_size)))
+
+        with self._lock:
+            known_pages = set(self.manifest.pages)
+            if page_ids is None:
+                target_pages = list(self.manifest.pages)
+            else:
+                target_pages = []
+                seen_p: set[str] = set()
+                for pid in page_ids:
+                    if pid not in known_pages:
+                        raise KeyError(f"Page not found: {pid}")
+                    if pid not in seen_p:
+                        seen_p.add(pid)
+                        target_pages.append(pid)
+
+            total_words = 0
+            # (neg_risk, pid, line_id, offset, length, reg_idx, line_idx, word, choices, context)
+            raw_candidates: list[dict[str, Any]] = []
+            for pid in target_pages:
+                pg = self.get_page(pid)
+                for reg in pg.regions:
+                    for l_idx, ln in enumerate(reg.lines):
+                        nfc_text = unicodedata.normalize("NFC", ln.text or "")
+                        if nfc_text.strip():
+                            total_words += len(re.findall(r"\S+", nfc_text))
+                        if ln.status == "verified" or not ln.review_spans:
+                            continue
+                        for sp in ln.review_spans:
+                            if sp.severity != "letter" or float(sp.risk) < eff_min_risk:
+                                continue
+                            if (
+                                sp.offset < 0
+                                or sp.length <= 0
+                                or sp.offset + sp.length > len(nfc_text)
+                            ):
+                                continue
+                            word = nfc_text[sp.offset : sp.offset + sp.length]
+                            if not word.strip():
+                                continue
+                            choices: dict[str, str] = {"A": word}
+                            alt_keys = ("B", "C")
+                            alt_idx = 0
+                            seen_choices = {word}
+                            for cand in sp.candidates:
+                                norm_c = unicodedata.normalize("NFC", str(cand or "")).strip()
+                                if not norm_c or norm_c in seen_choices:
+                                    continue
+                                seen_choices.add(norm_c)
+                                choices[alt_keys[alt_idx]] = norm_c
+                                alt_idx += 1
+                                if alt_idx >= len(alt_keys):
+                                    break
+                            raw_candidates.append(
+                                {
+                                    "risk": float(sp.risk),
+                                    "page_id": pid,
+                                    "line_id": ln.id,
+                                    "offset": int(sp.offset),
+                                    "length": int(sp.length),
+                                    "line": ln.model_copy(deep=True),
+                                    "span": sp.model_copy(deep=True),
+                                    "word": word,
+                                    "choices": choices,
+                                    "context": _build_span_context(reg.lines, l_idx, sp),
+                                }
+                            )
+
+            candidates_found = len(raw_candidates)
+            if not raw_candidates:
+                return {
+                    "total_words": total_words,
+                    "candidates_found": 0,
+                    "routed": 0,
+                    "sheets_sent": 0,
+                    "confirmed": 0,
+                    "replaced": 0,
+                    "suggested": 0,
+                    "unresolved": 0,
+                    "pages_updated": 0,
+                    "updated_page_ids": [],
+                    "stats": self.index.get_stats(),
+                }
+
+            budget = (
+                min(eff_max_items, max(1, int(round(total_words * eff_fraction))))
+                if total_words > 0
+                else min(eff_max_items, candidates_found)
+            )
+            raw_candidates.sort(
+                key=lambda item: (-item["risk"], item["page_id"], item["line_id"], item["offset"])
+            )
+            selected = raw_candidates[:budget]
+
+            by_page_sel: dict[str, list[dict[str, Any]]] = {}
+            for cand in selected:
+                by_page_sel.setdefault(cand["page_id"], []).append(cand)
+
+            items: list[ContactSheetItem] = []
+            selected_by_id: dict[str, dict[str, Any]] = {}
+            for pid, page_cands in by_page_sel.items():
+                img_path = self.effective_page_image_path(pid)
+                if not img_path.is_file():
+                    pg_meta = self.get_page(pid)
+                    img_path = self.pages_dir / pg_meta.image_filename
+                if not img_path.is_file():
+                    raise FileNotFoundError(f"Missing page image: {img_path}")
+                with Image.open(img_path) as im:
+                    rgb_img = im.convert("RGB")
+                for cand in page_cands:
+                    item_id = f"{pid}::{cand['line_id']}::{cand['offset']}:{cand['length']}"
+                    cand["item_id"] = item_id
+                    selected_by_id[item_id] = cand
+                    items.append(
+                        ContactSheetItem(
+                            item_id=item_id,
+                            crop=_crop_review_span_window(rgb_img, cand["line"], cand["span"]),
+                            choices=cand["choices"],
+                            context=cand["context"],
+                        )
+                    )
+
+        verifier = OpenAIVLMVerifier(config=config, client=client)
+        resolved = verifier.verify_word_contact_sheets(
+            items,
+            script_profile=self.manifest.script_profile,
+            batch_size=eff_batch_size,
+        )
+        sheets_sent = (len(items) + eff_batch_size - 1) // eff_batch_size
+
+        confirmed = 0
+        replaced = 0
+        suggested = 0
+        unresolved = 0
+        updated_page_ids: list[str] = []
+
+        resolved_by_page: dict[str, dict[str, list[tuple[dict[str, Any], dict[str, str]]]]] = {}
+        for item in items:
+            res = resolved.get(item.item_id)
+            if not res:
+                unresolved += 1
+                continue
+            cand = selected_by_id[item.item_id]
+            resolved_by_page.setdefault(cand["page_id"], {}).setdefault(cand["line_id"], []).append(
+                (cand, res)
+            )
+
+        with self._lock:
+            for pid, lines_map in resolved_by_page.items():
+                pg = self.get_page(pid)
+                page_dirty = False
+                for reg in pg.regions:
+                    for ln in reg.lines:
+                        line_items = lines_map.get(ln.id)
+                        if not line_items or ln.status == "verified":
+                            if line_items:
+                                unresolved += len(line_items)
+                            continue
+                        cur_text = unicodedata.normalize("NFC", ln.text or "")
+                        cur_styles = list(ln.styles)
+                        cur_spans = list(ln.review_spans)
+                        line_dirty = False
+
+                        # Apply right-to-left so earlier string offsets remain valid across multiple spans per line.
+                        for cand, res in sorted(line_items, key=lambda pair: pair[0]["offset"], reverse=True):
+                            orig_off = int(cand["offset"])
+                            orig_len = int(cand["length"])
+                            orig_word = str(cand["word"])
+                            vlm_text = unicodedata.normalize("NFC", str(res.get("text") or "")).strip()
+                            choice = str(res.get("choice") or "").strip().upper()
+                            if not vlm_text:
+                                unresolved += 1
+                                continue
+
+                            match_idx = next(
+                                (
+                                    idx
+                                    for idx, sp in enumerate(cur_spans)
+                                    if sp.offset == orig_off
+                                    and sp.length == orig_len
+                                    and sp.offset + sp.length <= len(cur_text)
+                                    and cur_text[sp.offset : sp.offset + sp.length] == orig_word
+                                ),
+                                None,
+                            )
+                            if match_idx is None:
+                                unresolved += 1
+                                continue
+
+                            if vlm_text == orig_word or (choice == "A" and vlm_text == orig_word):
+                                cur_spans = [r for j, r in enumerate(cur_spans) if j != match_idx]
+                                confirmed += 1
+                                line_dirty = True
+                            elif apply_changes:
+                                cur_text = cur_text[:orig_off] + vlm_text + cur_text[orig_off + orig_len :]
+                                cur_styles, cur_spans = _shift_spans_after_replace(
+                                    cur_styles,
+                                    cur_spans,
+                                    start=orig_off,
+                                    end=orig_off + orig_len,
+                                    replacement_len=len(vlm_text),
+                                    drop_span_idx=match_idx,
+                                )
+                                replaced += 1
+                                line_dirty = True
+                            else:
+                                target_sp = cur_spans[match_idx]
+                                dedup_cands = [vlm_text]
+                                for existing in target_sp.candidates:
+                                    norm_ex = unicodedata.normalize("NFC", str(existing or "")).strip()
+                                    if norm_ex and norm_ex not in dedup_cands and norm_ex != orig_word:
+                                        dedup_cands.append(norm_ex)
+                                    if len(dedup_cands) >= 4:
+                                        break
+                                cur_spans[match_idx] = target_sp.model_copy(
+                                    update={"candidates": dedup_cands}
+                                )
+                                suggested += 1
+                                line_dirty = True
+
+                        if line_dirty:
+                            ln.text = unicodedata.normalize("NFC", cur_text)
+                            ln.styles = cur_styles
+                            ln.review_spans = cur_spans
+                            if not cur_spans and ln.status in ("low_conf", "disagree"):
+                                ln.status = "ok"
+                            page_dirty = True
+
+                if page_dirty:
+                    self.save_page(pg)
+                    updated_page_ids.append(pid)
+
+            stats = self.index.get_stats()
+
+        return {
+            "total_words": total_words,
+            "candidates_found": candidates_found,
+            "routed": len(items),
+            "sheets_sent": sheets_sent,
+            "confirmed": confirmed,
+            "replaced": replaced,
+            "suggested": suggested,
+            "unresolved": unresolved,
+            "pages_updated": len(updated_page_ids),
+            "updated_page_ids": updated_page_ids,
+            "stats": stats,
+        }
 
     @_locked
     def update_manifest(

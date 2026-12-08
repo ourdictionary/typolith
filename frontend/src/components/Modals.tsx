@@ -652,6 +652,11 @@ interface VlmModalProps {
   onChangeModel: (v: string) => void;
   onChangeThreshold: (v: string) => void;
   onRunVerify: (forceAll: boolean) => Promise<void>;
+  onRunHardSpans?: (opts: {
+    maxFraction: number;
+    maxItems: number;
+    applyChanges: boolean;
+  }) => Promise<void>;
   onClose: () => void;
 }
 
@@ -665,12 +670,49 @@ export function VlmModal({
   onChangeModel,
   onChangeThreshold,
   onRunVerify,
+  onRunHardSpans,
   onClose,
 }: VlmModalProps) {
+  const [mode, setMode] = useState<"page" | "hard_spans">("page");
   const [forceAll, setForceAll] = useState(false);
+  const [maxFractionPct, setMaxFractionPct] = useState("1");
+  const [maxItemsStr, setMaxItemsStr] = useState("64");
+  const [applyChanges, setApplyChanges] = useState(true);
+
+  const parsedPct = Number.parseFloat(maxFractionPct);
+  const clampedFraction = Number.isFinite(parsedPct)
+    ? Math.max(0.001, Math.min(0.25, parsedPct / 100))
+    : 0.01;
+  const parsedMaxItems = Number.parseInt(maxItemsStr, 10);
+  const clampedMaxItems = Number.isFinite(parsedMaxItems)
+    ? Math.max(1, Math.min(256, parsedMaxItems))
+    : 64;
 
   return (
     <ModalFrame title={t.vlmTitle} subtitle={t.vlmSub} onClose={onClose}>
+      {onRunHardSpans && (
+        <div className="segmented-control" role="tablist" aria-label={t.vlmTitle}>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={mode === "page"}
+            className={`seg-btn ${mode === "page" ? "active" : ""}`}
+            onClick={() => setMode("page")}
+          >
+            {t.vlmModePage}
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={mode === "hard_spans"}
+            className={`seg-btn ${mode === "hard_spans" ? "active" : ""}`}
+            onClick={() => setMode("hard_spans")}
+          >
+            {t.vlmModeHardSpans}
+          </button>
+        </div>
+      )}
+
       <label className="field">
         <span>{t.vlmUrl}</span>
         <input
@@ -681,51 +723,121 @@ export function VlmModal({
         />
       </label>
 
-      <div className="form-grid-2">
-        <label className="field">
-          <span>{t.vlmModel}</span>
-          <input
-            type="text"
-            value={model}
-            onChange={(e) => onChangeModel(e.target.value)}
-            placeholder="Qwen/Qwen3-VL-8B-Instruct"
-          />
-        </label>
-        <label className="field">
-          <span>{t.vlmThreshold}</span>
-          <input
-            type="text"
-            value={threshold}
-            onChange={(e) => onChangeThreshold(e.target.value)}
-          />
-        </label>
-      </div>
+      {mode === "page" ? (
+        <>
+          <div className="form-grid-2">
+            <label className="field">
+              <span>{t.vlmModel}</span>
+              <input
+                type="text"
+                value={model}
+                onChange={(e) => onChangeModel(e.target.value)}
+                placeholder="Qwen/Qwen3-VL-8B-Instruct"
+              />
+            </label>
+            <label className="field">
+              <span>{t.vlmThreshold}</span>
+              <input
+                type="text"
+                value={threshold}
+                onChange={(e) => onChangeThreshold(e.target.value)}
+              />
+            </label>
+          </div>
 
-      <label className="checkbox-field">
-        <input
-          type="checkbox"
-          checked={forceAll}
-          onChange={(e) => setForceAll(e.target.checked)}
-        />
-        <span>{t.vlmForceAll}</span>
-      </label>
+          <label className="checkbox-field">
+            <input
+              type="checkbox"
+              checked={forceAll}
+              onChange={(e) => setForceAll(e.target.checked)}
+            />
+            <span>{t.vlmForceAll}</span>
+          </label>
+        </>
+      ) : (
+        <>
+          <p className="modal-sub">{t.vlmHardSpansHint}</p>
+          <label className="field">
+            <span>{t.vlmModel}</span>
+            <input
+              type="text"
+              value={model}
+              onChange={(e) => onChangeModel(e.target.value)}
+              placeholder="Qwen/Qwen3-VL-8B-Instruct"
+            />
+          </label>
+          <div className="form-grid-2">
+            <label className="field">
+              <span>{t.vlmMaxFraction}</span>
+              <input
+                type="number"
+                min={0.1}
+                max={25}
+                step={0.5}
+                value={maxFractionPct}
+                onChange={(e) => setMaxFractionPct(e.target.value)}
+              />
+            </label>
+            <label className="field">
+              <span>{t.vlmMaxItems}</span>
+              <input
+                type="number"
+                min={1}
+                max={256}
+                step={1}
+                value={maxItemsStr}
+                onChange={(e) => setMaxItemsStr(e.target.value)}
+              />
+            </label>
+          </div>
+
+          <label className="checkbox-field">
+            <input
+              type="checkbox"
+              checked={applyChanges}
+              onChange={(e) => setApplyChanges(e.target.checked)}
+            />
+            <span>{t.vlmApplyChanges}</span>
+          </label>
+        </>
+      )}
 
       <div className="modal-actions-row">
         <button type="button" className="tb-btn" onClick={onClose}>
           {t.modalClose}
         </button>
-        <button
-          type="button"
-          className="btn-primary"
-          disabled={busy}
-          onClick={async () => {
-            await onRunVerify(forceAll);
-            onClose();
-          }}
-        >
-          <Sparkles size={15} />
-          <span>{t.vlmRun}</span>
-        </button>
+        {mode === "page" ? (
+          <button
+            type="button"
+            className="btn-primary"
+            disabled={busy}
+            onClick={async () => {
+              await onRunVerify(forceAll);
+              onClose();
+            }}
+          >
+            <Sparkles size={15} />
+            <span>{t.vlmRun}</span>
+          </button>
+        ) : (
+          <button
+            type="button"
+            className="btn-primary"
+            disabled={busy || !onRunHardSpans}
+            onClick={async () => {
+              if (!onRunHardSpans) return;
+              await onRunHardSpans({
+                maxFraction: clampedFraction,
+                maxItems: clampedMaxItems,
+                applyChanges,
+              });
+              onClose();
+            }}
+          >
+            <Sparkles size={15} />
+            <span>{t.vlmRunHardSpans}</span>
+          </button>
+        )}
       </div>
     </ModalFrame>
   );

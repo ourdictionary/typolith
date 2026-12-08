@@ -434,6 +434,20 @@ export interface VerifyResponse {
   stats: ProjectStats;
 }
 
+export interface VerifyHardSpansResponse {
+  total_words: number;
+  candidates_found: number;
+  routed: number;
+  sheets_sent: number;
+  confirmed: number;
+  replaced: number;
+  suggested: number;
+  unresolved: number;
+  pages_updated: number;
+  updated_page_ids: string[];
+  stats: ProjectStats;
+}
+
 export interface AlphabetCharCount {
   char: string;
   count: number;

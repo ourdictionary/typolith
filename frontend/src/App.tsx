@@ -70,6 +70,7 @@ import type {
   SegmentResponse,
   TextLine,
   ThemeMode,
+  VerifyHardSpansResponse,
   VerifyResponse,
   WorkspaceMode,
 } from "./types";
@@ -1546,6 +1547,56 @@ export default function App() {
     [activePageId, vlmBaseUrl, vlmModel, vlmThreshold, engines?.export_plugins, loadOverview, showNotice, t.activityVerifying, lang]
   );
 
+  const handleVerifyHardSpans = useCallback(
+    async (opts: { maxFraction: number; maxItems: number; applyChanges: boolean }) => {
+      setBusyAction("verify");
+      setActivity({
+        kind: "verify",
+        label: t.vlmRunHardSpans,
+        current: 1,
+        total: 1,
+        startedAt: Date.now(),
+        estimatedTotalMs: null,
+        completedUnits: 0,
+        totalUnits: 0,
+      });
+      setError(null);
+      try {
+        const res = await fetch(apiUrl("/api/project/vlm/verify-hard-spans"), {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            base_url: vlmBaseUrl,
+            model: vlmModel,
+            max_fraction: opts.maxFraction,
+            max_items: opts.maxItems,
+            apply_changes: opts.applyChanges,
+          }),
+        });
+        if (!res.ok) {
+          throw await extractApiError(res, lang, "vlm");
+        }
+        const data = (await res.json()) as VerifyHardSpansResponse;
+        await loadOverview();
+        if (activePageId && data.updated_page_ids.includes(activePageId)) {
+          const refreshed = (await fetch(
+            apiUrl(`/api/pages/${encodeURIComponent(activePageId)}`)
+          ).then((r) => r.json())) as Page;
+          setActivePage(refreshed);
+        }
+        showNotice(
+          `${t.vlmHardSpansDone}: ${data.routed} (${data.sheets_sent}) — ok ${data.confirmed}, fix ${data.replaced}, hint ${data.suggested}`
+        );
+      } catch (err) {
+        setError(formatUserError(err, lang, "vlm"));
+      } finally {
+        setBusyAction(null);
+        setActivity(null);
+      }
+    },
+    [activePageId, vlmBaseUrl, vlmModel, loadOverview, showNotice, t.vlmHardSpansDone, t.vlmRunHardSpans, lang]
+  );
+
   const handleExportDownload = useCallback(
     async (
       fmt: ExportFormat,
@@ -2725,6 +2776,7 @@ export default function App() {
           onChangeModel={setVlmModel}
           onChangeThreshold={setVlmThreshold}
           onRunVerify={handleVerifyPage}
+          onRunHardSpans={handleVerifyHardSpans}
           onClose={() => setActiveModal(null)}
         />
       )}
