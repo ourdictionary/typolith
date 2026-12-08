@@ -468,6 +468,7 @@ _CASCADE_COMPANION_META_KEYS = frozenset(
         "conformal_gate",
         "lexicon_model",
         "int8_model",
+        "crc_target_cer",
         "aux_style_labels",
         "conformal_calibration",
         "style_head",
@@ -536,6 +537,8 @@ def extract_single_onnx_model(
     dest_onnx = dest_onnx.resolve()
 
     clean_meta = {k: v for k, v in chosen_raw.items() if k not in _CASCADE_COMPANION_META_KEYS}
+    if component != "teacher":
+        clean_meta.pop("extra_outputs", None)
     clean_meta["model_id"] = dest_onnx.stem
     OnnxModelMeta.model_validate(clean_meta)
 

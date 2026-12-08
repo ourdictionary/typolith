@@ -3324,14 +3324,14 @@ class KrakenOpticalEngine:
         if self.requested_device == "cpu":
             resolved = "cpu"
         elif self.requested_device.startswith("cuda"):
-            resolved = ("cuda:0" if self.requested_device == "cuda" else self.requested_device) if torch_dev.startswith("cuda") else "cpu"
+            resolved = "cuda:0" if self.requested_device == "cuda" else self.requested_device
         elif self.requested_device == "mps":
-            resolved = "mps" if torch_dev == "mps" else "cpu"
+            resolved = "mps"
         else:
             resolved = torch_dev
         self.resolved_device = resolved
         self.active_device = resolved
-        self.device_name = torch_dev_name if resolved != "cpu" else None
+        self.device_name = torch_dev_name if (resolved != "cpu" and torch_dev != "cpu") else None
 
     def runtime_info(self) -> dict[str, Any]:
         """Return resolved Kraken device and checkpoint metadata."""

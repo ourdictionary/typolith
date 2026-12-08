@@ -179,14 +179,23 @@ def _ctc_greedy_decode(logits: np.ndarray, meta: dict[str, Any]) -> tuple[str, f
 
 
 class _OnnxModelSession:
-    def __init__(self, model_path: Path, meta: dict[str, Any], providers: list[str], precision: str) -> None:
+    def __init__(
+        self,
+        model_path: Path,
+        meta: dict[str, Any],
+        providers: list[str],
+        precision: str,
+        *,
+        allow_meta_int8: bool = True,
+    ) -> None:
         use_path = model_path
         has_gpu = any(p in providers for p in ("CUDAExecutionProvider", "DmlExecutionProvider"))
         if not has_gpu and precision != "fp32" and not model_path.name.endswith(".int8.onnx"):
-            int8_name = meta.get("int8_model")
+            int8_name = meta.get("int8_model") if allow_meta_int8 else None
             cand = (model_path.parent / str(int8_name)) if int8_name else model_path.with_name(f"{model_path.stem}.int8.onnx")
             if cand.is_file():
                 use_path = cand
+        self.loaded_path = use_path
         so = ort.SessionOptions()
         so.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
         self.session = ort.InferenceSession(str(use_path), sess_options=so, providers=providers)
@@ -217,13 +226,46 @@ class StandaloneRecognizer:
         self.meta: dict[str, Any] = json.loads(resolved_meta.read_text(encoding="utf-8"))
         self.providers = select_providers(device)
 
-        self.teacher = _OnnxModelSession(self.model_path, self.meta, self.providers, precision)
+        self.teacher = _OnnxModelSession(
+            self.model_path,
+            self.meta,
+            self.providers,
+            precision,
+            allow_meta_int8=True,
+        )
         self.active_providers = self.teacher.active_providers
+
+        def _load_companion_meta(comp_path: Path) -> dict[str, Any]:
+            try:
+                comp_meta_p = resolve_meta_path(comp_path)
+                return json.loads(comp_meta_p.read_text(encoding="utf-8"))
+            except FileNotFoundError:
+                return {k: v for k, v in self.meta.items() if k != "int8_model"}
 
         stu_path = _resolve_companion(self.model_path, self.meta.get("student_model"), (".student.onnx", ".student_bigru.onnx"))
         skep_path = _resolve_companion(self.model_path, self.meta.get("skeptic_model"), (".skeptic_conv.onnx", ".skeptic.onnx"))
-        self.student = _OnnxModelSession(stu_path, self.meta, self.providers, precision) if stu_path else None
-        self.skeptic = _OnnxModelSession(skep_path, self.meta, self.providers, precision) if skep_path else None
+        self.student = (
+            _OnnxModelSession(
+                stu_path,
+                _load_companion_meta(stu_path),
+                self.providers,
+                precision,
+                allow_meta_int8=False,
+            )
+            if stu_path
+            else None
+        )
+        self.skeptic = (
+            _OnnxModelSession(
+                skep_path,
+                _load_companion_meta(skep_path),
+                self.providers,
+                precision,
+                allow_meta_int8=False,
+            )
+            if skep_path
+            else None
+        )
         self.is_12in1 = bool(self.student is not None and self.skeptic is not None)
 
     @property
@@ -344,6 +386,8 @@ def _recognize_pagexml(
         uni.text = out["text"]
         results.append({"line_id": tl.attrib.get("id", ""), **out})
 
+    if ns_uri:
+        ET.register_namespace("", ns_uri)
     out_xml_path.parent.mkdir(parents=True, exist_ok=True)
     tree.write(out_xml_path, encoding="utf-8", xml_declaration=True)
     return results

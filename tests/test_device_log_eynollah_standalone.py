@@ -218,12 +218,29 @@ def test_kraken_device_flag_and_cpu_fallback(monkeypatch, tmp_path: Path) -> Non
     assert blla_cmds[0][blla_cmds[0].index("-d") + 1] == "cuda:0"
     assert len(regs) == 1 and len(regs[0].lines) == 1
 
+    # Explicit device='cuda' should still pass -d cuda:0 even when local torch reports CPU
+    monkeypatch.setattr("typolith.engines.optical.subprocess.run", fake_run)
+    monkeypatch.setattr(
+        "typolith.engines.optical.detect_torch_device",
+        lambda: ("cpu", None),
+    )
+    calls.clear()
+    eng_explicit = KrakenOpticalEngine(weights_path=weights, kraken_bin="kraken", device="cuda")
+    assert eng_explicit.resolved_device == "cuda:0"
+    eng_explicit.recognize_lines(img_path, lines)
+    assert calls[0][calls[0].index("-d") + 1] == "cuda:0"
+    assert calls[1][calls[1].index("-d") + 1] == "cpu"
+    assert eng_explicit.active_device == "cpu"
+
 
 def test_eynollah_and_discover_layout_models(monkeypatch, tmp_path: Path) -> None:
     img_path = tmp_path / "sample.png"
     Image.new("RGB", (300, 160), color=(255, 255, 255)).save(img_path)
 
-    def fake_eynollah_run(cmd, capture_output=True, text=True):
+    eynollah_calls: list[tuple[list[str], str | None]] = []
+
+    def fake_eynollah_run(cmd, capture_output=True, text=True, env=None):
+        eynollah_calls.append((list(cmd), (env or {}).get("CUDA_VISIBLE_DEVICES")))
         out_dir = Path(cmd[cmd.index("-o") + 1])
         out_dir.mkdir(parents=True, exist_ok=True)
         (out_dir / "sample.xml").write_text(
@@ -244,9 +261,27 @@ def test_eynollah_and_discover_layout_models(monkeypatch, tmp_path: Path) -> Non
     eng = get_layout_engine(backend="eynollah", device="cpu")
     assert isinstance(eng, EynollahLayoutEngine)
     regs = eng.segment_page(img_path, page_id="p0001")
+    assert "layout" in eynollah_calls[0][0]
+    assert eynollah_calls[0][1] == "-1"
     assert len(regs) == 1
     assert regs[0].region_type == "heading"
     assert regs[0].lines[0].id == "p0001_l001"
+
+    # Also test fallback to legacy Eynollah CLI without 'layout' subcommand
+    legacy_calls: list[list[str]] = []
+
+    def fake_legacy_eynollah(cmd, capture_output=True, text=True, env=None):
+        legacy_calls.append(list(cmd))
+        if "layout" in cmd:
+            return SimpleNamespace(returncode=2, stdout="", stderr="Error: No such command 'layout'.")
+        return fake_eynollah_run(cmd, capture_output=capture_output, text=text, env=env)
+
+    monkeypatch.setattr("typolith.engines.layout.subprocess.run", fake_legacy_eynollah)
+    regs_legacy = eng.segment_page(img_path, page_id="p0001")
+    assert len(legacy_calls) == 2
+    assert "layout" in legacy_calls[0]
+    assert "layout" not in legacy_calls[1]
+    assert len(regs_legacy) == 1
     monkeypatch.delenv("TYPOLITH_EYNOLLAH_BIN", raising=False)
 
     # discover_layout_models & custom layout_model_path
@@ -324,13 +359,19 @@ def test_processing_log_persistence_api_and_cli(tmp_path: Path) -> None:
 def test_standalone_ocr_and_extract_model(tmp_path: Path) -> None:
     alphabet = ["<blank>", "а", "б", "в"]
     tea = _build_synthetic_ctc_onnx(tmp_path / "pack.onnx", alphabet, [1, 2, 3])
+    tea_int8 = _build_synthetic_ctc_onnx(tmp_path / "pack.int8.onnx", alphabet, [1, 2, 3])
     stu = _build_synthetic_ctc_onnx(tmp_path / "pack.student_bigru.onnx", alphabet, [1, 1, 2])
+    stu_int8 = _build_synthetic_ctc_onnx(tmp_path / "pack.student_bigru.int8.onnx", alphabet, [1, 1, 2])
     skep = _build_synthetic_ctc_onnx(tmp_path / "pack.skeptic_conv.onnx", alphabet, [1, 2, 3])
+    skep_int8 = _build_synthetic_ctc_onnx(tmp_path / "pack.skeptic_conv.int8.onnx", alphabet, [1, 2, 3])
     _write_meta(
         tea,
         "pack_v4",
         alphabet,
         extra={
+            "int8_model": tea_int8.name,
+            "extra_outputs": ["enc_feat"],
+            "crc_target_cer": 0.1,
             "student_model": stu.name,
             "skeptic_model": skep.name,
             "student_escalate_mean_conf": 0.999999,
@@ -340,7 +381,7 @@ def test_standalone_ocr_and_extract_model(tmp_path: Path) -> None:
     _write_meta(stu, "pack_v4_student", alphabet)
     _write_meta(skep, "pack_v4_skeptic", alphabet)
 
-    # 1. Extract teacher / student / skeptic cleanly and verify loading in OnnxCtcOpticalEngine
+    # 1. Extract teacher / student cleanly and verify stripped metadata + loading
     extracted_tea = tmp_path / "solo_teacher.onnx"
     assert cli_main(["extract-model", str(tea), "--component", "teacher", "--out", str(extracted_tea)]) == 0
     assert extracted_tea.is_file()
@@ -348,6 +389,12 @@ def test_standalone_ocr_and_extract_model(tmp_path: Path) -> None:
     assert tea_meta_path.is_file()
     tea_meta = json.loads(tea_meta_path.read_text(encoding="utf-8"))
     assert "student_model" not in tea_meta and "skeptic_model" not in tea_meta
+    assert "crc_target_cer" not in tea_meta
+
+    extracted_stu = tmp_path / "solo_student.onnx"
+    assert cli_main(["extract-model", str(tea), "--component", "student", "--out", str(extracted_stu)]) == 0
+    stu_meta = json.loads(extracted_stu.with_name("solo_student.typolith-model.json").read_text(encoding="utf-8"))
+    assert "extra_outputs" not in stu_meta and "crc_target_cer" not in stu_meta
 
     eng = OnnxCtcOpticalEngine(extracted_tea, device="cpu")
     assert eng.meta.model_id == "solo_teacher"
@@ -411,7 +458,24 @@ def test_standalone_ocr_and_extract_model(tmp_path: Path) -> None:
     assert rows_pack[0]["engine"] == "12in1-onnx"
     assert rows_pack[0]["text"] == "абв"
 
-    # PAGE-XML mode
+    # Verify StandaloneRecognizer actually loads 3 distinct INT8 files (never reusing teacher int8_model for companions)
+    probe_code = (
+        f"import sys; sys.path.insert(0, {str(script_path.parent)!r}); "
+        f"from standalone_ocr import StandaloneRecognizer; "
+        f"rec = StandaloneRecognizer({str(tea)!r}, device='cpu'); "
+        f"print(rec.teacher.loaded_path.name, rec.student.loaded_path.name, rec.skeptic.loaded_path.name)"
+    )
+    proc_probe = subprocess.run(
+        [sys.executable, "-I", "-c", probe_code],
+        cwd=str(tmp_path),
+        env=clean_env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert proc_probe.stdout.strip().split() == [tea_int8.name, stu_int8.name, skep_int8.name]
+
+    # PAGE-XML mode (preserve default namespace without ns0: prefix)
     page_img = tmp_path / "page_full.png"
     Image.new("RGB", (300, 120), color=(255, 255, 255)).save(page_img)
     in_xml = tmp_path / "in.xml"
@@ -450,7 +514,10 @@ def test_standalone_ocr_and_extract_model(tmp_path: Path) -> None:
     )
     rows_xml = json.loads(proc_xml.stdout)
     assert len(rows_xml["lines"]) == 1 and rows_xml["lines"][0]["text"] == "абв"
-    assert "абв" in out_xml.read_text(encoding="utf-8")
+    written_xml = out_xml.read_text(encoding="utf-8")
+    assert "абв" in written_xml
+    assert "<PcGts xmlns=\"http://schema.primaresearch.org/PAGE/gts/pagecontent/2019-07-15\"" in written_xml
+    assert "ns0:" not in written_xml
 
 
 def test_underscore_dehyphenation_cu_synodal() -> None:

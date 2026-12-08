@@ -454,14 +454,14 @@ class KrakenBllaLayoutEngine:
         if self.requested_device == "cpu":
             resolved = "cpu"
         elif self.requested_device.startswith("cuda"):
-            resolved = ("cuda:0" if self.requested_device == "cuda" else self.requested_device) if torch_dev.startswith("cuda") else "cpu"
+            resolved = "cuda:0" if self.requested_device == "cuda" else self.requested_device
         elif self.requested_device == "mps":
-            resolved = "mps" if torch_dev == "mps" else "cpu"
+            resolved = "mps"
         else:
             resolved = torch_dev
         self.resolved_device = resolved
         self.active_device = resolved
-        self.device_name = torch_dev_name if resolved != "cpu" else None
+        self.device_name = torch_dev_name if (resolved != "cpu" and torch_dev != "cpu") else None
 
     def runtime_info(self) -> dict[str, Any]:
         """Return resolved Kraken blla device and backend metadata."""
@@ -657,11 +657,26 @@ class EynollahLayoutEngine:
             img_copy = in_dir / image_path.name
             shutil.copy2(image_path, img_copy)
 
-            cmd = [*cmd_prefix, "-i", str(img_copy), "-o", str(out_dir)]
+            cmd = [*cmd_prefix]
             if self.models_dir is not None:
                 cmd.extend(["-m", str(self.models_dir)])
+            cmd.extend(["layout", "-i", str(img_copy), "-o", str(out_dir)])
 
-            proc = subprocess.run(cmd, capture_output=True, text=True)
+            run_env = os.environ.copy()
+            if self.requested_device == "cpu":
+                run_env["CUDA_VISIBLE_DEVICES"] = "-1"
+
+            proc = subprocess.run(cmd, capture_output=True, text=True, env=run_env)
+            if proc.returncode != 0:
+                err_txt = f"{proc.stderr or ''}\n{proc.stdout or ''}".lower()
+                if any(
+                    tok in err_txt
+                    for tok in ("no such command", "got unexpected extra argument", "unrecognized", "usage:")
+                ):
+                    legacy_cmd = [*cmd_prefix, "-i", str(img_copy), "-o", str(out_dir)]
+                    if self.models_dir is not None:
+                        legacy_cmd.extend(["-m", str(self.models_dir)])
+                    proc = subprocess.run(legacy_cmd, capture_output=True, text=True, env=run_env)
             if proc.returncode != 0:
                 msg = (proc.stderr or proc.stdout or "").strip()
                 raise RuntimeError(f"Eynollah segmentation failed (rc={proc.returncode}): {msg[:400]}")
