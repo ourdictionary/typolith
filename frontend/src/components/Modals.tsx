@@ -404,6 +404,10 @@ export function ExportModal({
   const [includeOrnaments, setIncludeOrnaments] = useState(true);
   const [dehyphenate, setDehyphenate] = useState(false);
   const isRu = t.exportBtn === "Экспорт";
+  const isExternalPlugin = useMemo(
+    () => exportPlugins.some((p) => p.id === selected),
+    [exportPlugins, selected]
+  );
 
   const paperOptions = useMemo<Array<SelectOption<ReprintPaper>>>(
     () => [
@@ -485,7 +489,10 @@ export function ExportModal({
                 key={plugin.id}
                 type="button"
                 className={selected === plugin.id ? "export-card active" : "export-card"}
-                onClick={() => setSelected(plugin.id)}
+                onClick={() => {
+                  setSelected(plugin.id);
+                  setDehyphenate(true);
+                }}
               >
                 <div className="export-card-top">
                   <Code2 size={17} />
@@ -583,7 +590,8 @@ export function ExportModal({
         selected === "tei-lex0" ||
         selected === "dict-json" ||
         selected === "dict-sqlite" ||
-        selected === "html-reader") && (
+        selected === "html-reader" ||
+        isExternalPlugin) && (
         <label className="checkbox-field">
           <input
             type="checkbox"

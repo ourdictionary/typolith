@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 import tempfile
 import zipfile
 from pathlib import Path
@@ -18,6 +19,34 @@ ALTO_NS = "http://www.loc.gov/standards/alto/ns-v4#"
 XSI_NS = "http://www.w3.org/2001/XMLSchema-instance"
 ALTO_SCHEMA = f"{ALTO_NS} https://www.loc.gov/standards/alto/v4/alto-4-4.xsd"
 
+_XML_ILLEGAL_RE = re.compile(
+    r"[\x00-\x08\x0B\x0C\x0E-\x1F\x7F-\x84\x86-\x9F\ud800-\udfff\ufffe\uffff]"
+)
+_XML_ID_INVALID_CHARS_RE = re.compile(r"[^A-Za-z0-9._-]+")
+
+
+def _xs(val: object) -> str:
+    """Strip characters that are illegal or discouraged in XML 1.0."""
+    return _XML_ILLEGAL_RE.sub("", str(val))
+
+
+def _safe_xml_id(raw: str | None, prefix: str, used: set[str]) -> str:
+    """Normalize an ID to a document-unique XML xs:ID without changing valid unique IDs."""
+    cleaned = _XML_ID_INVALID_CHARS_RE.sub("_", _xs(raw or "").strip())
+    if not cleaned:
+        cand = prefix
+    elif not (cleaned[0].isalpha() or cleaned[0] == "_"):
+        cand = f"{prefix}_{cleaned}"
+    else:
+        cand = cleaned
+    if cand in used:
+        idx = 2
+        while f"{cand}_{idx}" in used:
+            idx += 1
+        cand = f"{cand}_{idx}"
+    used.add(cand)
+    return cand
+
 
 def _tag(name: str) -> str:
     return f"{{{ALTO_NS}}}{name}"
@@ -28,7 +57,7 @@ def _bbox(points: list[tuple[int, int]], fallback: tuple[int, int, int, int] = (
         return fallback
     xs = [p[0] for p in points]
     ys = [p[1] for p in points]
-    x0, y0 = min(xs), min(ys)
+    x0, y0 = max(0, min(xs)), max(0, min(ys))
     w = max(1, max(xs) - x0)
     h = max(1, max(ys) - y0)
     return (x0, y0, w, h)
@@ -36,13 +65,14 @@ def _bbox(points: list[tuple[int, int]], fallback: tuple[int, int, int, int] = (
 
 def _baseline_str(line: TextLine) -> str:
     if line.baseline:
-        return " ".join(f"{x},{y}" for x, y in line.baseline)
+        return " ".join(f"{max(0, int(x))},{max(0, int(y))}" for x, y in line.baseline)
     x0, y0, w, h = _bbox(line.polygon)
     return f"{x0},{y0 + h} {x0 + w},{y0 + h}"
 
 
 def build_alto_tree(page: Page) -> etree._ElementTree:
     """Serialize one Typolith Page into an ALTO 4.4 XML tree."""
+    used_ids: set[str] = set()
     root = etree.Element(
         _tag("alto"),
         nsmap={None: ALTO_NS, "xsi": XSI_NS},
@@ -52,36 +82,43 @@ def build_alto_tree(page: Page) -> etree._ElementTree:
     desc = etree.SubElement(root, _tag("Description"))
     etree.SubElement(desc, _tag("MeasurementUnit")).text = "pixel"
     src_info = etree.SubElement(desc, _tag("sourceImageInformation"))
-    etree.SubElement(src_info, _tag("fileName")).text = page.image_filename
+    etree.SubElement(src_info, _tag("fileName")).text = _xs(page.image_filename)
 
+    page_xml_id = _safe_xml_id(page.id, "page", used_ids)
     layout = etree.SubElement(root, _tag("Layout"))
     page_el = etree.SubElement(
         layout,
         _tag("Page"),
         attrib={
-            "ID": page.id,
+            "ID": page_xml_id,
             "PHYSICAL_IMG_NR": str(page.index + 1),
-            "WIDTH": str(page.width),
-            "HEIGHT": str(page.height),
+            "WIDTH": str(max(1, int(page.width))),
+            "HEIGHT": str(max(1, int(page.height))),
         },
     )
     print_space = etree.SubElement(
         page_el,
         _tag("PrintSpace"),
-        attrib={"HPOS": "0", "VPOS": "0", "WIDTH": str(page.width), "HEIGHT": str(page.height)},
+        attrib={
+            "HPOS": "0",
+            "VPOS": "0",
+            "WIDTH": str(max(1, int(page.width))),
+            "HEIGHT": str(max(1, int(page.height))),
+        },
     )
 
     for r_idx, region in enumerate(sorted(page.regions, key=lambda r: r.reading_order)):
         sorted_lines = sorted(region.lines, key=lambda ln: ln.reading_order)
         r_pts = region.polygon or [pt for ln in sorted_lines for pt in (ln.polygon or ln.baseline)]
-        rx, ry, rw, rh = _bbox(r_pts, (0, 0, page.width, page.height))
+        rx, ry, rw, rh = _bbox(r_pts, (0, 0, max(1, int(page.width)), max(1, int(page.height))))
         if not sorted_lines:
             if region.region_type == "ornament":
+                reg_id = _safe_xml_id(region.id or f"r_{r_idx}", f"r_{r_idx}", used_ids)
                 etree.SubElement(
                     print_space,
                     _tag("Illustration"),
                     attrib={
-                        "ID": region.id or f"r_{r_idx}",
+                        "ID": reg_id,
                         "HPOS": str(rx),
                         "VPOS": str(ry),
                         "WIDTH": str(rw),
@@ -89,11 +126,12 @@ def build_alto_tree(page: Page) -> etree._ElementTree:
                     },
                 )
             elif region.region_type == "separator":
+                reg_id = _safe_xml_id(region.id or f"r_{r_idx}", f"r_{r_idx}", used_ids)
                 etree.SubElement(
                     print_space,
                     _tag("GraphicalElement"),
                     attrib={
-                        "ID": region.id or f"r_{r_idx}",
+                        "ID": reg_id,
                         "HPOS": str(rx),
                         "VPOS": str(ry),
                         "WIDTH": str(rw),
@@ -101,11 +139,12 @@ def build_alto_tree(page: Page) -> etree._ElementTree:
                     },
                 )
             continue
+        reg_id = _safe_xml_id(region.id or f"r_{r_idx}", f"r_{r_idx}", used_ids)
         block = etree.SubElement(
             print_space,
             _tag("TextBlock"),
             attrib={
-                "ID": region.id or f"r_{r_idx}",
+                "ID": reg_id,
                 "HPOS": str(rx),
                 "VPOS": str(ry),
                 "WIDTH": str(rw),
@@ -114,11 +153,12 @@ def build_alto_tree(page: Page) -> etree._ElementTree:
         )
         for l_idx, line in enumerate(sorted_lines):
             lx, ly, lw, lh = _bbox(line.polygon or line.baseline, (rx, ry, rw, 24))
+            line_xml_id = _safe_xml_id(line.id or f"l_{l_idx}", f"l_{l_idx}", used_ids)
             line_el = etree.SubElement(
                 block,
                 _tag("TextLine"),
                 attrib={
-                    "ID": line.id or f"l_{l_idx}",
+                    "ID": line_xml_id,
                     "HPOS": str(lx),
                     "VPOS": str(ly),
                     "WIDTH": str(lw),
@@ -126,25 +166,39 @@ def build_alto_tree(page: Page) -> etree._ElementTree:
                     "BASELINE": _baseline_str(line),
                 },
             )
-            words = [w for w in line.text.split() if w]
+            clean_text = _xs(line.text)
+            words = [w for w in clean_text.split() if w]
             if not words:
+                etree.SubElement(
+                    line_el,
+                    _tag("String"),
+                    attrib={
+                        "ID": _safe_xml_id(f"{line_xml_id}_w0", "w0", used_ids),
+                        "CONTENT": "",
+                        "HPOS": str(lx),
+                        "VPOS": str(ly),
+                        "WIDTH": str(lw),
+                        "HEIGHT": str(lh),
+                    },
+                )
                 continue
             total_chars = sum(len(w) for w in words) + max(0, len(words) - 1)
             cursor = float(lx)
             step = float(lw) / float(max(1, total_chars))
+            clamped_wc = max(0.0, min(1.0, float(line.conf))) if line.conf is not None else None
             for w_idx, word in enumerate(words):
                 ww = max(1, int(round(len(word) * step)))
                 wx = int(round(cursor))
                 attrib = {
-                    "ID": f"{line.id}_w{w_idx}",
+                    "ID": _safe_xml_id(f"{line_xml_id}_w{w_idx}", f"w{w_idx}", used_ids),
                     "CONTENT": word,
                     "HPOS": str(wx),
                     "VPOS": str(ly),
                     "WIDTH": str(ww),
                     "HEIGHT": str(lh),
                 }
-                if line.conf is not None:
-                    attrib["WC"] = f"{line.conf:.4f}"
+                if clamped_wc is not None:
+                    attrib["WC"] = f"{clamped_wc:.4f}"
                 etree.SubElement(line_el, _tag("String"), attrib=attrib)
                 cursor += len(word) * step
                 if w_idx + 1 < len(words):
@@ -153,7 +207,7 @@ def build_alto_tree(page: Page) -> etree._ElementTree:
                         line_el,
                         _tag("SP"),
                         attrib={
-                            "ID": f"{line.id}_sp{w_idx}",
+                            "ID": _safe_xml_id(f"{line_xml_id}_sp{w_idx}", f"sp{w_idx}", used_ids),
                             "HPOS": str(int(round(cursor))),
                             "VPOS": str(ly),
                             "WIDTH": str(sp_w),

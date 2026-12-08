@@ -541,6 +541,7 @@ def _cmd_bench(args: argparse.Namespace) -> int:
         Path(args.model),
         power_mode=args.power_mode,
         num_lines=args.lines,
+        device=getattr(args, "device", "auto"),
     )
     if args.json:
         print(json.dumps({**bench, "hardware": hw}, ensure_ascii=False, indent=2))
@@ -1278,6 +1279,8 @@ def _cmd_factory(args: argparse.Namespace) -> int:
     process_fn = None
     if args.model or args.backend:
         layout_backend = args.backend or "auto"
+        layout_model_path = Path(args.layout_model) if getattr(args, "layout_model", None) else None
+        req_device = getattr(args, "device", "auto")
 
         def process_fn(proj: TypolithProject) -> None:  # noqa: F811
             todo = [
@@ -1291,13 +1294,20 @@ def _cmd_factory(args: argparse.Namespace) -> int:
                     results = proj.segment_and_recognize_pages(
                         todo,
                         layout_backend=layout_backend,
+                        layout_model_path=layout_model_path,
                         model_path=Path(args.model),
                         ocr_backend="auto",
+                        device=req_device,
                     )
                     done = [pg.id for pg, _ in results]
                 else:
                     for pid in todo:
-                        pg, _ = proj.segment_page(pid, backend=layout_backend)
+                        pg, _ = proj.segment_page(
+                            pid,
+                            backend=layout_backend,
+                            layout_model_path=layout_model_path,
+                            device=req_device,
+                        )
                         done.append(pg.id)
             if args.detect_styles:
                 for pid in done:
@@ -1650,6 +1660,7 @@ def build_parser() -> argparse.ArgumentParser:
         default=45,
         help="Number of synthetic lines to benchmark (default: 45)",
     )
+    p_bench.add_argument("--device", default="auto", help="Compute device: auto, cuda, mps, or cpu")
     p_bench.add_argument("--json", action="store_true", help="Print full machine-readable JSON output")
     p_bench.set_defaults(func=_cmd_bench)
 
@@ -2170,7 +2181,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_fa.add_argument("inputs", nargs="+", help="One or more existing projects or image folders")
     p_fa.add_argument("--out-dir", required=True, help="Output root (projects/, factory_state.json, factory_report.*)")
     p_fa.add_argument("--model", default=None, help="Optical model path; enables segment+OCR of pages without lines")
-    p_fa.add_argument("--backend", default=None, choices=["auto", "onnx-layout", "projection", "blla"], help="Layout backend; given alone, only segments")
+    p_fa.add_argument("--backend", default=None, choices=["auto", "onnx-layout", "eynollah", "projection", "blla"], help="Layout backend; given alone, only segments")
+    p_fa.add_argument("--layout-model", default=None, help="Optional custom ONNX layout model path")
+    p_fa.add_argument("--device", default="auto", help="Compute device: auto, cuda, mps, or cpu")
     p_fa.add_argument("--script-profile", default="cu-synodal", help="Script profile for newly created projects")
     p_fa.add_argument("--low-conf-threshold", type=float, default=0.78)
     p_fa.add_argument("--detect-styles", action="store_true", help="Detect inline styles after processing")

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
 import os
 import re
 import unicodedata
@@ -44,6 +45,18 @@ _VALID_REGION_TYPES: set[str] = {
     "separator",
     "other",
 }
+_PAGEXML_TEXT_TYPES: frozenset[str] = frozenset(
+    {
+        "paragraph",
+        "heading",
+        "header",
+        "page-number",
+        "marginalia",
+        "footnote",
+        "drop-capital",
+        "other",
+    }
+)
 _VALID_SPAN_KINDS: set[str] = {"rubric", "bold", "italic", "cs", "spaced", "greek", "latin", "superscript"}
 _VALID_LEXICAL_EDIT_SOURCES: set[str] = {"lexicon", "doc_prior", "lm"}
 
@@ -61,7 +74,7 @@ def _tag(name: str) -> str:
 
 
 def _encode_points(points: Iterable[Point]) -> str:
-    return " ".join(f"{x},{y}" for x, y in points)
+    return " ".join(f"{max(0, int(x))},{max(0, int(y))}" for x, y in points)
 
 
 def _decode_points(raw: str | None) -> list[Point]:
@@ -165,9 +178,14 @@ def write_page_xml(page: Page, path: Path) -> None:
     root = etree.Element(_tag("PcGts"), nsmap=nsmap)
     root.set(f"{{{XSI_NS}}}schemaLocation", SCHEMA_LOC)
 
+    now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     meta = etree.SubElement(root, _tag("Metadata"))
     creator = etree.SubElement(meta, _tag("Creator"))
     creator.text = "Typolith"
+    created_el = etree.SubElement(meta, _tag("Created"))
+    created_el.text = now_iso
+    last_change_el = etree.SubElement(meta, _tag("LastChange"))
+    last_change_el.text = now_iso
 
     page_el = etree.SubElement(
         root,
@@ -191,12 +209,20 @@ def write_page_xml(page: Page, path: Path) -> None:
             )
 
     for region in regions:
-        reg_custom = _format_custom_attr([("readingOrder", {"index": str(region.reading_order)})])
+        reg_blocks: list[tuple[str, dict[str, str]]] = [
+            ("readingOrder", {"index": str(region.reading_order)}),
+        ]
+        if region.region_type in _PAGEXML_TEXT_TYPES:
+            xml_rtype = region.region_type
+        else:
+            xml_rtype = "other"
+            reg_blocks.append(("structure", {"type": region.region_type}))
+        reg_custom = _format_custom_attr(reg_blocks)
         reg_el = etree.SubElement(
             page_el,
             _tag("TextRegion"),
             id=_sanitize_xml_text(region.id),
-            type=_sanitize_xml_text(region.region_type),
+            type=_sanitize_xml_text(xml_rtype),
             custom=reg_custom,
         )
         if region.polygon:
@@ -218,7 +244,8 @@ def write_page_xml(page: Page, path: Path) -> None:
             for h_idx, hyp in enumerate(hyps):
                 te_attrs = {"index": str(h_idx)}
                 if hyp.conf is not None:
-                    te_attrs["conf"] = f"{hyp.conf:.4f}"
+                    clamped_conf = max(0.0, min(1.0, float(hyp.conf)))
+                    te_attrs["conf"] = f"{clamped_conf:.4f}"
                 if hyp.source != "active" or hyp.model_id:
                     comment_parts = [f"source={hyp.source}"]
                     if hyp.model_id:
@@ -290,20 +317,32 @@ def read_page_xml(path: Path, page_id: str | None = None, index: int = 0) -> Pag
                     pass
 
     regions: list[TextRegion] = []
-    for r_idx, reg_el in enumerate(page_el.findall("{*}TextRegion")):
+    for r_idx, reg_el in enumerate(page_el.findall(".//{*}TextRegion")):
+        direct_lines = reg_el.findall("{*}TextLine")
+        has_nested_regions = reg_el.find("{*}TextRegion") is not None
+        if has_nested_regions and not direct_lines:
+            continue
+
         reg_id = reg_el.get("id") or f"{resolved_id}_r{r_idx + 1}"
         raw_rtype = reg_el.get("type") or "paragraph"
         rtype: RegionType = raw_rtype if raw_rtype in _VALID_REGION_TYPES else "other"  # type: ignore[assignment]
-        reg_order = region_order_map.get(reg_id, r_idx)
+        reg_order = region_order_map.get(reg_id, len(regions))
         for name, kv in _parse_custom_attr(reg_el.get("custom")):
             if name == "readingOrder" and "index" in kv:
-                reg_order = int(kv["index"])
+                try:
+                    reg_order = int(kv["index"])
+                except ValueError:
+                    pass
+            elif name == "structure" and "type" in kv:
+                struct_type = kv["type"].strip()
+                if (raw_rtype == "other" or not reg_el.get("type")) and struct_type in _VALID_REGION_TYPES:
+                    rtype = struct_type  # type: ignore[assignment]
 
         reg_coords_el = reg_el.find("{*}Coords")
         reg_poly = _decode_points(reg_coords_el.get("points") if reg_coords_el is not None else None)
 
         lines: list[TextLine] = []
-        for l_idx, tl_el in enumerate(reg_el.findall("{*}TextLine")):
+        for l_idx, tl_el in enumerate(direct_lines):
             line_id = tl_el.get("id") or f"{resolved_id}_l{l_idx + 1}"
             line_order = l_idx
             line_status: LineStatus = "ok"
@@ -314,7 +353,10 @@ def read_page_xml(path: Path, page_id: str | None = None, index: int = 0) -> Pag
 
             for name, kv in _parse_custom_attr(tl_el.get("custom")):
                 if name == "readingOrder" and "index" in kv:
-                    line_order = int(kv["index"])
+                    try:
+                        line_order = int(kv["index"])
+                    except ValueError:
+                        pass
                 elif name == "typolith_status" and kv.get("state") in _VALID_LINE_STATUSES:
                     line_status = kv["state"]  # type: ignore[assignment]
                 elif name == "typolith_raw_coords" and "points" in kv:
@@ -334,8 +376,11 @@ def read_page_xml(path: Path, page_id: str | None = None, index: int = 0) -> Pag
                     if valid_vals and vals:
                         parsed_char_pos = vals
                 elif name == "textStyle":
-                    offset = int(kv.get("offset", "0"))
-                    length = int(kv.get("length", "0"))
+                    try:
+                        offset = int(kv.get("offset", "0"))
+                        length = int(kv.get("length", "0"))
+                    except ValueError:
+                        continue
                     if length > 0:
                         raw_kind = kv.get("kind")
                         if raw_kind in _VALID_SPAN_KINDS:
@@ -398,9 +443,18 @@ def read_page_xml(path: Path, page_id: str | None = None, index: int = 0) -> Pag
             base_el = tl_el.find("{*}Baseline")
             baseline = _decode_points(base_el.get("points") if base_el is not None else None)
 
+            def _te_sort_key(el: etree._Element) -> int:
+                raw_idx = el.get("index")
+                if raw_idx is None:
+                    return 0
+                try:
+                    return int(raw_idx)
+                except ValueError:
+                    return 0
+
             te_els = sorted(
                 tl_el.findall("{*}TextEquiv"),
-                key=lambda el: int(el.get("index") or 0),
+                key=_te_sort_key,
             )
             active_text = ""
             active_conf: float | None = None
@@ -409,8 +463,17 @@ def read_page_xml(path: Path, page_id: str | None = None, index: int = 0) -> Pag
                 u_el = te_el.find("{*}Unicode")
                 txt = unicodedata.normalize("NFC", (u_el.text or "") if u_el is not None else "")
                 conf_raw = te_el.get("conf")
-                conf = float(conf_raw) if conf_raw is not None else None
-                te_index = int(te_el.get("index") if te_el.get("index") is not None else pos)
+                conf: float | None = None
+                if conf_raw is not None:
+                    try:
+                        conf = float(conf_raw)
+                    except ValueError:
+                        conf = None
+                raw_te_index = te_el.get("index")
+                try:
+                    te_index = int(raw_te_index) if raw_te_index is not None else pos
+                except ValueError:
+                    te_index = pos
                 src_hint, model_id = _parse_textequiv_comments(te_el.get("comments"))
                 if te_el.get("index") is None and src_hint is None:
                     source = "active" if pos == 0 else "manual"

@@ -1532,7 +1532,7 @@ export default function App() {
         setActivity(null);
       }
     },
-    [showNotice, t.activityExporting, lang]
+    [engines?.export_plugins, showNotice, t.activityExporting, lang]
   );
 
   const handleUploadFiles = useCallback(

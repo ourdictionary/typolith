@@ -12,27 +12,60 @@ Examples:
 from __future__ import annotations
 
 import argparse
+import atexit
 import json
 import os
+import re
+import shutil
+import stat
 import sys
+import tempfile
 import unicodedata
 import xml.etree.ElementTree as ET
-from pathlib import Path
+import zipfile
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 import numpy as np
 import onnxruntime as ort
 from PIL import Image
 
+_XML_ILLEGAL_RE = re.compile(
+    r"[\x00-\x08\x0B\x0C\x0E-\x1F\x7F-\x84\x86-\x9F\ud800-\udfff\ufffe\uffff]"
+)
+_XSI_NS = "http://www.w3.org/2001/XMLSchema-instance"
 
-def select_providers(device: str = "auto") -> list[str]:
+
+def _normalize_device_arg(device: str | None = None) -> str:
+    arg_raw = (device or "").strip().lower()
+    raw = arg_raw if (arg_raw and arg_raw != "auto") else os.environ.get("TYPOLITH_DEVICE", "").strip().lower()
+    if not raw or raw == "auto":
+        return "auto"
+    if raw == "cpu":
+        return "cpu"
+    if raw in {"gpu", "cuda"}:
+        return "cuda"
+    if raw.startswith("cuda:") and raw[5:].isdigit():
+        return raw
+    raise ValueError(f"Unsupported --device value: {raw!r} (expected auto, cpu, cuda, or cuda:<idx>)")
+
+
+def select_providers(device: str = "auto") -> list[str | tuple[str, dict[str, Any]]]:
     """Select ONNX Runtime execution providers cleanly for CPU or GPU."""
     avail = list(ort.get_available_providers())
-    dev = (device or os.environ.get("TYPOLITH_DEVICE", "auto")).strip().lower()
+    try:
+        dev = _normalize_device_arg(device)
+    except ValueError:
+        dev = "auto"
     if dev == "cpu":
         return ["CPUExecutionProvider"] if "CPUExecutionProvider" in avail else avail
+
+    cuda_entry: str | tuple[str, dict[str, Any]] = "CUDAExecutionProvider"
+    if dev.startswith("cuda:"):
+        cuda_entry = ("CUDAExecutionProvider", {"device_id": int(dev[5:])})
+
     if dev.startswith("cuda"):
-        pref = ["CUDAExecutionProvider", "CPUExecutionProvider"]
+        pref: list[str | tuple[str, dict[str, Any]]] = [cuda_entry, "CPUExecutionProvider"]
     else:
         pref = [
             "CUDAExecutionProvider",
@@ -40,8 +73,14 @@ def select_providers(device: str = "auto") -> list[str]:
             "OpenVINOExecutionProvider",
             "CPUExecutionProvider",
         ]
-    chosen = [p for p in pref if p in avail]
-    if "CPUExecutionProvider" not in chosen and "CPUExecutionProvider" in avail:
+    chosen: list[str | tuple[str, dict[str, Any]]] = []
+    for item in pref:
+        pname = item[0] if isinstance(item, tuple) else item
+        if pname in avail:
+            chosen.append(item)
+    if "CPUExecutionProvider" in avail and not any(
+        (p[0] if isinstance(p, tuple) else p) == "CPUExecutionProvider" for p in chosen
+    ):
         chosen.append("CPUExecutionProvider")
     return chosen or avail
 
@@ -178,18 +217,70 @@ def _ctc_greedy_decode(logits: np.ndarray, meta: dict[str, Any]) -> tuple[str, f
     return text, float(sum(emitted_probs) / len(emitted_probs)), float(min(emitted_probs))
 
 
+def _safe_extract_pack_for_standalone(pack_path: Path, dst_dir: Path) -> Path:
+    """Extract a `.typolith-pack` safely into `dst_dir` and return its primary ONNX path."""
+    models_dir = dst_dir / "models"
+    models_dir.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(pack_path, "r") as zf:
+        infos = zf.infolist()
+        if len(infos) > 256:
+            raise ValueError(f"Pack {pack_path.name} has too many entries ({len(infos)})")
+        extracted: dict[str, Path] = {}
+        total_bytes = 0
+        for info in infos:
+            name = info.filename
+            if (
+                not name
+                or "\\" in name
+                or name.startswith("/")
+                or "\x00" in name
+                or PurePosixPath(name).is_absolute()
+                or any(part in ("", ".", "..") or ":" in part for part in name.split("/"))
+            ):
+                raise ValueError(f"Unsafe archive entry path in pack: {name!r}")
+            mode = info.external_attr >> 16
+            if stat.S_ISLNK(mode) or info.is_dir():
+                continue
+            total_bytes += info.file_size
+            if total_bytes > 512 * 1024 * 1024:
+                raise ValueError("Pack uncompressed size exceeds limit")
+            target = (dst_dir / name).resolve()
+            if not target.is_relative_to(dst_dir.resolve()):
+                raise ValueError(f"Path traversal in pack: {name!r}")
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with zf.open(info, "r") as src_f, target.open("wb") as out_f:
+                shutil.copyfileobj(src_f, out_f)
+            extracted[name] = target
+
+    pack_json = extracted.get("pack.json")
+    if pack_json is None or not pack_json.is_file():
+        raise FileNotFoundError(f"pack.json missing inside {pack_path.name}")
+    manifest = json.loads(pack_json.read_text(encoding="utf-8"))
+    files = manifest.get("files") or []
+    primary_rel = next(
+        (str(f.get("path")) for f in files if isinstance(f, dict) and f.get("role") == "ocr_model"),
+        None,
+    )
+    if not primary_rel or primary_rel not in extracted:
+        raise FileNotFoundError(f"Primary ocr_model not found inside {pack_path.name}")
+    return extracted[primary_rel].resolve()
+
+
 class _OnnxModelSession:
     def __init__(
         self,
         model_path: Path,
         meta: dict[str, Any],
-        providers: list[str],
+        providers: list[str | tuple[str, dict[str, Any]]],
         precision: str,
         *,
         allow_meta_int8: bool = True,
     ) -> None:
         use_path = model_path
-        has_gpu = any(p in providers for p in ("CUDAExecutionProvider", "DmlExecutionProvider"))
+        has_gpu = any(
+            (p[0] if isinstance(p, tuple) else p) in ("CUDAExecutionProvider", "DmlExecutionProvider")
+            for p in providers
+        )
         if not has_gpu and precision != "fp32" and not model_path.name.endswith(".int8.onnx"):
             int8_name = meta.get("int8_model") if allow_meta_int8 else None
             cand = (model_path.parent / str(int8_name)) if int8_name else model_path.with_name(f"{model_path.stem}.int8.onnx")
@@ -221,7 +312,14 @@ class StandaloneRecognizer:
         device: str = "auto",
         precision: str = "auto",
     ) -> None:
-        self.model_path = Path(model_path).resolve()
+        self._temp_dir: tempfile.TemporaryDirectory[str] | None = None
+        input_path = Path(model_path).resolve()
+        if input_path.suffix.lower() == ".typolith-pack" or (input_path.is_file() and zipfile.is_zipfile(input_path)):
+            self._temp_dir = tempfile.TemporaryDirectory(prefix="typolith_standalone_")
+            atexit.register(self.close)
+            self.model_path = _safe_extract_pack_for_standalone(input_path, Path(self._temp_dir.name))
+        else:
+            self.model_path = input_path
         resolved_meta = resolve_meta_path(self.model_path, Path(meta_path) if meta_path else None)
         self.meta: dict[str, Any] = json.loads(resolved_meta.read_text(encoding="utf-8"))
         self.providers = select_providers(device)
@@ -267,6 +365,17 @@ class StandaloneRecognizer:
             else None
         )
         self.is_12in1 = bool(self.student is not None and self.skeptic is not None)
+
+    def close(self) -> None:
+        if self._temp_dir is not None:
+            self._temp_dir.cleanup()
+            self._temp_dir = None
+
+    def __enter__(self) -> "StandaloneRecognizer":
+        return self
+
+    def __exit__(self, *args: object) -> None:
+        self.close()
 
     @property
     def device(self) -> str:
@@ -376,18 +485,20 @@ def _recognize_pagexml(
             continue
         crop = page_img.crop((x0, y0, x1, y1))
         out = rec.recognize(crop)
-        te = tl.find("p:TextEquiv", ns) if ns_uri else tl.find("TextEquiv")
+        te_list = tl.findall("p:TextEquiv", ns) if ns_uri else tl.findall("TextEquiv")
+        te = next((el for el in te_list if el.attrib.get("index") == "0"), None)
         if te is None:
-            te = ET.SubElement(tl, _q("TextEquiv"))
+            te = te_list[0] if te_list else ET.SubElement(tl, _q("TextEquiv"), {"index": "0"})
         te.set("conf", f"{out['conf']:.4f}")
         uni = te.find("p:Unicode", ns) if ns_uri else te.find("Unicode")
         if uni is None:
             uni = ET.SubElement(te, _q("Unicode"))
-        uni.text = out["text"]
+        uni.text = _XML_ILLEGAL_RE.sub("", out["text"])
         results.append({"line_id": tl.attrib.get("id", ""), **out})
 
     if ns_uri:
         ET.register_namespace("", ns_uri)
+    ET.register_namespace("xsi", _XSI_NS)
     out_xml_path.parent.mkdir(parents=True, exist_ok=True)
     tree.write(out_xml_path, encoding="utf-8", xml_declaration=True)
     return results
@@ -395,9 +506,9 @@ def _recognize_pagexml(
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Run Typolith ONNX / 12-in-1 OCR without Typolith installed.")
-    parser.add_argument("--model", required=True, help="Path to primary .onnx model")
+    parser.add_argument("--model", required=True, help="Path to primary .onnx model or .typolith-pack bundle")
     parser.add_argument("--meta", default=None, help="Optional explicit .typolith-model.json path")
-    parser.add_argument("--device", default="auto", choices=["auto", "cuda", "cpu"], help="Execution device")
+    parser.add_argument("--device", default="auto", help="Execution device: auto, cpu, cuda, or cuda:<idx>")
     parser.add_argument("--precision", default="auto", choices=["auto", "fp32", "int8"], help="Precision hint")
     parser.add_argument("--pagexml", default=None, help="Optional PAGE-XML file to OCR in combination with --image")
     parser.add_argument("--image", default=None, help="Page image for --pagexml mode")
@@ -406,36 +517,40 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("images", nargs="*", help="Cropped line image path(s)")
     args = parser.parse_args(argv)
 
-    rec = StandaloneRecognizer(
+    try:
+        _normalize_device_arg(args.device)
+    except ValueError as exc:
+        parser.error(str(exc))
+
+    with StandaloneRecognizer(
         args.model,
         meta_path=args.meta,
         device=args.device,
         precision=args.precision,
-    )
+    ) as rec:
+        if args.pagexml:
+            if not args.image or not args.out:
+                parser.error("--pagexml requires --image and --out")
+            rows = _recognize_pagexml(rec, Path(args.pagexml), Path(args.image), Path(args.out))
+            if args.json:
+                print(json.dumps({"lines": rows, "device": rec.device, "providers": rec.active_providers}, ensure_ascii=False, indent=2))
+            else:
+                print(f"OCR complete ({len(rows)} lines, device={rec.device}) -> {args.out}")
+            return 0
 
-    if args.pagexml:
-        if not args.image or not args.out:
-            parser.error("--pagexml requires --image and --out")
-        rows = _recognize_pagexml(rec, Path(args.pagexml), Path(args.image), Path(args.out))
+        if not args.images:
+            parser.error("Provide cropped line image paths or --pagexml")
+
+        outputs = []
+        for img_p in args.images:
+            res = rec.recognize(Path(img_p))
+            res["image"] = str(img_p)
+            outputs.append(res)
+            if not args.json:
+                print(f"{img_p}\t{res['conf']:.4f}\t{res['cascade_stage']}\t{res['device']}\t{res['text']}")
         if args.json:
-            print(json.dumps({"lines": rows, "device": rec.device, "providers": rec.active_providers}, ensure_ascii=False, indent=2))
-        else:
-            print(f"OCR complete ({len(rows)} lines, device={rec.device}) -> {args.out}")
+            print(json.dumps(outputs, ensure_ascii=False, indent=2))
         return 0
-
-    if not args.images:
-        parser.error("Provide cropped line image paths or --pagexml")
-
-    outputs = []
-    for img_p in args.images:
-        res = rec.recognize(Path(img_p))
-        res["image"] = str(img_p)
-        outputs.append(res)
-        if not args.json:
-            print(f"{img_p}\t{res['conf']:.4f}\t{res['cascade_stage']}\t{res['device']}\t{res['text']}")
-    if args.json:
-        print(json.dumps(outputs, ensure_ascii=False, indent=2))
-    return 0
 
 
 if __name__ == "__main__":

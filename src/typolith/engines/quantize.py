@@ -33,7 +33,8 @@ def _get_key_lock(key: str) -> threading.Lock:
 
 def resolve_requested_device(device: str | None = None) -> str:
     """Resolve normalized compute device preference from argument or ``TYPOLITH_DEVICE``."""
-    raw = (device if device is not None else os.environ.get("TYPOLITH_DEVICE", "")).strip().lower()
+    arg_raw = (device or "").strip().lower()
+    raw = arg_raw if (arg_raw and arg_raw != "auto") else os.environ.get("TYPOLITH_DEVICE", "").strip().lower()
     if not raw or raw == "auto":
         return "auto"
     if raw in {"cpu"}:
@@ -325,6 +326,7 @@ def benchmark_optical_model(
     power_mode: PowerMode = "normal",
     num_lines: int = 45,
     lines_per_page: int = 45,
+    device: str = "auto",
 ) -> dict[str, Any]:
     """Benchmark actual optical engine throughput (ms/line, ms/page, pages/min, ETAs)."""
     from concurrent.futures import ThreadPoolExecutor
@@ -333,7 +335,7 @@ def benchmark_optical_model(
 
     n_lines = max(1, int(num_lines))
     per_page = max(1, int(lines_per_page))
-    engine = OnnxCtcOpticalEngine(model_path=Path(model_path), power_mode=power_mode)
+    engine = OnnxCtcOpticalEngine(model_path=Path(model_path), power_mode=power_mode, device=device)
     crops = _make_synthetic_line_crops(n_lines)
     tensors = [prepare_onnx_line_tensor(crop, engine.meta) for crop in crops]
 

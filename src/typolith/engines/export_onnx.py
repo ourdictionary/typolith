@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import shutil
 import tempfile
+import zipfile
 from pathlib import Path
 from typing import Any, Literal
 
@@ -490,9 +491,33 @@ def extract_single_onnx_model(
         resolve_model_meta_path,
     )
 
-    src_model = Path(model_path).resolve()
-    if not src_model.is_file():
-        raise FileNotFoundError(f"ONNX model not found: {src_model}")
+    src_input = Path(model_path).resolve()
+    if not src_input.is_file():
+        raise FileNotFoundError(f"ONNX model or pack not found: {src_input}")
+
+    if src_input.suffix.lower() == ".typolith-pack" or zipfile.is_zipfile(src_input):
+        from typolith.storage.packs import PackError, install_pack
+
+        with tempfile.TemporaryDirectory(prefix="typolith_extract_pack_") as td:
+            td_path = Path(td)
+            models_dir = td_path / "models"
+            packs_dir = td_path / "packs"
+            try:
+                rec = install_pack(src_input, models_dir, packs_dir, prewarm_lm=False)
+            except PackError as exc:
+                raise RuntimeError(f"Invalid .typolith-pack archive {src_input.name}: {exc}") from exc
+            manifest = rec.get("manifest") or {}
+            files = manifest.get("files") or []
+            primary_rel = next(
+                (str(f.get("path")) for f in files if isinstance(f, dict) and f.get("role") == "ocr_model"),
+                None,
+            )
+            if not primary_rel:
+                raise FileNotFoundError(f"Pack {src_input.name} does not contain an ocr_model entry")
+            unpacked_onnx = models_dir / Path(primary_rel).name
+            return extract_single_onnx_model(unpacked_onnx, component=component, out_path=out_path)
+
+    src_model = src_input
     src_meta_path = resolve_model_meta_path(src_model)
     if not src_meta_path.is_file():
         raise FileNotFoundError(f"ONNX model metadata not found: {src_meta_path}")
