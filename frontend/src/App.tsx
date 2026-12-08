@@ -18,6 +18,7 @@ import {
 } from "./components/Modals";
 import { PageCanvas } from "./components/PageCanvas";
 import { PageSidebar } from "./components/PageSidebar";
+import { ProcessingLogModal } from "./components/ProcessingLogModal";
 import { ReadingView } from "./components/ReadingView";
 import { StructureModal } from "./components/StructureModal";
 import { TopBar } from "./components/TopBar";
@@ -38,6 +39,7 @@ import type {
   CanvasImageView,
   CanvasTool,
   ColorSpan,
+  ComputeDevice,
   EnginesInfo,
   ExportFormat,
   FlaggedSortMode,
@@ -57,6 +59,7 @@ import type {
   ReprintPaper,
   RestoreScanMode,
   RubricPreprocessMode,
+  RuntimeInfo,
   ScanEnhanceMode,
   ScanScope,
   ScriptProfile,
@@ -77,7 +80,7 @@ function isEditableFocus(target: EventTarget | null): boolean {
   return target.isContentEditable;
 }
 
-type ModalKind = "import" | "batch" | "export" | "vlm" | "train" | "replace" | "qa" | "clusters" | "structure" | "settings" | "shortcuts" | "models" | "accuracy" | null;
+type ModalKind = "import" | "batch" | "export" | "vlm" | "train" | "replace" | "qa" | "clusters" | "structure" | "settings" | "shortcuts" | "models" | "accuracy" | "log" | null;
 
 export default function App() {
   const [theme, setTheme] = useState<ThemeMode>(() => {
@@ -182,7 +185,24 @@ export default function App() {
   const [selectedLineId, setSelectedLineId] = useState<string | null>(null);
 
   const [layoutBackend, setLayoutBackend] = useState<LayoutBackend>("auto");
+  const [selectedLayoutModel, setSelectedLayoutModel] = useState<string>(
+    () => localStorage.getItem("typolith_layout_model") ?? ""
+  );
+  const [computeDevice, setComputeDevice] = useState<ComputeDevice>(() => {
+    const saved = localStorage.getItem("typolith_device");
+    if (saved === "auto" || saved === "cuda" || saved === "mps" || saved === "cpu") return saved;
+    return "auto";
+  });
+  const [lastRuntime, setLastRuntime] = useState<RuntimeInfo | null>(null);
   const [selectedModel, setSelectedModel] = useState<string>("");
+
+  useEffect(() => {
+    localStorage.setItem("typolith_layout_model", selectedLayoutModel);
+  }, [selectedLayoutModel]);
+
+  useEffect(() => {
+    localStorage.setItem("typolith_device", computeDevice);
+  }, [computeDevice]);
 
   const autoResolvedFont = useMemo(
     () => inferEffectiveFontPreset(activePage, selectedModel, project?.manifest.script_profile),
@@ -787,7 +807,11 @@ export default function App() {
             {
               method: "POST",
               headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({ backend: layoutBackend }),
+              body: JSON.stringify({
+                backend: layoutBackend,
+                device: computeDevice,
+                layout_model_path: selectedLayoutModel || null,
+              }),
             }
           );
           if (!res.ok) {
@@ -801,6 +825,7 @@ export default function App() {
           recordSegmentSample(layoutBackend, elapsedMs);
 
           const data = (await res.json()) as SegmentResponse;
+          if (data.runtime) setLastRuntime(data.runtime);
           usedEngine = data.engine;
           processed += 1;
           const pageLinesList = data.page.regions.flatMap((r) => r.lines);
@@ -831,7 +856,7 @@ export default function App() {
         cancelRunRef.current = false;
       }
     },
-    [layoutBackend, engines, activePageId, loadOverview, showNotice, t, lang]
+    [layoutBackend, selectedLayoutModel, computeDevice, engines, activePageId, loadOverview, showNotice, t, lang]
   );
 
   const handleSegmentCurrent = useCallback(async () => {
@@ -924,6 +949,7 @@ export default function App() {
           const reqBody: Record<string, unknown> = {
             model_path: selectedModel,
             backend: "auto",
+            device: computeDevice,
             power_mode: powerMode,
             restore_scan: restoreScan,
             rubric_preprocess: rubricPreprocess,
@@ -949,6 +975,7 @@ export default function App() {
           }
           const elapsedMs = performance.now() - t0;
           const data = (await res.json()) as RecognizeResponse;
+          if (data.runtime) setLastRuntime(data.runtime);
           usedEngine = data.engine;
           const actualLines = data.page.regions.flatMap((r) => r.lines).length;
           if (!dualActive) {
@@ -1013,6 +1040,7 @@ export default function App() {
     },
     [
       selectedModel,
+      computeDevice,
       dualModelEnabled,
       secondaryModel,
       autoVerifyAgree,
@@ -1277,7 +1305,11 @@ export default function App() {
         {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ backend: layoutBackend }),
+          body: JSON.stringify({
+            backend: layoutBackend,
+            device: computeDevice,
+            layout_model_path: selectedLayoutModel || null,
+          }),
         }
       );
       if (!segRes.ok) {
@@ -1285,6 +1317,7 @@ export default function App() {
       }
       recordSegmentSample(layoutBackend, performance.now() - segT0);
       const segData = (await segRes.json()) as SegmentResponse;
+      if (segData.runtime) setLastRuntime(segData.runtime);
       const segLines = segData.page.regions.flatMap((r) => r.lines);
       setActivePage(segData.page);
       setSelectedLineId(segLines[0]?.id ?? null);
@@ -1325,6 +1358,7 @@ export default function App() {
       const reqBody: Record<string, unknown> = {
         model_path: selectedModel,
         backend: "auto",
+        device: computeDevice,
         power_mode: powerMode,
         restore_scan: restoreScan,
         rubric_preprocess: rubricPreprocess,
@@ -1349,6 +1383,7 @@ export default function App() {
         throw await extractApiError(ocrRes, lang, "recognize");
       }
       const ocrData = (await ocrRes.json()) as RecognizeResponse;
+      if (ocrData.runtime) setLastRuntime(ocrData.runtime);
       if (!dualActive) {
         recordOcrSample(selectedModel, segLines.length, performance.now() - ocrT0, powerMode);
       }
@@ -1372,6 +1407,8 @@ export default function App() {
     activePageId,
     selectedModel,
     layoutBackend,
+    selectedLayoutModel,
+    computeDevice,
     engines,
     dualModelEnabled,
     secondaryModel,
@@ -2273,6 +2310,9 @@ export default function App() {
         activePageId={activePageId}
         pageHasLines={pageLines.length > 0}
         layoutBackend={layoutBackend}
+        selectedLayoutModel={selectedLayoutModel}
+        computeDevice={computeDevice}
+        lastRuntime={lastRuntime}
         selectedModel={selectedModel}
         dualModelEnabled={dualModelEnabled}
         secondaryModel={secondaryModel}
@@ -2299,6 +2339,8 @@ export default function App() {
         lang={lang}
         t={t}
         onChangeLayoutBackend={setLayoutBackend}
+        onChangeSelectedLayoutModel={setSelectedLayoutModel}
+        onChangeComputeDevice={setComputeDevice}
         onChangeSelectedModel={setSelectedModel}
         onChangeDualModelEnabled={handleChangeDualModelEnabled}
         onChangeSecondaryModel={setSecondaryModel}
@@ -2321,6 +2363,7 @@ export default function App() {
         onOpenTrain={() => setActiveModal("train")}
         onOpenSettings={() => setActiveModal("settings")}
         onOpenModelCatalog={() => setActiveModal("models")}
+        onOpenProcessingLog={() => setActiveModal("log")}
         onOpenAccuracy={() => setActiveModal("accuracy")}
         onOpenShortcuts={() => setActiveModal("shortcuts")}
         onJumpFlagged={() => void handleNextFlagged()}
@@ -2555,6 +2598,8 @@ export default function App() {
           totalPages={pages.length}
           selectedPageIds={selectedPageIds}
           defaultLayoutBackend={layoutBackend}
+          defaultLayoutModel={selectedLayoutModel}
+          defaultDevice={computeDevice}
           defaultModel={selectedModel}
           defaultPowerMode={powerMode}
           defaultRestoreScan={restoreScan}
@@ -2705,17 +2750,20 @@ export default function App() {
           engines={engines}
           fontPreset={fontPreset}
           powerMode={powerMode}
+          computeDevice={computeDevice}
           restoreScan={restoreScan}
           rubricPreprocess={rubricPreprocess}
           busy={busyAction !== null}
           onChangeFontPreset={setFontPreset}
           onChangePowerMode={setPowerMode}
+          onChangeComputeDevice={setComputeDevice}
           onChangeRestoreScan={setRestoreScan}
           onChangeRubricPreprocess={setRubricPreprocess}
           onSaveProject={handleSaveProject}
           onNotify={showNotice}
           onReindex={handleReindex}
           onOpenModelCatalog={() => setActiveModal("models")}
+          onOpenProcessingLog={() => setActiveModal("log")}
           onClose={() => setActiveModal(null)}
         />
       )}
@@ -2765,6 +2813,15 @@ export default function App() {
 
       {activeModal === "shortcuts" && (
         <ShortcutsModal t={t} onClose={() => setActiveModal(null)} />
+      )}
+
+      {activeModal === "log" && (
+        <ProcessingLogModal
+          t={t}
+          lang={lang}
+          activePageId={activePageId}
+          onClose={() => setActiveModal(null)}
+        />
       )}
 
       {pendingDeletePages.length > 0 && (

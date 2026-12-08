@@ -14,6 +14,7 @@ import {
   FileText,
   FolderUp,
   GraduationCap,
+  History,
   Layers,
   Loader2,
   RefreshCw,
@@ -32,6 +33,7 @@ import { extractApiError, formatUserError } from "../errors";
 import type { Messages } from "../i18n";
 import { apiUrl } from "../platform";
 import type {
+  ComputeDevice,
   CorrectionsDatasetDryRun,
   EnginesInfo,
   ExportFormat,
@@ -942,11 +944,13 @@ interface SettingsDrawerProps {
   engines: EnginesInfo | null;
   fontPreset: FontPreset;
   powerMode: PowerMode;
+  computeDevice: ComputeDevice;
   restoreScan: RestoreScanMode;
   rubricPreprocess: RubricPreprocessMode;
   busy: boolean;
   onChangeFontPreset: (preset: FontPreset) => void;
   onChangePowerMode: (mode: PowerMode) => void;
+  onChangeComputeDevice: (device: ComputeDevice) => void;
   onChangeRestoreScan: (mode: RestoreScanMode) => void;
   onChangeRubricPreprocess: (mode: RubricPreprocessMode) => void;
   onSaveProject: (payload: {
@@ -958,6 +962,7 @@ interface SettingsDrawerProps {
   onNotify?: (msg: string) => void;
   onReindex: () => Promise<void>;
   onOpenModelCatalog: () => void;
+  onOpenProcessingLog: () => void;
   onClose: () => void;
 }
 
@@ -1009,17 +1014,20 @@ export function SettingsDrawer({
   engines,
   fontPreset,
   powerMode,
+  computeDevice,
   restoreScan,
   rubricPreprocess,
   busy,
   onChangeFontPreset,
   onChangePowerMode,
+  onChangeComputeDevice,
   onChangeRestoreScan,
   onChangeRubricPreprocess,
   onSaveProject,
   onNotify,
   onReindex,
   onOpenModelCatalog,
+  onOpenProcessingLog,
   onClose,
 }: SettingsDrawerProps) {
   const [name, setName] = useState(project?.manifest.name ?? "");
@@ -1090,6 +1098,10 @@ export function SettingsDrawer({
   const onnxProviders = engines?.optical.onnxruntime
     ? formatOnnxProviders(engines.optical.onnx_providers)
     : [];
+  const gpuDevice: ComputeDevice =
+    engines?.hardware?.torch_mps_available && !engines?.hardware?.torch_cuda_available
+      ? "mps"
+      : "cuda";
 
   const presetLabels: Record<BookPresetSpec["id"], { title: string; meta: string }> = {
     synodal: { title: t.presetSynodalTitle, meta: t.presetSynodalMeta },
@@ -1371,6 +1383,45 @@ export function SettingsDrawer({
             </div>
 
             <div className="field power-mode-field">
+              <span>{t.computeDeviceLabel}</span>
+              <div className="segmented-control power-mode-seg" role="radiogroup" aria-label={t.computeDeviceLabel}>
+                <button
+                  type="button"
+                  role="radio"
+                  aria-checked={computeDevice === "auto"}
+                  className={`seg-btn ${computeDevice === "auto" ? "active" : ""}`}
+                  onClick={() => onChangeComputeDevice("auto")}
+                >
+                  {t.deviceAuto}
+                </button>
+                <button
+                  type="button"
+                  role="radio"
+                  aria-checked={computeDevice === "cuda" || computeDevice === "mps"}
+                  className={`seg-btn ${computeDevice === "cuda" || computeDevice === "mps" ? "active" : ""}`}
+                  onClick={() => onChangeComputeDevice(gpuDevice)}
+                >
+                  {t.deviceGpu}
+                </button>
+                <button
+                  type="button"
+                  role="radio"
+                  aria-checked={computeDevice === "cpu"}
+                  className={`seg-btn ${computeDevice === "cpu" ? "active" : ""}`}
+                  onClick={() => onChangeComputeDevice("cpu")}
+                >
+                  {t.deviceCpu}
+                </button>
+              </div>
+              {engines?.hardware && (
+                <small className="field-help mono-num">
+                  {engines.hardware.accelerator} · ONNX: {engines.hardware.selected_providers.join(", ") || "CPU"}
+                  {engines.hardware.torch_device ? ` · PyTorch: ${engines.hardware.torch_device}` : ""}
+                </small>
+              )}
+            </div>
+
+            <div className="field power-mode-field">
               <span>{t.powerModeLabel}</span>
               <div className="segmented-control power-mode-seg" role="radiogroup" aria-label={t.powerModeLabel}>
                 {(
@@ -1432,6 +1483,12 @@ export function SettingsDrawer({
                       </span>
                     </div>
                     <div className="engine-row">
+                      <span className="engine-name">Layout: Eynollah (SBB)</span>
+                      <span className={engines.layout.eynollah ? "pill-ok" : "pill-muted"}>
+                        {engines.layout.eynollah ? "Ready" : t.notInstalled}
+                      </span>
+                    </div>
+                    <div className="engine-row">
                       <span className="engine-name">Layout: Projection</span>
                       <span className="pill-ok">Ready</span>
                     </div>
@@ -1478,7 +1535,18 @@ export function SettingsDrawer({
 
                 <div className="modal-divider" />
 
-                <div className="maintenance-block">
+                <div className="maintenance-block" style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                  <button
+                    type="button"
+                    className="tb-btn"
+                    onClick={() => {
+                      onClose();
+                      onOpenProcessingLog();
+                    }}
+                  >
+                    <History size={15} />
+                    <span>{t.processingLogBtn}</span>
+                  </button>
                   <button type="button" className="tb-btn" disabled={busy} onClick={() => void onReindex()}>
                     <RefreshCw size={15} />
                     <span>{t.reindexBtn}</span>

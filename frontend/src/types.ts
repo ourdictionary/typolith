@@ -1,7 +1,8 @@
 export type Point = [number, number];
 export type LineStatus = "ok" | "low_conf" | "disagree" | "verified";
 export type PageStatus = "new" | "segmented" | "ocr" | "verified";
-export type LayoutBackend = "auto" | "onnx-layout" | "projection" | "blla";
+export type LayoutBackend = "auto" | "onnx-layout" | "eynollah" | "projection" | "blla";
+export type ComputeDevice = "auto" | "cuda" | "mps" | "cpu";
 export type ScriptProfile = "cu-synodal" | "cu-prenikon" | "pre-1918" | "belarusian-hist" | "polytonic";
 export type FlaggedSortMode = "order" | "worst";
 export type WorkspaceMode = "studio" | "focus" | "reading";
@@ -229,18 +230,95 @@ export interface ExportPluginInfo {
   media_type: string;
 }
 
+export interface LayoutModelInfo {
+  id: string;
+  name: string;
+  path: string;
+  source: string;
+  is_default: boolean;
+}
+
+export interface HardwareProfile {
+  platform: string;
+  system: string;
+  machine: string;
+  cpu_count: number;
+  onnxruntime_available: boolean;
+  onnxruntime_version: string | null;
+  available_providers: string[];
+  selected_providers: string[];
+  accelerator: string;
+  int8_supported: boolean;
+  recommended_batch_size: number;
+  recommended_power_mode: PowerMode;
+  torch_available?: boolean;
+  torch_cuda_available?: boolean;
+  torch_mps_available?: boolean;
+  torch_device?: string;
+  torch_device_name?: string | null;
+  kraken_default_device?: string;
+  configured_device?: string;
+}
+
+export interface RuntimeInfo {
+  backend?: string;
+  model_id?: string | null;
+  model_file?: string | null;
+  precision?: string | null;
+  requested_device?: string;
+  device?: string;
+  providers?: string[];
+  coreml_enabled?: boolean;
+  is_12in1?: boolean;
+  student_providers?: string[];
+  skeptic_providers?: string[];
+}
+
+export interface ProcessingLogEntry {
+  id: string;
+  timestamp: string;
+  operation: string;
+  page_id: string | null;
+  page_ids: string[];
+  engine: string;
+  model_id: string | null;
+  model_file: string | null;
+  device: string;
+  providers: string[];
+  elapsed_sec: number;
+  lines_processed: number;
+  details: Record<string, unknown>;
+}
+
+export interface ProcessingLogSummary {
+  total_entries: number;
+  by_operation: Record<string, number>;
+  devices_used: string[];
+  models_used: string[];
+  total_elapsed_sec: number;
+  last_entry: ProcessingLogEntry | null;
+}
+
+export interface ProcessingLogResponse {
+  entries: ProcessingLogEntry[];
+  summary: ProcessingLogSummary;
+}
+
 export interface EnginesInfo {
   layout: {
     "onnx-layout"?: boolean;
+    eynollah?: boolean;
     projection: boolean;
     blla: boolean;
   };
+  layout_models?: LayoutModelInfo[];
   optical: {
     onnxruntime: boolean;
     onnx_providers: string[];
     kraken: boolean;
     kraken_onnx_export?: boolean;
   };
+  hardware?: HardwareProfile;
   registry: {
     version?: string;
     models: RegistryModelEntry[];
@@ -255,6 +333,7 @@ export interface SegmentResponse {
   page: Page;
   engine: string;
   stats: ProjectStats;
+  runtime?: RuntimeInfo | null;
 }
 
 export interface ArbitrationReport {
@@ -283,6 +362,7 @@ export interface RecognizeResponse {
   routing?: ScriptRoutingReport | null;
   styles_applied?: number;
   style_engine?: string | null;
+  runtime?: RuntimeInfo | null;
 }
 
 export interface BatchResponse {

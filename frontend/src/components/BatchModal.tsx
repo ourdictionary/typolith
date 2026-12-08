@@ -7,6 +7,7 @@ import type {
   BatchProcessResult,
   BatchScope,
   BatchSteps,
+  ComputeDevice,
   EnginesInfo,
   LangCode,
   LayoutBackend,
@@ -23,6 +24,8 @@ interface BatchModalProps {
   totalPages: number;
   selectedPageIds: string[];
   defaultLayoutBackend: LayoutBackend;
+  defaultLayoutModel: string;
+  defaultDevice: ComputeDevice;
   defaultModel: string;
   defaultPowerMode: PowerMode;
   defaultRestoreScan: RestoreScanMode;
@@ -38,6 +41,8 @@ export function BatchModal({
   totalPages,
   selectedPageIds,
   defaultLayoutBackend,
+  defaultLayoutModel,
+  defaultDevice,
   defaultModel,
   defaultPowerMode,
   defaultRestoreScan,
@@ -53,6 +58,8 @@ export function BatchModal({
     defaultModel ? "segment_and_ocr" : "segment_only"
   );
   const [layoutBackend, setLayoutBackend] = useState<LayoutBackend>(defaultLayoutBackend);
+  const [layoutModelPath, setLayoutModelPath] = useState<string>(defaultLayoutModel);
+  const [device, setDevice] = useState<ComputeDevice>(defaultDevice);
   const [modelPath, setModelPath] = useState<string>(defaultModel);
   const [powerMode, setPowerMode] = useState<PowerMode>(defaultPowerMode);
   const [restoreScan, setRestoreScan] = useState<RestoreScanMode>(defaultRestoreScan);
@@ -98,6 +105,12 @@ export function BatchModal({
         badge: engines?.layout["onnx-layout"] ? undefined : t.notInstalled,
         disabled: !engines?.layout["onnx-layout"],
       },
+      {
+        value: "eynollah",
+        label: t.engineEynollah,
+        badge: engines?.layout.eynollah ? undefined : t.notInstalled,
+        disabled: !engines?.layout.eynollah,
+      },
       { value: "projection", label: t.engineProjection },
       {
         value: "blla",
@@ -107,6 +120,32 @@ export function BatchModal({
       },
     ],
     [t, engines?.layout]
+  );
+
+  const layoutModelOptions = useMemo<Array<SelectOption<string>>>(() => {
+    const models = engines?.layout_models ?? [];
+    return [
+      { value: "", label: t.layoutModelDefault },
+      ...models.map((m) => ({
+        value: m.path,
+        label: m.name,
+        description: m.source,
+      })),
+    ];
+  }, [engines?.layout_models, t.layoutModelDefault]);
+
+  const gpuDevice: ComputeDevice =
+    engines?.hardware?.torch_mps_available && !engines?.hardware?.torch_cuda_available
+      ? "mps"
+      : "cuda";
+
+  const deviceOptions = useMemo<Array<SelectOption<ComputeDevice>>>(
+    () => [
+      { value: "auto", label: t.deviceAuto },
+      { value: gpuDevice, label: t.deviceGpu },
+      { value: "cpu", label: t.deviceCpu },
+    ],
+    [t, gpuDevice]
   );
 
   const modelOptions = useMemo<Array<SelectOption<string>>>(() => {
@@ -169,6 +208,8 @@ export function BatchModal({
           page_range: scope === "range" ? pageRange.trim() : undefined,
           steps,
           layout_backend: layoutBackend,
+          layout_model_path: needsLayout && layoutModelPath ? layoutModelPath : null,
+          device,
           overwrite_verified: overwriteVerified,
           model_path: needsOcr ? modelPath : null,
           restore_scan: restoreScan,
@@ -256,6 +297,8 @@ export function BatchModal({
           <Settings2 size={13} />
           <span>{t.advancedSettingsBtn}</span>
           {(layoutBackend !== defaultLayoutBackend ||
+            layoutModelPath !== defaultLayoutModel ||
+            device !== defaultDevice ||
             powerMode !== defaultPowerMode ||
             restoreScan !== defaultRestoreScan ||
             overwriteVerified ||
@@ -298,6 +341,32 @@ export function BatchModal({
               />
             </label>
           )}
+
+          {needsLayout &&
+            (engines?.layout_models?.length ?? 0) > 0 &&
+            (layoutBackend === "auto" || layoutBackend === "onnx-layout") && (
+              <label className="field">
+                <span>{t.layoutModelLabel}</span>
+                <CustomSelect
+                  size="md"
+                  value={layoutModelPath}
+                  options={layoutModelOptions}
+                  onChange={setLayoutModelPath}
+                  ariaLabel={t.layoutModelLabel}
+                />
+              </label>
+            )}
+
+          <label className="field">
+            <span>{t.computeDeviceLabel}</span>
+            <CustomSelect
+              size="md"
+              value={device}
+              options={deviceOptions}
+              onChange={setDevice}
+              ariaLabel={t.computeDeviceLabel}
+            />
+          </label>
 
           {needsOcr && (
             <div className="form-grid-2">

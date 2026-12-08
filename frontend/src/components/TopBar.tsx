@@ -14,6 +14,7 @@ import {
   FolderPlus,
   GraduationCap,
   HelpCircle,
+  History,
   Layers,
   Loader2,
   Maximize2,
@@ -37,6 +38,7 @@ import {
   formatDuration,
 } from "../runtimeEstimate";
 import type {
+  ComputeDevice,
   EnginesInfo,
   FontPreset,
   LangCode,
@@ -46,6 +48,7 @@ import type {
   PowerMode,
   ProjectInfo,
   RestoreScanMode,
+  RuntimeInfo,
   ScanEnhanceMode,
   ScanScope,
   ThemeMode,
@@ -63,6 +66,9 @@ interface TopBarProps {
   activePageId: string | null;
   pageHasLines: boolean;
   layoutBackend: LayoutBackend;
+  selectedLayoutModel: string;
+  computeDevice: ComputeDevice;
+  lastRuntime: RuntimeInfo | null;
   selectedModel: string;
   dualModelEnabled: boolean;
   secondaryModel: string;
@@ -82,6 +88,8 @@ interface TopBarProps {
   lang: LangCode;
   t: Messages;
   onChangeLayoutBackend: (b: LayoutBackend) => void;
+  onChangeSelectedLayoutModel: (path: string) => void;
+  onChangeComputeDevice: (device: ComputeDevice) => void;
   onChangeSelectedModel: (m: string) => void;
   onChangeDualModelEnabled: (enabled: boolean) => void;
   onChangeSecondaryModel: (m: string) => void;
@@ -104,6 +112,7 @@ interface TopBarProps {
   onOpenTrain: () => void;
   onOpenSettings: () => void;
   onOpenModelCatalog: () => void;
+  onOpenProcessingLog: () => void;
   onOpenAccuracy: () => void;
   onOpenShortcuts: () => void;
   onJumpFlagged: () => void;
@@ -125,6 +134,9 @@ export function TopBar({
   activePageId,
   pageHasLines,
   layoutBackend,
+  selectedLayoutModel,
+  computeDevice,
+  lastRuntime,
   selectedModel,
   dualModelEnabled,
   secondaryModel,
@@ -144,6 +156,8 @@ export function TopBar({
   lang,
   t,
   onChangeLayoutBackend,
+  onChangeSelectedLayoutModel,
+  onChangeComputeDevice,
   onChangeSelectedModel,
   onChangeDualModelEnabled,
   onChangeSecondaryModel,
@@ -166,6 +180,7 @@ export function TopBar({
   onOpenTrain,
   onOpenSettings,
   onOpenModelCatalog,
+  onOpenProcessingLog,
   onOpenAccuracy,
   onOpenShortcuts,
   onJumpFlagged,
@@ -210,6 +225,12 @@ export function TopBar({
         badge: engines?.layout["onnx-layout"] ? undefined : t.notInstalled,
         disabled: !engines?.layout["onnx-layout"],
       },
+      {
+        value: "eynollah",
+        label: t.engineEynollah,
+        badge: engines?.layout.eynollah ? undefined : t.notInstalled,
+        disabled: !engines?.layout.eynollah,
+      },
       { value: "projection", label: t.engineProjection },
       {
         value: "blla",
@@ -220,6 +241,32 @@ export function TopBar({
     ],
     [t, engines?.layout]
   );
+
+  const layoutModelOptions = useMemo<Array<SelectOption<string>>>(() => {
+    const models = engines?.layout_models ?? [];
+    return [
+      { value: "", label: t.layoutModelDefault },
+      ...models.map((m) => ({
+        value: m.path,
+        label: m.name,
+        description: m.source,
+      })),
+    ];
+  }, [engines?.layout_models, t.layoutModelDefault]);
+
+  const gpuDevice: ComputeDevice =
+    engines?.hardware?.torch_mps_available && !engines?.hardware?.torch_cuda_available
+      ? "mps"
+      : "cuda";
+
+  const activeDeviceBadge = useMemo(() => {
+    const raw = (lastRuntime?.device || engines?.hardware?.accelerator || "CPU").toUpperCase();
+    if (raw.includes("CUDA")) return "CUDA";
+    if (raw.includes("MPS")) return "MPS";
+    if (raw.includes("COREML")) return "CoreML";
+    if (raw.includes("GPU")) return "GPU";
+    return "CPU";
+  }, [lastRuntime?.device, engines?.hardware?.accelerator]);
 
   const modelOptions = useMemo<Array<SelectOption<string>>>(() => {
     const entries = engines?.registry.models ?? [];
@@ -610,7 +657,9 @@ export function TopBar({
                 <span className="collapsible-adv-title">
                   <Settings2 size={13} />
                   <span>{t.advancedSettingsBtn}</span>
-                  {layoutBackend !== "auto" && <span className="tb-btn-dot" aria-hidden="true" />}
+                  {(layoutBackend !== "auto" || Boolean(selectedLayoutModel)) && (
+                    <span className="tb-btn-dot" aria-hidden="true" />
+                  )}
                 </span>
                 <ChevronDown
                   size={13}
@@ -630,6 +679,19 @@ export function TopBar({
                     onChange={onChangeLayoutBackend}
                     ariaLabel={t.segmentEngineLabel}
                   />
+                  {(engines?.layout_models?.length ?? 0) > 0 &&
+                    (layoutBackend === "auto" || layoutBackend === "onnx-layout") && (
+                      <>
+                        <div className="popover-label">{t.layoutModelLabel}</div>
+                        <CustomSelect
+                          size="md"
+                          value={selectedLayoutModel}
+                          options={layoutModelOptions}
+                          onChange={onChangeSelectedLayoutModel}
+                          ariaLabel={t.layoutModelLabel}
+                        />
+                      </>
+                    )}
                 </div>
               )}
             </div>
@@ -751,7 +813,11 @@ export function TopBar({
                     <span className="collapsible-adv-title">
                       <Settings2 size={13} />
                       <span>{t.advancedSettingsBtn}</span>
-                      {(dualModelEnabled || autoRouteScripts || powerMode !== "normal" || restoreScan !== "off") && (
+                      {(dualModelEnabled ||
+                        autoRouteScripts ||
+                        powerMode !== "normal" ||
+                        restoreScan !== "off" ||
+                        computeDevice !== "auto") && (
                         <span className="tb-btn-dot" aria-hidden="true" />
                       )}
                     </span>
@@ -765,6 +831,42 @@ export function TopBar({
                   </button>
                   {showAdvancedOcr && (
                     <div className="collapsible-adv-body">
+                      <div className="popover-power-row">
+                        <span className="popover-power-label">{t.computeDeviceLabel}</span>
+                        <div
+                          className="segmented-control power-mode-seg power-mode-seg-sm"
+                          role="radiogroup"
+                          aria-label={t.computeDeviceLabel}
+                        >
+                          <button
+                            type="button"
+                            role="radio"
+                            aria-checked={computeDevice === "auto"}
+                            className={`seg-btn ${computeDevice === "auto" ? "active" : ""}`}
+                            onClick={() => onChangeComputeDevice("auto")}
+                          >
+                            {t.deviceAuto}
+                          </button>
+                          <button
+                            type="button"
+                            role="radio"
+                            aria-checked={computeDevice === "cuda" || computeDevice === "mps"}
+                            className={`seg-btn ${computeDevice === "cuda" || computeDevice === "mps" ? "active" : ""}`}
+                            onClick={() => onChangeComputeDevice(gpuDevice)}
+                          >
+                            {t.deviceGpu}
+                          </button>
+                          <button
+                            type="button"
+                            role="radio"
+                            aria-checked={computeDevice === "cpu"}
+                            className={`seg-btn ${computeDevice === "cpu" ? "active" : ""}`}
+                            onClick={() => onChangeComputeDevice("cpu")}
+                          >
+                            {t.deviceCpu}
+                          </button>
+                        </div>
+                      </div>
                       <div className="popover-power-row">
                         <span className="popover-power-label">{t.powerModeShortLabel}</span>
                         <div
@@ -1152,6 +1254,24 @@ export function TopBar({
               </div>
             )}
           </div>
+          <button
+            type="button"
+            className="device-pill mono-num"
+            onClick={onOpenProcessingLog}
+            data-tooltip={`${t.deviceActiveLabel}: ${activeDeviceBadge} · ${t.processingLogBtn}`}
+            aria-label={t.processingLogBtn}
+          >
+            {activeDeviceBadge}
+          </button>
+          <button
+            type="button"
+            className="tb-icon-btn"
+            onClick={onOpenProcessingLog}
+            data-tooltip={t.processingLogBtn}
+            aria-label={t.processingLogBtn}
+          >
+            <History size={18} />
+          </button>
           <button
             type="button"
             className="tb-icon-btn"

@@ -35,6 +35,7 @@ VALID_ALPHABET_PROFILES = (
 _BREAK_HYPHENS = frozenset(
     {
         "-",       # ASCII hyphen-minus
+        "_",       # Church Slavonic / historical OCR line-break hyphen
         "\u2010",  # hyphen
         "\u2011",  # non-breaking hyphen
         "\u00ad",  # soft hyphen
