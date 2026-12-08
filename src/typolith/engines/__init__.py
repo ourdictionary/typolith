@@ -4,12 +4,13 @@ from .base import LayoutEngine, OpenAIVLMConfig, OpticalEngine, VLMVerifierEngin
 from .export_onnx import export_kraken_to_onnx, quantize_onnx_model
 from .geometry import detect_rubric_spans, interpolate_baseline, is_rubric_mask, raise_polygon_top
 from .layout import (
+    EynollahLayoutEngine,
     KrakenBllaLayoutEngine,
     ProjectionLayoutEngine,
     available_layout_backends,
     get_layout_engine,
 )
-from .layout_onnx import OnnxLayoutEngine, resolve_default_layout_model_path
+from .layout_onnx import OnnxLayoutEngine, discover_layout_models, resolve_default_layout_model_path
 from .decoder import ctc_align_char_positions
 from .optical import (
     KrakenOpticalEngine,
@@ -27,6 +28,7 @@ from .spread import SpreadDetection, detect_spread_gutter, split_spread_image
 from .vlm import OpenAIVLMVerifier, needs_vlm_verification, prompt_for_profile
 
 __all__ = [
+    "EynollahLayoutEngine",
     "KrakenBllaLayoutEngine",
     "KrakenOpticalEngine",
     "LayoutEngine",
@@ -47,6 +49,7 @@ __all__ = [
     "detect_cinnabar_strength",
     "detect_rubric_spans",
     "detect_spread_gutter",
+    "discover_layout_models",
     "enhance_cinnabar_crop",
     "export_kraken_to_onnx",
     "get_layout_engine",

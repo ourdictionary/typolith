@@ -60,7 +60,12 @@ from typolith.engines.lex_checker import (
     DocumentLexiconPrior,
     VisualLexicalChecker,
 )
-from typolith.engines.quantize import configure_ort_session_options, resolve_cached_int8_model
+from typolith.engines.quantize import (
+    configure_ort_session_options,
+    detect_torch_device,
+    resolve_cached_int8_model,
+    resolve_requested_device,
+)
 from typolith.engines.preprocess import (
     DEFAULT_RESTORE_MODE,
     RestoreMode,
@@ -393,7 +398,23 @@ def prepare_onnx_line_tensor(
     return arr[np.newaxis, :, :, :]
 
 
-def select_onnx_providers(available: list[str] | None = None) -> list[str]:
+def _normalize_device_from_providers(providers: list[str]) -> str:
+    for p in providers:
+        if p == "CUDAExecutionProvider":
+            return "cuda"
+        if p == "DmlExecutionProvider":
+            return "directml"
+        if p == "OpenVINOExecutionProvider":
+            return "openvino"
+        if p == "CoreMLExecutionProvider":
+            return "coreml"
+    return "cpu"
+
+
+def select_onnx_providers(
+    available: list[str] | None = None,
+    device: str | None = None,
+) -> list[str]:
     """Order ONNX Runtime execution providers from compatible accelerators to CPU.
 
     CoreMLExecutionProvider is excluded by default for dynamic-shape CPU sessions
@@ -405,6 +426,13 @@ def select_onnx_providers(available: list[str] | None = None) -> list[str]:
         import onnxruntime as ort
 
         available = list(ort.get_available_providers())
+
+    req_device = resolve_requested_device(device)
+    if req_device == "cpu":
+        if "CPUExecutionProvider" in available:
+            return ["CPUExecutionProvider"]
+        return list(available)
+
     preferred = [
         "CUDAExecutionProvider",
         "DmlExecutionProvider",
@@ -413,6 +441,8 @@ def select_onnx_providers(available: list[str] | None = None) -> list[str]:
     ]
     if _resolve_coreml_mode() == "on":
         preferred.insert(0, "CoreMLExecutionProvider")
+    if req_device.startswith("cuda") and "CUDAExecutionProvider" in preferred:
+        preferred = ["CUDAExecutionProvider", *[p for p in preferred if p != "CUDAExecutionProvider"]]
     chosen = [p for p in preferred if p in available]
     if "CPUExecutionProvider" not in chosen and "CPUExecutionProvider" in available:
         chosen.append("CPUExecutionProvider")
@@ -789,6 +819,7 @@ class OnnxCtcOpticalEngine:
         model_path: Path,
         meta_path: Path | None = None,
         power_mode: PowerMode = "normal",
+        device: str = "auto",
         _allow_student: bool = True,
     ) -> None:
         try:
@@ -810,11 +841,12 @@ class OnnxCtcOpticalEngine:
         line_workers, intra_threads = resolve_onnx_line_workers(power_mode)
         inter_threads = 1
         self.power_mode: PowerMode = power_mode
+        self.requested_device = resolve_requested_device(device)
         self.line_workers = line_workers
         self.intra_op_num_threads = intra_threads
         self.inter_op_num_threads = inter_threads
 
-        self.providers = select_onnx_providers(ort.get_available_providers())
+        self.providers = select_onnx_providers(ort.get_available_providers(), device=self.requested_device)
         cpu_providers = [p for p in self.providers if p != "CoreMLExecutionProvider"] or [
             "CPUExecutionProvider"
         ]
@@ -859,6 +891,7 @@ class OnnxCtcOpticalEngine:
                 eff_intra_threads,
                 inter_threads,
                 tuple(cpu_providers),
+                self.requested_device,
             )
             with _OPTICAL_SESSION_CACHE_LOCK:
                 cached_sess = _OPTICAL_SESSION_CACHE.get(cache_key)
@@ -909,7 +942,8 @@ class OnnxCtcOpticalEngine:
             if b <= self.meta.max_width and b % max(1, int(self.meta.width_multiple)) == 0
         )
         self._coreml_enabled = (
-            power_mode != "quiet"
+            self.requested_device != "cpu"
+            and power_mode != "quiet"
             and "CoreMLExecutionProvider" in avail_providers
             and not has_gpu_ep
             and bool(self._coreml_buckets)
@@ -985,6 +1019,7 @@ class OnnxCtcOpticalEngine:
                     self._student_engine = OnnxCtcOpticalEngine(
                         model_path=stu_path,
                         power_mode=power_mode,
+                        device=self.requested_device,
                         _allow_student=False,
                     )
                 except Exception:
@@ -995,6 +1030,7 @@ class OnnxCtcOpticalEngine:
                     self._skeptic_engine = OnnxCtcOpticalEngine(
                         model_path=skep_path,
                         power_mode=power_mode,
+                        device=self.requested_device,
                         _allow_student=False,
                     )
                 except Exception:
@@ -1017,6 +1053,29 @@ class OnnxCtcOpticalEngine:
                     )
                 except Exception:
                     self._conformal_gate = None
+
+    def runtime_info(self) -> dict[str, Any]:
+        """Return resolved backend, model metadata, and actual execution providers."""
+        try:
+            active_providers = list(self.session.get_providers())
+        except Exception:
+            active_providers = list(self.providers)
+        info: dict[str, Any] = {
+            "backend": self.name,
+            "model_id": self.meta.model_id,
+            "model_file": self.model_path.name,
+            "precision": self.precision,
+            "requested_device": self.requested_device,
+            "device": _normalize_device_from_providers(active_providers),
+            "providers": active_providers,
+            "coreml_enabled": bool(self._coreml_enabled),
+            "is_12in1": bool(self._student_engine is not None or self._skeptic_engine is not None),
+        }
+        if self._student_engine is not None:
+            info["student_providers"] = list(self._student_engine.providers)
+        if self._skeptic_engine is not None:
+            info["skeptic_providers"] = list(self._skeptic_engine.providers)
+        return info
 
     def _get_coreml_bucket_session(
         self,
@@ -3250,11 +3309,43 @@ class KrakenOpticalEngine:
 
     name = "kraken"
 
-    def __init__(self, weights_path: Path, kraken_bin: str | None = None) -> None:
+    def __init__(
+        self,
+        weights_path: Path,
+        kraken_bin: str | None = None,
+        device: str = "auto",
+    ) -> None:
         self.weights_path = Path(weights_path)
         if not self.weights_path.is_file():
             raise FileNotFoundError(f"Kraken model weights not found: {self.weights_path}")
         self.kraken_bin = kraken_bin or shutil.which("kraken")
+        self.requested_device = resolve_requested_device(device)
+        torch_dev, torch_dev_name = detect_torch_device()
+        if self.requested_device == "cpu":
+            resolved = "cpu"
+        elif self.requested_device.startswith("cuda"):
+            resolved = ("cuda:0" if self.requested_device == "cuda" else self.requested_device) if torch_dev.startswith("cuda") else "cpu"
+        elif self.requested_device == "mps":
+            resolved = "mps" if torch_dev == "mps" else "cpu"
+        else:
+            resolved = torch_dev
+        self.resolved_device = resolved
+        self.active_device = resolved
+        self.device_name = torch_dev_name if resolved != "cpu" else None
+
+    def runtime_info(self) -> dict[str, Any]:
+        """Return resolved Kraken device and checkpoint metadata."""
+        return {
+            "backend": self.name,
+            "model_id": self.weights_path.stem,
+            "model_file": self.weights_path.name,
+            "precision": "fp32",
+            "requested_device": self.requested_device,
+            "device": self.active_device,
+            "device_name": self.device_name,
+            "providers": [f"PyTorch:{self.active_device}"],
+            "is_12in1": False,
+        }
 
     @classmethod
     def is_available(cls, kraken_bin: str | None = None) -> bool:
@@ -3302,22 +3393,35 @@ class KrakenOpticalEngine:
             )
             write_page_xml(page, in_xml)
 
-            proc = subprocess.run(
-                [
-                    exe,
-                    "-x",
-                    "-f",
-                    "page",
-                    "-i",
-                    str(in_xml),
-                    str(out_xml),
-                    "ocr",
-                    "-m",
-                    str(self.weights_path),
-                ],
-                capture_output=True,
-                text=True,
-            )
+            def _run_kraken(dev: str) -> subprocess.CompletedProcess[str]:
+                return subprocess.run(
+                    [
+                        exe,
+                        "-d",
+                        dev,
+                        "-x",
+                        "-f",
+                        "page",
+                        "-i",
+                        str(in_xml),
+                        str(out_xml),
+                        "ocr",
+                        "-m",
+                        str(self.weights_path),
+                    ],
+                    capture_output=True,
+                    text=True,
+                )
+
+            used_dev = self.resolved_device
+            proc = _run_kraken(used_dev)
+            if used_dev != "cpu" and (proc.returncode != 0 or not out_xml.is_file()):
+                err_txt = f"{proc.stderr or ''}\n{proc.stdout or ''}".lower()
+                if any(tok in err_txt for tok in ("cuda", "mps", "device", "gpu", "backend")):
+                    used_dev = "cpu"
+                    proc = _run_kraken("cpu")
+            self.active_device = used_dev
+
             if proc.returncode != 0 or not out_xml.is_file():
                 msg = (proc.stderr or proc.stdout or "").strip()
                 raise RuntimeError(f"Kraken OCR failed (rc={proc.returncode}): {msg[:400]}")
@@ -3401,14 +3505,20 @@ def load_optical_engine(
     meta_path: Path | None = None,
     kraken_bin: str | None = None,
     power_mode: PowerMode = "normal",
+    device: str = "auto",
 ) -> OpticalEngine:
     """Instantiate an OpticalEngine from an ONNX or Kraken checkpoint path."""
     path = Path(model_path)
     suffix = path.suffix.lower()
     if backend == "onnx" or (backend == "auto" and suffix == ".onnx"):
-        return OnnxCtcOpticalEngine(model_path=path, meta_path=meta_path, power_mode=power_mode)
+        return OnnxCtcOpticalEngine(
+            model_path=path,
+            meta_path=meta_path,
+            power_mode=power_mode,
+            device=device,
+        )
     if backend == "kraken" or (backend == "auto" and suffix in {".safetensors", ".mlmodel"}):
-        return KrakenOpticalEngine(weights_path=path, kraken_bin=kraken_bin)
+        return KrakenOpticalEngine(weights_path=path, kraken_bin=kraken_bin, device=device)
     if backend == "auto":
         raise ValueError(
             f"Cannot infer optical backend from extension '{path.suffix}'. Expected .onnx, .safetensors, or .mlmodel."

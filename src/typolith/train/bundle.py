@@ -97,7 +97,25 @@ OUTPUT_PREFIX="${OUTPUT_PREFIX:-models/typolith_rec}"
 RESIZE_MODE="${RESIZE_MODE:-add}"
 LEARNING_RATE="${LEARNING_RATE:-0.0005}"
 EPOCHS="${EPOCHS:-40}"
+DEVICE="${DEVICE:-auto}"
 mkdir -p "$(dirname "$OUTPUT_PREFIX")"
+
+RESOLVED_DEVICE="$DEVICE"
+if [[ "$RESOLVED_DEVICE" == "auto" ]]; then
+  RESOLVED_DEVICE="$(python3 -c '
+try:
+    import torch
+    if torch.cuda.is_available():
+        print("cuda:0")
+    elif getattr(getattr(torch, "backends", None), "mps", None) and torch.backends.mps.is_available():
+        print("mps")
+    else:
+        print("cpu")
+except Exception:
+    print("cpu")
+' 2>/dev/null || echo cpu)"
+fi
+echo "Using training device: $RESOLVED_DEVICE"
 
 if [[ ! -s val_list.txt ]]; then
   echo "Warning: val_list.txt is empty (single-page export); add >=2 pages for a clean held-out check." >&2
@@ -105,9 +123,9 @@ if [[ ! -s val_list.txt ]]; then
 fi
 
 if [[ -n "$BASE_MODEL" ]]; then
-  ketos train -f path -t train_list.txt -e val_list.txt -i "$BASE_MODEL" -o "$OUTPUT_PREFIX" --resize "$RESIZE_MODE" -r "$LEARNING_RATE" -N "$EPOCHS" -u NFC
+  ketos -d "$RESOLVED_DEVICE" train -f path -t train_list.txt -e val_list.txt -i "$BASE_MODEL" -o "$OUTPUT_PREFIX" --resize "$RESIZE_MODE" -r "$LEARNING_RATE" -N "$EPOCHS" -u NFC
 else
-  ketos train -f path -t train_list.txt -e val_list.txt -o "$OUTPUT_PREFIX" -r "$LEARNING_RATE" -N "$EPOCHS" -u NFC
+  ketos -d "$RESOLVED_DEVICE" train -f path -t train_list.txt -e val_list.txt -o "$OUTPUT_PREFIX" -r "$LEARNING_RATE" -N "$EPOCHS" -u NFC
 fi
 """
 

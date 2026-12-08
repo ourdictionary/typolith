@@ -576,10 +576,16 @@ def _run_single_engine(
     normalize_dark: bool,
     restore_scan: RestoreMode,
     power_mode: PowerMode,
+    device: str = "auto",
     page_image: Image.Image | None = None,
     book_char_lm: tuple[Any, float] | None = None,
-) -> list[TextLine]:
-    engine = load_optical_engine(model_path=model_path, backend=backend, power_mode=power_mode)
+) -> tuple[list[TextLine], dict[str, Any] | None]:
+    engine = load_optical_engine(
+        model_path=model_path,
+        backend=backend,
+        power_mode=power_mode,
+        device=device,
+    )
     extra: dict[str, Any] = {"restore_scan": restore_scan} if restore_scan != "off" else {}
     if page_image is not None and _accepts_page_image(engine.recognize_lines):
         extra["page_image"] = page_image
@@ -589,7 +595,7 @@ def _run_single_engine(
         extra["char_lm_override"] = (
             BlendedCharLM(base_lm, book_lm, book_weight) if base_lm is not None else book_lm
         )
-    return engine.recognize_lines(
+    recognized = engine.recognize_lines(
         image_path=image_path,
         lines=lines,
         low_conf_threshold=low_conf_threshold,
@@ -598,6 +604,8 @@ def _run_single_engine(
         normalize_dark=normalize_dark,
         **extra,
     )
+    rt_fn = getattr(engine, "runtime_info", None)
+    return recognized, (rt_fn() if callable(rt_fn) else None)
 
 
 def route_and_recognize_lines(
@@ -613,6 +621,7 @@ def route_and_recognize_lines(
     normalize_dark: bool = False,
     restore_scan: RestoreMode = DEFAULT_RESTORE_MODE,
     power_mode: PowerMode = "normal",
+    device: str = "auto",
     min_script_conf: float = 0.65,
     style_model_path: Path | None = None,
     page_image: Image.Image | None = None,
@@ -630,7 +639,7 @@ def route_and_recognize_lines(
     has_distinct_target = any(p != default_resolved for p in norm_map.values())
     if not norm_map or not style_engine.available or not has_distinct_target:
         reason = "style_model_unavailable" if not style_engine.available else "single_model_only"
-        recognized = _run_single_engine(
+        recognized, runtime_info = _run_single_engine(
             default_resolved,
             image_path=image_path,
             lines=lines,
@@ -641,6 +650,7 @@ def route_and_recognize_lines(
             normalize_dark=normalize_dark,
             restore_scan=restore_scan,
             power_mode=power_mode,
+            device=device,
             page_image=page_image,
             book_char_lm=book_char_lm,
         )
@@ -651,6 +661,7 @@ def route_and_recognize_lines(
             "routed_by_script": {},
             "models_used": {},
             "line_scripts": {},
+            "runtime": runtime_info,
         }
 
     rgb_img, _ = _load_page_rgb(image_path, page_image)
@@ -738,8 +749,9 @@ def route_and_recognize_lines(
         }
         buckets.setdefault(target_path, []).append(ln)
 
+    runtimes: list[dict[str, Any]] = []
     for target_path, bucket_lines in buckets.items():
-        recognized_bucket = _run_single_engine(
+        recognized_bucket, bucket_rt = _run_single_engine(
             target_path,
             image_path=image_path,
             lines=bucket_lines,
@@ -750,9 +762,12 @@ def route_and_recognize_lines(
             normalize_dark=normalize_dark,
             restore_scan=restore_scan,
             power_mode=power_mode,
+            device=device,
             page_image=rgb_img,
             book_char_lm=book_char_lm,
         )
+        if bucket_rt is not None:
+            runtimes.append(bucket_rt)
         for rec in recognized_bucket:
             out_by_id[rec.id] = rec
 
@@ -765,5 +780,6 @@ def route_and_recognize_lines(
         "routed_by_script": dict(sorted(routed_counts.items())),
         "models_used": dict(sorted(models_used.items())),
         "line_scripts": line_scripts,
+        "runtimes": runtimes,
     }
     return result, report

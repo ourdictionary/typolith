@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import shutil
 import tempfile
 from pathlib import Path
 from typing import Any, Literal
@@ -457,3 +458,93 @@ def quantize_onnx_model(
     out_meta = out_path.with_name(f"{out_path.stem}.typolith-model.json")
     out_meta.write_text(json.dumps(raw_meta, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     return out_path, out_meta
+
+
+_CASCADE_COMPANION_META_KEYS = frozenset(
+    {
+        "student_model",
+        "skeptic_model",
+        "arbiter_model",
+        "conformal_gate",
+        "lexicon_model",
+        "int8_model",
+        "aux_style_labels",
+        "conformal_calibration",
+        "style_head",
+    }
+)
+
+
+def extract_single_onnx_model(
+    model_path: Path,
+    *,
+    component: Literal["teacher", "student", "skeptic"] = "teacher",
+    out_path: Path,
+) -> tuple[Path, Path]:
+    """Extract a standalone single ONNX model (+ stripped metadata JSON) from a 12-in-1 pack or model."""
+    from typolith.engines.optical import (
+        OnnxModelMeta,
+        resolve_companion_skeptic_path,
+        resolve_companion_student_path,
+        resolve_model_meta_path,
+    )
+
+    src_model = Path(model_path).resolve()
+    if not src_model.is_file():
+        raise FileNotFoundError(f"ONNX model not found: {src_model}")
+    src_meta_path = resolve_model_meta_path(src_model)
+    if not src_meta_path.is_file():
+        raise FileNotFoundError(f"ONNX model metadata not found: {src_meta_path}")
+
+    parent_raw = json.loads(src_meta_path.read_text(encoding="utf-8"))
+    parent_meta = OnnxModelMeta.model_validate(parent_raw)
+
+    if component == "teacher":
+        chosen_onnx = src_model
+        chosen_raw = dict(parent_raw)
+    elif component == "student":
+        comp = resolve_companion_student_path(src_model, parent_meta)
+        if comp is None or not comp.is_file():
+            raise FileNotFoundError(f"No companion student ONNX model found for {src_model.name}")
+        chosen_onnx = comp.resolve()
+        try:
+            comp_meta = resolve_model_meta_path(chosen_onnx)
+            chosen_raw = json.loads(comp_meta.read_text(encoding="utf-8")) if comp_meta.is_file() else dict(parent_raw)
+        except FileNotFoundError:
+            chosen_raw = dict(parent_raw)
+    elif component == "skeptic":
+        comp = resolve_companion_skeptic_path(src_model, parent_meta)
+        if comp is None or not comp.is_file():
+            raise FileNotFoundError(f"No companion skeptic ONNX model found for {src_model.name}")
+        chosen_onnx = comp.resolve()
+        try:
+            comp_meta = resolve_model_meta_path(chosen_onnx)
+            chosen_raw = json.loads(comp_meta.read_text(encoding="utf-8")) if comp_meta.is_file() else dict(parent_raw)
+        except FileNotFoundError:
+            chosen_raw = dict(parent_raw)
+    else:
+        raise ValueError(f"Unsupported component {component!r}; expected 'teacher', 'student', or 'skeptic'")
+
+    target = Path(out_path)
+    if target.suffix.lower() != ".onnx":
+        target.mkdir(parents=True, exist_ok=True)
+        suffix_tag = "" if component == "teacher" else f"_{component}"
+        dest_onnx = target / f"{src_model.stem}{suffix_tag}_standalone.onnx"
+    else:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        dest_onnx = target
+    dest_onnx = dest_onnx.resolve()
+
+    clean_meta = {k: v for k, v in chosen_raw.items() if k not in _CASCADE_COMPANION_META_KEYS}
+    clean_meta["model_id"] = dest_onnx.stem
+    OnnxModelMeta.model_validate(clean_meta)
+
+    tmp_onnx = dest_onnx.with_name(f".{dest_onnx.name}.tmp")
+    shutil.copy2(chosen_onnx, tmp_onnx)
+    tmp_onnx.replace(dest_onnx)
+
+    dest_meta = dest_onnx.with_name(f"{dest_onnx.stem}.typolith-model.json")
+    tmp_meta = dest_meta.with_name(f".{dest_meta.name}.tmp")
+    tmp_meta.write_text(json.dumps(clean_meta, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    tmp_meta.replace(dest_meta)
+    return dest_onnx, dest_meta

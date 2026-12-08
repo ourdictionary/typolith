@@ -14,8 +14,13 @@ import numpy as np
 from PIL import Image
 
 from typolith.engines.geometry import raise_polygon_top
-from typolith.engines.optical import PowerMode, resolve_onnx_threads, select_onnx_providers
-from typolith.engines.quantize import configure_ort_session_options
+from typolith.engines.optical import (
+    PowerMode,
+    _normalize_device_from_providers,
+    resolve_onnx_threads,
+    select_onnx_providers,
+)
+from typolith.engines.quantize import configure_ort_session_options, resolve_requested_device
 from typolith.ir.models import TextLine, TextRegion
 
 OUT_STRIDE = 4
@@ -79,6 +84,58 @@ def resolve_default_layout_model_path(model_path: Path | None = None) -> Path | 
         if cand.is_file():
             return cand
     return None
+
+
+def discover_layout_models(project_root: Path | None = None) -> list[dict[str, Any]]:
+    """Discover available ONNX layout models across env, project, repo, and bundled directories."""
+    default_resolved = resolve_default_layout_model_path()
+    default_res = default_resolved.resolve() if default_resolved is not None else None
+    search_dirs: list[tuple[str, Path]] = []
+    if project_root is not None:
+        search_dirs.append(("project", Path(project_root) / "models"))
+    search_dirs.extend(
+        [
+            ("repo", Path(__file__).resolve().parents[3] / "models"),
+            ("cwd", Path.cwd() / "models"),
+            ("bundled", Path(__file__).resolve().parent.parent / "assets" / "models"),
+        ]
+    )
+
+    found: list[dict[str, Any]] = []
+    seen_paths: set[str] = set()
+
+    def _maybe_add(cand: Path, source: str) -> None:
+        if not cand.is_file() or cand.suffix.lower() != ".onnx":
+            return
+        res = cand.resolve()
+        s = str(res)
+        if s in seen_paths:
+            return
+        meta = _load_layout_meta(res)
+        low_name = res.name.lower()
+        is_layout = "layout" in low_name or ("out_stride" in meta or "max_side" in meta)
+        if not is_layout:
+            return
+        seen_paths.add(s)
+        found.append(
+            {
+                "id": res.stem,
+                "name": str(meta.get("model_id") or res.stem),
+                "path": s,
+                "source": source,
+                "is_default": default_res is not None and res == default_res,
+            }
+        )
+
+    env_val = os.environ.get("TYPOLITH_LAYOUT_MODEL", "").strip()
+    if env_val:
+        _maybe_add(Path(env_val), "env")
+    for source, d in search_dirs:
+        if not d.is_dir():
+            continue
+        for item in sorted(d.iterdir()):
+            _maybe_add(item, source)
+    return found
 
 
 def _load_layout_meta(model_path: Path) -> dict[str, Any]:
@@ -1093,6 +1150,7 @@ class OnnxLayoutEngine:
         power_mode: PowerMode = "normal",
         baseline_thresh: float = 0.40,
         fallback_to_projection: bool = False,
+        device: str = "auto",
     ) -> None:
         if importlib.util.find_spec("onnxruntime") is None:
             raise RuntimeError(
@@ -1107,20 +1165,32 @@ class OnnxLayoutEngine:
             )
         self.model_path = resolved.resolve()
         self.power_mode: PowerMode = power_mode
+        self.requested_device = resolve_requested_device(device)
         self.baseline_thresh = float(baseline_thresh)
         self.fallback_to_projection = bool(fallback_to_projection)
 
+        import onnxruntime as ort
+
+        providers = select_onnx_providers(
+            ort.get_available_providers(),
+            device=self.requested_device,
+        )
+        self.providers = providers
+
         st = self.model_path.stat()
-        cache_key = (str(self.model_path), st.st_mtime_ns, st.st_size, power_mode)
+        cache_key = (
+            str(self.model_path),
+            st.st_mtime_ns,
+            st.st_size,
+            power_mode,
+            tuple(providers),
+        )
         cached = _SESSION_CACHE.get(cache_key)
         if cached is not None:
             self.session, self.meta = cached
         else:
-            import onnxruntime as ort
-
             intra_threads, inter_threads = resolve_onnx_threads(power_mode)
             sess_options = ort.SessionOptions()
-            providers = select_onnx_providers(ort.get_available_providers())
             configure_ort_session_options(
                 sess_options,
                 providers,
@@ -1142,6 +1212,22 @@ class OnnxLayoutEngine:
         self.input_multiple = int(self.meta.get("input_multiple", INPUT_MULTIPLE))
         self.out_stride = int(self.meta.get("out_stride", OUT_STRIDE))
         self.geom_scale_px = float(self.meta.get("geom_scale_px", GEOM_SCALE_PX))
+
+    def runtime_info(self) -> dict[str, Any]:
+        """Return resolved backend, model metadata, and actual execution providers."""
+        try:
+            active_providers = list(self.session.get_providers())
+        except Exception:
+            active_providers = list(self.providers)
+        return {
+            "backend": self.name,
+            "model_id": str(self.meta.get("model_id") or self.model_path.stem),
+            "model_file": self.model_path.name,
+            "precision": "fp32",
+            "requested_device": self.requested_device,
+            "device": _normalize_device_from_providers(active_providers),
+            "providers": active_providers,
+        }
 
     @classmethod
     def is_available(cls, model_path: Path | None = None) -> bool:

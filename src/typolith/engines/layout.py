@@ -3,16 +3,20 @@
 from __future__ import annotations
 
 import importlib.util
+import os
 import shutil
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 from PIL import Image
 
 from typolith.engines.base import LayoutEngine
 from typolith.engines.geometry import compute_adaptive_raise_top, is_rubric_mask, raise_polygon_top
+from typolith.engines.quantize import detect_torch_device, resolve_requested_device
 from typolith.ir.models import TextLine, TextRegion
 from typolith.storage.pagexml import read_page_xml
 
@@ -260,6 +264,18 @@ class ProjectionLayoutEngine:
 
     name = "projection"
 
+    def runtime_info(self) -> dict[str, Any]:
+        """Return resolved backend metadata."""
+        return {
+            "backend": self.name,
+            "model_id": "projection",
+            "model_file": None,
+            "precision": "fp32",
+            "requested_device": "cpu",
+            "device": "cpu",
+            "providers": ["CPU"],
+        }
+
     def _extract_region_lines(
         self,
         sub_ink: np.ndarray,
@@ -431,8 +447,34 @@ class KrakenBllaLayoutEngine:
 
     name = "blla"
 
-    def __init__(self, kraken_bin: str | None = None) -> None:
+    def __init__(self, kraken_bin: str | None = None, device: str = "auto") -> None:
         self.kraken_bin = kraken_bin or shutil.which("kraken")
+        self.requested_device = resolve_requested_device(device)
+        torch_dev, torch_dev_name = detect_torch_device()
+        if self.requested_device == "cpu":
+            resolved = "cpu"
+        elif self.requested_device.startswith("cuda"):
+            resolved = ("cuda:0" if self.requested_device == "cuda" else self.requested_device) if torch_dev.startswith("cuda") else "cpu"
+        elif self.requested_device == "mps":
+            resolved = "mps" if torch_dev == "mps" else "cpu"
+        else:
+            resolved = torch_dev
+        self.resolved_device = resolved
+        self.active_device = resolved
+        self.device_name = torch_dev_name if resolved != "cpu" else None
+
+    def runtime_info(self) -> dict[str, Any]:
+        """Return resolved Kraken blla device and backend metadata."""
+        return {
+            "backend": self.name,
+            "model_id": "kraken-blla",
+            "model_file": None,
+            "precision": "fp32",
+            "requested_device": self.requested_device,
+            "device": self.active_device,
+            "device_name": self.device_name,
+            "providers": [f"PyTorch:{self.active_device}"],
+        }
 
     @classmethod
     def is_available(cls, kraken_bin: str | None = None) -> bool:
@@ -456,64 +498,192 @@ class KrakenBllaLayoutEngine:
 
         with tempfile.TemporaryDirectory() as td:
             tmp_xml = Path(td) / f"{page_id}.xml"
-            proc = subprocess.run(
-                [exe, "-x", "-i", str(image_path), str(tmp_xml), "segment", "-bl"],
-                capture_output=True,
-                text=True,
-            )
+
+            def _run_blla(dev: str) -> subprocess.CompletedProcess[str]:
+                return subprocess.run(
+                    [exe, "-d", dev, "-x", "-i", str(image_path), str(tmp_xml), "segment", "-bl"],
+                    capture_output=True,
+                    text=True,
+                )
+
+            used_dev = self.resolved_device
+            proc = _run_blla(used_dev)
+            if used_dev != "cpu" and (proc.returncode != 0 or not tmp_xml.is_file()):
+                err_txt = f"{proc.stderr or ''}\n{proc.stdout or ''}".lower()
+                if any(tok in err_txt for tok in ("cuda", "mps", "device", "gpu", "backend")):
+                    used_dev = "cpu"
+                    proc = _run_blla("cpu")
+            self.active_device = used_dev
+
             if proc.returncode != 0 or not tmp_xml.is_file():
                 msg = (proc.stderr or proc.stdout or "").strip()
                 raise RuntimeError(f"Kraken blla segmentation failed (rc={proc.returncode}): {msg[:400]}")
             parsed = read_page_xml(tmp_xml, page_id=page_id)
 
-        regions: list[TextRegion] = []
-        line_idx = 0
-        for r_idx, reg in enumerate(parsed.regions, start=1):
-            norm_lines: list[TextLine] = []
-            if auto_raise_top:
-                raises = compute_adaptive_raise_top(
-                    [list(ln.baseline) for ln in reg.lines],
-                    max_raise_top_px=raise_top_px,
-                )
-            else:
-                raises = [raise_top_px] * len(reg.lines)
-            for line, eff_raise in zip(reg.lines, raises):
-                line_idx += 1
-                raw_poly = list(line.raw_polygon or line.polygon)
+        return _normalize_parsed_layout_regions(
+            parsed,
+            page_id=page_id,
+            image_height=height,
+            raise_top_px=raise_top_px,
+            auto_raise_top=auto_raise_top,
+        )
+
+
+def _normalize_parsed_layout_regions(
+    parsed: Any,
+    *,
+    page_id: str,
+    image_height: int,
+    raise_top_px: int,
+    auto_raise_top: bool,
+) -> list[TextRegion]:
+    regions: list[TextRegion] = []
+    line_idx = 0
+    for r_idx, reg in enumerate(parsed.regions, start=1):
+        norm_lines: list[TextLine] = []
+        if auto_raise_top:
+            raises = compute_adaptive_raise_top(
+                [list(ln.baseline) for ln in reg.lines],
+                max_raise_top_px=raise_top_px,
+            )
+        else:
+            raises = [raise_top_px] * len(reg.lines)
+        for line, eff_raise in zip(reg.lines, raises):
+            line_idx += 1
+            raw_poly = list(line.raw_polygon or line.polygon)
+            if raw_poly and line.baseline and eff_raise > 0:
                 raised_poly = raise_polygon_top(
                     raw_poly,
                     line.baseline,
                     min_above_baseline_px=eff_raise,
-                    image_height=height,
+                    image_height=image_height,
                 )
-                norm_lines.append(
-                    TextLine(
-                        id=f"{page_id}_l{line_idx:03d}",
-                        reading_order=line_idx - 1,
-                        baseline=list(line.baseline),
-                        polygon=raised_poly,
-                        raw_polygon=raw_poly,
-                        text=line.text,
-                        conf=line.conf,
-                        status=line.status,
-                        hypotheses=list(line.hypotheses),
-                        styles=list(line.styles),
-                    )
+            else:
+                raised_poly = raw_poly
+            norm_lines.append(
+                TextLine(
+                    id=f"{page_id}_l{line_idx:03d}",
+                    reading_order=line_idx - 1,
+                    baseline=list(line.baseline),
+                    polygon=raised_poly,
+                    raw_polygon=raw_poly,
+                    text=line.text,
+                    conf=line.conf,
+                    status=line.status,
+                    hypotheses=list(line.hypotheses),
+                    styles=list(line.styles),
                 )
-            if norm_lines:
-                regions.append(
-                    TextRegion(
-                        id=f"r{r_idx}",
-                        reading_order=r_idx - 1,
-                        region_type=reg.region_type,
-                        polygon=list(reg.polygon),
-                        lines=norm_lines,
-                    )
+            )
+        if norm_lines or reg.polygon:
+            regions.append(
+                TextRegion(
+                    id=f"r{r_idx}",
+                    reading_order=len(regions),
+                    region_type=reg.region_type,
+                    polygon=list(reg.polygon),
+                    lines=norm_lines,
                 )
-        return regions
+            )
+    return regions
 
 
-def available_layout_backends(kraken_bin: str | None = None) -> dict[str, bool]:
+class EynollahLayoutEngine:
+    """Optional adapter for external Staatsbibliothek zu Berlin Eynollah layout analysis (PAGE-XML)."""
+
+    name = "eynollah"
+
+    def __init__(
+        self,
+        eynollah_bin: str | None = None,
+        models_dir: Path | None = None,
+        device: str = "auto",
+    ) -> None:
+        env_bin = os.environ.get("TYPOLITH_EYNOLLAH_BIN", "").strip()
+        self.eynollah_bin = eynollah_bin or (env_bin if env_bin else None) or shutil.which("eynollah")
+        env_models = os.environ.get("TYPOLITH_EYNOLLAH_MODELS", "").strip()
+        self.models_dir = (
+            Path(models_dir).expanduser().resolve()
+            if models_dir is not None
+            else (Path(env_models).expanduser().resolve() if env_models else None)
+        )
+        self.requested_device = resolve_requested_device(device)
+        self.active_device = self.requested_device if self.requested_device != "auto" else "auto"
+
+    def runtime_info(self) -> dict[str, Any]:
+        """Return resolved Eynollah adapter metadata."""
+        return {
+            "backend": self.name,
+            "model_id": "eynollah",
+            "model_file": self.models_dir.name if self.models_dir is not None else "default",
+            "precision": "fp32",
+            "requested_device": self.requested_device,
+            "device": self.active_device,
+            "providers": ["EynollahCLI"],
+        }
+
+    @classmethod
+    def is_available(cls, eynollah_bin: str | None = None) -> bool:
+        env_bin = os.environ.get("TYPOLITH_EYNOLLAH_BIN", "").strip()
+        if eynollah_bin or env_bin or shutil.which("eynollah"):
+            return True
+        return importlib.util.find_spec("eynollah") is not None
+
+    def segment_page(
+        self,
+        image_path: Path,
+        page_id: str,
+        raise_top_px: int = 52,
+        auto_raise_top: bool = True,
+    ) -> list[TextRegion]:
+        exe = self.eynollah_bin or (os.environ.get("TYPOLITH_EYNOLLAH_BIN", "").strip() or None) or shutil.which("eynollah")
+        if exe:
+            cmd_prefix = [exe]
+        elif importlib.util.find_spec("eynollah") is not None:
+            cmd_prefix = [sys.executable, "-m", "eynollah"]
+        else:
+            raise RuntimeError(
+                "Eynollah is not installed. Install `eynollah` in your PATH or set TYPOLITH_EYNOLLAH_BIN."
+            )
+
+        with Image.open(image_path) as im:
+            _, height = im.size
+
+        with tempfile.TemporaryDirectory(prefix="typolith_eynollah_") as td:
+            td_path = Path(td)
+            in_dir = td_path / "in"
+            out_dir = td_path / "out"
+            in_dir.mkdir(parents=True, exist_ok=True)
+            out_dir.mkdir(parents=True, exist_ok=True)
+            img_copy = in_dir / image_path.name
+            shutil.copy2(image_path, img_copy)
+
+            cmd = [*cmd_prefix, "-i", str(img_copy), "-o", str(out_dir)]
+            if self.models_dir is not None:
+                cmd.extend(["-m", str(self.models_dir)])
+
+            proc = subprocess.run(cmd, capture_output=True, text=True)
+            if proc.returncode != 0:
+                msg = (proc.stderr or proc.stdout or "").strip()
+                raise RuntimeError(f"Eynollah segmentation failed (rc={proc.returncode}): {msg[:400]}")
+
+            xml_candidates = sorted(out_dir.rglob("*.xml"))
+            if not xml_candidates:
+                raise RuntimeError("Eynollah completed without producing a PAGE-XML output file.")
+            parsed = read_page_xml(xml_candidates[0], page_id=page_id)
+
+        return _normalize_parsed_layout_regions(
+            parsed,
+            page_id=page_id,
+            image_height=height,
+            raise_top_px=raise_top_px,
+            auto_raise_top=auto_raise_top,
+        )
+
+
+def available_layout_backends(
+    kraken_bin: str | None = None,
+    eynollah_bin: str | None = None,
+) -> dict[str, bool]:
     """Report which layout backends are usable in the local environment."""
     from typolith.engines.layout_onnx import OnnxLayoutEngine
 
@@ -521,29 +691,50 @@ def available_layout_backends(kraken_bin: str | None = None) -> dict[str, bool]:
         "onnx-layout": OnnxLayoutEngine.is_available(),
         "projection": True,
         "blla": KrakenBllaLayoutEngine.is_available(kraken_bin=kraken_bin),
+        "eynollah": EynollahLayoutEngine.is_available(eynollah_bin=eynollah_bin),
     }
 
 
-def get_layout_engine(backend: str = "auto", kraken_bin: str | None = None) -> LayoutEngine:
-    """Resolve requested layout engine backend ('auto', 'onnx-layout', 'blla', or 'projection')."""
+def get_layout_engine(
+    backend: str = "auto",
+    kraken_bin: str | None = None,
+    *,
+    layout_model_path: Path | None = None,
+    eynollah_bin: str | None = None,
+    eynollah_models_dir: Path | None = None,
+    device: str = "auto",
+) -> LayoutEngine:
+    """Resolve requested layout engine backend ('auto', 'onnx-layout', 'eynollah', 'blla', or 'projection')."""
     from typolith.engines.layout_onnx import OnnxLayoutEngine
 
     if backend == "onnx-layout":
-        if not OnnxLayoutEngine.is_available():
+        if not OnnxLayoutEngine.is_available(model_path=layout_model_path):
             raise RuntimeError(
-                "Requested layout backend 'onnx-layout', but onnxruntime or models/typolith_layout_v2.onnx (or v1) is missing."
+                "Requested layout backend 'onnx-layout', but onnxruntime or layout ONNX model is missing."
             )
-        return OnnxLayoutEngine()
+        return OnnxLayoutEngine(model_path=layout_model_path, device=device)
+    if backend == "eynollah":
+        if not EynollahLayoutEngine.is_available(eynollah_bin=eynollah_bin):
+            raise RuntimeError("Requested layout backend 'eynollah', but eynollah CLI is not installed.")
+        return EynollahLayoutEngine(
+            eynollah_bin=eynollah_bin,
+            models_dir=eynollah_models_dir,
+            device=device,
+        )
     if backend == "blla":
         if not KrakenBllaLayoutEngine.is_available(kraken_bin=kraken_bin):
             raise RuntimeError("Requested layout backend 'blla', but kraken is not installed.")
-        return KrakenBllaLayoutEngine(kraken_bin=kraken_bin)
+        return KrakenBllaLayoutEngine(kraken_bin=kraken_bin, device=device)
     if backend == "projection":
         return ProjectionLayoutEngine()
     if backend == "auto":
-        if OnnxLayoutEngine.is_available():
-            return OnnxLayoutEngine(fallback_to_projection=True)
+        if OnnxLayoutEngine.is_available(model_path=layout_model_path):
+            return OnnxLayoutEngine(
+                model_path=layout_model_path,
+                fallback_to_projection=True,
+                device=device,
+            )
         if kraken_bin or shutil.which("kraken"):
-            return KrakenBllaLayoutEngine(kraken_bin=kraken_bin)
+            return KrakenBllaLayoutEngine(kraken_bin=kraken_bin, device=device)
         return ProjectionLayoutEngine()
     raise ValueError(f"Unknown layout backend: {backend}")

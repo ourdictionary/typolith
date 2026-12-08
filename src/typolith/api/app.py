@@ -27,6 +27,7 @@ from typolith import __version__
 from typolith.engines import export_onnx as export_onnx_engine
 from typolith.engines.base import OpenAIVLMConfig
 from typolith.engines.layout import available_layout_backends
+from typolith.engines.layout_onnx import discover_layout_models
 from typolith.engines.optical import OnnxModelMeta, available_optical_backends
 from typolith.engines.preprocess import DEFAULT_RESTORE_MODE, RestoreMode
 from typolith.engines.quantize import detect_hardware_profile
@@ -195,11 +196,14 @@ class SegmentRequest(BaseModel):
     raise_top_px: int | None = None
     auto_raise_top: bool | None = None
     overwrite_verified: bool = False
+    layout_model_path: str | None = None
+    device: str = "auto"
 
 
 class RecognizeRequest(BaseModel):
     model_path: str
     backend: str = "auto"
+    device: str = "auto"
     low_conf_threshold: float = 0.85
     detect_rubric: bool = True
     rubric_preprocess: Literal["auto", "off", "cinnabar"] = "auto"
@@ -750,7 +754,9 @@ def create_app(
 
         return {
             "layout": available_layout_backends(),
+            "layout_models": discover_layout_models(project_root=resolved_dir),
             "optical": available_optical_backends(),
+            "hardware": detect_hardware_profile(),
             "registry": registry.model_dump(),
             "local_models": ordered_models,
             "restore_model_available": resolve_default_restore_model_path() is not None,
@@ -759,6 +765,15 @@ def create_app(
                 p.to_public_dict() for p in discover_export_plugins(project_root=resolved_dir)
             ],
         }
+
+    @app.get("/api/project/processing-log")
+    def get_processing_log_endpoint(
+        page_id: str | None = None,
+        operation: str | None = None,
+        limit: int = Query(default=200, ge=1, le=2000),
+    ) -> dict:
+        proj = _project()
+        return proj.get_processing_log(page_id=page_id, operation=operation, limit=limit)
 
     @app.post("/api/pages/{page_id}/segment")
     def segment_page_endpoint(page_id: str, body: SegmentRequest | None = None) -> dict:
@@ -771,6 +786,8 @@ def create_app(
                 raise_top_px=req.raise_top_px,
                 auto_raise_top=req.auto_raise_top,
                 overwrite_verified=req.overwrite_verified,
+                layout_model_path=Path(req.layout_model_path) if req.layout_model_path else None,
+                device=req.device,
             )
         except (KeyError, FileNotFoundError) as exc:
             raise HTTPException(status_code=404, detail=_exc_message(exc)) from exc
@@ -780,7 +797,10 @@ def create_app(
             raise HTTPException(status_code=code, detail=msg) from exc
         except RuntimeError as exc:
             raise HTTPException(status_code=400, detail=_exc_message(exc)) from exc
-        return {"page": page.model_dump(), "engine": engine_name, "stats": proj.index.get_stats()}
+        payload: dict = {"page": page.model_dump(), "engine": engine_name, "stats": proj.index.get_stats()}
+        if proj.last_runtime_info is not None:
+            payload["runtime"] = proj.last_runtime_info
+        return payload
 
     @app.post("/api/pages/{page_id}/recognize")
     def recognize_page_endpoint(page_id: str, body: RecognizeRequest) -> dict:
@@ -803,6 +823,7 @@ def create_app(
                 script_models=body.script_models,
                 auto_route_scripts=body.auto_route_scripts,
                 route_min_conf=body.route_min_conf,
+                device=body.device,
             )
         except (KeyError, FileNotFoundError) as exc:
             raise HTTPException(status_code=404, detail=_exc_message(exc)) from exc
@@ -825,6 +846,8 @@ def create_app(
             page = proj.get_page(page_id)
 
         payload: dict = {"page": page.model_dump(), "engine": engine_name, "stats": proj.index.get_stats()}
+        if proj.last_runtime_info is not None:
+            payload["runtime"] = proj.last_runtime_info
         if proj.last_arbitration_report is not None:
             payload["arbitration"] = proj.last_arbitration_report
         if proj.last_routing_report is not None:
@@ -1999,9 +2022,14 @@ def create_app(
         try:
             if body.mode == "off":
                 proj.clear_page_enhancement(page_id)
+                res = proj.analyze_page_quality(page_id)
+                return res
             else:
                 proj.enhance_page(page_id, mode=body.mode, power_mode=body.power_mode)
-            return proj.analyze_page_quality(page_id)
+                res = proj.analyze_page_quality(page_id)
+                if proj.last_runtime_info is not None:
+                    res["runtime"] = proj.last_runtime_info
+                return res
         except (KeyError, FileNotFoundError) as exc:
             raise HTTPException(status_code=404, detail=_exc_message(exc)) from exc
         except (ValueError, RuntimeError) as exc:

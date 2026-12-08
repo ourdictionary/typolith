@@ -18,7 +18,11 @@ import uvicorn
 
 from typolith.api.app import create_app
 from typolith.engines.base import OpenAIVLMConfig
-from typolith.engines.export_onnx import export_kraken_to_onnx, quantize_onnx_model
+from typolith.engines.export_onnx import (
+    export_kraken_to_onnx,
+    extract_single_onnx_model,
+    quantize_onnx_model,
+)
 from typolith.engines.preprocess import DEFAULT_RESTORE_MODE
 from typolith.engines.quantize import (
     benchmark_optical_model,
@@ -319,6 +323,8 @@ def _cmd_segment(args: argparse.Namespace) -> int:
             raise_top_px=args.raise_top,
             auto_raise_top=args.auto_raise_top,
             overwrite_verified=args.overwrite_verified,
+            layout_model_path=Path(args.layout_model) if getattr(args, "layout_model", None) else None,
+            device=getattr(args, "device", "auto"),
         )
         used_engine = engine_name
         total_lines += sum(len(r.lines) for r in page.regions)
@@ -388,6 +394,7 @@ def _cmd_ocr(args: argparse.Namespace) -> int:
                     script_models=script_models,
                     auto_route_scripts=args.auto_route_scripts,
                     route_min_conf=args.route_min_conf,
+                    device=getattr(args, "device", "auto"),
                 )
                 used_engine = engine_name
                 total_lines += sum(len(r.lines) for r in page.regions)
@@ -412,6 +419,7 @@ def _cmd_ocr(args: argparse.Namespace) -> int:
                 script_models=script_models,
                 auto_route_scripts=args.auto_route_scripts,
                 route_min_conf=args.route_min_conf,
+                device=getattr(args, "device", "auto"),
             )
             used_engine = engine_name
             total_lines += sum(len(r.lines) for r in page.regions)
@@ -438,6 +446,41 @@ def _cmd_export_onnx(args: argparse.Namespace) -> int:
         opset=args.opset,
     )
     print(f"Exported ONNX model to {out_onnx} and metadata to {meta_path}")
+    return 0
+
+
+def _cmd_extract_model(args: argparse.Namespace) -> int:
+    out_onnx, out_meta = extract_single_onnx_model(
+        Path(args.model),
+        component=args.component,
+        out_path=Path(args.out),
+    )
+    print(f"Extracted standalone '{args.component}' ONNX model to {out_onnx} and metadata to {out_meta}")
+    return 0
+
+
+def _cmd_history(args: argparse.Namespace) -> int:
+    proj = TypolithProject.open_project(Path(args.project))
+    report = proj.get_processing_log(
+        page_id=args.page,
+        operation=args.operation,
+        limit=args.limit,
+    )
+    if args.json:
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+        return 0
+    entries = report["entries"]
+    summary = report["summary"]
+    print(
+        f"Processing Log ({summary['total_entries']} total entries, "
+        f"devices={','.join(summary['devices_used']) or 'none'}):"
+    )
+    for item in entries:
+        pg = item.get("page_id") or "-"
+        mod = item.get("model_id") or item.get("model_file") or "-"
+        dev = item.get("device") or "cpu"
+        sec = item.get("elapsed_sec", 0.0)
+        print(f"  {item.get('timestamp')}  {item.get('operation'):<8}  page={pg:<8}  model={mod}  device={dev}  {sec:.2f}s")
     return 0
 
 
@@ -676,11 +719,13 @@ def _cmd_batch(args: argparse.Namespace) -> int:
             results = proj.segment_and_recognize_pages(
                 run_ids,
                 layout_backend=args.backend,
+                layout_model_path=Path(args.layout_model) if getattr(args, "layout_model", None) else None,
                 overwrite_verified=args.overwrite_verified,
                 model_path=Path(args.model),
                 ocr_backend="auto",
                 restore_scan=args.restore_scan,
                 power_mode=args.power_mode,
+                device=getattr(args, "device", "auto"),
                 script_models=script_models,
                 auto_route_scripts=args.auto_route_scripts,
                 route_min_conf=args.route_min_conf,
@@ -692,6 +737,8 @@ def _cmd_batch(args: argparse.Namespace) -> int:
                     pid,
                     backend=args.backend,
                     overwrite_verified=args.overwrite_verified,
+                    layout_model_path=Path(args.layout_model) if getattr(args, "layout_model", None) else None,
+                    device=getattr(args, "device", "auto"),
                 )
                 processed_pages.append(pg.id)
         elif steps == "ocr_only":
@@ -703,6 +750,7 @@ def _cmd_batch(args: argparse.Namespace) -> int:
                         backend="auto",
                         restore_scan=args.restore_scan,
                         power_mode=args.power_mode,
+                        device=getattr(args, "device", "auto"),
                         script_models=script_models,
                         auto_route_scripts=args.auto_route_scripts,
                         route_min_conf=args.route_min_conf,
@@ -1445,7 +1493,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_seg = sub.add_parser("segment", help="Segment project pages into regions, baselines, and raised polygons")
     p_seg.add_argument("project", help="Existing Typolith project directory")
-    p_seg.add_argument("--backend", default="auto", choices=["auto", "onnx-layout", "projection", "blla"], help="Layout engine")
+    p_seg.add_argument("--backend", default="auto", choices=["auto", "onnx-layout", "eynollah", "projection", "blla"], help="Layout engine")
+    p_seg.add_argument("--layout-model", default=None, help="Optional custom ONNX layout model path")
+    p_seg.add_argument("--device", default="auto", help="Compute device: auto, cuda, mps, or cpu")
     p_seg.add_argument(
         "--raise-top",
         "--raise-top-px",
@@ -1468,6 +1518,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_ocr.add_argument("project", help="Existing Typolith project directory")
     p_ocr.add_argument("--model", required=True, help="Path to .onnx or .safetensors/.mlmodel weights")
     p_ocr.add_argument("--backend", default="auto", choices=["auto", "onnx", "kraken"], help="Optical backend")
+    p_ocr.add_argument("--device", default="auto", help="Compute device: auto, cuda, mps, or cpu")
     p_ocr.add_argument("--low-conf", type=float, default=0.85, help="Flag lines below this confidence threshold")
     p_ocr.add_argument("--no-rubric", action="store_true", help="Disable automatic cinnabar rubrication detection")
     p_ocr.add_argument(
@@ -1535,6 +1586,20 @@ def build_parser() -> argparse.ArgumentParser:
     p_exp.add_argument("out", help="Output .onnx file path")
     p_exp.add_argument("--opset", type=int, default=17, help="ONNX opset version")
     p_exp.set_defaults(func=_cmd_export_onnx)
+
+    p_ext = sub.add_parser("extract-model", help="Extract a standalone single ONNX model (+ clean metadata) from a 12-in-1 pack")
+    p_ext.add_argument("model", help="Source pack .onnx path")
+    p_ext.add_argument("--component", choices=["teacher", "student", "skeptic"], default="teacher", help="Component to extract (default: teacher)")
+    p_ext.add_argument("--out", required=True, help="Output .onnx file or destination directory")
+    p_ext.set_defaults(func=_cmd_extract_model)
+
+    p_hist = sub.add_parser("history", help="Inspect project and per-page processing log (models, devices, timings)")
+    p_hist.add_argument("project", help="Existing Typolith project directory")
+    p_hist.add_argument("--page", default=None, help="Filter by page ID")
+    p_hist.add_argument("--operation", default=None, help="Filter by operation (segment, ocr, enhance)")
+    p_hist.add_argument("--limit", type=int, default=200, help="Maximum entries to return (default: 200)")
+    p_hist.add_argument("--json", action="store_true", help="Output full JSON payload")
+    p_hist.set_defaults(func=_cmd_history)
 
     p_q = sub.add_parser("quantize-onnx", help="Quantize an optical ONNX model to dynamic or static INT8/UINT8 + metadata JSON")
     p_q.add_argument("model", help="Source .onnx optical model path")
@@ -1654,7 +1719,9 @@ def build_parser() -> argparse.ArgumentParser:
         default="auto",
         help="Processing steps (default: segment_and_ocr if --model given, else segment_only)",
     )
-    p_bat.add_argument("--backend", default="auto", choices=["auto", "onnx-layout", "projection", "blla"], help="Layout backend")
+    p_bat.add_argument("--backend", default="auto", choices=["auto", "onnx-layout", "eynollah", "projection", "blla"], help="Layout backend")
+    p_bat.add_argument("--layout-model", default=None, help="Optional custom ONNX layout model path")
+    p_bat.add_argument("--device", default="auto", help="Compute device: auto, cuda, mps, or cpu")
     p_bat.add_argument("--model", default=None, help="Optional optical model path (.onnx / .safetensors)")
     p_bat.add_argument(
         "--restore-scan",

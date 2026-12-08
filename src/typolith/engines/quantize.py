@@ -31,6 +31,44 @@ def _get_key_lock(key: str) -> threading.Lock:
         return lock
 
 
+def resolve_requested_device(device: str | None = None) -> str:
+    """Resolve normalized compute device preference from argument or ``TYPOLITH_DEVICE``."""
+    raw = (device if device is not None else os.environ.get("TYPOLITH_DEVICE", "")).strip().lower()
+    if not raw or raw == "auto":
+        return "auto"
+    if raw in {"cpu"}:
+        return "cpu"
+    if raw in {"gpu", "cuda"}:
+        return "cuda"
+    if raw.startswith("cuda:") and raw[5:].isdigit():
+        return raw
+    if raw == "mps":
+        return "mps"
+    return "auto"
+
+
+def detect_torch_device() -> tuple[str, str | None]:
+    """Detect available PyTorch compute device for Kraken/SafeTensors without failing if absent."""
+    if importlib.util.find_spec("torch") is None:
+        return "cpu", None
+    try:
+        import torch  # type: ignore
+
+        if hasattr(torch, "cuda") and torch.cuda.is_available():
+            try:
+                name = str(torch.cuda.get_device_name(0))
+            except Exception:
+                name = "CUDA GPU"
+            return "cuda:0", name
+        backends = getattr(torch, "backends", None)
+        mps = getattr(backends, "mps", None) if backends is not None else None
+        if mps is not None and getattr(mps, "is_available", lambda: False)():
+            return "mps", "Apple MPS"
+    except Exception:
+        return "cpu", None
+    return "cpu", None
+
+
 def configure_ort_session_options(
     sess_options: Any,
     providers: Sequence[str],
@@ -67,7 +105,12 @@ def detect_hardware_profile() -> dict[str, Any]:
 
     from typolith.engines.optical import select_onnx_providers
 
-    selected_providers = select_onnx_providers(available_providers) if available_providers else []
+    configured_device = resolve_requested_device()
+    selected_providers = (
+        select_onnx_providers(available_providers, device=configured_device)
+        if available_providers
+        else []
+    )
     if "CUDAExecutionProvider" in selected_providers:
         accelerator = "cuda"
         rec_batch = 8
@@ -80,6 +123,21 @@ def detect_hardware_profile() -> dict[str, Any]:
     else:
         accelerator = "cpu"
         rec_batch = 1
+
+    torch_available = importlib.util.find_spec("torch") is not None
+    torch_device, torch_device_name = detect_torch_device() if torch_available else ("cpu", None)
+    torch_cuda_available = torch_device.startswith("cuda")
+    torch_mps_available = torch_device == "mps"
+    if configured_device == "cpu":
+        kraken_default_device = "cpu"
+    elif configured_device.startswith("cuda"):
+        kraken_default_device = (
+            "cuda:0" if configured_device == "cuda" else configured_device
+        ) if torch_cuda_available else torch_device
+    elif configured_device == "mps":
+        kraken_default_device = "mps" if torch_mps_available else "cpu"
+    else:
+        kraken_default_device = torch_device
 
     return {
         "platform": sys.platform,
@@ -94,6 +152,13 @@ def detect_hardware_profile() -> dict[str, Any]:
         "int8_supported": quant_spec is not None,
         "recommended_batch_size": rec_batch,
         "recommended_power_mode": "normal",
+        "torch_available": torch_available,
+        "torch_cuda_available": torch_cuda_available,
+        "torch_mps_available": torch_mps_available,
+        "torch_device": torch_device,
+        "torch_device_name": torch_device_name,
+        "kraken_default_device": kraken_default_device,
+        "configured_device": configured_device,
     }
 
 

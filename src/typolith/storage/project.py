@@ -39,6 +39,12 @@ if TYPE_CHECKING:
     from typolith.engines.base import OpenAIVLMConfig
 from typolith.storage.index import ProjectIndex
 from typolith.storage.pagexml import read_page_xml, write_page_xml
+from typolith.storage.processing_log import (
+    append_processing_log,
+    make_log_entry,
+    read_processing_log,
+    summarize_processing_log,
+)
 
 _IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".tif", ".tiff", ".bmp", ".webp"}
 _VALID_SCRIPT_PROFILES = {"cu-synodal", "pre-1918", "belarusian-hist", "polytonic"}
@@ -257,6 +263,7 @@ class TypolithProject:
         self.index = ProjectIndex(self.db_path)
         self.last_arbitration_report: dict[str, Any] | None = None
         self.last_routing_report: dict[str, Any] | None = None
+        self.last_runtime_info: dict[str, Any] | None = None
         self.last_aux_styled_line_ids: set[str] = set()
 
     @classmethod
@@ -633,8 +640,36 @@ class TypolithProject:
             rgb = im.convert("RGB")
             rgb.load()
 
+        t0 = time.perf_counter()
         out_img, metrics = enhance_page_image(rgb, mode=mode, power_mode=power_mode)
-        if metrics.get("mode") == "none":
+        elapsed_sec = time.perf_counter() - t0
+        actual_mode = str(metrics.get("mode") or mode)
+        used_neural = bool(metrics.get("used_neural"))
+        rt_info = {
+            "backend": "restore-onnx" if used_neural else "enhance-classical",
+            "model_id": "typolith_restore" if used_neural else f"enhance_{actual_mode}",
+            "model_file": None,
+            "device": "cpu",
+            "providers": ["CPUExecutionProvider"] if used_neural else ["Classical"],
+        }
+        self.last_runtime_info = rt_info
+        append_processing_log(
+            self.root,
+            make_log_entry(
+                operation="enhance",
+                engine=rt_info["backend"],
+                elapsed_sec=elapsed_sec,
+                page_id=page_id,
+                runtime_info=rt_info,
+                details={
+                    "requested_mode": mode,
+                    "applied_mode": actual_mode,
+                    "used_neural": used_neural,
+                    "power_mode": power_mode,
+                },
+            ),
+        )
+        if actual_mode == "none":
             return self.clear_page_enhancement(page_id)
         tmp_img = enh_img_path.with_name(f".{enh_img_path.name}.tmp")
         out_img.save(tmp_img, format="PNG", optimize=True)
@@ -1114,6 +1149,8 @@ class TypolithProject:
         raise_top_px: int | None = None,
         auto_raise_top: bool | None = None,
         overwrite_verified: bool = False,
+        layout_model_path: Path | None = None,
+        device: str = "auto",
     ) -> tuple[Page, str]:
         """Run layout segmentation on a page and persist updated PAGE XML + index."""
         from typolith.engines.layout import get_layout_engine
@@ -1129,16 +1166,48 @@ class TypolithProject:
 
         effective_raise = self.manifest.raise_top_px if raise_top_px is None else raise_top_px
         effective_auto = self.manifest.auto_raise_top if auto_raise_top is None else auto_raise_top
-        engine = get_layout_engine(backend=backend)
+        t0 = time.perf_counter()
+        engine = get_layout_engine(
+            backend=backend,
+            layout_model_path=layout_model_path,
+            device=device,
+        )
         regions = engine.segment_page(
             image_path=self.effective_page_image_path(page.id),
             page_id=page.id,
             raise_top_px=effective_raise,
             auto_raise_top=effective_auto,
         )
+        elapsed_sec = time.perf_counter() - t0
+        rt_fn = getattr(engine, "runtime_info", None)
+        rt_info = rt_fn() if callable(rt_fn) else {
+            "backend": engine.name,
+            "model_id": engine.name,
+            "device": device,
+            "providers": [],
+        }
+        self.last_runtime_info = rt_info
         page.regions = regions
         page.status = "segmented"
-        return self.save_page(page), engine.name
+        saved = self.save_page(page)
+        line_count = sum(len(r.lines) for r in saved.regions)
+        append_processing_log(
+            self.root,
+            make_log_entry(
+                operation="segment",
+                engine=engine.name,
+                elapsed_sec=elapsed_sec,
+                page_id=page_id,
+                runtime_info=rt_info,
+                lines_processed=line_count,
+                details={
+                    "requested_backend": backend,
+                    "regions": len(saved.regions),
+                    "requested_device": device,
+                },
+            ),
+        )
+        return saved, engine.name
 
     def _discover_local_optical_models(self) -> tuple[list[str], Any]:
         """Discover non-companion optical models across project and repo folders plus registry."""
@@ -1355,6 +1424,7 @@ class TypolithProject:
         auto_route_scripts: bool = False,
         route_min_conf: float = 0.65,
         use_book_lm: bool = True,
+        device: str = "auto",
     ) -> tuple[Page, str]:
         """Run optical CTC recognition (with optional 2-model arbitration or per-line script routing)."""
         from typolith.engines.decoder import BlendedCharLM
@@ -1400,6 +1470,8 @@ class TypolithProject:
                 )
             }
 
+        t0 = time.perf_counter()
+        rt_info: dict[str, Any] | None = None
         extra_kw: dict[str, Any] = {"restore_scan": eff_restore} if eff_restore != "off" else {}
         if eff_script_models is not None or auto_route_scripts:
             self.last_arbitration_report = None
@@ -1415,6 +1487,7 @@ class TypolithProject:
                 normalize_dark=normalize_dark,
                 restore_scan=eff_restore,
                 power_mode=power_mode,
+                device=device,
                 min_script_conf=route_min_conf,
                 page_image=page_image,
                 book_char_lm=active_book_lm,
@@ -1422,12 +1495,20 @@ class TypolithProject:
             self.last_routing_report = routing_report
             if routing_report.get("enabled") and routing_report.get("models_used"):
                 engine_label = f"routed({','.join(sorted(set(routing_report['models_used'].values())))})"
+                rts = routing_report.get("runtimes") or []
+                rt_info = rts[0] if rts else {"backend": engine_label, "model_id": primary_path.stem, "model_file": primary_path.name, "device": device, "providers": []}
             else:
                 engine_label = backend if backend != "auto" else "onnx-ctc"
+                rt_info = routing_report.get("runtime") or {"backend": engine_label, "model_id": primary_path.stem, "model_file": primary_path.name, "device": device, "providers": []}
         elif secondary_model_path is None:
             self.last_arbitration_report = None
             self.last_routing_report = None
-            engine = load_optical_engine(model_path=primary_path, backend=backend, power_mode=power_mode)
+            engine = load_optical_engine(
+                model_path=primary_path,
+                backend=backend,
+                power_mode=power_mode,
+                device=device,
+            )
             self._warm_start_book_adapter(engine, exclude_page_ids={page_id})
             if _accepts_kwarg(engine.recognize_lines, "doc_prior"):
                 from typolith.engines.lex_checker import DocumentLexiconPrior
@@ -1456,16 +1537,30 @@ class TypolithProject:
             )
             self.last_aux_styled_line_ids = set(getattr(engine, "last_aux_styled_line_ids", set()))
             engine_label = engine.name
+            rt_fn = getattr(engine, "runtime_info", None)
+            rt_info = rt_fn() if callable(rt_fn) else {
+                "backend": engine_label,
+                "model_id": primary_path.stem,
+                "model_file": primary_path.name,
+                "device": device,
+                "providers": [],
+            }
         else:
             self.last_routing_report = None
             sec_path = Path(secondary_model_path)
             if sec_path.resolve() == primary_path.resolve():
                 raise ValueError("Secondary optical model must differ from the primary model")
-            engine_a = load_optical_engine(model_path=primary_path, backend=backend, power_mode=power_mode)
+            engine_a = load_optical_engine(
+                model_path=primary_path,
+                backend=backend,
+                power_mode=power_mode,
+                device=device,
+            )
             engine_b = load_optical_engine(
                 model_path=sec_path,
                 backend=secondary_backend,
                 power_mode=power_mode,
+                device=device,
             )
             supports_page_a = _accepts_kwarg(engine_a.recognize_lines, "page_image")
             supports_page_b = _accepts_kwarg(engine_b.recognize_lines, "page_image")
@@ -1514,12 +1609,61 @@ class TypolithProject:
             )
             self.last_arbitration_report = report
             engine_label = f"{engine_a.name}+{engine_b.name}"
+            rt_a = engine_a.runtime_info() if hasattr(engine_a, "runtime_info") else {}
+            rt_info = {
+                "backend": engine_label,
+                "model_id": f"{rt_a.get('model_id', primary_path.stem)}+{sec_path.stem}",
+                "model_file": primary_path.name,
+                "device": rt_a.get("device", device),
+                "providers": rt_a.get("providers", []),
+                "precision": rt_a.get("precision", "fp32"),
+                "is_12in1": bool(rt_a.get("is_12in1", False)),
+            }
 
+        elapsed_sec = time.perf_counter() - t0
+        self.last_runtime_info = rt_info
         by_id = {line.id: line for line in recognized}
         for region in page.regions:
             region.lines = [by_id.get(line.id, line) for line in region.lines]
 
-        return self._commit_ocr_result(page, xml_mtime_before, snapshot), engine_label
+        saved_page = self._commit_ocr_result(page, xml_mtime_before, snapshot)
+        append_processing_log(
+            self.root,
+            make_log_entry(
+                operation="ocr",
+                engine=engine_label,
+                elapsed_sec=elapsed_sec,
+                page_id=page_id,
+                runtime_info=rt_info,
+                lines_processed=len(lines),
+                details={
+                    "power_mode": power_mode,
+                    "requested_device": device,
+                    "precision": (rt_info or {}).get("precision"),
+                    "is_12in1": bool((rt_info or {}).get("is_12in1", False)),
+                    "restore_scan": eff_restore,
+                },
+            ),
+        )
+        return saved_page, engine_label
+
+    def get_processing_log(
+        self,
+        *,
+        page_id: str | None = None,
+        operation: str | None = None,
+        limit: int = 200,
+    ) -> dict[str, Any]:
+        """Return project/page processing log entries and aggregate hardware/model summary."""
+        return {
+            "entries": read_processing_log(
+                self.root,
+                page_id=page_id,
+                operation=operation,
+                limit=limit,
+            ),
+            "summary": summarize_processing_log(self.root),
+        }
 
     def recognize_book_two_pass(
         self,
@@ -1746,6 +1890,7 @@ class TypolithProject:
         page_ids: list[str],
         *,
         layout_backend: str = "auto",
+        layout_model_path: Path | None = None,
         raise_top_px: int | None = None,
         auto_raise_top: bool | None = None,
         overwrite_verified: bool = False,
@@ -1757,6 +1902,7 @@ class TypolithProject:
         normalize_dark: bool = False,
         restore_scan: Literal["off", "auto", "restore", "neural"] | None = None,
         power_mode: Literal["quiet", "normal", "max"] = "normal",
+        device: str = "auto",
         script_models: Mapping[str, str | Path] | None = None,
         auto_route_scripts: bool = False,
         route_min_conf: float = 0.65,
@@ -1799,7 +1945,11 @@ class TypolithProject:
             else None
         )
 
-        layout_engine = get_layout_engine(backend=layout_backend)
+        layout_engine = get_layout_engine(
+            backend=layout_backend,
+            layout_model_path=layout_model_path,
+            device=device,
+        )
         optical_engine = (
             None
             if use_routing
@@ -1807,6 +1957,7 @@ class TypolithProject:
                 model_path=primary_path,
                 backend=ocr_backend,
                 power_mode=power_mode,
+                device=device,
             )
         )
         if optical_engine is not None:
