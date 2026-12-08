@@ -13,7 +13,7 @@ import numpy as np
 from PIL import Image
 
 from typolith.engines.optical import PowerMode, resolve_onnx_threads, select_onnx_providers
-from typolith.engines.quantize import configure_ort_session_options
+from typolith.engines.quantize import build_ort_provider_specs, configure_ort_session_options
 
 INPUT_MULTIPLE = 8
 DEFAULT_TILE_SIZE = 512
@@ -87,7 +87,11 @@ def _get_restore_session(model_path: Path, power_mode: RestorePowerMode) -> Any:
     sess_options = ort.SessionOptions()
     providers = select_onnx_providers(ort.get_available_providers())
     configure_ort_session_options(sess_options, providers, intra_threads, inter_threads)
-    session = ort.InferenceSession(resolved, sess_options=sess_options, providers=providers)
+    session = ort.InferenceSession(
+        resolved,
+        sess_options=sess_options,
+        providers=build_ort_provider_specs(providers),
+    )
     with _SESSION_CACHE_LOCK:
         existing = _SESSION_CACHE.get(cache_key)
         if existing is not None:

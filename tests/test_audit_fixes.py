@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import subprocess
@@ -9,6 +10,7 @@ import sys
 import zipfile
 from pathlib import Path
 
+from docx import Document
 from fastapi.testclient import TestClient
 from lxml import etree
 from PIL import Image
@@ -16,10 +18,13 @@ from PIL import Image
 from typolith.api.app import create_app
 from typolith.cli import build_parser, main as cli_main
 from typolith.engines.export_onnx import extract_single_onnx_model
-from typolith.engines.quantize import resolve_requested_device
+from typolith.engines.quantize import build_ort_provider_specs, resolve_requested_device
 from typolith.exporters.alto import ALTO_NS, build_alto_tree
-from typolith.ir.models import Hypothesis, Page, TextLine, TextRegion
-from typolith.storage.packs import create_pack
+from typolith.exporters.docx_export import export_docx
+from typolith.exporters.html_reader import export_html_reader
+from typolith.exporters.tei import export_tei_lex0, export_tei_xml
+from typolith.ir.models import ColorSpan, Hypothesis, Page, TextLine, TextRegion
+from typolith.storage.packs import _move_file_safe, create_pack
 from typolith.storage.pagexml import PAGE_NS, read_page_xml, write_page_xml
 from typolith.storage.project import TypolithProject
 
@@ -395,3 +400,210 @@ def export(project, out_path, page_ids=None, dehyphenate=False):
     exp_res = client.post("/api/export", json={"format": "sample-custom", "dehyphenate": True})
     assert exp_res.status_code == 200
     assert 'filename="sample_out.zip"' in (exp_res.headers.get("Content-Disposition") or "")
+
+
+def test_tei_p5_and_lex0_ncname_ids_and_valid_facs(tmp_path: Path) -> None:
+    proj_dir = tmp_path / "tei_proj"
+    proj = TypolithProject.create_project(proj_dir, name="TEI & <Dict>\x00", script_profile="cu-synodal")
+    page = proj._register_pil_image(Image.new("RGB", (400, 300), (255, 255, 255)), page_id="001 (recto:1)")
+    page.regions = [
+        TextRegion(
+            id="r1",
+            reading_order=0,
+            region_type="paragraph",
+            polygon=[(10, 10), (390, 10), (390, 200), (10, 200)],
+            lines=[
+                TextLine(
+                    id="l 1",
+                    reading_order=0,
+                    polygon=[(-5, 20), (300, 20), (300, 60), (-5, 60)],
+                    baseline=[(-5, 55), (300, 55)],
+                    text="А҆́зъ — глаголъ первый.",
+                    styles=[ColorSpan(offset=0, length=4, color="#b22222", kind="bold")],
+                ),
+                TextLine(
+                    id="l_no_poly",
+                    reading_order=1,
+                    polygon=[],
+                    baseline=[],
+                    text="Безъ полигона строка.",
+                ),
+            ],
+        ),
+        TextRegion(
+            id="r2",
+            reading_order=1,
+            region_type="paragraph",
+            polygon=[(10, 210), (390, 210), (390, 290), (10, 290)],
+            lines=[
+                TextLine(
+                    id="l 2",
+                    reading_order=0,
+                    polygon=[(10, 220), (300, 220), (300, 260), (10, 260)],
+                    baseline=[(10, 255), (300, 255)],
+                    text="Вѣ́дѣ — вторая запись.",
+                    styles=[ColorSpan(offset=0, length=4, color="#b22222", kind="bold")],
+                ),
+            ],
+        ),
+    ]
+    proj.save_page(page)
+
+    tei_path = tmp_path / "out.tei.xml"
+    export_tei_xml(proj, tei_path)
+    tei_root = etree.parse(str(tei_path)).getroot()
+    xml_id_attr = "{http://www.w3.org/XML/1998/namespace}id"
+    tei_ids = [el.get(xml_id_attr) for el in tei_root.iter() if el.get(xml_id_attr)]
+    assert len(tei_ids) == len(set(tei_ids))
+    assert all(xid[0].isalpha() or xid[0] == "_" for xid in tei_ids)
+
+    lex_path = tmp_path / "out.lex0.xml"
+    export_tei_lex0(proj, lex_path)
+    lex_root = etree.parse(str(lex_path)).getroot()
+    lex_ids = [el.get(xml_id_attr) for el in lex_root.iter() if el.get(xml_id_attr)]
+    assert len(lex_ids) == len(set(lex_ids))
+    lex_id_set = set(lex_ids)
+    for el in lex_root.iter():
+        facs = el.get("facs")
+        if facs:
+            assert facs.startswith("#") and facs[1:] in lex_id_set
+
+
+def test_docx_strips_xml_illegal_control_chars_and_keeps_styles(tmp_path: Path) -> None:
+    proj_dir = tmp_path / "docx_proj"
+    proj = TypolithProject.create_project(proj_dir, name="Book \x00 Title", script_profile="cu-synodal")
+    page = proj._register_pil_image(Image.new("RGB", (300, 200), (255, 255, 255)), page_id="001\x0b")
+    page.regions = [
+        TextRegion(
+            id="r1",
+            reading_order=0,
+            region_type="paragraph",
+            polygon=[(10, 10), (290, 10), (290, 100), (10, 100)],
+            lines=[
+                TextLine(
+                    id="l1",
+                    reading_order=0,
+                    polygon=[(10, 20), (250, 20), (250, 50), (10, 50)],
+                    baseline=[(10, 45), (250, 45)],
+                    text="Сло\x00во\x0b тест",
+                    styles=[ColorSpan(offset=0, length=5, color="#b22222", kind="rubric")],
+                ),
+            ],
+        ),
+        TextRegion(
+            id="t1",
+            reading_order=1,
+            region_type="table",
+            polygon=[(10, 110), (290, 110), (290, 190), (10, 190)],
+            lines=[
+                TextLine(
+                    id="tl1",
+                    reading_order=0,
+                    polygon=[(15, 120), (120, 120), (120, 145), (15, 145)],
+                    baseline=[(15, 140), (120, 140)],
+                    text="Ячей\x00ка",
+                ),
+                TextLine(
+                    id="tl2",
+                    reading_order=1,
+                    polygon=[(150, 120), (270, 120), (270, 145), (150, 145)],
+                    baseline=[(150, 140), (270, 140)],
+                    text="Значе\x0cние",
+                ),
+            ],
+        ),
+    ]
+    proj.save_page(page)
+
+    out_docx = tmp_path / "clean.docx"
+    export_docx(proj, out_docx)
+    doc = Document(str(out_docx))
+    para_texts = [p.text for p in doc.paragraphs]
+    assert "Book  Title" in para_texts
+    assert any("Слово" in t and "\x00" not in t for t in para_texts)
+    rubric_runs = [r for p in doc.paragraphs for r in p.runs if r.font.color and r.font.color.rgb]
+    assert any(r.text == "Слово" for r in rubric_runs)
+
+
+def test_build_ort_provider_specs_cuda_device_id(monkeypatch) -> None:
+    providers = ["CUDAExecutionProvider", "CPUExecutionProvider"]
+    assert build_ort_provider_specs(providers, device="cuda:1") == [
+        ("CUDAExecutionProvider", {"device_id": 1}),
+        "CPUExecutionProvider",
+    ]
+    assert build_ort_provider_specs(providers, device="cuda") == providers
+    assert build_ort_provider_specs(providers, device="cpu") == providers
+    monkeypatch.setenv("TYPOLITH_DEVICE", "cuda:2")
+    assert build_ort_provider_specs(providers) == [
+        ("CUDAExecutionProvider", {"device_id": 2}),
+        "CPUExecutionProvider",
+    ]
+
+
+def test_import_pagexml_natural_order_windows_paths_and_mets_upload(tmp_path: Path) -> None:
+    bundle = tmp_path / "bundle"
+    bundle.mkdir()
+    for fname, txt in [
+        ("page_1.png", "Page one"),
+        ("page 2.png", "Page two"),
+        ("page_10.TIF", "Page ten"),
+    ]:
+        Image.new("RGB", (100, 50), (255, 255, 255)).save(bundle / fname)
+
+    for xml_name, img_ref, txt in [
+        ("page_10.xml", "scans\\page_10.tif", "Page ten"),
+        ("page_2.xml", "scans/page%202.png", "Page two"),
+        ("page_1.xml", "page_1.png", "Page one"),
+    ]:
+        (bundle / xml_name).write_text(
+            f'''<?xml version="1.0" encoding="UTF-8"?>
+<PcGts xmlns="{PAGE_NS}">
+  <Page imageFilename="{img_ref}" imageWidth="100" imageHeight="50">
+    <TextRegion id="r1" type="paragraph">
+      <Coords points="0,0 100,0 100,50 0,50"/>
+      <TextLine id="l1">
+        <Coords points="5,5 95,5 95,45 5,45"/>
+        <TextEquiv><Unicode>{txt}</Unicode></TextEquiv>
+      </TextLine>
+    </TextRegion>
+  </Page>
+</PcGts>''',
+            encoding="utf-8",
+        )
+
+    proj = TypolithProject.create_project(tmp_path / "proj", name="Order", script_profile="cu-synodal")
+    pages = proj.import_pagexml_bundle(bundle)
+    texts = [p.regions[0].lines[0].text for p in pages]
+    assert texts == ["Page one", "Page two", "Page ten"]
+
+    img_bytes = (bundle / "page_1.png").read_bytes()
+    uploaded = proj.import_uploaded_files(
+        [("C:\\scans\\mets.xml", b"<mets/>"), ("C:\\scans\\001.png", img_bytes)]
+    )
+    assert len(uploaded) == 1
+
+
+def test_move_file_safe_exdev_fallback_and_html_reader_no_unescaped_selector(tmp_path: Path, monkeypatch) -> None:
+    src = tmp_path / "src.onnx"
+    dst = tmp_path / "nested" / "dst.onnx"
+    src.write_bytes(b"onnx-bytes")
+    orig_replace = Path.replace
+
+    def fake_replace(self: Path, target: Path):
+        if self == src and target == dst:
+            raise OSError(errno.EXDEV, "Invalid cross-device link")
+        return orig_replace(self, target)
+
+    monkeypatch.setattr(Path, "replace", fake_replace)
+    _move_file_safe(src, dst)
+    assert not src.exists()
+    assert dst.read_bytes() == b"onnx-bytes"
+
+    proj = TypolithProject.create_project(tmp_path / "reader_proj", name="Reader", script_profile="cu-synodal")
+    proj._register_pil_image(Image.new("RGB", (100, 50), (255, 255, 255)), page_id="p0001")
+    reader_zip = tmp_path / "reader.zip"
+    export_html_reader(proj, reader_zip)
+    with zipfile.ZipFile(reader_zip, "r") as zf:
+        html_src = zf.read("index.html").decode("utf-8")
+    assert "querySelector('.line-poly[data-lid=\"" not in html_src
+    assert 'polys[pIdx].getAttribute("data-lid") === lineId' in html_src

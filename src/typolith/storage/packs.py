@@ -8,6 +8,7 @@ verified by SHA-256 and byte length before anything is installed.
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import re
@@ -555,6 +556,24 @@ def _safe_pack_id(pack_id: str) -> str:
     return pack_id
 
 
+def _move_file_safe(src: Path, dst: Path) -> None:
+    """Move ``src`` to ``dst`` atomically, falling back across filesystems on ``EXDEV``."""
+    try:
+        src.replace(dst)
+    except OSError as exc:
+        if exc.errno != errno.EXDEV:
+            raise
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        tmp = dst.with_name(f".{dst.name}.{uuid.uuid4().hex}.tmp")
+        try:
+            shutil.copy2(src, tmp)
+            tmp.replace(dst)
+        except BaseException:
+            tmp.unlink(missing_ok=True)
+            raise
+        src.unlink(missing_ok=True)
+
+
 def install_pack(
     pack_path: Path,
     models_dir: Path,
@@ -626,9 +645,9 @@ def install_pack(
             bk: Path | None = None
             if target.exists():
                 bk = backup / f"m_{len(moved)}"
-                target.replace(bk)
+                _move_file_safe(target, bk)
             moved.append((target, bk))
-            staged[path].replace(target)
+            _move_file_safe(staged[path], target)
         pack_dir.mkdir(parents=True)
         for path, target in aux_targets.items():
             target.parent.mkdir(parents=True, exist_ok=True)
@@ -643,7 +662,7 @@ def install_pack(
             try:
                 if bk is not None and bk.exists():
                     target.unlink(missing_ok=True)
-                    bk.replace(target)
+                    _move_file_safe(bk, target)
                 else:
                     target.unlink(missing_ok=True)
             except OSError:

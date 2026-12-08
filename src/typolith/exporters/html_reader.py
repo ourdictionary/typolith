@@ -429,8 +429,12 @@ _READER_INDEX_HTML = """<!doctype html>
       }
     }
     if (scrollTarget === "scan") {
-      var targetPoly = scanPane.querySelector('.line-poly[data-lid="' + lineId.replace(/"/g, "") + '"]');
-      if (targetPoly) targetPoly.scrollIntoView({ block: "nearest", behavior: "smooth" });
+      for (var pIdx = 0; pIdx < polys.length; pIdx++) {
+        if (polys[pIdx].getAttribute("data-lid") === lineId) {
+          polys[pIdx].scrollIntoView({ block: "nearest", behavior: "smooth" });
+          break;
+        }
+      }
     }
   }
 

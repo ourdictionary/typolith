@@ -20,7 +20,11 @@ from typolith.engines.optical import (
     resolve_onnx_threads,
     select_onnx_providers,
 )
-from typolith.engines.quantize import configure_ort_session_options, resolve_requested_device
+from typolith.engines.quantize import (
+    build_ort_provider_specs,
+    configure_ort_session_options,
+    resolve_requested_device,
+)
 from typolith.ir.models import TextLine, TextRegion
 
 OUT_STRIDE = 4
@@ -1200,7 +1204,7 @@ class OnnxLayoutEngine:
             session = ort.InferenceSession(
                 str(self.model_path),
                 sess_options=sess_options,
-                providers=providers,
+                providers=build_ort_provider_specs(providers, device=self.requested_device),
             )
             meta = _load_layout_meta(self.model_path)
             _SESSION_CACHE[cache_key] = (session, meta)

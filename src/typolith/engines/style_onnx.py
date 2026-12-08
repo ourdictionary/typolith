@@ -19,7 +19,7 @@ from PIL import Image
 from typolith.engines.geometry import snap_span_to_words
 from typolith.engines.optical import PowerMode, resolve_onnx_threads, select_onnx_providers
 from typolith.engines.preprocess import crop_masked_line
-from typolith.engines.quantize import configure_ort_session_options
+from typolith.engines.quantize import build_ort_provider_specs, configure_ort_session_options
 from typolith.ir.models import Page, TextLine
 
 IMG_H = 48
@@ -812,7 +812,7 @@ class OnnxStyleEngine:
             created_session = ort.InferenceSession(
                 str(self.model_path),
                 sess_options=sess_options,
-                providers=providers,
+                providers=build_ort_provider_specs(providers),
             )
             created_meta = _load_style_meta(self.model_path)
             with _SESSION_CACHE_LOCK:

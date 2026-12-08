@@ -15,6 +15,7 @@ import tempfile
 import threading
 import time
 import unicodedata
+import urllib.parse
 import zipfile
 from collections import Counter
 from pathlib import Path
@@ -2957,15 +2958,22 @@ class TypolithProject:
                 raise ValueError(f"Expected directory or .zip bundle, got: {src}")
 
             images_by_name: dict[str, Path] = {}
+            images_by_lower_name: dict[str, Path] = {}
             images_by_stem: dict[str, Path] = {}
+            images_by_lower_stem: dict[str, Path] = {}
             xml_files: list[Path] = []
-            for p in sorted(scan_root.rglob("*")):
+            for p in sorted(
+                scan_root.rglob("*"),
+                key=lambda p: _natural_sort_key(str(p.relative_to(scan_root))),
+            ):
                 if not p.is_file() or p.name.startswith(".") or "__MACOSX" in p.parts:
                     continue
                 suf = p.suffix.lower()
                 if suf in _IMAGE_EXTS:
                     images_by_name[p.name] = p
+                    images_by_lower_name.setdefault(p.name.lower(), p)
                     images_by_stem.setdefault(p.stem, p)
+                    images_by_lower_stem.setdefault(p.stem.lower(), p)
                 elif suf == ".xml" and p.name.lower() not in {"mets.xml", "metadata.xml"}:
                     xml_files.append(p)
 
@@ -2978,10 +2986,23 @@ class TypolithProject:
                     parsed = read_page_xml(xml_path)
                 except Exception:
                     continue
+                raw_img = (parsed.image_filename or "").replace("\\", "/")
+                unquoted_img = urllib.parse.unquote(raw_img)
+                img_name = Path(raw_img).name
+                img_unquoted_name = Path(unquoted_img).name
+                img_stem = Path(raw_img).stem
+                img_unquoted_stem = Path(unquoted_img).stem
                 img_cand = (
-                    images_by_name.get(Path(parsed.image_filename).name)
-                    or images_by_stem.get(Path(parsed.image_filename).stem)
+                    images_by_name.get(img_name)
+                    or images_by_name.get(img_unquoted_name)
+                    or images_by_lower_name.get(img_name.lower())
+                    or images_by_lower_name.get(img_unquoted_name.lower())
+                    or images_by_stem.get(img_stem)
+                    or images_by_stem.get(img_unquoted_stem)
+                    or images_by_lower_stem.get(img_stem.lower())
+                    or images_by_lower_stem.get(img_unquoted_stem.lower())
                     or images_by_stem.get(xml_path.stem)
+                    or images_by_lower_stem.get(xml_path.stem.lower())
                 )
                 if img_cand is None:
                     continue
@@ -3030,14 +3051,17 @@ class TypolithProject:
             td_path = Path(td)
             saved: list[Path] = []
             for raw_name, payload in files:
-                clean_name = Path(raw_name).name
+                clean_name = Path(raw_name.replace("\\", "/")).name
                 if not clean_name:
                     continue
                 dst = td_path / clean_name
                 dst.write_bytes(payload)
                 saved.append(dst)
 
-            has_xml = any(p.suffix.lower() == ".xml" for p in saved)
+            has_xml = any(
+                p.suffix.lower() == ".xml" and p.name.lower() not in {"mets.xml", "metadata.xml"}
+                for p in saved
+            )
             zip_files = [p for p in saved if p.suffix.lower() == ".zip"]
             if has_xml:
                 return self.import_pagexml_bundle(td_path, mark_verified=mark_verified)
@@ -3055,7 +3079,7 @@ class TypolithProject:
                 )
 
             for p in saved:
-                if p.suffix.lower() == ".zip":
+                if p.suffix.lower() == ".zip" or p.name.lower() in {"mets.xml", "metadata.xml"}:
                     continue
                 imported.extend(
                     self.import_source(

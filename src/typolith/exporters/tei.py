@@ -41,6 +41,27 @@ def _xs(val: object) -> str:
     return _XML_ILLEGAL_RE.sub("", str(val))
 
 
+_NCNAME_BAD_RE = re.compile(r"[^A-Za-z0-9._-]+")
+
+
+def _safe_xml_id(prefix: str, raw: str, used: set[str]) -> str:
+    """Build a unique valid XML NCName identifier from prefix and raw id."""
+    clean_prefix = _NCNAME_BAD_RE.sub("_", _xs(prefix)) or "id"
+    if not (clean_prefix[0].isalpha() or clean_prefix[0] == "_"):
+        clean_prefix = f"x_{clean_prefix}"
+    cleaned = _NCNAME_BAD_RE.sub("_", _xs(raw))
+    if not cleaned:
+        cleaned = "x"
+    base = f"{clean_prefix}_{cleaned}"
+    cand = base
+    suffix = 2
+    while cand in used:
+        cand = f"{base}_{suffix}"
+        suffix += 1
+    used.add(cand)
+    return cand
+
+
 def _tei(name: str) -> str:
     return f"{{{TEI_NS}}}{name}"
 
@@ -228,8 +249,14 @@ def _build_tei_root(
     return root, facsimile, body
 
 
-def _add_page_surface_zones(facsimile: etree._Element, page: Any) -> str:
-    facs_page_id = _xs(f"facs_{page.id}")
+def _add_page_surface_zones(
+    facsimile: etree._Element,
+    page: Any,
+    *,
+    used_ids: set[str] | None = None,
+) -> tuple[str, dict[int, str], dict[str, str]]:
+    used = used_ids if used_ids is not None else set()
+    facs_page_id = _safe_xml_id("facs", page.id, used)
     surface = etree.SubElement(
         facsimile,
         _tei("surface"),
@@ -241,18 +268,22 @@ def _add_page_surface_zones(facsimile: etree._Element, page: Any) -> str:
     surface.set(f"{{{XML_NS}}}id", facs_page_id)
     etree.SubElement(surface, _tei("graphic"), url=_xs(f"pages/{page.image_filename}"))
 
+    zone_by_line_obj: dict[int, str] = {}
+    zone_by_line_id: dict[str, str] = {}
     for region in sorted(page.regions, key=lambda r: r.reading_order):
         for line in sorted(region.lines, key=lambda ln: ln.reading_order):
-            zone_id = _xs(f"facs_{page.id}_{line.id}")
             pts = line.polygon or line.baseline
             if pts:
+                zone_id = _safe_xml_id(facs_page_id, line.id, used)
                 zone = etree.SubElement(
                     surface,
                     _tei("zone"),
-                    points=" ".join(f"{x},{y}" for x, y in pts),
+                    points=" ".join(f"{max(0, int(x))},{max(0, int(y))}" for x, y in pts),
                 )
                 zone.set(f"{{{XML_NS}}}id", zone_id)
-    return facs_page_id
+                zone_by_line_obj[id(line)] = zone_id
+                zone_by_line_id.setdefault(line.id, zone_id)
+    return facs_page_id, zone_by_line_obj, zone_by_line_id
 
 
 def export_tei_xml(
@@ -289,8 +320,11 @@ def export_tei_xml(
 
     total_lines = 0
     script_profile = project.manifest.script_profile
+    used_xml_ids: set[str] = set()
     for page in pages:
-        facs_page_id = _add_page_surface_zones(facsimile, page)
+        facs_page_id, zone_by_line_obj, zone_by_line_id = _add_page_surface_zones(
+            facsimile, page, used_ids=used_xml_ids
+        )
 
         div = etree.SubElement(body, _tei("div"), type="page", n=_xs(page.id))
         etree.SubElement(div, _tei("pb"), n=_xs(page.id), facs=f"#{facs_page_id}")
@@ -328,14 +362,18 @@ def export_tei_xml(
                 if fn_info and fn_info.get("marker"):
                     note_attrs["n"] = _xs(fn_info["marker"])
                 if fn_info and fn_info.get("anchor_line_id"):
-                    note_attrs["corresp"] = _xs(f"#facs_{page.id}_{fn_info['anchor_line_id']}")
+                    anchor_zid = zone_by_line_id.get(str(fn_info["anchor_line_id"]))
+                    if anchor_zid:
+                        note_attrs["corresp"] = f"#{anchor_zid}"
                 ab = etree.SubElement(div, _tei("note"), **note_attrs)
             elif region.region_type == "marginalia":
                 mg_info = mg_by_reg.get(region.id)
                 side = str(mg_info["side"]) if mg_info else "left"
                 note_attrs = {"place": f"margin-{_xs(side)}", "n": _xs(region.id)}
                 if mg_info and mg_info.get("anchor_line_id"):
-                    note_attrs["corresp"] = _xs(f"#facs_{page.id}_{mg_info['anchor_line_id']}")
+                    anchor_zid = zone_by_line_id.get(str(mg_info["anchor_line_id"]))
+                    if anchor_zid:
+                        note_attrs["corresp"] = f"#{anchor_zid}"
                 ab = etree.SubElement(div, _tei("note"), **note_attrs)
             else:
                 ab = etree.SubElement(div, _tei("ab"), type=_xs(region.region_type), n=_xs(region.id))
@@ -353,9 +391,9 @@ def export_tei_xml(
             else:
                 prev_el: etree._Element | None = None
                 for line in sorted_lines:
-                    zone_id = _xs(f"facs_{page.id}_{line.id}")
                     lb_attrs = {"n": _xs(line.id)}
-                    if line.polygon or line.baseline:
+                    zone_id = zone_by_line_obj.get(id(line))
+                    if zone_id:
                         lb_attrs["facs"] = f"#{zone_id}"
                     lb = etree.Element(_tei("lb"), **lb_attrs)
                     if prev_el is None:
@@ -416,8 +454,16 @@ def export_tei_lex0(
         ),
     )
 
+    used_xml_ids: set[str] = set()
+    page_facs_map: dict[str, str] = {}
+    line_zone_by_obj: dict[int, str] = {}
+    line_zone_by_key: dict[tuple[str, str], str] = {}
     for page in pages:
-        _add_page_surface_zones(facsimile, page)
+        fp_id, z_obj, z_lid = _add_page_surface_zones(facsimile, page, used_ids=used_xml_ids)
+        page_facs_map[page.id] = fp_id
+        line_zone_by_obj.update(z_obj)
+        for lid, zid in z_lid.items():
+            line_zone_by_key[(page.id, lid)] = zid
 
     front_div: etree._Element | None = None
     cur_sense: etree._Element | None = None
@@ -437,7 +483,11 @@ def export_tei_lex0(
         nonlocal last_pb_container, last_pb_page_id
         if last_pb_container is container and last_pb_page_id == page_id:
             return None
-        pb = etree.SubElement(container, _tei("pb"), n=_xs(page_id), facs=_xs(f"#facs_{page_id}"))
+        fp_id = page_facs_map.get(page_id)
+        pb_attrs: dict[str, str] = {"n": _xs(page_id)}
+        if fp_id:
+            pb_attrs["facs"] = f"#{fp_id}"
+        pb = etree.SubElement(container, _tei("pb"), **pb_attrs)
         last_pb_container = container
         last_pb_page_id = page_id
         return pb
@@ -475,7 +525,11 @@ def export_tei_lex0(
             for ln in lines_slice:
                 if not unicodedata.normalize("NFC", ln.text).strip():
                     continue
-                lb = etree.Element(_tei("lb"), n=_xs(ln.id), facs=_xs(f"#facs_{page_id}_{ln.id}"))
+                lb_attrs: dict[str, str] = {"n": _xs(ln.id)}
+                zid = line_zone_by_obj.get(id(ln)) or line_zone_by_key.get((page_id, ln.id))
+                if zid:
+                    lb_attrs["facs"] = f"#{zid}"
+                lb = etree.Element(_tei("lb"), **lb_attrs)
                 if prev_el is None:
                     block.append(lb)
                 else:
@@ -523,7 +577,7 @@ def export_tei_lex0(
                     pending = []
 
                 entry_count += 1
-                entry_id = f"entry_{entry_count:04d}"
+                entry_id = _safe_xml_id("entry", f"{entry_count:04d}", used_xml_ids)
                 nfc_line, norm_styles = normalize_text_and_spans(
                     ln.text,
                     filter_spans_for_profile(ln.styles, script_profile),
@@ -536,11 +590,14 @@ def export_tei_lex0(
                     pos = lstrip_len
                 lemma_end = min(len(norm_line), pos + len(hw_text))
 
+                entry_attrs: dict[str, str] = {"n": hw_text}
+                entry_zid = line_zone_by_obj.get(id(ln)) or line_zone_by_key.get((page.id, ln.id))
+                if entry_zid:
+                    entry_attrs["facs"] = f"#{entry_zid}"
                 entry_el = etree.SubElement(
                     body,
                     _tei("entry"),
-                    n=hw_text,
-                    facs=_xs(f"#facs_{page.id}_{ln.id}"),
+                    **entry_attrs,
                 )
                 entry_el.set(f"{{{XML_NS}}}id", entry_id)
 

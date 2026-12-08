@@ -24,6 +24,42 @@ _CS_EXCLUSIVE_RE = re.compile(
 )
 _GREEK_RE = re.compile(r"[\u0370-\u03FF\u1F00-\u1FFF]")
 _WS_SPLIT_RE = re.compile(r"(\s+)")
+_XML_ILLEGAL_RE = re.compile(
+    r"[\x00-\x08\x0B\x0C\x0E-\x1F\x7F-\x84\x86-\x9F\ud800-\udfff\ufffe\uffff]"
+)
+
+
+def _xs(val: object) -> str:
+    """Strip characters that are illegal in XML 1.0 (dirty OCR control chars)."""
+    return _XML_ILLEGAL_RE.sub("", str(val))
+
+
+def _strip_xml_illegal_with_spans(
+    text: str,
+    styles: list[ColorSpan],
+) -> tuple[str, list[ColorSpan]]:
+    from typolith.ir.models import ColorSpan as _ColorSpan
+
+    if not _XML_ILLEGAL_RE.search(text):
+        return text, styles
+    pos = [0] * (len(text) + 1)
+    kept: list[str] = []
+    out_len = 0
+    for idx, ch in enumerate(text):
+        if _XML_ILLEGAL_RE.match(ch):
+            pos[idx + 1] = out_len
+        else:
+            kept.append(ch)
+            out_len += 1
+            pos[idx + 1] = out_len
+    remapped: list[ColorSpan] = []
+    n = len(text)
+    for sp in styles:
+        s = pos[max(0, min(n, sp.offset))]
+        e = pos[max(0, min(n, sp.offset + sp.length))]
+        if e > s:
+            remapped.append(_ColorSpan(offset=s, length=e - s, color=sp.color, kind=sp.kind))
+    return "".join(kept), remapped
 
 
 def _parse_hex_rgb(color: str) -> tuple[int, int, int]:
@@ -143,6 +179,7 @@ def _append_styled_line(
 ) -> None:
     filtered_styles = filter_spans_for_profile(line.styles, script_profile)
     text, norm_styles = normalize_text_and_spans(line.text, filtered_styles)
+    text, norm_styles = _strip_xml_illegal_with_spans(text, norm_styles)
     allow_cs_switch = not is_civil_historical_profile(script_profile)
     n = len(text)
     if not text:
@@ -221,7 +258,7 @@ def export_docx(
         else "Noto Serif"
     )
     doc = Document()
-    doc.add_heading(project.manifest.name, level=0)
+    doc.add_heading(_xs(project.manifest.name), level=0)
 
     exported_lines = 0
     joins_merged = 0
@@ -271,7 +308,7 @@ def export_docx(
                     target_cell = target_cell.merge(row_cells[c0 + span - 1])
                 para = target_cell.paragraphs[0]
                 para.text = ""
-                txt = unicodedata.normalize("NFC", str(cell_item.get("text") or ""))
+                txt = _xs(unicodedata.normalize("NFC", str(cell_item.get("text") or "")))
                 if txt:
                     run = para.add_run(txt)
                     _set_run_font(run, font_name or "Noto Serif")
@@ -292,7 +329,7 @@ def export_docx(
         dehyph_by_page = {p["page_id"]: p for p in dehyph_book["pages"]}
 
         for page in pages:
-            doc.add_heading(page.id, level=1)
+            doc.add_heading(_xs(page.id), level=1)
             marg_sides: dict[str, str] = {}
             if any(r.region_type == "marginalia" for r in page.regions):
                 links = link_page_notes(page)
@@ -324,7 +361,7 @@ def export_docx(
             )
     else:
         for page in pages:
-            doc.add_heading(page.id, level=1)
+            doc.add_heading(_xs(page.id), level=1)
             marg_sides = {}
             if any(r.region_type == "marginalia" for r in page.regions):
                 links = link_page_notes(page)
@@ -355,8 +392,12 @@ def export_docx(
                     )
 
     tmp = out.with_name(f".{out.name}.tmp")
-    doc.save(str(tmp))
-    os.replace(tmp, out)
+    try:
+        doc.save(str(tmp))
+        os.replace(tmp, out)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
     res: dict[str, int | str] = {"pages": len(targets), "lines": exported_lines, "out_path": str(out)}
     if dehyphenate:
         res["joins_merged"] = joins_merged

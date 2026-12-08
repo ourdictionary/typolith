@@ -48,6 +48,24 @@ def resolve_requested_device(device: str | None = None) -> str:
     return "auto"
 
 
+def build_ort_provider_specs(
+    providers: Sequence[str],
+    device: str | None = None,
+) -> list[str | tuple[str, dict[str, Any]]]:
+    """Attach CUDA ``device_id`` options when an indexed ``cuda:<idx>`` device is requested."""
+    req = resolve_requested_device(device)
+    cuda_dev_id: int | None = None
+    if req.startswith("cuda:") and req[5:].isdigit():
+        cuda_dev_id = int(req[5:])
+    specs: list[str | tuple[str, dict[str, Any]]] = []
+    for p in providers:
+        if p == "CUDAExecutionProvider" and cuda_dev_id is not None:
+            specs.append(("CUDAExecutionProvider", {"device_id": cuda_dev_id}))
+        else:
+            specs.append(p)
+    return specs
+
+
 def detect_torch_device() -> tuple[str, str | None]:
     """Detect available PyTorch compute device for Kraken/SafeTensors without failing if absent."""
     if importlib.util.find_spec("torch") is None:

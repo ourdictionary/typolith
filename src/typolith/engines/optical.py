@@ -61,6 +61,7 @@ from typolith.engines.lex_checker import (
     VisualLexicalChecker,
 )
 from typolith.engines.quantize import (
+    build_ort_provider_specs,
     configure_ort_session_options,
     detect_torch_device,
     resolve_cached_int8_model,
@@ -903,7 +904,7 @@ class OnnxCtcOpticalEngine:
             created = ort.InferenceSession(
                 str(model_resolved),
                 sess_options=sess_options,
-                providers=cpu_providers,
+                providers=build_ort_provider_specs(cpu_providers, device=self.requested_device),
             )
             with _OPTICAL_SESSION_CACHE_LOCK:
                 existing = _OPTICAL_SESSION_CACHE.get(cache_key)
