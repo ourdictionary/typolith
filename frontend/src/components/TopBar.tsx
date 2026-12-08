@@ -334,7 +334,8 @@ export function TopBar({
         {project && stats && (
           <div
             className="project-progress-box"
-            title={`${project.manifest.name} · ${stats.verified}/${stats.lines} ${t.verifiedOf}`}
+            data-tooltip={`${project.manifest.name} · ${stats.verified}/${stats.lines} ${t.verifiedOf}`}
+            aria-label={`${project.manifest.name} · ${stats.verified}/${stats.lines} ${t.verifiedOf}`}
           >
             <div className="progress-labels">
               <span className="mono-num">
@@ -346,7 +347,8 @@ export function TopBar({
                   type="button"
                   className="flagged-mini-btn mono-num"
                   onClick={onJumpFlagged}
-                  title={t.jumpFlaggedTitle}
+                  data-tooltip={t.jumpFlaggedTitle}
+                  aria-label={t.jumpFlaggedTitle}
                 >
                   {stats.flagged} {t.flaggedCount}
                 </button>
@@ -365,7 +367,8 @@ export function TopBar({
           className={busyAction === "import" ? "tb-btn is-busy" : "tb-btn"}
           disabled={busyAction !== null}
           onClick={onOpenImport}
-          title={t.importBtn}
+          data-tooltip={t.importBtn}
+          aria-label={t.importBtn}
         >
           {busyAction === "import" ? <Loader2 size={17} className="spin" /> : <FilePlus2 size={17} />}
           <span>{t.importBtn}</span>
@@ -377,7 +380,8 @@ export function TopBar({
             className={`tb-btn ${scanBusy ? "is-busy" : ""}`}
             disabled={busyAction !== null || (project?.stats.pages ?? 0) === 0}
             onClick={() => setOpenMenu((m) => (m === "scan" ? null : "scan"))}
-            title={t.scanToolsTitle}
+            data-tooltip={t.scanToolsTitle}
+            aria-label={t.scanToolsTitle}
           >
             {scanBusy ? <Loader2 size={17} className="spin" /> : <Wand2 size={17} />}
             <span>{t.scanToolsBtn}</span>
@@ -427,7 +431,8 @@ export function TopBar({
                 type="button"
                 className="popover-item popover-item-with-eta"
                 disabled={!canEnhanceScope || busyAction !== null}
-                title={t.scanEnhanceAutoTip}
+                data-tooltip={t.scanEnhanceAutoTip}
+                aria-label={t.scanEnhanceAuto}
                 onClick={() => {
                   setOpenMenu(null);
                   onEnhancePages(scanScope, "auto");
@@ -442,7 +447,8 @@ export function TopBar({
                 type="button"
                 className="popover-item popover-item-with-eta"
                 disabled={!canEnhanceScope || busyAction !== null}
-                title={t.scanEnhanceLightTip}
+                data-tooltip={t.scanEnhanceLightTip}
+                aria-label={t.scanEnhanceLight}
                 onClick={() => {
                   setOpenMenu(null);
                   onEnhancePages(scanScope, "light");
@@ -460,7 +466,8 @@ export function TopBar({
                 type="button"
                 className="popover-item popover-item-with-eta"
                 disabled={!canEnhanceScope || busyAction !== null}
-                title={t.scanEnhanceDeepTip}
+                data-tooltip={t.scanEnhanceDeepTip}
+                aria-label={t.scanEnhanceDeep}
                 onClick={() => {
                   setOpenMenu(null);
                   onEnhancePages(scanScope, "deep");
@@ -511,7 +518,8 @@ export function TopBar({
             className={`tb-btn tb-btn-accent ${busyAction === "segment" ? "is-busy" : ""}`}
             disabled={busyAction !== null}
             onClick={() => setOpenMenu((m) => (m === "segment" ? null : "segment"))}
-            title={t.segmentBtn}
+            data-tooltip={t.segmentBtn}
+            aria-label={t.segmentBtn}
           >
             {busyAction === "segment" ? <Loader2 size={17} className="spin" /> : <ScanText size={17} />}
             <span>{t.segmentBtn}</span>
@@ -535,7 +543,7 @@ export function TopBar({
                 {activePageId && (
                   <span
                     className="popover-eta mono-num"
-                    title={segEstPage.calibrated ? t.estimateHintCalibrated : t.estimateHintApprox}
+                    data-tooltip={segEstPage.calibrated ? t.estimateHintCalibrated : t.estimateHintApprox}
                   >
                     {formatDuration(segEstPage.seconds, lang, !segEstPage.calibrated)}
                   </span>
@@ -559,7 +567,7 @@ export function TopBar({
                   </span>
                   <span
                     className="popover-eta mono-num"
-                    title={segEstSelected.calibrated ? t.estimateHintCalibrated : t.estimateHintApprox}
+                    data-tooltip={segEstSelected.calibrated ? t.estimateHintCalibrated : t.estimateHintApprox}
                   >
                     {formatDuration(segEstSelected.seconds, lang, !segEstSelected.calibrated)}
                   </span>
@@ -583,7 +591,7 @@ export function TopBar({
                 {pages.length > 0 && (
                   <span
                     className="popover-eta mono-num"
-                    title={segEstAll.calibrated ? t.estimateHintCalibrated : t.estimateHintApprox}
+                    data-tooltip={segEstAll.calibrated ? t.estimateHintCalibrated : t.estimateHintApprox}
                   >
                     {formatDuration(segEstAll.seconds, lang, !segEstAll.calibrated)}
                   </span>
@@ -634,7 +642,8 @@ export function TopBar({
             className={busyAction === "ocr" || busyAction === "verify" ? "tb-btn is-busy" : "tb-btn"}
             disabled={busyAction !== null}
             onClick={() => setOpenMenu((m) => (m === "recognize" ? null : "recognize"))}
-            title={t.recognizeBtn}
+            data-tooltip={t.recognizeBtn}
+            aria-label={t.recognizeBtn}
           >
             {busyAction === "ocr" || busyAction === "verify" ? (
               <Loader2 size={17} className="spin" />
@@ -673,7 +682,7 @@ export function TopBar({
                     {ocrEstPage.eligiblePages > 0 && (
                       <span
                         className="popover-eta mono-num"
-                        title={ocrEstPage.calibrated ? t.estimateHintCalibrated : t.estimateHintApprox}
+                        data-tooltip={ocrEstPage.calibrated ? t.estimateHintCalibrated : t.estimateHintApprox}
                       >
                         {formatDuration(ocrEstPage.seconds, lang, !ocrEstPage.calibrated)}
                       </span>
@@ -698,7 +707,7 @@ export function TopBar({
                       {ocrEstSelected.eligiblePages > 0 && (
                         <span
                           className="popover-eta mono-num"
-                          title={ocrEstSelected.calibrated ? t.estimateHintCalibrated : t.estimateHintApprox}
+                          data-tooltip={ocrEstSelected.calibrated ? t.estimateHintCalibrated : t.estimateHintApprox}
                         >
                           {formatDuration(ocrEstSelected.seconds, lang, !ocrEstSelected.calibrated)}
                         </span>
@@ -723,7 +732,7 @@ export function TopBar({
                     {ocrEstAll.eligiblePages > 0 && (
                       <span
                         className="popover-eta mono-num"
-                        title={ocrEstAll.calibrated ? t.estimateHintCalibrated : t.estimateHintApprox}
+                        data-tooltip={ocrEstAll.calibrated ? t.estimateHintCalibrated : t.estimateHintApprox}
                       >
                         {formatDuration(ocrEstAll.seconds, lang, !ocrEstAll.calibrated)}
                       </span>
@@ -776,7 +785,7 @@ export function TopBar({
                               role="radio"
                               aria-checked={powerMode === opt.value}
                               className={`seg-btn ${powerMode === opt.value ? "active" : ""}`}
-                              title={opt.tip}
+                              data-tooltip={opt.tip}
                               onClick={() => onChangePowerMode(opt.value)}
                             >
                               {opt.label}
@@ -907,7 +916,8 @@ export function TopBar({
           className="tb-btn"
           disabled={(project?.stats.pages ?? 0) === 0 || busyAction !== null}
           onClick={onOpenBatch}
-          title={t.batchTitle}
+          data-tooltip={t.batchTitle}
+          aria-label={t.batchTitle}
         >
           <Layers size={17} />
           <span>{t.batchBtn}</span>
@@ -918,7 +928,8 @@ export function TopBar({
           className={busyAction === "export" ? "tb-btn is-busy" : "tb-btn"}
           disabled={(project?.stats.pages ?? 0) === 0 || busyAction !== null}
           onClick={onOpenExport}
-          title={t.exportBtn}
+          data-tooltip={t.exportBtn}
+          aria-label={t.exportBtn}
         >
           {busyAction === "export" ? <Loader2 size={17} className="spin" /> : <Download size={17} />}
           <span>{t.exportBtn}</span>
@@ -929,7 +940,8 @@ export function TopBar({
           className="tb-btn"
           disabled={(project?.stats.pages ?? 0) === 0 || busyAction !== null}
           onClick={onOpenTrain}
-          title={t.trainBtn}
+          data-tooltip={t.trainBtn}
+          aria-label={t.trainBtn}
         >
           <GraduationCap size={17} />
           <span>{t.trainBtn}</span>
@@ -942,7 +954,8 @@ export function TopBar({
             type="button"
             className={workspaceMode === "studio" ? "seg-btn active" : "seg-btn"}
             onClick={() => onChangeWorkspaceMode("studio")}
-            title={t.modeStudio}
+            data-tooltip={t.modeStudio}
+            aria-label={t.modeStudio}
           >
             <Columns2 size={16} />
             <span>{t.modeStudio}</span>
@@ -951,7 +964,8 @@ export function TopBar({
             type="button"
             className={workspaceMode === "focus" ? "seg-btn active" : "seg-btn"}
             onClick={() => onChangeWorkspaceMode("focus")}
-            title={t.modeFocus}
+            data-tooltip={t.modeFocus}
+            aria-label={t.modeFocus}
           >
             <Maximize2 size={16} />
             <span>{t.modeFocus}</span>
@@ -960,7 +974,8 @@ export function TopBar({
             type="button"
             className={workspaceMode === "reading" ? "seg-btn active" : "seg-btn"}
             onClick={() => onChangeWorkspaceMode("reading")}
-            title={t.modeReading}
+            data-tooltip={t.modeReading}
+            aria-label={t.modeReading}
           >
             <AlignLeft size={16} />
             <span>{t.modeReading}</span>
@@ -973,7 +988,8 @@ export function TopBar({
             className="tb-icon-btn"
             disabled={!canUndo}
             onClick={onUndo}
-            title={t.undoTitle}
+            data-tooltip={t.undoTitle}
+            aria-label={t.undoTitle}
           >
             <Undo2 size={18} />
           </button>
@@ -982,7 +998,8 @@ export function TopBar({
             className="tb-icon-btn"
             disabled={!canRedo}
             onClick={onRedo}
-            title={t.redoTitle}
+            data-tooltip={t.redoTitle}
+            aria-label={t.redoTitle}
           >
             <Redo2 size={18} />
           </button>
@@ -997,8 +1014,9 @@ export function TopBar({
                   ? "tb-icon-btn tb-font-btn active"
                   : "tb-icon-btn tb-font-btn"
               }
+              aria-expanded={openMenu === "font"}
               onClick={() => setOpenMenu((m) => (m === "font" ? null : "font"))}
-              title={t.fontMenuTitle}
+              data-tooltip={t.fontMenuTitle}
               aria-label={t.fontMenuTitle}
             >
               <span className="tb-font-glyph">Aa</span>
@@ -1057,7 +1075,8 @@ export function TopBar({
                       className="mini-action-btn"
                       onClick={() => onChangeFontSize(-2)}
                       disabled={editorFontSize <= 17}
-                      title={t.fontSmaller}
+                      data-tooltip={t.fontSmaller}
+                      aria-label={t.fontSmaller}
                     >
                       A−
                     </button>
@@ -1067,7 +1086,8 @@ export function TopBar({
                       className="mini-action-btn"
                       onClick={() => onChangeFontSize(2)}
                       disabled={editorFontSize >= 30}
-                      title={t.fontLarger}
+                      data-tooltip={t.fontLarger}
+                      aria-label={t.fontLarger}
                     >
                       A+
                     </button>
@@ -1080,7 +1100,8 @@ export function TopBar({
             type="button"
             className="tb-icon-btn tb-lang-btn"
             onClick={onToggleLang}
-            title="RU / EN"
+            data-tooltip="RU / EN"
+            aria-label="RU / EN"
           >
             {lang.toUpperCase()}
           </button>
@@ -1088,8 +1109,9 @@ export function TopBar({
             <button
               type="button"
               className={theme === "slovesitsa" ? "tb-icon-btn tb-theme-slovesitsa" : "tb-icon-btn"}
+              aria-expanded={openMenu === "theme"}
               onClick={() => setOpenMenu((m) => (m === "theme" ? null : "theme"))}
-              title={t.themeMenuTitle}
+              data-tooltip={t.themeMenuTitle}
               aria-label={t.themeMenuTitle}
             >
               {theme === "light" ? (
@@ -1134,7 +1156,8 @@ export function TopBar({
             type="button"
             className="tb-icon-btn"
             onClick={onOpenShortcuts}
-            title={t.shortcutsTitle}
+            data-tooltip={t.shortcutsTitle}
+            aria-label={t.shortcutsTitle}
           >
             <HelpCircle size={18} />
           </button>
@@ -1142,7 +1165,8 @@ export function TopBar({
             type="button"
             className="tb-icon-btn"
             onClick={onOpenSettings}
-            title={t.settingsTitle}
+            data-tooltip={t.settingsTitle}
+            aria-label={t.settingsTitle}
           >
             <Settings2 size={18} />
           </button>

@@ -3,9 +3,10 @@ import {
   history,
   historyKeymap,
 } from "@codemirror/commands";
-import { EditorState } from "@codemirror/state";
-import { EditorView, keymap, placeholder as cmPlaceholder } from "@codemirror/view";
+import { EditorState, RangeSetBuilder, StateEffect, StateField } from "@codemirror/state";
+import { Decoration, type DecorationSet, EditorView, keymap, placeholder as cmPlaceholder } from "@codemirror/view";
 import { forwardRef, useEffect, useImperativeHandle, useRef } from "react";
+import type { ColorSpan } from "../types";
 
 export interface CodeMirrorLineEditorHandle {
   insertText: (snippet: string) => void;
@@ -15,6 +16,7 @@ export interface CodeMirrorLineEditorHandle {
 
 interface CodeMirrorLineEditorProps {
   value: string;
+  styles?: ColorSpan[];
   placeholder?: string;
   onChange: (nextValue: string) => void;
   onSave: () => void;
@@ -24,7 +26,44 @@ interface CodeMirrorLineEditorProps {
   onNextFlagged: () => void;
   onPrevLine?: () => void;
   onNextLine?: () => void;
+  onToggleStyle?: (kind: ColorSpan["kind"]) => void;
 }
+
+const setStyleSpansEffect = StateEffect.define<ColorSpan[]>();
+
+function buildStyleDecorations(docLength: number, spans: ColorSpan[]): DecorationSet {
+  const ranges: Array<{ from: number; to: number; kind: ColorSpan["kind"] }> = [];
+  for (const s of spans) {
+    if (!s || s.length <= 0) continue;
+    const from = Math.max(0, Math.min(docLength, s.offset));
+    const to = Math.max(0, Math.min(docLength, s.offset + s.length));
+    if (to > from) {
+      ranges.push({ from, to, kind: s.kind });
+    }
+  }
+  ranges.sort((a, b) => (a.from !== b.from ? a.from - b.from : a.to - b.to));
+  const builder = new RangeSetBuilder<Decoration>();
+  for (const r of ranges) {
+    builder.add(r.from, r.to, Decoration.mark({ class: `cm-span-${r.kind}` }));
+  }
+  return builder.finish();
+}
+
+const styleSpansField = StateField.define<DecorationSet>({
+  create() {
+    return Decoration.none;
+  },
+  update(decos, tr) {
+    let next = tr.docChanged ? decos.map(tr.changes) : decos;
+    for (const ef of tr.effects) {
+      if (ef.is(setStyleSpansEffect)) {
+        next = buildStyleDecorations(tr.state.doc.length, ef.value);
+      }
+    }
+    return next;
+  },
+  provide: (f) => EditorView.decorations.from(f),
+});
 
 export const CodeMirrorLineEditor = forwardRef<
   CodeMirrorLineEditorHandle,
@@ -32,6 +71,7 @@ export const CodeMirrorLineEditor = forwardRef<
 >(function CodeMirrorLineEditor(
   {
     value,
+    styles,
     placeholder = "Unicode transcription...",
     onChange,
     onSave,
@@ -41,6 +81,7 @@ export const CodeMirrorLineEditor = forwardRef<
     onNextFlagged,
     onPrevLine,
     onNextLine,
+    onToggleStyle,
   },
   ref
 ) {
@@ -57,6 +98,7 @@ export const CodeMirrorLineEditor = forwardRef<
     onNextFlagged,
     onPrevLine,
     onNextLine,
+    onToggleStyle,
   });
   callbacksRef.current = {
     onChange,
@@ -67,6 +109,7 @@ export const CodeMirrorLineEditor = forwardRef<
     onNextFlagged,
     onPrevLine,
     onNextLine,
+    onToggleStyle,
   };
 
   useEffect(() => {
@@ -85,6 +128,46 @@ export const CodeMirrorLineEditor = forwardRef<
         preventDefault: true,
         run: () => {
           callbacksRef.current.onSave();
+          return true;
+        },
+      },
+      {
+        key: "Mod-b",
+        preventDefault: true,
+        run: () => {
+          callbacksRef.current.onToggleStyle?.("bold");
+          return true;
+        },
+      },
+      {
+        key: "Mod-i",
+        preventDefault: true,
+        run: () => {
+          callbacksRef.current.onToggleStyle?.("italic");
+          return true;
+        },
+      },
+      {
+        key: "Alt-s",
+        preventDefault: true,
+        run: () => {
+          callbacksRef.current.onToggleStyle?.("spaced");
+          return true;
+        },
+      },
+      {
+        key: "Alt-c",
+        preventDefault: true,
+        run: () => {
+          callbacksRef.current.onToggleStyle?.("cs");
+          return true;
+        },
+      },
+      {
+        key: "Alt-r",
+        preventDefault: true,
+        run: () => {
+          callbacksRef.current.onToggleStyle?.("rubric");
           return true;
         },
       },
@@ -187,6 +270,7 @@ export const CodeMirrorLineEditor = forwardRef<
     const state = EditorState.create({
       doc: value,
       extensions: [
+        styleSpansField,
         customKeys,
         history(),
         keymap.of([...defaultKeymap, ...historyKeymap]),
@@ -204,6 +288,9 @@ export const CodeMirrorLineEditor = forwardRef<
     const view = new EditorView({
       state,
       parent: hostRef.current,
+    });
+    view.dispatch({
+      effects: setStyleSpansEffect.of(styles ?? []),
     });
     viewRef.current = view;
 
@@ -224,7 +311,10 @@ export const CodeMirrorLineEditor = forwardRef<
       });
       suppressingExternalRef.current = false;
     }
-  }, [value]);
+    view.dispatch({
+      effects: setStyleSpansEffect.of(styles ?? []),
+    });
+  }, [value, styles]);
 
   useImperativeHandle(
     ref,

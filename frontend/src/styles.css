@@ -559,6 +559,36 @@ body,
   flex-shrink: 0;
 }
 
+.studio-topbar [data-tooltip] {
+  position: relative;
+}
+
+.studio-topbar [data-tooltip]:hover:not(:active):not([aria-expanded="true"])::after {
+  content: attr(data-tooltip);
+  position: absolute;
+  top: calc(100% + 6px);
+  left: 50%;
+  transform: translateX(-50%);
+  padding: 4px 8px;
+  border-radius: 6px;
+  background: var(--surface-panel);
+  border: 1px solid var(--border-strong);
+  box-shadow: var(--shadow-md);
+  color: var(--ink-primary);
+  font-size: 11.5px;
+  font-weight: 500;
+  line-height: 1.3;
+  white-space: nowrap;
+  pointer-events: none;
+  z-index: 80;
+}
+
+.topbar-right [data-tooltip]:hover:not(:active):not([aria-expanded="true"])::after {
+  left: auto;
+  right: 0;
+  transform: none;
+}
+
 .dropdown-anchor {
   position: relative;
 }
@@ -1538,7 +1568,7 @@ button:disabled {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  flex-wrap: nowrap;
+  flex-wrap: wrap;
   gap: 5px;
   padding: 6px 8px;
   min-width: 0;
@@ -1547,21 +1577,22 @@ button:disabled {
 }
 
 .sidebar-controls .filter-pills {
-  flex: 1 1 0;
+  flex: 1 1 auto;
   min-width: 0;
   padding: 2px;
   gap: 2px;
 }
 
 .sidebar-controls .filter-pill {
-  flex: 1 1 auto;
+  flex: 0 1 auto;
   min-width: 0;
   height: 26px;
-  padding: 0 4px;
-  font-size: 11.5px;
+  padding: 0 6px;
+  font-size: 11px;
   text-align: center;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  white-space: nowrap;
+  overflow: visible;
+  text-overflow: clip;
 }
 
 .sidebar-selection-bar {
@@ -2554,6 +2585,14 @@ button:disabled {
   background: var(--rubric);
 }
 
+.style-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 2px;
+  background: var(--accent);
+  opacity: 0.72;
+}
+
 .conf-mini {
   margin-left: auto;
   color: var(--ink-muted);
@@ -2683,6 +2722,8 @@ button:disabled {
 }
 
 .strip-image-box {
+  flex-shrink: 0;
+  min-height: 64px;
   background: var(--surface-scan-well);
   border: 1px solid var(--border-subtle);
   border-radius: var(--radius-md);
@@ -2695,6 +2736,33 @@ button:disabled {
 .cm-line-host {
   min-width: 0;
   max-width: 100%;
+}
+
+.cm-span-bold {
+  font-weight: 700;
+}
+
+.cm-span-italic {
+  font-style: italic;
+}
+
+.cm-span-spaced {
+  letter-spacing: 0.14em;
+}
+
+.cm-span-rubric {
+  color: var(--rubric);
+  font-weight: 600;
+}
+
+.cm-span-cs {
+  text-decoration: underline dotted var(--accent);
+  text-underline-offset: 4px;
+}
+
+.cm-span-superscript {
+  vertical-align: super;
+  font-size: 0.78em;
 }
 
 .strip-image-box img {
@@ -2931,14 +2999,14 @@ button:disabled {
 
 .reading-header {
   min-height: 50px;
-  padding: 6px 16px;
+  padding: 6px 12px;
   background: var(--surface-panel);
   border-bottom: 1px solid var(--border-subtle);
   display: flex;
   align-items: center;
   justify-content: space-between;
-  flex-wrap: wrap;
-  gap: 8px;
+  flex-wrap: nowrap;
+  gap: 6px;
 }
 
 .reading-header-left {
@@ -2952,8 +3020,32 @@ button:disabled {
 .reading-header-actions {
   display: flex;
   align-items: center;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   gap: 6px;
+  min-width: 0;
+}
+
+@media (max-width: 1079px) {
+  .reading-header,
+  .reading-header-actions {
+    flex-wrap: wrap;
+  }
+}
+
+.reading-separator {
+  border: none;
+  border-top: 1px solid var(--border-strong);
+  margin: 10px 0;
+}
+
+.reading-footnote-sep {
+  width: 34%;
+  margin: 16px 0 8px;
+}
+
+.reading-region-footnote .reading-line {
+  font-size: calc(var(--editor-font-size, 22px) * 0.86);
+  color: var(--ink-secondary);
 }
 
 .reading-font-picker,
@@ -3075,15 +3167,21 @@ button:disabled {
 
 .toast-stack {
   position: fixed;
-  top: 60px;
-  right: 16px;
+  bottom: 18px;
+  left: 50%;
+  transform: translateX(-50%);
+  top: auto;
+  right: auto;
   display: flex;
   flex-direction: column;
+  align-items: center;
   gap: 8px;
   z-index: 60;
+  pointer-events: none;
 }
 
 .toast {
+  pointer-events: auto;
   display: flex;
   align-items: flex-start;
   gap: 10px;
@@ -3158,7 +3256,7 @@ button:disabled {
 .modal-card {
   width: 100%;
   max-width: 540px;
-  max-height: min(92vh, calc(100vh - 24px));
+  max-height: min(88vh, 760px);
   background: var(--surface-panel);
   border: 1px solid var(--border-strong);
   border-radius: 12px;

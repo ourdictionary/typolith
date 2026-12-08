@@ -19,6 +19,12 @@ import { CodeMirrorLineEditor, type CodeMirrorLineEditorHandle } from "./CodeMir
 import { CustomSelect, type SelectOption } from "./CustomSelect";
 import { GraphemePalette } from "./GraphemePalette";
 
+export interface UnsavedDraftSnapshot {
+  text: string;
+  status: LineStatus;
+  styles: ColorSpan[];
+}
+
 interface LineStripEditorProps {
   pageId: string | null;
   line: TextLine | null;
@@ -53,7 +59,8 @@ interface LineStripEditorProps {
   onNextLine: () => void;
   onNextFlagged: () => void;
   onDirtyChange?: (dirty: boolean) => void;
-  revertRef?: MutableRefObject<(() => void) | null>;
+  revertRef?: MutableRefObject<(() => UnsavedDraftSnapshot | null) | null>;
+  restoreDraftRef?: MutableRefObject<((snap: UnsavedDraftSnapshot) => void) | null>;
 }
 
 export function LineStripEditor({
@@ -80,6 +87,7 @@ export function LineStripEditor({
   onNextFlagged,
   onDirtyChange,
   revertRef,
+  restoreDraftRef,
 }: LineStripEditorProps) {
   const [draft, setDraft] = useState("");
   const [draftStyles, setDraftStyles] = useState<ColorSpan[]>([]);
@@ -129,6 +137,8 @@ export function LineStripEditor({
     draftStyles: ColorSpan[];
   } | null>(null);
 
+  const stylesKey = useMemo(() => JSON.stringify(line?.styles ?? []), [line?.styles]);
+
   useEffect(() => {
     const prev = snapshotRef.current;
     const nextId = line?.id ?? null;
@@ -159,7 +169,7 @@ export function LineStripEditor({
           draftStyles: nextStyles,
         }
       : null;
-  }, [pageId, line?.id, line?.text, line?.status]);
+  }, [pageId, line?.id, line?.text, line?.status, stylesKey]);
 
   useEffect(() => {
     if (snapshotRef.current && line && snapshotRef.current.lineId === line.id) {
@@ -190,26 +200,32 @@ export function LineStripEditor({
     [line, draft, draftStyles, onSave, onConfirmAndAdvance]
   );
 
-  const handleToggleRubric = useCallback(() => {
-    if (!line) return;
-    const range = editorRef.current?.getSelectionRange() ?? { from: 0, to: 0 };
-    const start = range.to > range.from ? range.from : 0;
-    const length = range.to > range.from ? range.to - range.from : draft.length;
-    if (length <= 0) return;
+  const handleToggleStyle = useCallback(
+    (kind: ColorSpan["kind"]) => {
+      if (!line) return;
+      const range = editorRef.current?.getSelectionRange() ?? { from: 0, to: 0 };
+      const start = range.to > range.from ? range.from : 0;
+      const length = range.to > range.from ? range.to - range.from : draft.length;
+      if (length <= 0) return;
 
-    const already = draftStyles.some(
-      (s) => s.kind === "rubric" && s.offset === start && s.length === length
-    );
-    const nextStyles: ColorSpan[] = already
-      ? draftStyles.filter(
-          (s) => !(s.kind === "rubric" && s.offset === start && s.length === length)
-        )
-      : [...draftStyles, { offset: start, length, color: "#A92626", kind: "rubric" }];
-    setDraftStyles(nextStyles);
-    void commit(draftStatus, false, nextStyles);
-  }, [line, draft, draftStyles, draftStatus, commit]);
+      const already = draftStyles.some(
+        (s) => s.kind === kind && s.offset === start && s.length === length
+      );
+      const nextStyles: ColorSpan[] = already
+        ? draftStyles.filter(
+            (s) => !(s.kind === kind && s.offset === start && s.length === length)
+          )
+        : [
+            ...draftStyles,
+            { offset: start, length, color: kind === "rubric" ? "#A92626" : "", kind },
+          ];
+      setDraftStyles(nextStyles);
+      void commit(draftStatus, false, nextStyles);
+    },
+    [line, draft, draftStyles, draftStatus, commit]
+  );
 
-  // Editor & strip shortcuts: Alt+G palette, Alt+R rubric, Enter focus, Ctrl/Cmd+S save, Ctrl/Cmd+Enter verify
+  // Editor & strip shortcuts: Alt+G palette, Alt+R/S/C styles, Enter focus, Ctrl/Cmd+S save, Ctrl/Cmd+Enter verify
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (modalOpen) return;
@@ -222,7 +238,17 @@ export function LineStripEditor({
         }
         if (lk === "r" || e.code === "KeyR") {
           e.preventDefault();
-          handleToggleRubric();
+          handleToggleStyle("rubric");
+          return;
+        }
+        if (lk === "s" || e.code === "KeyS") {
+          e.preventDefault();
+          handleToggleStyle("spaced");
+          return;
+        }
+        if (lk === "c" || e.code === "KeyC") {
+          e.preventDefault();
+          handleToggleStyle("cs");
           return;
         }
       }
@@ -267,7 +293,7 @@ export function LineStripEditor({
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [modalOpen, line, draftStatus, commit, handleToggleRubric]);
+  }, [modalOpen, line, draftStatus, commit, handleToggleStyle]);
 
   const optical = line?.hypotheses.find((h) => h.source === "optical");
   const opticalAlt = line?.hypotheses.find((h) => h.source === "optical_alt");
@@ -328,15 +354,33 @@ export function LineStripEditor({
   useEffect(() => {
     if (!revertRef) return;
     revertRef.current = () => {
-      if (!line) return;
+      if (!line) return null;
+      const cur = snapshotRef.current;
+      const snap: UnsavedDraftSnapshot | null =
+        cur && cur.lineId === line.id
+          ? { text: cur.draft, status: cur.draftStatus, styles: cur.draftStyles }
+          : null;
       setDraft(line.text);
       setDraftStatus(line.status);
       setDraftStyles(line.styles ?? []);
+      return snap;
     };
     return () => {
       revertRef.current = null;
     };
   }, [revertRef, line]);
+
+  useEffect(() => {
+    if (!restoreDraftRef) return;
+    restoreDraftRef.current = (snap: UnsavedDraftSnapshot) => {
+      setDraft(snap.text);
+      setDraftStatus(snap.status);
+      setDraftStyles(snap.styles);
+    };
+    return () => {
+      restoreDraftRef.current = null;
+    };
+  }, [restoreDraftRef]);
 
   if (!pageId || !line) {
     return (
@@ -357,6 +401,10 @@ export function LineStripEditor({
     .filter(Boolean)
     .join(" ");
 
+  const hasBold = draftStyles.some((s) => s.kind === "bold");
+  const hasItalic = draftStyles.some((s) => s.kind === "italic");
+  const hasSpaced = draftStyles.some((s) => s.kind === "spaced");
+  const hasCs = draftStyles.some((s) => s.kind === "cs");
   const rubricCount = draftStyles.filter((s) => s.kind === "rubric").length;
   const hasRubric = rubricCount > 0;
   const onlyRubric = hasRubric && rubricCount === draftStyles.length;
@@ -436,7 +484,7 @@ export function LineStripEditor({
         </div>
 
         <div className="strip-tools">
-          <div className="strip-font-picker" title={t.fontMenuTitle}>
+          <div className="strip-font-picker" aria-label={t.fontMenuTitle}>
             <Type size={14} className="font-picker-icon" aria-hidden="true" />
             <CustomSelect<FontPreset>
               value={fontPreset}
@@ -494,9 +542,45 @@ export function LineStripEditor({
           </button>
           <button
             type="button"
+            className={hasBold ? "mini-action-btn active" : "mini-action-btn"}
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={() => handleToggleStyle("bold")}
+            title={t.styleBoldToggle}
+          >
+            <strong>B</strong>
+          </button>
+          <button
+            type="button"
+            className={hasItalic ? "mini-action-btn active" : "mini-action-btn"}
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={() => handleToggleStyle("italic")}
+            title={t.styleItalicToggle}
+          >
+            <em>I</em>
+          </button>
+          <button
+            type="button"
+            className={hasSpaced ? "mini-action-btn active" : "mini-action-btn"}
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={() => handleToggleStyle("spaced")}
+            title={t.styleSpacedToggle}
+          >
+            <span>S↔</span>
+          </button>
+          <button
+            type="button"
+            className={hasCs ? "mini-action-btn active" : "mini-action-btn"}
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={() => handleToggleStyle("cs")}
+            title={t.styleCsToggle}
+          >
+            <span>{t.styleCsShort}</span>
+          </button>
+          <button
+            type="button"
             className={hasRubric ? "mini-action-btn rubric-active" : "mini-action-btn"}
             onMouseDown={(e) => e.preventDefault()}
-            onClick={handleToggleRubric}
+            onClick={() => handleToggleStyle("rubric")}
             title={t.rubricToggle}
           >
             <Highlighter size={16} />
@@ -534,6 +618,7 @@ export function LineStripEditor({
       <CodeMirrorLineEditor
         ref={editorRef}
         value={draft}
+        styles={draftStyles}
         onChange={setDraft}
         onSave={() => void commit(draftStatus, false)}
         onConfirmAndNext={() => void commit("verified", true)}
@@ -546,6 +631,7 @@ export function LineStripEditor({
         onNextFlagged={onNextFlagged}
         onPrevLine={onPrevLine}
         onNextLine={onNextLine}
+        onToggleStyle={handleToggleStyle}
       />
 
       {paletteOpen && (

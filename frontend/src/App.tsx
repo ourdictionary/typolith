@@ -3,7 +3,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ActivityBar, type ActivityState } from "./components/ActivityBar";
 import { AccuracyModal } from "./components/AccuracyModal";
 import { BatchModal } from "./components/BatchModal";
-import { LineStripEditor } from "./components/LineStripEditor";
+import { LineStripEditor, type UnsavedDraftSnapshot } from "./components/LineStripEditor";
 import {
   ConfirmDeletePagesModal,
   ExportModal,
@@ -261,7 +261,17 @@ export default function App() {
   const [searchHits, setSearchHits] = useState<SearchHit[]>([]);
   const [historyStack, setHistoryStack] = useState(() => createUndoRedoStack());
   const [hasUnsavedLineDraft, setHasUnsavedLineDraft] = useState(false);
-  const lineRevertRef = useRef<(() => void) | null>(null);
+  const lineRevertRef = useRef<(() => UnsavedDraftSnapshot | null) | null>(null);
+  const lineRestoreDraftRef = useRef<((snap: UnsavedDraftSnapshot) => void) | null>(null);
+  const [revertedUnsavedDraft, setRevertedUnsavedDraft] = useState<{
+    pageId: string;
+    lineId: string;
+    snapshot: UnsavedDraftSnapshot;
+  } | null>(null);
+
+  useEffect(() => {
+    setRevertedUnsavedDraft(null);
+  }, [activePageId, selectedLineId]);
 
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -498,6 +508,7 @@ export default function App() {
       if (!targetPageId) return;
       const isSameActivePage = targetPageId === activePage?.id;
       const existing = isSameActivePage ? pageLines.find((l) => l.id === lineId) : undefined;
+      if (isSameActivePage) setRevertedUnsavedDraft(null);
       await applyLineUpdate(targetPageId, lineId, text, status, styles, preserveSelection);
       if (existing) {
         setHistoryStack((prev) =>
@@ -586,9 +597,16 @@ export default function App() {
   );
 
   const handleUndo = useCallback(async () => {
-    if (hasUnsavedLineDraft && lineRevertRef.current) {
-      lineRevertRef.current();
-      showNotice(`↩ ${selectedLineId ?? ""}`.trim());
+    if (hasUnsavedLineDraft && lineRevertRef.current && activePageId && selectedLineId) {
+      const snap = lineRevertRef.current();
+      if (snap) {
+        setRevertedUnsavedDraft({
+          pageId: activePageId,
+          lineId: selectedLineId,
+          snapshot: snap,
+        });
+      }
+      showNotice(`↩ ${selectedLineId}`.trim());
       return;
     }
     const { command, stack } = popUndo(historyStack);
@@ -624,9 +642,28 @@ export default function App() {
         showNotice(`↩ ${command.label}`);
       }
     }
-  }, [hasUnsavedLineDraft, selectedLineId, historyStack, applyLineUpdate, loadOverview, showNotice]);
+  }, [
+    hasUnsavedLineDraft,
+    activePageId,
+    selectedLineId,
+    historyStack,
+    applyLineUpdate,
+    loadOverview,
+    showNotice,
+  ]);
 
   const handleRedo = useCallback(async () => {
+    if (
+      revertedUnsavedDraft &&
+      revertedUnsavedDraft.pageId === activePageId &&
+      revertedUnsavedDraft.lineId === selectedLineId &&
+      lineRestoreDraftRef.current
+    ) {
+      lineRestoreDraftRef.current(revertedUnsavedDraft.snapshot);
+      setRevertedUnsavedDraft(null);
+      showNotice(`↪ ${selectedLineId}`.trim());
+      return;
+    }
     const { command, stack } = popRedo(historyStack);
     if (!command) return;
     setHistoryStack(stack);
@@ -660,7 +697,15 @@ export default function App() {
         showNotice(`↪ ${command.label}`);
       }
     }
-  }, [historyStack, applyLineUpdate, loadOverview, showNotice]);
+  }, [
+    revertedUnsavedDraft,
+    activePageId,
+    selectedLineId,
+    historyStack,
+    applyLineUpdate,
+    loadOverview,
+    showNotice,
+  ]);
 
   const handleToggleSelectPage = useCallback(
     (pageId: string, shiftKey: boolean, visibleOrder: string[]) => {
@@ -2239,7 +2284,14 @@ export default function App() {
         busyAction={busyAction}
         workspaceMode={workspaceMode}
         canUndo={historyStack.past.length > 0 || hasUnsavedLineDraft}
-        canRedo={historyStack.future.length > 0}
+        canRedo={
+          historyStack.future.length > 0 ||
+          Boolean(
+            revertedUnsavedDraft &&
+              revertedUnsavedDraft.pageId === activePageId &&
+              revertedUnsavedDraft.lineId === selectedLineId
+          )
+        }
         theme={theme}
         fontPreset={fontPreset}
         autoResolvedFont={autoResolvedFont}
@@ -2444,6 +2496,7 @@ export default function App() {
             onNextFlagged={() => void handleNextFlagged()}
             onDirtyChange={setHasUnsavedLineDraft}
             revertRef={lineRevertRef}
+            restoreDraftRef={lineRestoreDraftRef}
           />
         </main>
       </div>

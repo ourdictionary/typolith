@@ -241,6 +241,8 @@ export function VirtualizedLineList({
               if (!item) return null;
               const isSelected = item.id === selectedLineId;
               const shortId = item.id.includes("_") ? item.id.split("_").pop() : item.id;
+              const hasRubric = item.styles.some((s) => s.kind === "rubric");
+              const hasOtherStyle = item.styles.some((s) => s.kind !== "rubric");
               return (
                 <div
                   key={item.id}
@@ -259,7 +261,8 @@ export function VirtualizedLineList({
                     <span className={`status-dot status-${item.status}`} />
                     <span className="line-num mono-num">#{item.reading_order + 1}</span>
                     <span className="line-id mono-num">{shortId}</span>
-                    {item.styles.length > 0 && <span className="rubric-dot" title={t.rubricCount} />}
+                    {hasRubric && <span className="rubric-dot" title={t.rubricCount} />}
+                    {hasOtherStyle && <span className="style-dot" title={t.stylesCount} />}
                     {isSelected && !onlyFlagged && (
                       <div className="line-reorder-group">
                         <button

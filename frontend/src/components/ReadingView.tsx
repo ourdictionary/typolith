@@ -1406,15 +1406,29 @@ export function ReadingView({
               )}
             </>
           ) : (
-            page.regions.map((reg) => {
+            page.regions.map((reg, idx) => {
+              if (reg.region_type === "separator") {
+                return <hr key={reg.id} className="reading-separator" />;
+              }
               const nonEmpty = reg.lines.filter((ln) => ln.text.trim());
               if (nonEmpty.length === 0) return null;
               const isHeading = reg.region_type === "heading";
+              const isFootnote = reg.region_type === "footnote";
+              const prevType = idx > 0 ? page.regions[idx - 1]?.region_type : null;
+              const needFootnoteSep =
+                isFootnote && prevType !== "footnote" && prevType !== "separator";
               return (
                 <section
                   key={reg.id}
-                  className={isHeading ? "docx-region docx-region-heading" : "docx-region"}
+                  className={
+                    isHeading
+                      ? "docx-region docx-region-heading"
+                      : isFootnote
+                      ? "docx-region reading-region-footnote"
+                      : "docx-region"
+                  }
                 >
+                  {needFootnoteSep && <hr className="reading-separator reading-footnote-sep" />}
                   {nonEmpty.map((ln) =>
                     renderLineRow(
                       ln,
@@ -1458,11 +1472,24 @@ export function ReadingView({
             ))}
           </>
         ) : (
-          page.regions.map((reg) => (
-            <section key={reg.id} className="reading-region">
-              {reg.lines.map((line) => renderLineRow(line))}
-            </section>
-          ))
+          page.regions.map((reg, idx) => {
+            if (reg.region_type === "separator") {
+              return <hr key={reg.id} className="reading-separator" />;
+            }
+            const isFootnote = reg.region_type === "footnote";
+            const prevType = idx > 0 ? page.regions[idx - 1]?.region_type : null;
+            const needFootnoteSep =
+              isFootnote && prevType !== "footnote" && prevType !== "separator";
+            return (
+              <section
+                key={reg.id}
+                className={isFootnote ? "reading-region reading-region-footnote" : "reading-region"}
+              >
+                {needFootnoteSep && <hr className="reading-separator reading-footnote-sep" />}
+                {reg.lines.map((line) => renderLineRow(line))}
+              </section>
+            );
+          })
         )}
       </article>
     );
