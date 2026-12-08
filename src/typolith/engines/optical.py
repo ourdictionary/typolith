@@ -30,9 +30,11 @@ from typolith.engines.cascade_12in1 import (
     BookRidgeHeadAdapter,
     MondrianConformalGate,
     align_tier1_words,
+    build_tier0_student_spans,
     decode_ctc_word_metrics,
     extract_center_span,
     generate_micro_tta_views,
+    is_tier0_student_confident,
     measure_crop_contrast,
     needs_edge_expansion,
     normalize_profile_script_homoglyphs,
@@ -45,7 +47,7 @@ from typolith.engines.decoder import (
     BlendedCharLM,
     CharNgramLM,
     DecoderMode,
-    _to_probs_and_log_probs,
+    _to_probs_only,
     compute_structural_penalty,
     ctc_align_char_positions,
     ctc_greedy_decode,
@@ -1416,25 +1418,24 @@ class OnnxCtcOpticalEngine:
             else:
                 shared_tensors = {lid: (ten, xs) for lid, ten, xs in map(_prep_shared, pending_items)}
 
+        tier0_enabled = os.environ.get("TYPOLITH_CASCADE_TIER0", "1").strip().lower() not in {"0", "false", "off"}
+
+        stu_outputs: dict[str, tuple[np.ndarray, np.ndarray | None, tuple[float, float]]] = {}
+        stu_decs: dict[str, dict[str, Any]] = {}
+
         if (
             unpatched_collect
             and self.power_mode != "quiet"
             and self.line_workers > 1
             and len(pending_items) > 1
             and not stu._coreml_enabled
-            and not skep._coreml_enabled
             and stu._resolve_batch_size() <= 1
-            and skep._resolve_batch_size() <= 1
         ):
-            assert shared_tensors is not None if share_stu_skep else True
-            stu_outputs = {}
-            skep_outputs = {}
-            tier1_jobs: list[tuple[int, int, int, str, OnnxCtcOpticalEngine, np.ndarray, tuple[float, float]]] = []
+            stu_jobs: list[tuple[int, int, str, np.ndarray, tuple[float, float]]] = []
             for pos, (_, orig_line) in enumerate(pending_items):
                 lid = orig_line.id
                 if share_stu_skep and shared_tensors is not None:
                     stu_ten, stu_xs = shared_tensors[lid]
-                    skep_ten, skep_xs = stu_ten, stu_xs
                 else:
                     crop = crops_by_id[lid]
                     stu_xs = _compute_tensor_content_span(crop.size[0], crop.size[1], stu.meta)
@@ -1444,73 +1445,29 @@ class OnnxCtcOpticalEngine:
                         normalize_dark=normalize_dark,
                         restore_scan=restore_scan,
                     )
-                    skep_xs = _compute_tensor_content_span(crop.size[0], crop.size[1], skep.meta)
-                    skep_ten = skep._prepare_tensor(
-                        crop,
-                        rubric_preprocess=effective_rubric_preprocess,
-                        normalize_dark=normalize_dark,
-                        restore_scan=restore_scan,
-                    )
-                tier1_jobs.append((-int(skep_ten.shape[-1]), 0, pos, lid, skep, skep_ten, skep_xs))
-                tier1_jobs.append((-int(stu_ten.shape[-1]), 1, pos, lid, stu, stu_ten, stu_xs))
-            tier1_jobs.sort(key=lambda item: (item[0], item[1], item[2]))
+                stu_jobs.append((-int(stu_ten.shape[-1]), pos, lid, stu_ten, stu_xs))
+            stu_jobs.sort(key=lambda item: (item[0], item[1]))
 
-            def _run_t1_job(
-                job: tuple[int, int, int, str, OnnxCtcOpticalEngine, np.ndarray, tuple[float, float]],
-            ) -> tuple[int, str, np.ndarray, np.ndarray | None, tuple[float, float]]:
-                _, is_stu, _, lid, eng_obj, ten, xs = job
-                lg, aux_lg = eng_obj._run_outputs(ten)
-                return is_stu, lid, lg, aux_lg, xs
+            def _run_stu_job(
+                job: tuple[int, int, str, np.ndarray, tuple[float, float]],
+            ) -> tuple[str, np.ndarray, np.ndarray | None, tuple[float, float], dict[str, Any]]:
+                _, _, lid, ten, xs = job
+                lg, aux_lg = stu._run_outputs(ten)
+                dec = decode_ctc_word_metrics(
+                    lg,
+                    stu.meta.alphabet,
+                    blank_index=stu.meta.blank_index,
+                    normalize_unicode=stu.meta.normalize_unicode,
+                    temperature=float(stu.meta.temperature),
+                    with_beam=False,
+                )
+                return lid, lg, aux_lg, xs, dec
 
-            for is_stu, lid, lg, aux_lg, xs in _get_optical_pool(min(self.line_workers, len(tier1_jobs))).map(
-                _run_t1_job, tier1_jobs
+            for lid, lg, aux_lg, xs, dec in _get_optical_pool(min(self.line_workers, len(stu_jobs))).map(
+                _run_stu_job, stu_jobs
             ):
-                if is_stu:
-                    stu_outputs[lid] = (lg, aux_lg, xs)
-                else:
-                    skep_outputs[lid] = (lg, aux_lg, xs)
-        elif self.power_mode != "quiet" and (len(pending_items) == 1 or not unpatched_collect):
-            pool = _get_optical_pool(2)
-            if unpatched_collect:
-                fut_stu = pool.submit(
-                    stu._collect_raw_outputs_for_crops,
-                    pending_items,
-                    crops_by_id,
-                    rubric_preprocess=effective_rubric_preprocess,
-                    normalize_dark=normalize_dark,
-                    restore_scan=restore_scan,
-                    precomputed_tensors=shared_tensors,
-                    max_workers=1,
-                )
-                fut_skep = pool.submit(
-                    skep._collect_raw_outputs_for_crops,
-                    pending_items,
-                    crops_by_id,
-                    rubric_preprocess=effective_rubric_preprocess,
-                    normalize_dark=normalize_dark,
-                    restore_scan=restore_scan,
-                    precomputed_tensors=shared_tensors,
-                    max_workers=1,
-                )
-            else:
-                fut_stu = pool.submit(
-                    stu._collect_raw_outputs_for_crops,
-                    pending_items,
-                    crops_by_id,
-                    rubric_preprocess=effective_rubric_preprocess,
-                    normalize_dark=normalize_dark,
-                    restore_scan=restore_scan,
-                )
-                fut_skep = pool.submit(
-                    skep._collect_raw_outputs_for_crops,
-                    pending_items,
-                    crops_by_id,
-                    rubric_preprocess=effective_rubric_preprocess,
-                    normalize_dark=normalize_dark,
-                    restore_scan=restore_scan,
-                )
-            stu_outputs = fut_stu.result()
-            skep_outputs = fut_skep.result()
+                stu_outputs[lid] = (lg, aux_lg, xs)
+                stu_decs[lid] = dec
         else:
             if unpatched_collect:
                 stu_outputs = stu._collect_raw_outputs_for_crops(
@@ -1521,14 +1478,6 @@ class OnnxCtcOpticalEngine:
                     restore_scan=restore_scan,
                     precomputed_tensors=shared_tensors,
                 )
-                skep_outputs = skep._collect_raw_outputs_for_crops(
-                    pending_items,
-                    crops_by_id,
-                    rubric_preprocess=effective_rubric_preprocess,
-                    normalize_dark=normalize_dark,
-                    restore_scan=restore_scan,
-                    precomputed_tensors=shared_tensors,
-                )
             else:
                 stu_outputs = stu._collect_raw_outputs_for_crops(
                     pending_items,
@@ -1537,13 +1486,27 @@ class OnnxCtcOpticalEngine:
                     normalize_dark=normalize_dark,
                     restore_scan=restore_scan,
                 )
-                skep_outputs = skep._collect_raw_outputs_for_crops(
-                    pending_items,
-                    crops_by_id,
-                    rubric_preprocess=effective_rubric_preprocess,
-                    normalize_dark=normalize_dark,
-                    restore_scan=restore_scan,
+
+            def _decode_stu_line(item: tuple[int, TextLine]) -> tuple[str, dict[str, Any]]:
+                lid = item[1].id
+                stu_lg, _, _ = stu_outputs[lid]
+                return lid, decode_ctc_word_metrics(
+                    stu_lg,
+                    stu.meta.alphabet,
+                    blank_index=stu.meta.blank_index,
+                    normalize_unicode=stu.meta.normalize_unicode,
+                    temperature=float(stu.meta.temperature),
+                    with_beam=False,
                 )
+
+            if self.power_mode != "quiet" and self.line_workers > 1 and len(pending_items) >= 8:
+                stu_dec_iter = _get_optical_pool(min(self.line_workers, len(pending_items))).map(
+                    _decode_stu_line, pending_items
+                )
+            else:
+                stu_dec_iter = map(_decode_stu_line, pending_items)
+            for lid, dec in stu_dec_iter:
+                stu_decs[lid] = dec
 
         eff_lm = char_lm_override if char_lm_override is not None else self.char_lm
         eff_lexicon = lexicon_override if lexicon_override is not None else self.lexicon
@@ -1559,21 +1522,26 @@ class OnnxCtcOpticalEngine:
         ):
             self._book_adapter.recompute()
 
-        def _decode_t1_line(
-            item: tuple[int, TextLine],
+        t1_decoded_opt: list[tuple[dict[str, Any], dict[str, Any], list[dict[str, Any]], list[bool], int, bool] | None] = [
+            None
+        ] * len(pending_items)
+        skep_pending_positions: list[int] = []
+        tier0_skipped_cnt = 0
+        for line_pos, (_, orig_line) in enumerate(pending_items):
+            stu_dec = stu_decs[orig_line.id]
+            if tier0_enabled and is_tier0_student_confident(stu_dec):
+                spans = build_tier0_student_spans(stu_dec)
+                stratum_a_flags = [True] * len(spans)
+                t1_decoded_opt[line_pos] = (stu_dec, stu_dec, spans, stratum_a_flags, 0, False)
+                tier0_skipped_cnt += 1
+            else:
+                skep_pending_positions.append(line_pos)
+
+        def _align_line_with_skep(
+            line_pos: int, skep_lg: np.ndarray
         ) -> tuple[dict[str, Any], dict[str, Any], list[dict[str, Any]], list[bool], int, bool]:
-            _, orig_line = item
-            base_crop = crops_by_id[orig_line.id]
-            stu_lg, _, _ = stu_outputs[orig_line.id]
-            skep_lg, _, _ = skep_outputs[orig_line.id]
-            stu_dec = decode_ctc_word_metrics(
-                stu_lg,
-                stu.meta.alphabet,
-                blank_index=stu.meta.blank_index,
-                normalize_unicode=stu.meta.normalize_unicode,
-                temperature=float(stu.meta.temperature),
-                with_beam=False,
-            )
+            _, orig_line = pending_items[line_pos]
+            stu_dec = stu_decs[orig_line.id]
             skep_dec = decode_ctc_word_metrics(
                 skep_lg,
                 skep.meta.alphabet,
@@ -1596,15 +1564,85 @@ class OnnxCtcOpticalEngine:
             ]
             n_stratum_b_est = sum(1 for ok in stratum_a_flags if not ok)
             if not fast_draft and n_stratum_b_est > 0:
-                line_low_contrast = measure_crop_contrast(base_crop) < 90.0
+                line_low_contrast = measure_crop_contrast(crops_by_id[orig_line.id]) < 90.0
             else:
                 line_low_contrast = False
             return stu_dec, skep_dec, spans, stratum_a_flags, n_stratum_b_est, line_low_contrast
 
-        if self.power_mode != "quiet" and self.line_workers > 1 and len(pending_items) >= 8:
-            t1_decoded = list(_get_optical_pool(min(self.line_workers, len(pending_items))).map(_decode_t1_line, pending_items))
-        else:
-            t1_decoded = [_decode_t1_line(item) for item in pending_items]
+        if skep_pending_positions:
+            if (
+                unpatched_collect
+                and self.power_mode != "quiet"
+                and self.line_workers > 1
+                and len(skep_pending_positions) > 1
+                and not skep._coreml_enabled
+                and skep._resolve_batch_size() <= 1
+            ):
+                skep_jobs: list[tuple[int, int, np.ndarray]] = []
+                for line_pos in skep_pending_positions:
+                    lid = pending_items[line_pos][1].id
+                    if share_stu_skep and shared_tensors is not None:
+                        skep_ten, _ = shared_tensors[lid]
+                    else:
+                        skep_ten = skep._prepare_tensor(
+                            crops_by_id[lid],
+                            rubric_preprocess=effective_rubric_preprocess,
+                            normalize_dark=normalize_dark,
+                            restore_scan=restore_scan,
+                        )
+                    skep_jobs.append((-int(skep_ten.shape[-1]), line_pos, skep_ten))
+                skep_jobs.sort(key=lambda item: (item[0], item[1]))
+
+                def _run_skep_job(
+                    job: tuple[int, int, np.ndarray],
+                ) -> tuple[int, tuple[dict[str, Any], dict[str, Any], list[dict[str, Any]], list[bool], int, bool]]:
+                    _, line_pos, ten = job
+                    skep_lg, _ = skep._run_outputs(ten)
+                    return line_pos, _align_line_with_skep(line_pos, skep_lg)
+
+                for line_pos, aligned in _get_optical_pool(min(self.line_workers, len(skep_jobs))).map(
+                    _run_skep_job, skep_jobs
+                ):
+                    t1_decoded_opt[line_pos] = aligned
+            else:
+                skep_pending_items = [pending_items[p] for p in skep_pending_positions]
+                if unpatched_collect:
+                    skep_outputs = skep._collect_raw_outputs_for_crops(
+                        skep_pending_items,
+                        crops_by_id,
+                        rubric_preprocess=effective_rubric_preprocess,
+                        normalize_dark=normalize_dark,
+                        restore_scan=restore_scan,
+                        precomputed_tensors=shared_tensors,
+                    )
+                else:
+                    skep_outputs = skep._collect_raw_outputs_for_crops(
+                        skep_pending_items,
+                        crops_by_id,
+                        rubric_preprocess=effective_rubric_preprocess,
+                        normalize_dark=normalize_dark,
+                        restore_scan=restore_scan,
+                    )
+
+                def _decode_skep_pos(
+                    line_pos: int,
+                ) -> tuple[int, tuple[dict[str, Any], dict[str, Any], list[dict[str, Any]], list[bool], int, bool]]:
+                    lid = pending_items[line_pos][1].id
+                    skep_lg, _, _ = skep_outputs[lid]
+                    return line_pos, _align_line_with_skep(line_pos, skep_lg)
+
+                if self.power_mode != "quiet" and self.line_workers > 1 and len(skep_pending_positions) >= 8:
+                    skep_iter = _get_optical_pool(min(self.line_workers, len(skep_pending_positions))).map(
+                        _decode_skep_pos, skep_pending_positions
+                    )
+                else:
+                    skep_iter = map(_decode_skep_pos, skep_pending_positions)
+                for line_pos, aligned in skep_iter:
+                    t1_decoded_opt[line_pos] = aligned
+
+        t1_decoded: list[tuple[dict[str, Any], dict[str, Any], list[dict[str, Any]], list[bool], int, bool]] = [
+            item for item in t1_decoded_opt if item is not None
+        ]
 
         def _get_teacher_line_tensor(line_id: str, crop: Image.Image) -> tuple[np.ndarray, tuple[float, float]]:
             if share_tea and shared_tensors is not None and line_id in shared_tensors:
@@ -1739,7 +1777,7 @@ class OnnxCtcOpticalEngine:
                     win_crop,
                     include_sharpen=(win_contrast < 130.0),
                 )
-                p_base, _ = _to_probs_and_log_probs(tea_w_lg, temperature=float(self.meta.temperature))
+                p_base = _to_probs_only(tea_w_lg, temperature=float(self.meta.temperature))
                 prob_acc = p_base.copy()
                 n_tta = 1
                 for view_img in tta_views[1:]:
@@ -1750,7 +1788,7 @@ class OnnxCtcOpticalEngine:
                         restore_scan=restore_scan,
                     )
                     v_lg = self._run_logits(v_ten)
-                    p_v, _ = _to_probs_and_log_probs(v_lg, temperature=float(self.meta.temperature))
+                    p_v = _to_probs_only(v_lg, temperature=float(self.meta.temperature))
                     if p_v.shape == prob_acc.shape:
                         prob_acc += p_v
                         n_tta += 1
@@ -2341,6 +2379,7 @@ class OnnxCtcOpticalEngine:
         adapter_stats = self._book_adapter.stats() if self._book_adapter is not None else None
         self.last_cascade_stats = {
             "student_accepted": accepted_cnt,
+            "tier0_skipped_skeptic": tier0_skipped_cnt,
             "teacher_escalated": escalated_lines,
             "total": len(pending_items),
             "stratum_a_spans": stratum_a_spans,

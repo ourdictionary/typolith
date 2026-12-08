@@ -29,6 +29,7 @@ from PIL import Image, ImageEnhance, ImageFilter
 from typolith.engines.decoder import (
     _ctc_prefix_beam_from_probs,
     _to_probs_and_log_probs,
+    _to_probs_only,
     compute_structural_penalty,
 )
 from typolith.engines.quantize import configure_ort_session_options
@@ -321,38 +322,13 @@ def decode_ctc_word_metrics(
             "candidates": [],
         }
 
-    probs, log_probs = _to_probs_and_log_probs(arr, temperature=temperature)
+    if with_beam:
+        probs, log_probs = _to_probs_and_log_probs(arr, temperature=temperature)
+    else:
+        probs = _to_probs_only(arr, temperature=temperature)
+        log_probs = None
     t_len, vocab = probs.shape
     best_idx = np.argmax(probs, axis=-1)
-    if vocab >= 2:
-        top2_idx = np.argpartition(probs, -2, axis=-1)[:, -2]
-        top2_prob = probs[np.arange(t_len), top2_idx]
-    else:
-        top2_idx = best_idx
-        top2_prob = np.zeros(t_len, dtype=np.float32)
-
-    blank_amb_arr = np.zeros(t_len, dtype=np.float32)
-    if 0 <= blank_index < vocab:
-        blank_mask = best_idx == blank_index
-        if bool(np.any(blank_mask)):
-            adj_prev = np.empty(t_len, dtype=best_idx.dtype)
-            adj_prev[0] = blank_index
-            if t_len > 1:
-                adj_prev[1:] = best_idx[:-1]
-            adj_next = np.empty(t_len, dtype=best_idx.dtype)
-            adj_next[-1] = blank_index
-            if t_len > 1:
-                adj_next[:-1] = best_idx[1:]
-            trans = (top2_idx != blank_index) & ((top2_idx == adj_prev) | (top2_idx == adj_next))
-            interior = blank_mask & (~trans)
-            if bool(np.any(interior)):
-                blank_amb_arr[interior] = np.clip(1.0 - probs[interior, blank_index], 0.0, 1.0)
-    blank_amb_frames: list[float] = blank_amb_arr.tolist()
-
-    raw_chars: list[str] = []
-    raw_confs: list[float] = []
-    raw_margins: list[float] = []
-    raw_frames: list[int] = []
 
     if t_len == 1:
         changes = np.empty(0, dtype=np.intp)
@@ -362,6 +338,7 @@ def decode_ctc_word_metrics(
     ends = np.concatenate((changes, np.array([t_len], dtype=np.intp)))
     n_alpha = len(alphabet)
 
+    valid_runs: list[tuple[str, int]] = []
     for t0_val, t1_val in zip(starts.tolist(), ends.tolist()):
         cls_id = int(best_idx[t0_val])
         if cls_id == blank_index or cls_id < 0 or cls_id >= n_alpha:
@@ -370,20 +347,66 @@ def decode_ctc_word_metrics(
         if not tok:
             continue
         pk = t0_val + int(np.argmax(probs[t0_val:t1_val, cls_id]))
-        p1 = float(probs[pk, cls_id])
+        valid_runs.append((tok, pk))
+
+    blank_amb_arr = np.zeros(t_len, dtype=np.float32)
+    if 0 <= blank_index < vocab:
+        blank_mask = best_idx == blank_index
+        if bool(np.any(blank_mask)):
+            if vocab >= 2:
+                adj_prev = np.empty(t_len, dtype=best_idx.dtype)
+                adj_prev[0] = blank_index
+                if t_len > 1:
+                    adj_prev[1:] = best_idx[:-1]
+                adj_next = np.empty(t_len, dtype=best_idx.dtype)
+                adj_next[-1] = blank_index
+                if t_len > 1:
+                    adj_next[:-1] = best_idx[1:]
+                boundary_mask = blank_mask & ((adj_prev != blank_index) | (adj_next != blank_index))
+                interior = blank_mask.copy()
+                if bool(np.any(boundary_mask)):
+                    b_idx = np.flatnonzero(boundary_mask)
+                    b_top2 = np.argpartition(probs[b_idx], -2, axis=-1)[:, -2]
+                    is_trans = (b_top2 != blank_index) & (
+                        (b_top2 == adj_prev[b_idx]) | (b_top2 == adj_next[b_idx])
+                    )
+                    if bool(np.any(is_trans)):
+                        interior[b_idx[is_trans]] = False
+            else:
+                interior = blank_mask
+            if bool(np.any(interior)):
+                blank_amb_arr[interior] = np.clip(1.0 - probs[interior, blank_index], 0.0, 1.0)
+    blank_amb_frames: list[float] = blank_amb_arr.tolist()
+
+    raw_chars: list[str] = []
+    raw_confs: list[float] = []
+    raw_margins: list[float] = []
+    raw_frames: list[int] = []
+
+    if valid_runs:
         if vocab >= 2:
-            top2_v = float(top2_prob[pk])
-            if abs(top2_v - p1) < 1e-7 and int(np.sum(probs[pk] >= p1 - 1e-7)) == 1:
-                top2_v = 1e-6
-            p2 = max(1e-6, top2_v)
+            peak_arr = np.array([pk for _, pk in valid_runs], dtype=np.intp)
+            peak_rows = probs[peak_arr]
+            peak_top2_idx = np.argpartition(peak_rows, -2, axis=-1)[:, -2]
+            peak_top2_probs = peak_rows[np.arange(len(valid_runs)), peak_top2_idx]
         else:
-            p2 = 1e-6
-        margin = math.log(max(1e-6, p1) / p2)
-        for ch in tok:
-            raw_chars.append(ch)
-            raw_confs.append(p1)
-            raw_margins.append(margin)
-            raw_frames.append(pk)
+            peak_top2_probs = None
+        for r_idx, (tok, pk) in enumerate(valid_runs):
+            cls_id = int(best_idx[pk])
+            p1 = float(probs[pk, cls_id])
+            if peak_top2_probs is not None:
+                top2_v = float(peak_top2_probs[r_idx])
+                if abs(top2_v - p1) < 1e-7 and int(np.sum(probs[pk] >= p1 - 1e-7)) == 1:
+                    top2_v = 1e-6
+                p2 = max(1e-6, top2_v)
+            else:
+                p2 = 1e-6
+            margin = math.log(max(1e-6, p1) / p2)
+            for ch in tok:
+                raw_chars.append(ch)
+                raw_confs.append(p1)
+                raw_margins.append(margin)
+                raw_frames.append(pk)
 
     text, char_confs, char_margins, char_frame_ranges = _fold_nfd_clusters_to_nfc(
         raw_chars,
@@ -581,6 +604,62 @@ def align_tier1_words(
             )
         else:
             spans.append(_span_item(i1, i2, j1, j2))
+    return spans
+
+
+TIER0_MIN_CHAR_CONF: float = 0.97
+TIER0_MAX_BLANK_AMB: float = 0.20
+TIER0_MIN_MARGIN: float = 4.0
+
+
+def is_tier0_student_confident(
+    stu_dec: dict[str, Any],
+    *,
+    min_char_conf: float = TIER0_MIN_CHAR_CONF,
+    max_blank_amb: float = TIER0_MAX_BLANK_AMB,
+    min_margin: float = TIER0_MIN_MARGIN,
+) -> bool:
+    """Return True when Student greedy CTC output is ultra-confident and structurally clean."""
+    text = stu_dec.get("text") or ""
+    if not text:
+        return False
+    ws = word_spans(text)
+    if not ws:
+        return False
+    if float(stu_dec.get("min_char_conf", 0.0)) < min_char_conf:
+        return False
+    if float(stu_dec.get("max_blank_ambiguity", 1.0)) > max_blank_amb:
+        return False
+    margins = stu_dec.get("char_margins") or []
+    if not margins or float(min(margins)) < min_margin:
+        return False
+    return all(word_structural_penalty(w) <= 0.0 for w, _, _ in ws)
+
+
+def build_tier0_student_spans(stu_dec: dict[str, Any]) -> list[dict[str, Any]]:
+    """Build agreed Stratum-A span descriptors directly from a Tier-0 Student decode."""
+    spans: list[dict[str, Any]] = []
+    confs = stu_dec["char_confs"]
+    margs = stu_dec["char_margins"]
+    for w, a0, a1 in word_spans(stu_dec["text"]):
+        w_confs = confs[a0:a1]
+        w_margs = margs[a0:a1]
+        stu_cc = float(min(w_confs)) if w_confs else 0.0
+        m12 = float(min(w_margs)) if w_margs else 0.0
+        fl, fh = _span_frame_bounds(stu_dec, a0, a1)
+        spans.append(
+            {
+                "stu_text": w,
+                "skep_text": w,
+                "agree": True,
+                "stu_cc": stu_cc,
+                "skep_cc": stu_cc,
+                "m12": m12,
+                "b_amb": _span_blank_amb(stu_dec, a0, a1),
+                "frame_lo": fl,
+                "frame_hi": fh,
+            }
+        )
     return spans
 
 
@@ -1516,7 +1595,7 @@ class BookRidgeHeadAdapter:
                 lg = lg.reshape(-1, lg.shape[-1])
             if lg.shape == (cls_arr.shape[0] if bool(np.all(valid)) else valid.shape[0], self.vocab_size):
                 lg_valid = lg[valid] if not bool(np.all(valid)) else lg
-                probs, _ = _to_probs_and_log_probs(lg_valid, temperature=1.0)
+                probs = _to_probs_only(lg_valid, temperature=1.0)
                 residual = self.residual_gain * (targets - probs.astype(np.float64))
             else:
                 residual = self.residual_gain * (targets - (1.0 / float(self.vocab_size)))

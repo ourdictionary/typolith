@@ -43,16 +43,18 @@ def ctc_greedy_decode(
         return ("", 0.0, 0.0)
 
     temp = max(1e-3, float(temperature))
-    row_sums = arr.sum(axis=-1)
     is_probs = bool(
-        np.all(arr >= -1e-5)
-        and np.all(arr <= 1.0 + 1e-5)
-        and np.allclose(row_sums, 1.0, atol=1e-2)
+        arr.ndim == 2
+        and arr.shape[0] > 0
+        and arr.shape[1] > 0
+        and float(arr.min()) >= -1e-5
+        and float(arr.max()) <= 1.0 + 1e-5
+        and np.allclose(arr.sum(axis=-1), 1.0, atol=1e-2)
     )
     if is_probs and temp == 1.0:
         probs = arr
     elif is_probs:
-        probs = _to_probs_and_log_probs(arr, temperature=temp)[0]
+        probs = _to_probs_only(arr, temperature=temp)
     else:
         probs = _softmax(arr / np.float32(temp) if temp != 1.0 else arr)
     return _greedy_from_probs(probs, alphabet, blank_index, normalize_unicode)
@@ -761,6 +763,32 @@ class BlendedCharLM:
         return (1.0 - w) * self.base_lm.score_text(text) + w * self.book_lm.score_text(text)
 
 
+def _to_probs_only(logits: np.ndarray, temperature: float = 1.0) -> np.ndarray:
+    temp = max(1e-3, float(temperature))
+    arr = np.asarray(logits, dtype=np.float32)
+    if arr.ndim == 3:
+        arr = arr[0]
+    is_probs = bool(
+        arr.ndim == 2
+        and arr.shape[0] > 0
+        and arr.shape[1] > 0
+        and float(arr.min()) >= -1e-5
+        and float(arr.max()) <= 1.0 + 1e-5
+        and np.allclose(arr.sum(axis=-1), 1.0, atol=1e-2)
+    )
+    if is_probs:
+        probs = np.clip(arr, 1e-12, 1.0)
+        if temp == 1.0:
+            return probs
+        arr = np.log(probs)
+    if temp != 1.0:
+        arr = arr / np.float32(temp)
+    shifted = arr - np.max(arr, axis=-1, keepdims=True)
+    exps = np.exp(shifted)
+    sum_exp = np.maximum(np.sum(exps, axis=-1, keepdims=True), 1e-12)
+    return exps / sum_exp
+
+
 def _to_probs_and_log_probs(
     logits: np.ndarray, temperature: float = 1.0
 ) -> tuple[np.ndarray, np.ndarray]:
@@ -768,13 +796,13 @@ def _to_probs_and_log_probs(
     arr = np.asarray(logits, dtype=np.float32)
     if arr.ndim == 3:
         arr = arr[0]
-    row_sums = arr.sum(axis=-1)
     is_probs = bool(
         arr.ndim == 2
         and arr.shape[0] > 0
-        and np.all(arr >= -1e-5)
-        and np.all(arr <= 1.0 + 1e-5)
-        and np.allclose(row_sums, 1.0, atol=1e-2)
+        and arr.shape[1] > 0
+        and float(arr.min()) >= -1e-5
+        and float(arr.max()) <= 1.0 + 1e-5
+        and np.allclose(arr.sum(axis=-1), 1.0, atol=1e-2)
     )
     if is_probs:
         probs = np.clip(arr, 1e-12, 1.0)
@@ -784,9 +812,10 @@ def _to_probs_and_log_probs(
     if temp != 1.0:
         arr = arr / np.float32(temp)
     shifted = arr - np.max(arr, axis=-1, keepdims=True)
-    log_sum = np.log(np.maximum(np.sum(np.exp(shifted), axis=-1, keepdims=True), 1e-12))
-    log_probs = shifted - log_sum
-    probs = np.exp(log_probs)
+    exps = np.exp(shifted)
+    sum_exp = np.maximum(np.sum(exps, axis=-1, keepdims=True), 1e-12)
+    probs = exps / sum_exp
+    log_probs = shifted - np.log(sum_exp)
     return probs, log_probs
 
 

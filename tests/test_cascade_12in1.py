@@ -378,6 +378,8 @@ def test_12in1_full_cascade_onnx_e2e(tmp_path: Path, monkeypatch: pytest.MonkeyP
     pytest.importorskip("onnx")
     monkeypatch.setenv("TYPOLITH_ONNX_USE_COREML", "0")
     monkeypatch.setenv("TYPOLITH_DISABLE_MICRO_TTA", "1")
+    # Synthetic +4/-6 Student logits intentionally test Tier-1/Tier-2 disagreement escalation.
+    monkeypatch.setenv("TYPOLITH_CASCADE_TIER0", "0")
     from onnx import TensorProto, helper, numpy_helper
     import onnx
 
@@ -1016,6 +1018,8 @@ def test_dense_line_full_teacher_fast_path(monkeypatch, tmp_path: Path) -> None:
 
     monkeypatch.setattr(eng_tea, "_run_teacher_with_enc", _fake_tea_run)
     monkeypatch.setenv("TYPOLITH_DISABLE_MICRO_TTA", "1")
+    # Synthetic +4/-6 Student logits intentionally test dense-line Teacher escalation.
+    monkeypatch.setenv("TYPOLITH_CASCADE_TIER0", "0")
 
     page_path = tmp_path / "p.png"
     page_arr = np.full((60, 400, 3), 245, dtype=np.uint8)
@@ -1218,28 +1222,40 @@ def test_recognize_lines_12in1_normal_matches_quiet_parity(
 
     words = ["а", "б", "в", "г", "а", "б"]
     t_tot = 72
-    stu_logits = np.full((t_tot, len(alphabet)), -6.0, dtype=np.float32)
+    stu_conf_logits = np.full((t_tot, len(alphabet)), -6.0, dtype=np.float32)
+    stu_mod_logits = np.full((t_tot, len(alphabet)), -6.0, dtype=np.float32)
     skep_logits = np.full((t_tot, len(alphabet)), -6.0, dtype=np.float32)
     for wi, w in enumerate(words):
         t0 = wi * 12 + 2
         idx_c = alphabet.index(w)
-        stu_logits[t0, idx_c] = 4.0
+        stu_conf_logits[t0, idx_c] = 4.0
+        if wi in (1, 2, 5):
+            # Moderate confidence (<0.97) on selected words so Tier-0 delegates these lines to Skeptic.
+            stu_mod_logits[t0, idx_c] = 2.2
+            stu_mod_logits[t0, (idx_c + 1) if idx_c + 1 < len(alphabet) else 1] = 0.2
+        else:
+            stu_mod_logits[t0, idx_c] = 4.0
         # Force adjacent disagreement on words 1 and 2, plus word 5
         skep_logits[t0, (idx_c + 1) if wi in (1, 2, 5) else idx_c] = 4.0
         if wi < len(words) - 1:
-            stu_logits[t0 + 6, alphabet.index(" ")] = 4.0
+            stu_conf_logits[t0 + 6, alphabet.index(" ")] = 4.0
+            stu_mod_logits[t0 + 6, alphabet.index(" ")] = 4.0
             skep_logits[t0 + 6, alphabet.index(" ")] = 4.0
-    for mat in (stu_logits, skep_logits):
+    for mat in (stu_conf_logits, stu_mod_logits, skep_logits):
         for t in range(t_tot):
             if np.max(mat[t, 1:]) < 0:
                 mat[t, 0] = 4.0
 
     page_path = tmp_path / "p.png"
-    page_img = Image.fromarray(np.full((60, 400, 3), 245, dtype=np.uint8), mode="RGB")
+    page_img = Image.fromarray(np.full((60, 420, 3), 245, dtype=np.uint8), mode="RGB")
     page_img.save(page_path)
+    # l0, l1 are wider (380px -> normalized >= 260) and get ultra-confident Student logits;
+    # l2, l3 are narrower (200px -> normalized < 260) and get moderate Student logits.
     lines = [
-        TextLine(id=f"l{i}", baseline=[(10, 42), (390, 42)], polygon=[(10, 10), (390, 10), (390, 50), (10, 50)])
-        for i in range(4)
+        TextLine(id="l0", baseline=[(10, 42), (390, 42)], polygon=[(10, 10), (390, 10), (390, 50), (10, 50)]),
+        TextLine(id="l1", baseline=[(10, 42), (390, 42)], polygon=[(10, 10), (390, 10), (390, 50), (10, 50)]),
+        TextLine(id="l2", baseline=[(10, 42), (210, 42)], polygon=[(10, 10), (210, 10), (210, 50), (10, 50)]),
+        TextLine(id="l3", baseline=[(10, 42), (210, 42)], polygon=[(10, 10), (210, 10), (210, 50), (10, 50)]),
     ]
 
     results_by_mode = {}
@@ -1250,16 +1266,155 @@ def test_recognize_lines_12in1_normal_matches_quiet_parity(
         eng_tea = OnnxCtcOpticalEngine(dummy, meta_path, power_mode=mode)
         eng_tea._student_engine = eng_stu
         eng_tea._skeptic_engine = eng_skep
-        monkeypatch.setattr(eng_stu, "_run_outputs", lambda ten: (stu_logits[None, :, :], None))
+        monkeypatch.setattr(
+            eng_stu,
+            "_run_outputs",
+            lambda ten: ((stu_conf_logits if ten.shape[-1] >= 260 else stu_mod_logits)[None, :, :], None),
+        )
         monkeypatch.setattr(eng_skep, "_run_outputs", lambda ten: (skep_logits[None, :, :], None))
-        monkeypatch.setattr(eng_tea, "_run_teacher_with_enc", lambda ten: (stu_logits[None, :, :], None))
+        monkeypatch.setattr(eng_tea, "_run_teacher_with_enc", lambda ten: (stu_conf_logits[None, :, :], None))
         monkeypatch.setenv("TYPOLITH_DISABLE_MICRO_TTA", "1")
+        monkeypatch.delenv("TYPOLITH_CASCADE_TIER0", raising=False)
         out_lns = eng_tea.recognize_lines(page_path, lines, page_image=page_img, restore_scan="off")
         results_by_mode[mode] = [(ln.id, ln.text, ln.conf, ln.status) for ln in out_lns]
         stats_by_mode[mode] = dict(eng_tea.last_cascade_stats or {})
 
     assert results_by_mode["normal"] == results_by_mode["quiet"]
     assert stats_by_mode["normal"] == stats_by_mode["quiet"]
+    assert stats_by_mode["normal"]["tier0_skipped_skeptic"] == 2
+    assert stats_by_mode["normal"]["teacher_escalated"] == 2
+
+
+def test_decode_ctc_word_metrics_fast_matches_reference() -> None:
+    from typolith.engines.decoder import _to_probs_and_log_probs, _to_probs_only
+
+    rng = np.random.default_rng(20261208)
+    alphabet = ["", "а", "б", "\u0306", "и", " "]
+
+    for temp in (1.0, 1.35):
+        logits = rng.normal(0.0, 2.5, size=(48, len(alphabet))).astype(np.float32)
+        # Inject sharp character peaks, interior blank, boundary blank, and exact tie
+        logits[3, 1] = 6.0
+        logits[8, 0] = 0.6
+        logits[8, 1] = 0.5
+        logits[12, 0] = 0.5
+        logits[12, 2] = 0.4
+        logits[20, 4] = 5.0
+        logits[22, 3] = 4.5
+        logits[30, 1] = 4.0
+        logits[30, 2] = 4.0
+
+        p_only = _to_probs_only(logits, temperature=temp)
+        p_ref, lp_ref = _to_probs_and_log_probs(logits, temperature=temp)
+        assert np.allclose(p_only, p_ref, atol=1e-6)
+        assert np.allclose(np.exp(lp_ref), p_ref, atol=1e-6)
+
+        fast_dec = decode_ctc_word_metrics(logits, alphabet, blank_index=0, temperature=temp, with_beam=False)
+        beam_dec = decode_ctc_word_metrics(logits, alphabet, blank_index=0, temperature=temp, with_beam=True)
+        assert fast_dec["text"] == beam_dec["text"]
+        assert fast_dec["char_frame_ranges"] == beam_dec["char_frame_ranges"]
+        assert np.allclose(fast_dec["char_confs"], beam_dec["char_confs"], atol=1e-5)
+        assert np.allclose(fast_dec["char_margins"], beam_dec["char_margins"], atol=1e-5)
+        assert np.allclose(fast_dec["blank_amb_frames"], beam_dec["blank_amb_frames"], atol=1e-5)
+
+    # Pre-normalized probability input path must also match identically
+    probs_in = _make_probs([{1: 0.96}, {0: 0.55, 2: 0.40}, {0: 0.95}, {2: 0.94}], len(alphabet))
+    p_pre = _to_probs_only(probs_in, temperature=1.0)
+    assert np.allclose(p_pre, probs_in, atol=1e-6)
+
+
+def test_12in1_tier0_skips_skeptic_and_respects_env_disable(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    dummy = tmp_path / "tea_t0.onnx"
+    dummy.write_bytes(b"stub")
+    alphabet = ["", "а", "б", " "]
+    meta_path = tmp_path / "tea_t0.typolith-model.json"
+    meta_path.write_text(
+        json.dumps(
+            {
+                "model_id": "tea_t0",
+                "alphabet": alphabet,
+                "input_height": 32,
+                "channels": 3,
+                "pad_x": 4,
+                "width_multiple": 4,
+                "prefer_coreml": False,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    class _DummyIO:
+        def __init__(self, name: str, shape: list[Any] | None = None) -> None:
+            self.name = name
+            self.shape = shape or ["N", 3, 32, "W"]
+
+    class _FakeSession:
+        def get_inputs(self):
+            return [_DummyIO("input")]
+
+        def get_outputs(self):
+            return [_DummyIO("logits")]
+
+        def run(self, *_args, **_kwargs):
+            return [stu_high[None, :, :]]
+
+    monkeypatch.setattr("onnxruntime.InferenceSession", lambda *a, **kw: _FakeSession())
+    monkeypatch.setattr("typolith.engines.optical.resolve_char_lm_path", lambda *a, **kw: None)
+
+    t_tot = 28
+    stu_high = np.full((t_tot, len(alphabet)), -6.0, dtype=np.float32)
+    stu_uncert = np.full((t_tot, len(alphabet)), -6.0, dtype=np.float32)
+    for mat in (stu_high, stu_uncert):
+        mat[4, 1] = 4.5
+        mat[12, 3] = 4.5
+        mat[20, 2] = 4.5
+    # Drop confidence on the second line's second word so min_char_conf < 0.97 -> triggers Skeptic
+    stu_uncert[20, 2] = 2.0
+    stu_uncert[20, 1] = 0.0
+    for mat in (stu_high, stu_uncert):
+        for t in range(t_tot):
+            if np.max(mat[t, 1:]) < 0:
+                mat[t, 0] = 4.0
+
+    page_path = tmp_path / "p.png"
+    page_img = Image.fromarray(np.full((60, 420, 3), 245, dtype=np.uint8), mode="RGB")
+    page_img.save(page_path)
+    lines = [
+        TextLine(id="hi", baseline=[(10, 42), (390, 42)], polygon=[(10, 10), (390, 10), (390, 50), (10, 50)]),
+        TextLine(id="lo", baseline=[(10, 42), (210, 42)], polygon=[(10, 10), (210, 10), (210, 50), (10, 50)]),
+    ]
+
+    for env_val, expected_skep_calls, expected_skips in [("1", 1, 1), ("0", 2, 0)]:
+        eng_stu = OnnxCtcOpticalEngine(dummy, meta_path, power_mode="normal")
+        eng_skep = OnnxCtcOpticalEngine(dummy, meta_path, power_mode="normal")
+        eng_tea = OnnxCtcOpticalEngine(dummy, meta_path, power_mode="normal")
+        eng_tea._student_engine = eng_stu
+        eng_tea._skeptic_engine = eng_skep
+
+        skep_calls: list[int] = []
+        monkeypatch.setattr(
+            eng_stu,
+            "_run_outputs",
+            lambda ten: ((stu_high if ten.shape[-1] >= 260 else stu_uncert)[None, :, :], None),
+        )
+
+        def _skep_run(ten: np.ndarray):
+            skep_calls.append(int(ten.shape[-1]))
+            return stu_high[None, :, :], None
+
+        monkeypatch.setattr(eng_skep, "_run_outputs", _skep_run)
+        monkeypatch.setattr(eng_tea, "_run_teacher_with_enc", lambda ten: (stu_high[None, :, :], None))
+        monkeypatch.setenv("TYPOLITH_DISABLE_MICRO_TTA", "1")
+        monkeypatch.setenv("TYPOLITH_CASCADE_TIER0", env_val)
+
+        out = eng_tea.recognize_lines(page_path, lines, page_image=page_img, restore_scan="off")
+        assert [ln.text for ln in out] == ["а б", "а б"]
+        assert len(skep_calls) == expected_skep_calls
+        assert eng_tea.last_cascade_stats is not None
+        assert eng_tea.last_cascade_stats["tier0_skipped_skeptic"] == expected_skips
 
 
 
