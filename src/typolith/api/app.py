@@ -239,6 +239,7 @@ class RecognizeTwoPassRequest(BaseModel):
     page_ids: list[str] | None = None
     model_path: str | None = None
     backend: str = "auto"
+    device: str = "auto"
     low_conf_threshold: float = 0.85
     detect_rubric: bool = True
     rubric_preprocess: Literal["auto", "off", "cinnabar"] = "auto"
@@ -434,11 +435,13 @@ class BatchProcessRequest(BaseModel):
     page_range: str | None = None
     steps: Literal["segment_and_ocr", "segment_only", "ocr_only"] = "segment_and_ocr"
     layout_backend: str = "auto"
+    layout_model_path: str | None = None
     raise_top_px: int | None = None
     auto_raise_top: bool | None = None
     overwrite_verified: bool = False
     model_path: str | None = None
     ocr_backend: str = "auto"
+    device: str = "auto"
     low_conf_threshold: float = 0.85
     detect_rubric: bool = True
     rubric_preprocess: Literal["auto", "off", "cinnabar"] = "auto"
@@ -470,6 +473,7 @@ class RecognizeTwoPassRequest(BaseModel):
     page_ids: list[str] | None = None
     model_path: str | None = None
     backend: str = "auto"
+    device: str = "auto"
     low_conf_threshold: float = 0.85
     detect_rubric: bool = True
     rubric_preprocess: Literal["auto", "off", "cinnabar"] = "auto"
@@ -1042,6 +1046,8 @@ def create_app(
                     raise_top_px=req.raise_top_px,
                     auto_raise_top=req.auto_raise_top,
                     overwrite_verified=req.overwrite_verified,
+                    layout_model_path=Path(req.layout_model_path) if req.layout_model_path else None,
+                    device=req.device,
                 )
                 used_engine = engine_name
                 processed += 1
@@ -1108,6 +1114,7 @@ def create_app(
                     script_models=body.script_models,
                     auto_route_scripts=body.auto_route_scripts,
                     route_min_conf=body.route_min_conf,
+                    device=body.device,
                 )
                 used_engine = engine_name
                 processed += 1
@@ -1251,6 +1258,8 @@ def create_app(
                                 raise_top_px=body.raise_top_px,
                                 auto_raise_top=body.auto_raise_top,
                                 overwrite_verified=body.overwrite_verified,
+                                layout_model_path=Path(body.layout_model_path) if body.layout_model_path else None,
+                                device=body.device,
                             )
                         except (KeyError, FileNotFoundError) as exc:
                             raise HTTPException(status_code=404, detail=_exc_message(exc)) from exc
@@ -1269,6 +1278,7 @@ def create_app(
                             page_ids=ocr_target_ids,
                             model_path=Path(str(body.model_path)),
                             backend=body.ocr_backend,
+                            device=body.device,
                             low_conf_threshold=body.low_conf_threshold,
                             detect_rubric=body.detect_rubric,
                             rubric_preprocess=body.rubric_preprocess,
@@ -1290,11 +1300,13 @@ def create_app(
                     results = proj.segment_and_recognize_pages(
                         run_ids,
                         layout_backend=body.layout_backend,
+                        layout_model_path=Path(body.layout_model_path) if body.layout_model_path else None,
                         raise_top_px=body.raise_top_px,
                         auto_raise_top=body.auto_raise_top,
                         overwrite_verified=body.overwrite_verified,
                         model_path=Path(str(body.model_path)),
                         ocr_backend=body.ocr_backend,
+                        device=body.device,
                         low_conf_threshold=body.low_conf_threshold,
                         detect_rubric=body.detect_rubric,
                         rubric_preprocess=body.rubric_preprocess,
@@ -1322,6 +1334,8 @@ def create_app(
                             raise_top_px=body.raise_top_px,
                             auto_raise_top=body.auto_raise_top,
                             overwrite_verified=body.overwrite_verified,
+                            layout_model_path=Path(body.layout_model_path) if body.layout_model_path else None,
+                            device=body.device,
                         )
                     except (KeyError, FileNotFoundError) as exc:
                         raise HTTPException(status_code=404, detail=_exc_message(exc)) from exc
@@ -1358,6 +1372,7 @@ def create_app(
                             script_models=body.script_models,
                             auto_route_scripts=body.auto_route_scripts,
                             route_min_conf=body.route_min_conf,
+                            device=body.device,
                         )
                     except FileNotFoundError as exc:
                         raise HTTPException(status_code=404, detail=_exc_message(exc)) from exc

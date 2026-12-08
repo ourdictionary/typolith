@@ -1671,6 +1671,7 @@ class TypolithProject:
         *,
         model_path: Path,
         backend: str = "auto",
+        device: str = "auto",
         low_conf_threshold: float = 0.85,
         detect_rubric: bool = True,
         rubric_preprocess: Literal["auto", "off", "cinnabar"] = "auto",
@@ -1692,7 +1693,12 @@ class TypolithProject:
         eff_restore = DEFAULT_RESTORE_MODE if restore_scan is None else restore_scan
         target_ids = list(page_ids) if page_ids is not None else list(self.manifest.pages)
         primary_path = Path(model_path)
-        engine = load_optical_engine(model_path=primary_path, backend=backend, power_mode=power_mode)
+        engine = load_optical_engine(
+            model_path=primary_path,
+            backend=backend,
+            power_mode=power_mode,
+            device=device,
+        )
         supports_fast_draft = _accepts_kwarg(engine.recognize_lines, "fast_draft")
         supports_only_ids = _accepts_kwarg(engine.recognize_lines, "only_line_ids")
         supports_doc_prior = _accepts_kwarg(engine.recognize_lines, "doc_prior")
@@ -2073,6 +2079,7 @@ class TypolithProject:
                     normalize_dark=normalize_dark,
                     restore_scan=page_restore,
                     power_mode=power_mode,
+                    device=device,
                     min_script_conf=route_min_conf,
                     page_image=rgb_img,
                     book_char_lm=active_book_lm,
