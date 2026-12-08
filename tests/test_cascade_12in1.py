@@ -913,6 +913,20 @@ def test_score_arbiter_candidates_anti_deletion_skeptic_and_lm_lexicon() -> None
     )
     assert winner3 == "добро"
 
+    # 3. Low-contrast Teacher priority prevents weaker Student+Skeptic consensus from outvoting Teacher
+    winner4, _, _ = score_arbiter_candidates(
+        ["ѻ҆́гненнѣй", "ѻ҆́сненнѣй"],
+        [-2.4, -2.42],
+        ctc_lp_map={"ѻ҆́гненнѣй": -0.4, "ѻ҆́сненнѣй": -1.2},
+        tea_win_greedy="ѻ҆́гненнѣй",
+        stu_win="ѻ҆́сненнѣй",
+        skep_win="ѻ҆́сненнѣй",
+        stu_cc=0.74,
+        skep_cc=0.75,
+        low_contrast=True,
+    )
+    assert winner4 == "ѻ҆́гненнѣй"
+
 
 def test_select_best_dual_view_length_guard_and_pad_mode_edge_bg() -> None:
     raw_dec = {"text": "добрословие", "min_char_conf": 0.72, "mean_conf": 0.85}

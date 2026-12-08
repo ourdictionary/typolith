@@ -1051,10 +1051,11 @@ def select_best_dual_view(
 
     if alt_pen < raw_pen and alt_min >= raw_min - 0.02:
         return alt_dec, "restored"
+    eff_gain = max(float(min_conf_gain), 0.08) if (alt_pen == raw_pen and raw_min >= 0.70) else float(min_conf_gain)
     if alt_pen <= raw_pen:
-        if alt_min >= raw_min + float(min_conf_gain):
+        if alt_min >= raw_min + eff_gain:
             return alt_dec, "restored"
-        if alt_min >= raw_min and alt_mean >= raw_mean + float(min_conf_gain):
+        if alt_min >= raw_min and alt_mean >= raw_mean + eff_gain:
             return alt_dec, "restored"
     return raw_dec, "raw"
 
@@ -1095,9 +1096,12 @@ def score_arbiter_candidates(
     max_norm_lp = max(norm_lps)
     max_ctc_lp = max(ctc_lp_map.values(), default=0.0)
 
-    w_tea = 0.24 if low_contrast else 0.32
-    w_skep = 0.24 if (low_contrast or float(skep_cc) >= float(stu_cc) + 0.05) else 0.14
-    w_stu = 0.10
+    w_tea = 0.38 if low_contrast else 0.34
+    if float(skep_cc) >= float(stu_cc) + 0.05:
+        w_skep = 0.14 if low_contrast else 0.22
+    else:
+        w_skep = 0.08 if low_contrast else 0.14
+    w_stu = 0.06 if low_contrast else 0.10
 
     len_tea = len(_norm_nfc(tea_win_greedy).strip())
     len_skep = len(_norm_nfc(skep_win).strip())
