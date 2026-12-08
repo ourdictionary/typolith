@@ -15,7 +15,7 @@ Typolith preserves both ecosystems:
 
 ### Option A: Zero-dependency Python script (Single ONNX & Full 12-in-1 Packs)
 
-[`examples/standalone_ocr.py`](../examples/standalone_ocr.py) uses only `onnxruntime`, `numpy`, and `pillow` (no `typolith` import required). It automatically detects whether a model is a single `.onnx` or a 12-in-1 pack (`student` -> `skeptic` -> `teacher` cascade):
+[`examples/standalone_ocr.py`](../examples/standalone_ocr.py) uses only `onnxruntime`, `numpy`, and `pillow` (no `typolith` import required). It automatically detects whether a model is a single `.onnx` or a 12-in-1 pack (`student` -> `skeptic` -> `teacher` cascade), loads each component's own `.int8.onnx` weights on CPU, and preserves clean default `PAGE-XML` namespaces without `ns0:` prefixes:
 
 ```bash
 pip install onnxruntime numpy pillow   # or onnxruntime-gpu for CUDA
@@ -69,7 +69,7 @@ typolith history ./book_proj --json
 Typolith supports pluggable layout models and external [Eynollah](https://github.com/qurator-spk/eynollah) PAGE-XML pipelines:
 
 - **Additional ONNX layout models:** Place any compatible `.onnx` + `.meta.json` inside `<project>/models/` or `models/`, set `TYPOLITH_LAYOUT_MODEL`, or select it in the Studio / `--layout-model`.
-- **External Eynollah adapter:** When `eynollah` is installed in the environment (or `TYPOLITH_EYNOLLAH_BIN` / `TYPOLITH_EYNOLLAH_MODELS` is set), select **Eynollah** in Studio or run:
+- **External Eynollah adapter:** When `eynollah` is installed in the environment (or `TYPOLITH_EYNOLLAH_BIN` / `TYPOLITH_EYNOLLAH_MODELS` is set), Typolith runs the modern `eynollah layout` CLI (with automatic fallback for older Eynollah releases) and enforces CPU mode when `--device cpu` is chosen. Select **Eynollah** in Studio or run:
 
 ```bash
 typolith segment ./book_proj --backend eynollah

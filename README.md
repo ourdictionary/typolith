@@ -33,7 +33,9 @@ Core layout, style, and scan-restoration models ship directly inside the Python 
 
 - **100% local & portable storage:** Projects live in plain self-contained folders (`project.typolith.json` + `pages/*.png` + canonical `page/*.xml` in `PAGE XML 2019-07-15`) backed by a rebuildable `SQLite WAL + FTS5` cache (`project.typolith.db`). Supports portable `.typolith-pack` bundles (`typolith pack`) and `quire-split` / `quire-merge` packages for collaborative editing across quires.
 - **Historical typography & adaptive layout:** Pitch-adaptive `auto_raise_top` polygon ceilings prevent neighboring lines from overlapping on dense 300 dpi columns while preserving stacked titlos and superscripts. Includes automatic spread splitting, 3-way scan inspection (original / restored / clean view), inline cinnabar rubrication (`ColorSpan`), script profiles (`cu-synodal`, `pre-1918`, `belarusian-hist`, `polytonic`), and calibrated domain profiles (including Pre-Nikon Church Slavonic and HSBM dictionaries).
-- **Proofreading, QA & scholarly apparatus:** Combines local optical CTC recognition (`ONNX Runtime` / Kraken, plus in-app Kraken `.mlmodel` / `.safetensors` → fast ONNX conversion) with selective OpenAI-compatible VLM verification or imported second-model TSV hypotheses (`typolith import-hypotheses`), word-cluster batch typo fixing, book-wide quality audits and QA diagnostics (Latin-in-Cyrillic homoglyphs, dangling combining marks, empty/stub lines), dictionary headword alphabetical checking, marginalia/footnote linking, multi-witness textual collation (`HTML` and `TEI` critical apparatus), analytical per-book adaptation, and book style grammar rules.
+- **Proofreading, QA & scholarly apparatus:** Combines local optical CTC recognition (`ONNX Runtime` / Kraken, plus in-app Kraken `.mlmodel` / `.safetensors` → fast ONNX conversion) and multi-stage 12-in-1 `.typolith-pack` ONNX cascades with selective OpenAI-compatible VLM verification or imported second-model TSV hypotheses (`typolith import-hypotheses`), word-cluster batch typo fixing, book-wide quality audits and QA diagnostics (Latin-in-Cyrillic homoglyphs, dangling combining marks, empty/stub lines), dictionary headword alphabetical checking, marginalia/footnote linking, multi-witness textual collation (`HTML` and `TEI` critical apparatus), analytical per-book adaptation, and book style grammar rules.
+- **Hardware device control & auditable Processing Log:** Select `--device auto|cuda|mps|cpu` (or `TYPOLITH_DEVICE`) across CLI, Studio settings, ONNX Runtime providers, and external Kraken `.safetensors` runs (`-d <device>` with automatic CPU fallback). Every segmentation, recognition, and scan-enhancement step is recorded in `<project>/processing_log.jsonl` (`typolith history` and the Studio Processing Log modal) with model, active hardware device, runtime, and line count.
+- **Pluggable layout backends & standalone inference:** Drop additional ONNX layout models (`--layout-model`), switch to an external `Eynollah` PAGE-XML layout pipeline (`--backend eynollah`), or import Transkribus/Eynollah `PAGE XML` directly. Export single components (`typolith extract-model`) or run models independently outside Typolith with `examples/standalone_ocr.py` (`onnxruntime` + `numpy` + `pillow` only).
 - **Training readiness at a glance:** Built-in `page-disjoint` train/validation bundle export (`typolith-train-bundle.zip`) with per-character alphabet coverage diagnostics flagging rare (`< 10`) and missing profile glyphs prior to fine-tuning.
 - **14 Archival, Publishing & Lexicographic Exports:** Two-layer `Searchable PDF` (`/ActualText` + subsetted Unicode fonts), `Reprint PDF 1:1`, `EPUB 3.3`, `Offline HTML Reader`, `DOCX`, `Markdown`, `ALTO 4.4`, `TEI P5 XML`, `TEI Lex-0 XML`, `Dictionary JSON`, `Dictionary SQLite`, `Dual-Layer Text`, `PAGE XML 2019-07-15`, and `Train Bundle ZIP`. Accepts `PNG`/`JPG`/`TIFF`, `PDF`, `DjVu`, and Transkribus/Kraken `PAGE XML 2013/2019` ZIP imports.
 
@@ -71,10 +73,19 @@ py -3 -m venv .venv
 # 1. Initialize project, import scans, and segment with pitch-adaptive polygon ceilings
 typolith init ./my-book --name "HSBM Vol. 1" --profile belarusian-hist
 typolith import ./my-book ./scans/
-typolith segment ./my-book --raise-top 36
+typolith segment ./my-book --raise-top 36 --device auto
+# Optional: pluggable layout backend or custom ONNX layout model
+typolith segment ./my-book --backend eynollah --device cpu
 
 # 2. Run optical CTC recognition via ONNX Runtime (.onnx + .typolith-model.json) or Kraken weights
-typolith ocr ./my-book --model ./models/hsbm_v2.onnx
+typolith ocr ./my-book --model ./models/hsbm_v2.onnx --device auto
+
+# Inspect per-page provenance (models, active hardware, timings)
+typolith history ./my-book
+
+# Extract a standalone component from a 12-in-1 pack or run outside Typolith
+typolith extract-model ./models/hsbm_v2.onnx --component teacher --out ./export/hsbm_teacher.onnx
+python examples/standalone_ocr.py --model ./models/hsbm_v2.onnx --device cpu --pagexml page/p0001.xml --image pages/p0001.png --out page/p0001_ocr.xml
 
 # Optional: quantize FP32 ONNX weights to INT8/UINT8 for faster pure-CPU execution
 typolith quantize-onnx ./models/hsbm_v2.onnx
@@ -115,6 +126,7 @@ npm run build   # or npm run dev
 ## Documentation
 
 - [Architecture & Data Formats](docs/ARCHITECTURE.md) — on-disk project structure, `PAGE XML 2019-07-15` mapping, engine contracts, and exporters
+- [Standalone Models, 12-in-1 & Eynollah](docs/STANDALONE_MODELS.md) — running `.onnx` / `.safetensors` models outside Typolith, `--device`, `processing_log.jsonl`, and Eynollah integration
 - [Model Weights License](MODELS_LICENSE.md) — `CC BY-NC-SA 4.0` open-weights terms and institutional waivers
 - [Citation Metadata](CITATION.cff) — BibTeX/CFF citation details for scholarly publications
 - [Third-Party Notices](NOTICE) — font and open-standard attributions

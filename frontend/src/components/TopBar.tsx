@@ -1051,7 +1051,7 @@ export function TopBar({
       </div>
 
       <div className="topbar-right">
-        <div className="segmented-control" role="group" aria-label="Workspace view">
+        <div className="segmented-control" role="group" aria-label={t.workspaceViewLabel}>
           <button
             type="button"
             className={workspaceMode === "studio" ? "seg-btn active" : "seg-btn"}

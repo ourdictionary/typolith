@@ -233,7 +233,13 @@ export function BatchModal({
   }
 
   return (
-    <ModalFrame title={t.batchTitle} subtitle={t.batchSubtitle} onClose={onClose} wide>
+    <ModalFrame
+      title={t.batchTitle}
+      subtitle={t.batchSubtitle}
+      closeLabel={t.modalClose}
+      onClose={onClose}
+      wide
+    >
       <div className="form-grid-2">
         <label className="field">
           <span>{t.batchScopeLabel}</span>
@@ -329,15 +335,39 @@ export function BatchModal({
             </label>
           )}
 
-          {needsLayout && (
+          {needsLayout ? (
+            <div className="form-grid-2">
+              <label className="field">
+                <span>{t.segmentEngineLabel}</span>
+                <CustomSelect
+                  size="md"
+                  value={layoutBackend}
+                  options={layoutOptions}
+                  onChange={setLayoutBackend}
+                  ariaLabel={t.segmentEngineLabel}
+                />
+              </label>
+
+              <label className="field">
+                <span>{t.computeDeviceLabel}</span>
+                <CustomSelect
+                  size="md"
+                  value={device}
+                  options={deviceOptions}
+                  onChange={setDevice}
+                  ariaLabel={t.computeDeviceLabel}
+                />
+              </label>
+            </div>
+          ) : (
             <label className="field">
-              <span>{t.segmentEngineLabel}</span>
+              <span>{t.computeDeviceLabel}</span>
               <CustomSelect
                 size="md"
-                value={layoutBackend}
-                options={layoutOptions}
-                onChange={setLayoutBackend}
-                ariaLabel={t.segmentEngineLabel}
+                value={device}
+                options={deviceOptions}
+                onChange={setDevice}
+                ariaLabel={t.computeDeviceLabel}
               />
             </label>
           )}
@@ -356,17 +386,6 @@ export function BatchModal({
                 />
               </label>
             )}
-
-          <label className="field">
-            <span>{t.computeDeviceLabel}</span>
-            <CustomSelect
-              size="md"
-              value={device}
-              options={deviceOptions}
-              onChange={setDevice}
-              ariaLabel={t.computeDeviceLabel}
-            />
-          </label>
 
           {needsOcr && (
             <div className="form-grid-2">

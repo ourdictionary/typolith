@@ -23,6 +23,25 @@ function formatTimestamp(iso: string): string {
   }
 }
 
+function formatOperation(op: string, t: Messages): string {
+  switch (op) {
+    case "segment":
+      return t.processingLogOpSegment;
+    case "ocr":
+      return t.processingLogOpOcr;
+    case "enhance":
+      return t.processingLogOpEnhance;
+    case "audit":
+      return t.processingLogOpAudit;
+    case "export":
+      return t.processingLogOpExport;
+    case "import":
+      return t.processingLogOpImport;
+    default:
+      return op;
+  }
+}
+
 export function ProcessingLogModal({
   t,
   lang,
@@ -67,11 +86,21 @@ export function ProcessingLogModal({
 
   const entries = data?.entries ?? [];
   const summary = data?.summary;
+  const displayOps = scope === "page" ? entries.length : (summary?.total_entries ?? entries.length);
+  const displayElapsedSec =
+    scope === "page"
+      ? entries.reduce((sum, item) => sum + (Number(item.elapsed_sec) || 0), 0)
+      : (summary?.total_elapsed_sec ?? entries.reduce((sum, item) => sum + (Number(item.elapsed_sec) || 0), 0));
+  const displayDevices =
+    scope === "page"
+      ? Array.from(new Set(entries.map((item) => item.device).filter(Boolean))).sort()
+      : (summary?.devices_used ?? []);
 
   return (
     <ModalFrame
       title={t.processingLogTitle}
       subtitle={t.processingLogSubtitle}
+      closeLabel={t.modalClose}
       onClose={onClose}
       wide
     >
@@ -110,16 +139,16 @@ export function ProcessingLogModal({
         </button>
       </div>
 
-      {summary && summary.total_entries > 0 && (
+      {displayOps > 0 && (
         <div className="processing-log-summary">
           <span className="value-pill mono-num">
-            {t.processingLogTotalOps}: {summary.total_entries}
+            {t.processingLogTotalOps}: {displayOps}
           </span>
           <span className="value-pill mono-num">
             <Clock size={12} style={{ marginRight: 4, verticalAlign: "-1px" }} />
-            {t.processingLogTotalTime}: {summary.total_elapsed_sec.toFixed(2)}s
+            {t.processingLogTotalTime}: {displayElapsedSec.toFixed(2)}s
           </span>
-          {summary.devices_used.map((dev) => (
+          {displayDevices.map((dev) => (
             <span key={dev} className="provider-chip mono-num">
               {dev}
             </span>
@@ -164,7 +193,7 @@ export function ProcessingLogModal({
                     <td className="mono-num" title={entry.timestamp}>
                       {formatTimestamp(entry.timestamp)}
                     </td>
-                    <td>{entry.operation}</td>
+                    <td>{formatOperation(entry.operation, t)}</td>
                     <td className="mono-num">{pageLabel}</td>
                     <td title={`${entry.engine}${entry.model_file ? ` (${entry.model_file})` : ""}`}>
                       {modelLabel}

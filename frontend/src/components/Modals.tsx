@@ -76,12 +76,13 @@ function formatLineStatus(status: string, t: Messages): string {
 interface ModalFrameProps {
   title: string;
   subtitle?: string;
+  closeLabel?: string;
   onClose: () => void;
   children: React.ReactNode;
   wide?: boolean;
 }
 
-export function ModalFrame({ title, subtitle, onClose, children, wide }: ModalFrameProps) {
+export function ModalFrame({ title, subtitle, closeLabel = "Close", onClose, children, wide }: ModalFrameProps) {
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") onClose();
@@ -104,7 +105,7 @@ export function ModalFrame({ title, subtitle, onClose, children, wide }: ModalFr
             <h2>{title}</h2>
             {subtitle && <p className="modal-sub">{subtitle}</p>}
           </div>
-          <button type="button" className="tb-icon-btn" onClick={onClose} aria-label="Close">
+          <button type="button" className="tb-icon-btn" onClick={onClose} aria-label={closeLabel}>
             <X size={18} />
           </button>
         </div>
@@ -1477,29 +1478,29 @@ export function SettingsDrawer({
                 {engines && (
                   <div className="engines-list">
                     <div className="engine-row">
-                      <span className="engine-name">Layout: Typolith-Layout (ONNX)</span>
+                      <span className="engine-name">{t.engineDiagLayout}: Typolith-Layout (ONNX)</span>
                       <span className={engines.layout["onnx-layout"] ? "pill-ok" : "pill-muted"}>
-                        {engines.layout["onnx-layout"] ? "Ready" : t.notInstalled}
+                        {engines.layout["onnx-layout"] ? t.engineDiagReady : t.notInstalled}
                       </span>
                     </div>
                     <div className="engine-row">
-                      <span className="engine-name">Layout: Eynollah (SBB)</span>
+                      <span className="engine-name">{t.engineDiagLayout}: Eynollah (SBB)</span>
                       <span className={engines.layout.eynollah ? "pill-ok" : "pill-muted"}>
-                        {engines.layout.eynollah ? "Ready" : t.notInstalled}
+                        {engines.layout.eynollah ? t.engineDiagReady : t.notInstalled}
                       </span>
                     </div>
                     <div className="engine-row">
-                      <span className="engine-name">Layout: Projection</span>
-                      <span className="pill-ok">Ready</span>
+                      <span className="engine-name">{t.engineDiagLayout}: Projection</span>
+                      <span className="pill-ok">{t.engineDiagReady}</span>
                     </div>
                     <div className="engine-row">
-                      <span className="engine-name">Layout: Kraken blla</span>
+                      <span className="engine-name">{t.engineDiagLayout}: Kraken blla</span>
                       <span className={engines.layout.blla ? "pill-ok" : "pill-muted"}>
-                        {engines.layout.blla ? "Ready" : t.notInstalled}
+                        {engines.layout.blla ? t.engineDiagReady : t.notInstalled}
                       </span>
                     </div>
                     <div className="engine-row">
-                      <span className="engine-name">Optical: ONNX Runtime</span>
+                      <span className="engine-name">{t.engineDiagOptical}: ONNX Runtime</span>
                       {onnxProviders.length > 0 ? (
                         <div className="provider-chips">
                           {onnxProviders.map((prov) => (
@@ -1513,21 +1514,21 @@ export function SettingsDrawer({
                       )}
                     </div>
                     <div className="engine-row">
-                      <span className="engine-name">Optical: Kraken</span>
+                      <span className="engine-name">{t.engineDiagOptical}: Kraken</span>
                       <span className={engines.optical.kraken ? "pill-ok" : "pill-muted"}>
-                        {engines.optical.kraken ? "Ready" : t.notInstalled}
+                        {engines.optical.kraken ? t.engineDiagReady : t.notInstalled}
                       </span>
                     </div>
                     <div className="engine-row">
-                      <span className="engine-name">Restore: Typolith-Restore (ONNX)</span>
+                      <span className="engine-name">{t.engineDiagRestore}: Typolith-Restore (ONNX)</span>
                       <span className={engines.restore_model_available ? "pill-ok" : "pill-muted"}>
-                        {engines.restore_model_available ? "Ready" : t.notInstalled}
+                        {engines.restore_model_available ? t.engineDiagReady : t.notInstalled}
                       </span>
                     </div>
                     <div className="engine-row">
-                      <span className="engine-name">Style: Typolith-Style (ONNX)</span>
+                      <span className="engine-name">{t.engineDiagStyle}: Typolith-Style (ONNX)</span>
                       <span className={engines.style_model_available ? "pill-ok" : "pill-muted"}>
-                        {engines.style_model_available ? "Ready" : t.notInstalled}
+                        {engines.style_model_available ? t.engineDiagReady : t.notInstalled}
                       </span>
                     </div>
                   </div>
