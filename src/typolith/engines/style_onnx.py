@@ -16,6 +16,7 @@ from typing import Any
 import numpy as np
 from PIL import Image
 
+from typolith.engines.geometry import snap_span_to_words
 from typolith.engines.optical import PowerMode, resolve_onnx_threads, select_onnx_providers
 from typolith.engines.preprocess import crop_masked_line
 from typolith.engines.quantize import configure_ort_session_options
@@ -347,38 +348,7 @@ def _is_visually_elevated_span(
     return cy_ratio < 0.44 and lower_frac < 0.15
 
 
-def _snap_span_to_words(
-    text: str,
-    s_off: int,
-    e_off: int,
-    *,
-    require_match: bool = False,
-) -> tuple[int, int] | None:
-    """Expand a span covering >=50% of a token's alphanumeric chars to clean word boundaries."""
-    matched: list[tuple[int, int]] = []
-    for match in re.finditer(r"\S+", text):
-        w0, w1 = match.span()
-        while w0 < w1 and unicodedata.category(text[w0]).startswith("P"):
-            w0 += 1
-        while w1 > w0 and unicodedata.category(text[w1 - 1]).startswith("P"):
-            w1 -= 1
-        if w1 <= w0:
-            continue
-        core = text[w0:w1]
-        alnum_total = sum(1 for ch in core if _is_alnum_char(ch))
-        if alnum_total == 0:
-            continue
-        ov0 = max(w0, s_off)
-        ov1 = min(w1, e_off)
-        if ov1 <= ov0:
-            continue
-        alnum_ov = sum(1 for ch in text[ov0:ov1] if _is_alnum_char(ch))
-        if alnum_ov >= 1 and (float(alnum_ov) / float(alnum_total)) >= 0.5:
-            matched.append((w0, w1))
-
-    if matched:
-        return matched[0][0], matched[-1][1]
-    return None if require_match else (s_off, e_off)
+_snap_span_to_words = snap_span_to_words
 
 
 def _estimate_stroke_width(crop: Image.Image) -> float:
@@ -682,6 +652,41 @@ def decode_frame_predictions(
                 break
         if not merged:
             deduped.append(item)
+
+    # Trim wider italic spans where an upright bold headword sits at the overlapping prefix
+    italic_idx = style_classes.index("italic") if "italic" in style_classes and style_classes.index("italic") < st_probs.shape[0] else None
+    bold_items = [it for it in deduped if it["kind"] == "bold"]
+    if bold_items:
+        trimmed_deduped: list[dict[str, Any]] = []
+        trimmed_len = max(1, len(text.strip()))
+        for item in deduped:
+            if item["kind"] != "italic":
+                trimmed_deduped.append(item)
+                continue
+            i0 = int(item["offset"])
+            i1 = i0 + int(item["length"])
+            for b_it in bold_items:
+                b0 = int(b_it["offset"])
+                b1 = b0 + int(b_it["length"])
+                if max(i0, b0) >= min(i1, b1):
+                    continue
+                ov_len = min(i1, b1) - max(i0, b0)
+                if b0 <= i0 + 1 and b1 < i1 and (ov_len < 0.60 * max(1, i1 - i0) or b0 == 0):
+                    mean_it = 0.0
+                    if italic_idx is not None and valid_t > 0:
+                        f0 = max(0, min(valid_t - 1, int(round((b0 / float(trimmed_len)) * valid_t))))
+                        f1 = max(f0 + 1, min(valid_t, int(round((b1 / float(trimmed_len)) * valid_t))))
+                        mean_it = float(np.mean(st_probs[italic_idx, f0:f1]))
+                    if mean_it < 0.85:
+                        i0 = max(i0, b1)
+                        while i0 < i1 and (text[i0].isspace() or unicodedata.category(text[i0]).startswith("P")):
+                            i0 += 1
+            if i1 > i0 and len(text[i0:i1].strip()) >= 2 and _letter_count(text[i0:i1]) >= 1:
+                item["offset"] = i0
+                item["length"] = i1 - i0
+                item["snippet"] = text[i0:i1]
+                trimmed_deduped.append(item)
+        deduped = trimmed_deduped
 
     deduped.sort(key=lambda item: (int(item["offset"]), str(item["kind"])))
     return deduped

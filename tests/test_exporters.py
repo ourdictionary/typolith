@@ -472,17 +472,17 @@ def test_multifont_pdf_docx_and_bundled_fonts_in_reader(tmp_path: Path) -> None:
     ponomar_runs = [
         r for p in d.paragraphs for r in p.runs if r.font.name == "Ponomar Unicode"
     ]
-    gentium_runs = [
-        r for p in d.paragraphs for r in p.runs if r.font.name == "Gentium Plus"
+    noto_runs = [
+        r for p in d.paragraphs for r in p.runs if r.font.name == "Noto Serif"
     ]
     assert any("А҆покалѵѱі́съ" in r.text or "Бг҃ъ" in r.text or "Гⷢ҇ла" in r.text for r in ponomar_runs)
-    assert any("ἀπόστολος" in r.text for r in gentium_runs)
+    assert any("ἀπόστολος" in r.text for r in noto_runs)
     assert not any("ἀπόστολος" in r.text for r in ponomar_runs)
     from docx.oxml.ns import qn
 
-    for r in gentium_runs:
+    for r in noto_runs:
         rfonts = r._element.rPr.find(qn("w:rFonts"))
-        assert rfonts is not None and rfonts.get(qn("w:ascii")) == "Gentium Plus"
+        assert rfonts is not None and rfonts.get(qn("w:ascii")) == "Noto Serif"
 
 
 def test_searchable_pdf_preserves_lines_and_markdown_alto_train_bundle_fixes(tmp_path: Path) -> None:

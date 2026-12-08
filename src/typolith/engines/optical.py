@@ -1514,10 +1514,13 @@ class OnnxCtcOpticalEngine:
 
             line_escalated = False
             line_crc_flagged = False
+            line_had_disagreement = False
             pred_words: list[str] = []
             span_confs: list[float] = []
 
             for si, sp in enumerate(spans):
+                if not sp["agree"]:
+                    line_had_disagreement = True
                 is_stratum_a = stratum_a_flags[si]
                 if is_stratum_a:
                     stratum_a_spans += 1
@@ -1777,12 +1780,20 @@ class OnnxCtcOpticalEngine:
                 )
                 tea_win_cc = float(tea_w_dec["min_char_conf"])
                 tea_win_m12 = float(min(tea_w_dec["char_margins"] or [0.0]))
+                tea_differs_winner = (
+                    unicodedata.normalize("NFC", tea_win_greedy) != unicodedata.normalize("NFC", winner_win)
+                )
+                tea_differs_stu = (
+                    unicodedata.normalize("NFC", tea_win_greedy) != unicodedata.normalize("NFC", stu_win)
+                )
+                if l2r_disagree > 0.0 or tea_differs_winner or tea_differs_stu:
+                    line_had_disagreement = True
                 u_b = [
                     max(0.0, 1.0 - tea_win_cc),
                     max(0.0, 1.0 - min(tea_win_m12, 4.0) / 4.0),
                     max(0.0, 1.0 - min(aed_margin, 2.5) / 2.5),
                     l2r_disagree,
-                    1.0 if unicodedata.normalize("NFC", tea_win_greedy) != unicodedata.normalize("NFC", winner_win) else 0.0,
+                    1.0 if tea_differs_winner else 0.0,
                     max(0.0, 1.0 - min(sp["stu_cc"], sp["skep_cc"])),
                 ]
                 if self._conformal_gate is not None:
@@ -1873,9 +1884,9 @@ class OnnxCtcOpticalEngine:
                 if line_text
                 else None
             )
-            if line_crc_flagged:
+            if line_crc_flagged and line_had_disagreement:
                 updated.status = "disagree"
-            elif not line_text or mean_conf < low_conf_threshold or min_ch_conf < 0.65:
+            elif line_crc_flagged or not line_text or mean_conf < low_conf_threshold or min_ch_conf < 0.65:
                 updated.status = "low_conf"
             else:
                 updated.status = "ok"
@@ -1954,6 +1965,8 @@ class OnnxCtcOpticalEngine:
     ) -> list[ColorSpan]:
         if style_logits is None or not text or not self.meta.aux_style_labels:
             return []
+        from typolith.engines.geometry import snap_span_to_words
+
         arr = np.asarray(style_logits, dtype=np.float32)
         if arr.ndim == 3:
             arr = arr[0]
@@ -1962,6 +1975,17 @@ class OnnxCtcOpticalEngine:
         shifted = arr - np.max(arr, axis=-1, keepdims=True)
         exps = np.exp(shifted)
         probs = exps / np.maximum(np.sum(exps, axis=-1, keepdims=True), 1e-12)
+        # Apply 3-frame [0.25, 0.5, 0.25] moving average along T to suppress 1-frame spikes.
+        if probs.shape[0] >= 3:
+            smoothed = probs.copy()
+            smoothed[1:-1] = 0.25 * probs[:-2] + 0.5 * probs[1:-1] + 0.25 * probs[2:]
+            probs = smoothed
+        thr_by_kind: dict[str, float] = {
+            "bold": 0.68,
+            "italic": 0.62,
+            "spaced": 0.70,
+            "rubric": 0.60,
+        }
         valid_kinds: set[str] = {"rubric", "bold", "italic", "cs", "spaced", "greek", "latin", "superscript"}
         default_colors = CANONICAL_SPAN_COLORS
         t_steps = int(probs.shape[0])
@@ -1980,35 +2004,57 @@ class OnnxCtcOpticalEngine:
             cls_idx = int(np.argmax(probs[t_idx]))
             p_val = float(probs[t_idx, cls_idx])
             lbl = str(self.meta.aux_style_labels[cls_idx]).strip().lower()
-            if p_val >= 0.55 and lbl in valid_kinds:
+            min_p = thr_by_kind.get(lbl, 0.65)
+            if p_val >= min_p and lbl in valid_kinds:
                 per_char_kind.append(lbl)
             else:
                 per_char_kind.append(None)
 
-        spans: list[ColorSpan] = []
+        raw_spans: list[tuple[int, int, str]] = []
         cur_kind: str | None = None
         cur_start = 0
         for i, k in enumerate(per_char_kind):
             if k == cur_kind:
                 continue
             if cur_kind is not None:
-                spans.append(
-                    ColorSpan(
-                        offset=cur_start,
-                        length=i - cur_start,
-                        color=default_colors.get(cur_kind, "#111111"),
-                        kind=cur_kind,  # type: ignore[arg-type]
-                    )
-                )
+                raw_spans.append((cur_start, i, cur_kind))
             cur_kind = k
             cur_start = i
         if cur_kind is not None:
+            raw_spans.append((cur_start, n_ch, cur_kind))
+
+        merged_raw: list[tuple[int, int, str]] = []
+        for s0, e0, kind in raw_spans:
+            if merged_raw and merged_raw[-1][2] == kind:
+                ps, pe, _ = merged_raw[-1]
+                gap = text[pe:s0]
+                if len(gap) <= 2 and not any(unicodedata.category(c).startswith("L") for c in gap):
+                    merged_raw[-1] = (ps, e0, kind)
+                    continue
+            merged_raw.append((s0, e0, kind))
+
+        spans: list[ColorSpan] = []
+        for s0, e0, kind in merged_raw:
+            if kind in ("bold", "italic", "spaced"):
+                snapped = snap_span_to_words(text, s0, e0)
+                if snapped is not None:
+                    s0, e0 = snapped
+            snippet = text[s0:e0]
+            if not snippet.strip():
+                continue
+            letters = sum(1 for c in snippet if unicodedata.category(c).startswith("L"))
+            if kind == "bold" and letters < 2:
+                continue
+            if kind == "italic" and (len(snippet.strip()) < 2 or letters < 1):
+                continue
+            if kind == "spaced" and letters < 3:
+                continue
             spans.append(
                 ColorSpan(
-                    offset=cur_start,
-                    length=n_ch - cur_start,
-                    color=default_colors.get(cur_kind, "#111111"),
-                    kind=cur_kind,  # type: ignore[arg-type]
+                    offset=s0,
+                    length=e0 - s0,
+                    color=default_colors.get(kind, "#111111"),
+                    kind=kind,  # type: ignore[arg-type]
                 )
             )
         return spans

@@ -87,7 +87,7 @@ def language_for_profile(script_profile: str) -> str:
         return "cu"
     if p.startswith("be") or "belarus" in p:
         return "be"
-    if p.startswith(("el", "grc")) or "greek" in p:
+    if p.startswith(("el", "grc")) or "greek" in p or "polytonic" in p:
         return "el"
     if p.startswith("la") or "latin" in p:
         return "la"

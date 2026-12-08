@@ -1003,20 +1003,53 @@ class MondrianConformalGate:
         chosen_rob = entry.get("chosen_robust")
         chosen_ucb = entry.get("chosen_ucb95")
         chosen_emp = entry.get("chosen_emp")
-        chosen = (
-            chosen_rob
-            if isinstance(chosen_rob, dict)
-            else (chosen_ucb if isinstance(chosen_ucb, dict) else chosen_emp)
-        )
+
+        def _is_valid_gate(cand: object) -> bool:
+            if not isinstance(cand, dict):
+                return False
+            ta = float(cand.get("tau_a", 0.0))
+            tb = float(cand.get("tau_b", 0.0))
+            disp = cand.get("dispute_words_pct")
+            if ta < 0.01 or tb < 0.02:
+                return False
+            if disp is not None and float(disp) > 50.0:
+                return False
+            return True
+
+        chosen = None
+        used_ucb = False
+        for cand, is_ucb in (
+            (chosen_rob, True),
+            (chosen_ucb, True),
+            (chosen_emp, False),
+        ):
+            if _is_valid_gate(cand):
+                chosen = cand
+                used_ucb = is_ucb
+                break
         if not isinstance(chosen, dict):
-            chosen = {"tau_a": 0.15, "tau_b": 0.25}
+            fallback = (
+                chosen_emp
+                if isinstance(chosen_emp, dict)
+                else (
+                    chosen_rob
+                    if isinstance(chosen_rob, dict)
+                    else (chosen_ucb if isinstance(chosen_ucb, dict) else {})
+                )
+            )
+            chosen = {
+                "tau_a": max(0.12, float(fallback.get("tau_a", 0.15))),
+                "tau_b": max(0.20, float(fallback.get("tau_b", 0.25))),
+            }
+            used_ucb = False
+
         return cls(
             weights_a=w_a,
             weights_b=w_b,
-            tau_a=float(chosen.get("tau_a", 0.15)),
-            tau_b=float(chosen.get("tau_b", 0.25)),
+            tau_a=max(0.01, float(chosen.get("tau_a", 0.15))),
+            tau_b=max(0.02, float(chosen.get("tau_b", 0.25))),
             target_cer_pct=float(entry.get("target_cer_pct", target_cer)),
-            used_ucb95=isinstance(chosen_rob, dict) or isinstance(chosen_ucb, dict),
+            used_ucb95=used_ucb,
         )
 
     def evaluate_stratum_a(self, u_feats: list[float] | np.ndarray) -> tuple[float, bool]:

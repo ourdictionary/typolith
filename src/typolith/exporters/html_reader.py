@@ -157,23 +157,24 @@ _READER_INDEX_HTML = """<!doctype html>
   }
   header {
     display: flex;
-    flex-wrap: wrap;
+    flex-wrap: nowrap;
     align-items: center;
-    gap: 8px;
-    padding: 8px 14px;
+    gap: 6px;
+    padding: 8px 12px;
     background: var(--panel);
     border-bottom: 1px solid var(--border);
     font-family: system-ui, -apple-system, sans-serif;
     font-size: 13px;
   }
-  .brand { font-weight: 700; margin-right: 8px; color: var(--accent); }
+  .brand { font-weight: 700; margin-right: 4px; color: var(--accent); white-space: nowrap; }
   button, select, input[type="search"] {
     font: inherit;
     border: 1px solid var(--border);
     background: #fff;
     color: var(--ink);
     border-radius: 6px;
-    padding: 4px 9px;
+    padding: 4px 8px;
+    white-space: nowrap;
   }
   button { cursor: pointer; }
   button.active {
@@ -181,7 +182,7 @@ _READER_INDEX_HTML = """<!doctype html>
     color: #fff;
     border-color: var(--accent);
   }
-  .search-wrap { position: relative; margin-left: auto; min-width: 220px; }
+  .search-wrap { position: relative; margin-left: auto; min-width: 170px; max-width: 240px; flex: 1 1 170px; }
   .search-wrap input { width: 100%; }
   .search-results {
     position: absolute;
@@ -251,6 +252,8 @@ _READER_INDEX_HTML = """<!doctype html>
   .region-block { margin-bottom: 14px; line-height: 1.65; font-size: 17px; }
   .text-line.region-footnote, .region-block.region-footnote { font-size: 14.5px; color: var(--muted); border-top: 1px dashed var(--border); padding-top: 6px; margin-top: 8px; }
   .text-line.region-marginalia, .region-block.region-marginalia { font-size: 14.5px; font-style: italic; border-left: 2px solid var(--accent); padding-left: 8px; color: var(--ink); }
+  .reader-sep { border: 0; border-top: 1px solid var(--border); margin: 12px 0; }
+  .marg-badge { font-size: 11px; font-weight: 700; color: var(--accent); margin-right: 5px; font-style: normal; }
   .typolith-table { border-collapse: collapse; width: 100%; margin: 10px 0; font-size: 15px; background: var(--panel); }
   .typolith-table th, .typolith-table td { border: 1px solid var(--border); padding: 5px 8px; text-align: left; vertical-align: top; }
   .typolith-table th { background: rgba(139, 38, 29, 0.08); font-weight: 700; }
@@ -281,6 +284,9 @@ _READER_INDEX_HTML = """<!doctype html>
   }
   .overview-card img { width: 100%; height: auto; border-radius: 4px; display: block; }
   .overview-card .cap { margin-top: 6px; font-size: 12px; color: var(--muted); }
+  @media (max-width: 960px) {
+    header { flex-wrap: wrap; }
+  }
   @media (max-width: 820px) {
     main { grid-template-columns: 1fr; grid-template-rows: 46vh 1fr; }
     .scan-pane { border-right: 0; border-bottom: 1px solid var(--border); }
@@ -339,6 +345,10 @@ _READER_INDEX_HTML = """<!doctype html>
 
   titleEl.textContent = data.title || "Typolith Reader";
   document.title = (data.title || "Typolith") + " — Offline Reader";
+
+  function foldSearch(str) {
+    return String(str || "").normalize("NFD").replace(/[\u0300-\u036f\u0483-\u0489]/g, "").toLowerCase();
+  }
 
   function escHtml(str) {
     return String(str)
@@ -508,17 +518,39 @@ _READER_INDEX_HTML = """<!doctype html>
       return out.join("");
     }
 
+    var margSideByReg = {};
+    if (pg.note_links && pg.note_links.marginalia) {
+      pg.note_links.marginalia.forEach(function (mg) {
+        if (mg.marginalia_region_id) {
+          margSideByReg[mg.marginalia_region_id] = mg.side === "right" ? "right" : "left";
+        }
+      });
+    }
     var tablesByReg = pg.tables || {};
     var renderedTables = {};
     if (state.dehyphenate && pg.dehyphenated && pg.dehyphenated.length) {
+      var seenDehFoot = false;
       textPane.innerHTML = pg.dehyphenated.map(function (reg) {
         if (tablesByReg[reg.region_id]) {
           if (renderedTables[reg.region_id]) return "";
           renderedTables[reg.region_id] = true;
           return renderTableHtml(tablesByReg[reg.region_id]);
         }
+        if (reg.region_type === "separator") {
+          return '<hr class="reader-sep">';
+        }
+        var preSep = "";
+        if (reg.region_type === "footnote" && !seenDehFoot) {
+          seenDehFoot = true;
+          preSep = '<hr class="reader-sep">';
+        }
         var rCls = (reg.region_type === "footnote" || reg.region_type === "marginalia") ? (" region-" + reg.region_type) : "";
-        return '<div class="region-block' + rCls + '">' + renderStyledHtml(reg.text, reg.styles) + "</div>";
+        var margBadge = "";
+        if (reg.region_type === "marginalia") {
+          var side = margSideByReg[reg.region_id] || "left";
+          margBadge = '<span class="marg-badge">' + (side === "right" ? "&#8594;" : "&#8592;") + "</span>";
+        }
+        return preSep + '<div class="region-block' + rCls + '">' + margBadge + renderStyledHtml(reg.text, reg.styles) + "</div>";
       }).join("");
     } else {
       var anchorByLine = {};
@@ -534,18 +566,36 @@ _READER_INDEX_HTML = """<!doctype html>
           }
         });
       }
+      var seenLineFoot = false;
+      var lastLineRegId = null;
       textPane.innerHTML = pg.lines.map(function (ln) {
         if (ln.region_type === "table" && tablesByReg[ln.region_id]) {
           if (renderedTables[ln.region_id]) return "";
           renderedTables[ln.region_id] = true;
           return renderTableHtml(tablesByReg[ln.region_id]);
         }
+        if (ln.region_type === "separator") {
+          if (lastLineRegId === ln.region_id) return "";
+          lastLineRegId = ln.region_id;
+          return '<hr class="reader-sep">';
+        }
+        var preSep = "";
+        if (ln.region_type === "footnote" && !seenLineFoot) {
+          seenLineFoot = true;
+          preSep = '<hr class="reader-sep">';
+        }
         var hasText = ln.text && ln.text.trim();
         var rCls = (ln.region_type === "footnote" || ln.region_type === "marginalia") ? (" region-" + ln.region_type) : "";
+        var margBadge = "";
+        if (ln.region_type === "marginalia" && lastLineRegId !== ln.region_id) {
+          var side = margSideByReg[ln.region_id] || "left";
+          margBadge = '<span class="marg-badge">' + (side === "right" ? "&#8594;" : "&#8592;") + "</span>";
+        }
+        lastLineRegId = ln.region_id;
         var ancId = anchorByLine[ln.id] || "";
         var jumpHtml = ancId ? (' <button type="button" class="note-jump-btn" data-jump="' + escHtml(ancId) + '" title="Jump to anchor">&#8593;</button>') : "";
-        return '<div class="text-line' + rCls + (hasText ? "" : " empty") + '" data-lid="' + escHtml(ln.id) + '">' +
-          (hasText ? renderStyledHtml(ln.text, ln.styles) : '<span style="color:var(--muted);font-style:italic">—</span>') + jumpHtml + "</div>";
+        return preSep + '<div class="text-line' + rCls + (hasText ? "" : " empty") + '" data-lid="' + escHtml(ln.id) + '">' +
+          margBadge + (hasText ? renderStyledHtml(ln.text, ln.styles) : '<span style="color:var(--muted);font-style:italic">—</span>') + jumpHtml + "</div>";
       }).join("");
       var rows = textPane.querySelectorAll(".text-line");
       for (var j = 0; j < rows.length; j++) {
@@ -598,14 +648,14 @@ _READER_INDEX_HTML = """<!doctype html>
   });
 
   searchInput.addEventListener("input", function () {
-    var q = this.value.trim().toLowerCase();
+    var q = foldSearch(this.value.trim());
     if (!q) { searchResults.classList.remove("open"); searchResults.innerHTML = ""; return; }
     var hits = [];
     for (var pi = 0; pi < data.pages.length && hits.length < 40; pi++) {
       var pg = data.pages[pi];
       for (var li = 0; li < pg.lines.length && hits.length < 40; li++) {
         var ln = pg.lines[li];
-        if ((ln.text || "").toLowerCase().indexOf(q) !== -1) {
+        if (foldSearch(ln.text || "").indexOf(q) !== -1) {
           hits.push({ pageIdx: pi, pageId: pg.id, lineId: ln.id, text: ln.text });
         }
       }
@@ -699,6 +749,20 @@ def export_html_reader(
         script_profile = project.manifest.script_profile
         lines_payload: list[dict[str, Any]] = []
         for reg in sorted(page.regions, key=lambda r: r.reading_order):
+            if reg.region_type == "separator" and not any(ln.text.strip() for ln in reg.lines):
+                lines_payload.append(
+                    {
+                        "id": f"sep_{reg.id}",
+                        "region_id": reg.id,
+                        "region_type": "separator",
+                        "reading_order": reg.reading_order,
+                        "text": "",
+                        "polygon": [],
+                        "styles": [],
+                        "status": "ok",
+                    }
+                )
+                continue
             for ln in sorted(reg.lines, key=lambda item: item.reading_order):
                 total_lines += 1
                 filtered_styles = filter_spans_for_profile(ln.styles, script_profile)

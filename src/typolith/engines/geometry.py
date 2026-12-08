@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import re
+import unicodedata
+
 import numpy as np
 from PIL import Image, ImageDraw
 
@@ -166,7 +169,50 @@ def is_rubric_mask(rgb: np.ndarray) -> np.ndarray:
     darkness = np.maximum(np.int16(40), np.int16(240) - np.minimum(g, b))
     bright_red = (r > 130) & (g < 145) & (b < 145) & ((r - g) > 45) & ((r - b) > 40) & (min_diff * 4 >= darkness)
     shaded_red = (r > 105) & (g < 120) & (b < 120) & ((r - g) > 38) & ((r - b) > 34) & (min_diff * 4 >= darkness)
-    return bright_red | shaded_red
+    # Faded rose-cinnabar in weathered scans: R dominates G while B stays near G (unlike yellow/sepia where R-B >> R-G).
+    rose_cinnabar = (
+        (r > 95)
+        & ((r - g) >= 13)
+        & ((r - b) >= 8)
+        & ((r - b) <= (r - g) + 2)
+        & (darkness >= 45)
+        & (darkness <= 185)
+    )
+    return bright_red | shaded_red | rose_cinnabar
+
+
+def snap_span_to_words(
+    text: str,
+    s_off: int,
+    e_off: int,
+    *,
+    require_match: bool = False,
+) -> tuple[int, int] | None:
+    """Expand a span covering >=50% of a token's alphanumeric chars to clean word boundaries."""
+    matched: list[tuple[int, int]] = []
+    for match in re.finditer(r"\S+", text):
+        w0, w1 = match.span()
+        while w0 < w1 and unicodedata.category(text[w0]).startswith("P"):
+            w0 += 1
+        while w1 > w0 and unicodedata.category(text[w1 - 1]).startswith("P"):
+            w1 -= 1
+        if w1 <= w0:
+            continue
+        core = text[w0:w1]
+        alnum_total = sum(1 for ch in core if unicodedata.category(ch)[:1] in ("L", "N"))
+        if alnum_total == 0:
+            continue
+        ov0 = max(w0, s_off)
+        ov1 = min(w1, e_off)
+        if ov1 <= ov0:
+            continue
+        alnum_ov = sum(1 for ch in text[ov0:ov1] if unicodedata.category(ch)[:1] in ("L", "N"))
+        if alnum_ov >= 1 and (float(alnum_ov) / float(alnum_total)) >= 0.5:
+            matched.append((w0, w1))
+
+    if matched:
+        return matched[0][0], matched[-1][1]
+    return None if require_match else (s_off, e_off)
 
 
 def _merge_x_runs(runs: list[tuple[int, int]], max_gap: int = 6, min_width: int = 4) -> list[tuple[int, int]]:
@@ -233,8 +279,12 @@ def detect_rubric_spans(
         poly_mask = np.ones((ch, cw), dtype=bool)
 
     red = is_rubric_mask(crop) & poly_mask
-    gray = crop.mean(axis=2)
-    dark = (gray < 175.0) & (~red) & poly_mask
+    r = crop[:, :, 0].astype(np.int16)
+    g = crop[:, :, 1].astype(np.int16)
+    b = crop[:, :, 2].astype(np.int16)
+    rose_halo = ((r - g) >= 9) & ((r - b) >= 6) & ((r - b) <= (r - g) + 4)
+    min_ch = np.minimum(r, np.minimum(g, b))
+    dark = (min_ch < 145) & (~red) & (~rose_halo) & poly_mask
 
     red_col = red.sum(axis=0).astype(np.float32)
     ink_col = (red | dark).sum(axis=0).astype(np.float32)

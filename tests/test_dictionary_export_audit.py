@@ -310,7 +310,7 @@ def test_pre1918_docx_izhitsa_stays_gentium_while_cs_quote_uses_ponomar(tmp_path
     export_project(proj, "docx", out_docx)
     doc = Document(str(out_docx))
     runs = [r for p in doc.paragraphs for r in p.runs]
-    assert any("Сѵнодъ" in r.text and r.font.name == "Gentium Plus" for r in runs)
+    assert any("Сѵнодъ" in r.text and r.font.name == "Noto Serif" for r in runs)
     assert any("Бг҃ъ" in r.text and r.font.name == "Ponomar Unicode" for r in runs)
 
 

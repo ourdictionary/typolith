@@ -783,12 +783,48 @@ def _measure_text(text: str, font_obj: object | None, fontsize: float) -> float:
     return float(pymupdf.get_text_length(text, fontname="helv", fontsize=fontsize))
 
 
+def _split_lozenge_segments(token: str) -> list[str]:
+    if "\u25ca" not in token:
+        return [token]
+    return [seg for seg in re.split(r"(\u25ca)", token) if seg]
+
+
+def _is_proprietary_system_font(path: Path) -> bool:
+    return "/System/Library/Fonts/Supplemental/" in str(path)
+
+
+def _draw_vector_lozenge(
+    pdf_page: object,
+    x: float,
+    baseline_y: float,
+    fs: float,
+    sx: float,
+    color: tuple[float, float, float],
+) -> None:
+    w = 0.44 * fs * sx
+    h = 0.62 * fs
+    cx = x + 0.30 * fs * sx
+    cy = baseline_y - 0.33 * fs
+    pts = [
+        (cx, cy - 0.5 * h),
+        (cx + 0.5 * w, cy),
+        (cx, cy + 0.5 * h),
+        (cx - 0.5 * w, cy),
+    ]
+    shape = pdf_page.new_shape()  # type: ignore[attr-defined]
+    shape.draw_polyline(pts)
+    shape.finish(color=color, width=max(0.45, fs * 0.065), closePath=True)
+    shape.commit()
+
+
 def _measure_token_with_spacing(
     tok: str,
     font_obj: object | None,
     fontsize: float,
     is_spaced: bool,
 ) -> float:
+    if tok == "\u25ca":
+        return 0.62 * fontsize
     if not is_spaced or tok.isspace():
         return _measure_text(tok, font_obj, fontsize)
     clusters = _split_grapheme_clusters(tok)
@@ -844,6 +880,9 @@ def export_reprint_pdf(
     )
     cmaps = [_load_font_cmap(fp) for fp in font_paths]
     slavonic_slot_idx = next((i for i, fp in enumerate(font_paths) if _is_slavonic_font(fp)), None)
+    use_vector_lozenge = "\u25ca" in all_text and not any(
+        0x25CA in cm for fp, cm in zip(font_paths, cmaps) if not _is_proprietary_system_font(fp)
+    )
     use_italic_bundle = bool(
         font_paths
         and font_paths[0].name == _BUNDLED_NOTO_SERIF_TTF.name
@@ -864,9 +903,14 @@ def export_reprint_pdf(
                         script_profile=script_profile,
                     ):
                         for tok in _TOKEN_WS_RE.findall(r_txt):
-                            if tok and not tok.isspace():
+                            if not tok or tok.isspace():
+                                continue
+                            pieces = _split_lozenge_segments(tok) if use_vector_lozenge else [tok]
+                            for piece in pieces:
+                                if use_vector_lozenge and piece == "\u25ca":
+                                    continue
                                 for sub_tok, idx in _route_styled_token(
-                                    tok,
+                                    piece,
                                     font_paths,
                                     cmaps,
                                     prefer_primary_clusters=prefer_primary_clusters,
@@ -929,7 +973,7 @@ def export_reprint_pdf(
                 pdf_page.insert_font(fontname=slot_italic[0], fontfile=str(slot_italic[1]))
 
             img_path = project.page_image_path(pg.id)
-            if include_ornaments and img_path.is_file():
+            if include_ornaments:
                 for reg in pg.regions:
                     if reg.region_type not in {"ornament", "separator"}:
                         continue
@@ -938,15 +982,49 @@ def export_reprint_pdf(
                     bbox = _polygon_bbox(reg.polygon, pg.width, pg.height)
                     if bbox is None:
                         continue
+                    bx0, by0, bx1, by1 = bbox
+                    if reg.region_type == "separator":
+                        if (bx1 - bx0) >= (by1 - by0):
+                            mid_y = 0.5 * (by0 + by1) * scale
+                            p1 = pymupdf.Point(bx0 * scale, mid_y)
+                            p2 = pymupdf.Point(bx1 * scale, mid_y)
+                        else:
+                            mid_x = 0.5 * (bx0 + bx1) * scale
+                            p1 = pymupdf.Point(mid_x, by0 * scale)
+                            p2 = pymupdf.Point(mid_x, by1 * scale)
+                        pdf_page.draw_line(p1, p2, color=_DEFAULT_INK_RGB, width=0.7)
+                        exported_ornaments += 1
+                        continue
+                    if not img_path.is_file():
+                        continue
                     png_bytes = _clean_ornament_png(img_path, bbox, paper_rgb_u8)
                     if png_bytes is None:
                         continue
-                    bx0, by0, bx1, by1 = bbox
                     rect = pymupdf.Rect(bx0 * scale, by0 * scale, bx1 * scale, by1 * scale)
                     pdf_page.insert_image(rect, stream=png_bytes)
                     exported_ornaments += 1
 
-            segments_for_page: list[str] = []
+            body_heights: list[float] = []
+            for reg in pg.regions:
+                if reg.region_type in {"heading", "drop-capital", "footnote", "marginalia"}:
+                    continue
+                for ln in reg.lines:
+                    if not ln.text.strip():
+                        continue
+                    _, my0, _, my1 = _metric_line_bbox(ln, pg.width, pg.height)
+                    body_heights.append(max(8.0, float(my1 - my0)))
+            if len(body_heights) < 3:
+                body_heights = [
+                    max(8.0, float(_metric_line_bbox(ln, pg.width, pg.height)[3] - _metric_line_bbox(ln, pg.width, pg.height)[1]))
+                    for reg in pg.regions
+                    if reg.region_type not in {"heading", "drop-capital"}
+                    for ln in reg.lines
+                    if ln.text.strip()
+                ]
+            page_body_h = float(statistics.median(body_heights)) if body_heights else None
+            page_body_fs = _clamp_fontsize(page_body_h * 0.56 * scale) if page_body_h is not None else None
+
+            prepared_lines: list[dict[str, object]] = []
             for reg in sorted(pg.regions, key=lambda r: r.reading_order):
                 sorted_lines = sorted(reg.lines, key=lambda ln: ln.reading_order)
                 non_empty_indices = [idx for idx, ln in enumerate(sorted_lines) if ln.text.strip()]
@@ -956,6 +1034,15 @@ def export_reprint_pdf(
                 median_h, region_fs = _region_base_fontsize(reg, pg.width, pg.height, scale)
                 factor = 0.76 if reg.region_type == "drop-capital" else 0.56
                 is_flexible = reg.region_type in {"heading", "drop-capital"}
+                if not is_flexible and page_body_fs is not None and page_body_h is not None:
+                    if reg.region_type in {"footnote", "marginalia"}:
+                        min_fs, max_fs = max(6.0, 0.72 * page_body_fs), min(72.0, 1.05 * page_body_fs)
+                        min_h, max_h = 0.72 * page_body_h, 1.05 * page_body_h
+                    else:
+                        min_fs, max_fs = max(6.0, 0.82 * page_body_fs), min(72.0, 1.18 * page_body_fs)
+                        min_h, max_h = 0.82 * page_body_h, 1.18 * page_body_h
+                    region_fs = max(min_fs, min(max_fs, region_fs))
+                    median_h = max(min_h, min(max_h, median_h))
                 default_color = _DEFAULT_RUBRIC_RGB if reg.region_type == "drop-capital" else _DEFAULT_INK_RGB
 
                 for idx, line in enumerate(sorted_lines):
@@ -977,7 +1064,6 @@ def export_reprint_pdf(
                         fs = _clamp_fontsize(clamped_h * factor * scale)
 
                     base_y = _baseline_y(line, y0, y1)
-                    pdf_y = max(fs, base_y * scale)
                     target_w = max(8.0, float(x1 - x0) * scale)
 
                     tokenized_runs: list[
@@ -990,31 +1076,40 @@ def export_reprint_pdf(
                         tok_list: list[tuple[str, int, bool]] = []
                         for tok in _TOKEN_WS_RE.findall(run_txt):
                             if tok.isspace() or not slot_fonts:
-                                slot_idx = 0
-                                use_it = False
-                                fobj = primary_fobj
-                                natural_w += _measure_token_with_spacing(tok, fobj, run_fs, is_spaced)
-                                tok_list.append((tok, slot_idx, use_it))
+                                pieces = _split_lozenge_segments(tok) if (use_vector_lozenge and not tok.isspace()) else [tok]
+                                for piece in pieces:
+                                    if use_vector_lozenge and piece == "\u25ca":
+                                        natural_w += _measure_token_with_spacing(piece, None, run_fs, False)
+                                        tok_list.append((piece, -1, False))
+                                    else:
+                                        natural_w += _measure_token_with_spacing(piece, primary_fobj, run_fs, is_spaced)
+                                        tok_list.append((piece, 0, False))
                             else:
-                                for sub_tok, chosen in _route_styled_token(
-                                    tok,
-                                    font_paths,
-                                    cmaps,
-                                    prefer_primary_clusters=prefer_primary_clusters,
-                                    is_cs=is_cs,
-                                    slavonic_slot_idx=slavonic_slot_idx,
-                                ):
-                                    slot_idx = chosen if chosen in slot_fonts else 0
-                                    use_it = bool(
-                                        is_italic
-                                        and slot_italic is not None
-                                        and slot_idx == 0
-                                        and _font_covers_token(sub_tok, italic_cmap)
-                                    )
-                                    fobj = slot_italic[2] if use_it and slot_italic is not None else slot_fonts[slot_idx][2]
-                                    s_fs = run_fs * _slot_fs_scale(font_paths, slot_idx, prefer_primary_clusters)
-                                    natural_w += _measure_token_with_spacing(sub_tok, fobj, s_fs, is_spaced)
-                                    tok_list.append((sub_tok, slot_idx, use_it))
+                                pieces = _split_lozenge_segments(tok) if use_vector_lozenge else [tok]
+                                for piece in pieces:
+                                    if use_vector_lozenge and piece == "\u25ca":
+                                        natural_w += _measure_token_with_spacing(piece, None, run_fs, False)
+                                        tok_list.append((piece, -1, False))
+                                        continue
+                                    for sub_tok, chosen in _route_styled_token(
+                                        piece,
+                                        font_paths,
+                                        cmaps,
+                                        prefer_primary_clusters=prefer_primary_clusters,
+                                        is_cs=is_cs,
+                                        slavonic_slot_idx=slavonic_slot_idx,
+                                    ):
+                                        slot_idx = chosen if chosen in slot_fonts else 0
+                                        use_it = bool(
+                                            is_italic
+                                            and slot_italic is not None
+                                            and slot_idx == 0
+                                            and _font_covers_token(sub_tok, italic_cmap)
+                                        )
+                                        fobj = slot_italic[2] if use_it and slot_italic is not None else slot_fonts[slot_idx][2]
+                                        s_fs = run_fs * _slot_fs_scale(font_paths, slot_idx, prefer_primary_clusters)
+                                        natural_w += _measure_token_with_spacing(sub_tok, fobj, s_fs, is_spaced)
+                                        tok_list.append((sub_tok, slot_idx, use_it))
                         tokenized_runs.append(
                             (run_txt, run_color, is_bold, is_italic, is_spaced, is_superscript, tok_list)
                         )
@@ -1024,13 +1119,18 @@ def export_reprint_pdf(
                     extra_gap = 0.0
                     if natural_w > target_w * 1.02 and natural_w > 0.0:
                         ratio = target_w / natural_w
-                        if ratio < 0.65:
-                            # Shrink font size first so horizontal glyph compression stays >= 0.72
-                            active_fs = max(5.0, fs * (ratio / 0.72))
+                        if ratio >= 0.70:
+                            sx = ratio
+                        else:
+                            min_readable_fs = max(6.5, fs * 0.72)
+                            active_fs = max(min_readable_fs, fs * (ratio / 0.70))
                             new_w = 0.0
                             for _rt, _rc, _bd, _it, is_spc, is_sup, tok_list in tokenized_runs:
                                 run_active_fs = max(4.5, active_fs * 0.72) if is_sup else active_fs
                                 for tok, slot_idx, use_it in tok_list:
+                                    if slot_idx == -1:
+                                        new_w += _measure_token_with_spacing(tok, None, run_active_fs, False)
+                                        continue
                                     fobj = (
                                         slot_italic[2]
                                         if use_it and slot_italic is not None
@@ -1040,9 +1140,7 @@ def export_reprint_pdf(
                                         font_paths, slot_idx, prefer_primary_clusters
                                     )
                                     new_w += _measure_token_with_spacing(tok, fobj, s_fs, is_spc)
-                            sx = min(1.0, target_w / max(1.0, new_w))
-                        else:
-                            sx = ratio
+                            sx = max(0.55, min(1.0, target_w / max(1.0, new_w)))
                     elif (
                         reg.region_type in {"paragraph", "footnote", "marginalia"}
                         and idx < last_non_empty_idx
@@ -1057,87 +1155,150 @@ def export_reprint_pdf(
                         if len(gap_tokens) >= 2:
                             extra_gap = min(active_fs * 0.35, (target_w - natural_w) / float(len(gap_tokens)))
 
-                    cursor_x = float(x0) * scale
-                    exported_lines += 1
-                    for _run_txt, run_color, is_bold, is_italic, is_spaced, is_superscript, tok_list in tokenized_runs:
-                        draw_fs = max(4.5, active_fs * 0.72) if is_superscript else active_fs
-                        draw_y = (pdf_y - 0.30 * active_fs) if is_superscript else pdf_y
-                        for tok, slot_idx, use_it in tok_list:
-                            fobj = (
-                                slot_italic[2]
-                                if use_it and slot_italic is not None
-                                else (slot_fonts[slot_idx][2] if slot_fonts else None)
+                    prepared_lines.append(
+                        {
+                            "x0": x0,
+                            "x1": x1,
+                            "base_y": base_y,
+                            "fs": fs,
+                            "active_fs": active_fs,
+                            "sx": sx,
+                            "extra_gap": extra_gap,
+                            "tokenized_runs": tokenized_runs,
+                        }
+                    )
+
+            # Per-column vertical collision guard before drawing text
+            y_order = sorted(range(len(prepared_lines)), key=lambda i: (float(prepared_lines[i]["base_y"]), float(prepared_lines[i]["x0"])))
+            for pos, i in enumerate(y_order):
+                rec_i = prepared_lines[i]
+                xi0, xi1 = float(rec_i["x0"]), float(rec_i["x1"])
+                wi = max(1.0, xi1 - xi0)
+                by_i = float(rec_i["base_y"])
+                for prev_pos in range(pos - 1, -1, -1):
+                    j = y_order[prev_pos]
+                    rec_j = prepared_lines[j]
+                    by_j = float(rec_j["base_y"])
+                    dy_px = by_i - by_j
+                    if dy_px <= 0.5:
+                        continue
+                    xj0, xj1 = float(rec_j["x0"]), float(rec_j["x1"])
+                    ov_x = min(xi1, xj1) - max(xi0, xj0)
+                    if ov_x <= 0.25 * min(wi, max(1.0, xj1 - xj0)):
+                        continue
+                    dy_pt = dy_px * scale
+                    fs_i = float(rec_i["active_fs"])
+                    fs_j = float(rec_j["active_fs"])
+                    if dy_pt < max(fs_i, fs_j) * 1.05:
+                        cap_fs = max(5.5, dy_pt / 1.08)
+                        if fs_i > cap_fs:
+                            rec_i["active_fs"] = cap_fs
+                        if fs_j > cap_fs * 1.15:
+                            rec_j["active_fs"] = max(5.5, min(fs_j, cap_fs * 1.05))
+                    break
+
+            segments_for_page: list[str] = []
+            for rec in prepared_lines:
+                active_fs = float(rec["active_fs"])
+                sx = float(rec["sx"])
+                extra_gap = float(rec["extra_gap"])
+                pdf_y = max(active_fs, float(rec["base_y"]) * scale)
+                cursor_x = float(rec["x0"]) * scale
+                tokenized_runs = rec["tokenized_runs"]  # type: ignore[assignment]
+                exported_lines += 1
+                for _run_txt, run_color, is_bold, is_italic, is_spaced, is_superscript, tok_list in tokenized_runs:
+                    draw_fs = max(4.5, active_fs * 0.72) if is_superscript else active_fs
+                    draw_y = (pdf_y - 0.30 * active_fs) if is_superscript else pdf_y
+                    for tok, slot_idx, use_it in tok_list:
+                        if slot_idx == -1 and tok == "\u25ca":
+                            anchor_font = slot_fonts[0][0] if slot_fonts else "helv"
+                            pdf_page.insert_text(
+                                pymupdf.Point(cursor_x, draw_y),
+                                ".",
+                                fontname=anchor_font,
+                                fontsize=draw_fs,
+                                render_mode=3,
                             )
-                            tok_fs = draw_fs * _slot_fs_scale(font_paths, slot_idx, prefer_primary_clusters)
-                            tok_w = _measure_token_with_spacing(tok, fobj, tok_fs, is_spaced) * sx
-                            if tok.isspace():
-                                cursor_x += tok_w + extra_gap
-                                continue
-                            if use_it and slot_italic is not None:
-                                font_name = slot_italic[0]
-                                draw_arg = tok
-                            elif slot_fonts:
-                                font_name = slot_fonts[slot_idx][0]
-                                draw_arg = tok
-                            else:
-                                font_name = "helv"
-                                draw_arg = "."
-                            shear = -0.20 if (is_italic and not use_it) else 0.0
-                            need_morph = sx < 0.999 or shear != 0.0
-                            insert_kwargs: dict[str, object] = {}
-                            if is_bold:
-                                # PyMuPDF border_width is a fraction of fontsize, not points
-                                insert_kwargs["border_width"] = 0.032
-                                insert_kwargs["fill"] = run_color
-                            tok_clusters = _split_grapheme_clusters(tok) if (is_spaced and slot_fonts) else []
-                            if is_spaced and len(tok_clusters) > 1 and slot_fonts:
-                                char_x = cursor_x
-                                for ch_idx, ch in enumerate(tok_clusters):
-                                    ch_morph = (
-                                        (
-                                            pymupdf.Point(char_x, draw_y),
-                                            pymupdf.Matrix(sx, 0.0, shear, 1.0, 0.0, 0.0),
-                                        )
-                                        if need_morph
-                                        else None
-                                    )
-                                    pdf_page.insert_text(
-                                        pymupdf.Point(char_x, draw_y),
-                                        ch,
-                                        fontname=font_name,
-                                        fontsize=tok_fs,
-                                        color=run_color,
-                                        render_mode=2 if is_bold else 0,
-                                        morph=ch_morph,
-                                        **insert_kwargs,
-                                    )
-                                    segments_for_page.append(ch)
-                                    exported_runs += 1
-                                    char_x += _measure_text(ch, fobj, tok_fs) * sx + (
-                                        0.10 * tok_fs * sx if ch_idx + 1 < len(tok_clusters) else 0.0
-                                    )
-                            else:
-                                morph = (
+                            _draw_vector_lozenge(pdf_page, cursor_x, draw_y, draw_fs, sx, run_color)
+                            segments_for_page.append("\u25ca")
+                            exported_runs += 1
+                            cursor_x += _measure_token_with_spacing(tok, None, draw_fs, False) * sx
+                            continue
+                        fobj = (
+                            slot_italic[2]
+                            if use_it and slot_italic is not None
+                            else (slot_fonts[slot_idx][2] if slot_fonts else None)
+                        )
+                        tok_fs = draw_fs * _slot_fs_scale(font_paths, slot_idx, prefer_primary_clusters)
+                        tok_w = _measure_token_with_spacing(tok, fobj, tok_fs, is_spaced) * sx
+                        if tok.isspace():
+                            cursor_x += tok_w + extra_gap
+                            continue
+                        if use_it and slot_italic is not None:
+                            font_name = slot_italic[0]
+                            draw_arg = tok
+                        elif slot_fonts:
+                            font_name = slot_fonts[slot_idx][0]
+                            draw_arg = tok
+                        else:
+                            font_name = "helv"
+                            draw_arg = "."
+                        shear = -0.20 if (is_italic and not use_it) else 0.0
+                        need_morph = sx < 0.999 or shear != 0.0
+                        insert_kwargs: dict[str, object] = {}
+                        if is_bold:
+                            # PyMuPDF border_width is a fraction of fontsize, not points
+                            insert_kwargs["border_width"] = 0.032
+                            insert_kwargs["fill"] = run_color
+                        tok_clusters = _split_grapheme_clusters(tok) if (is_spaced and slot_fonts) else []
+                        if is_spaced and len(tok_clusters) > 1 and slot_fonts:
+                            char_x = cursor_x
+                            for ch_idx, ch in enumerate(tok_clusters):
+                                ch_morph = (
                                     (
-                                        pymupdf.Point(cursor_x, draw_y),
+                                        pymupdf.Point(char_x, draw_y),
                                         pymupdf.Matrix(sx, 0.0, shear, 1.0, 0.0, 0.0),
                                     )
                                     if need_morph
                                     else None
                                 )
                                 pdf_page.insert_text(
-                                    pymupdf.Point(cursor_x, draw_y),
-                                    draw_arg,
+                                    pymupdf.Point(char_x, draw_y),
+                                    ch,
                                     fontname=font_name,
                                     fontsize=tok_fs,
                                     color=run_color,
                                     render_mode=2 if is_bold else 0,
-                                    morph=morph,
+                                    morph=ch_morph,
                                     **insert_kwargs,
                                 )
-                                segments_for_page.append(tok)
+                                segments_for_page.append(ch)
                                 exported_runs += 1
-                            cursor_x += tok_w
+                                char_x += _measure_text(ch, fobj, tok_fs) * sx + (
+                                    0.10 * tok_fs * sx if ch_idx + 1 < len(tok_clusters) else 0.0
+                                )
+                        else:
+                            morph = (
+                                (
+                                    pymupdf.Point(cursor_x, draw_y),
+                                    pymupdf.Matrix(sx, 0.0, shear, 1.0, 0.0, 0.0),
+                                )
+                                if need_morph
+                                else None
+                            )
+                            pdf_page.insert_text(
+                                pymupdf.Point(cursor_x, draw_y),
+                                draw_arg,
+                                fontname=font_name,
+                                fontsize=tok_fs,
+                                color=run_color,
+                                render_mode=2 if is_bold else 0,
+                                morph=morph,
+                                **insert_kwargs,
+                            )
+                            segments_for_page.append(tok)
+                            exported_runs += 1
+                        cursor_x += tok_w
 
             page_segments.append(segments_for_page)
 

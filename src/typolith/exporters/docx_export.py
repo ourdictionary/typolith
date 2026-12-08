@@ -44,10 +44,10 @@ def _resolve_chunk_font(
     allow_cs_switch: bool = True,
 ) -> str | None:
     if "greek" in active_kinds or _GREEK_RE.search(chunk):
-        return "Gentium Plus"
+        return "Noto Serif"
     if allow_cs_switch and ("cs" in active_kinds or _CS_EXCLUSIVE_RE.search(chunk)):
         return "Ponomar Unicode"
-    return default_font or "Gentium Plus"
+    return default_font or "Noto Serif"
 
 
 def _set_run_font(run: object, font_name: str) -> None:
@@ -218,7 +218,7 @@ def export_docx(
     font_name = (
         "Ponomar Unicode"
         if is_church_slavonic_profile(script_profile)
-        else ("Noto Serif" if is_civil_historical_profile(script_profile) else None)
+        else "Noto Serif"
     )
     doc = Document()
     doc.add_heading(project.manifest.name, level=0)
@@ -274,7 +274,7 @@ def export_docx(
                 txt = unicodedata.normalize("NFC", str(cell_item.get("text") or ""))
                 if txt:
                     run = para.add_run(txt)
-                    _set_run_font(run, font_name or "Gentium Plus")
+                    _set_run_font(run, font_name or "Noto Serif")
                     if is_header:
                         run.bold = True
 

@@ -914,13 +914,17 @@ def _cmd_collate(args: argparse.Namespace) -> int:
 
 def _cmd_detect_styles(args: argparse.Namespace) -> int:
     proj = TypolithProject.open_project(Path(args.project))
-    report = detect_page_styles(
-        proj,
-        page_id=args.page,
-        analyze_visual=not args.no_visual,
-        apply=args.apply,
-        use_neural=args.neural,
-    )
+    try:
+        report = detect_page_styles(
+            proj,
+            page_id=args.page,
+            analyze_visual=not args.no_visual,
+            apply=args.apply,
+            use_neural=args.neural,
+        )
+    except KeyError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
     print(json.dumps(report, ensure_ascii=False, indent=2))
     return 0
 
