@@ -274,3 +274,71 @@ def test_searchable_pdf_no_proprietary_font_and_reprint_low_dpi_two_column_no_co
     for (_, b1), (_, b2) in zip(left_by_y, left_by_y[1:]):
         assert b1[3] <= b2[1] + 0.6, (b1, b2)
     r_doc.close()
+
+
+def test_html_reader_horizontal_separator_splits_paragraph_before_footnotes(tmp_path: Path) -> None:
+    proj = TypolithProject.create_project(
+        tmp_path / "sep_split",
+        name="Separator Split",
+        script_profile="belarusian-hist",
+    )
+    img_p = tmp_path / "p1.png"
+    Image.new("RGB", (800, 600), (255, 255, 255)).save(img_p)
+    proj.import_source(img_p)
+
+    pg = proj.get_page("p0001")
+    body_lines = [
+        TextLine(
+            id=f"p0001_l00{i + 1}",
+            reading_order=i,
+            baseline=[(60, 120 + i * 40), (740, 120 + i * 40)],
+            polygon=[(60, 100 + i * 40), (740, 100 + i * 40), (740, 130 + i * 40), (60, 130 + i * 40)],
+            text=f"Основной текст строка {i + 1}",
+            status="verified",
+        )
+        for i in range(3)
+    ]
+    foot_lines = [
+        TextLine(
+            id=f"p0001_l00{i + 4}",
+            reading_order=i + 3,
+            baseline=[(60, 440 + i * 30), (740, 440 + i * 30)],
+            polygon=[(60, 420 + i * 30), (740, 420 + i * 30), (740, 445 + i * 30), (60, 445 + i * 30)],
+            text=f"{i + 1} Сноска внизу страницы",
+            status="verified",
+        )
+        for i in range(2)
+    ]
+    pg.regions = [
+        TextRegion(
+            id="r_body",
+            reading_order=0,
+            region_type="paragraph",
+            polygon=[(60, 100), (740, 100), (740, 480), (60, 480)],
+            lines=body_lines + foot_lines,
+        ),
+        TextRegion(
+            id="r_sep",
+            reading_order=1,
+            region_type="separator",
+            polygon=[(60, 350), (740, 350), (740, 358), (60, 358)],
+            lines=[],
+        ),
+    ]
+    proj.save_page(pg)
+
+    out_reader = tmp_path / "reader.zip"
+    export_project(proj, "html-reader", out_reader)
+    with zipfile.ZipFile(out_reader) as zf:
+        data_js = zf.read("data.js").decode("utf-8")
+    payload = json.loads(data_js.removeprefix("window.TYPOLITH_READER_DATA = ").rstrip(";\n"))
+    ids = [ln["id"] for ln in payload["pages"][0]["lines"]]
+    assert ids.count("sep_r_sep") == 1, ids
+    assert ids == [
+        "p0001_l001",
+        "p0001_l002",
+        "p0001_l003",
+        "sep_r_sep",
+        "p0001_l004",
+        "p0001_l005",
+    ], ids

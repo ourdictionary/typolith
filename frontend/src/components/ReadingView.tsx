@@ -10,6 +10,7 @@ import {
   WrapText,
 } from "lucide-react";
 import {
+  Fragment,
   useCallback,
   useEffect,
   useLayoutEffect,
@@ -178,6 +179,80 @@ function getPolygonBbox(
   y1 = Math.min(pageH, y1);
   if (x1 <= x0 + 1 || y1 <= y0 + 1) return null;
   return [x0, y0, x1, y1];
+}
+
+function getLineMidY(line: TextLine, pageW: number, pageH: number): number | null {
+  if (line.polygon.length === 0 && line.baseline.length === 0) return null;
+  const [, y0, , y1] = getLineBbox(line, pageW, pageH);
+  return (y0 + y1) / 2;
+}
+
+function getLineXRange(line: TextLine): [number, number] | null {
+  const pts = line.polygon.length > 0 ? line.polygon : line.baseline;
+  if (pts.length === 0) return null;
+  let x0 = pts[0][0];
+  let x1 = pts[0][0];
+  for (const [px] of pts) {
+    if (px < x0) x0 = px;
+    if (px > x1) x1 = px;
+  }
+  return [x0, x1];
+}
+
+function computeInlineSeparators(page: Page | null): {
+  inlineBeforeLine: Map<string, string[]>;
+  inlineSepIds: Set<string>;
+} {
+  const inlineBeforeLine = new Map<string, string[]>();
+  const inlineSepIds = new Set<string>();
+  if (!page) return { inlineBeforeLine, inlineSepIds };
+
+  for (const sepReg of page.regions) {
+    if (sepReg.region_type !== "separator") continue;
+    if (sepReg.lines.some((ln) => ln.text.trim())) continue;
+    const sepBbox = getPolygonBbox(sepReg.polygon, page.width, page.height);
+    if (!sepBbox) continue;
+    const [sx0, sy0, sx1, sy1] = sepBbox;
+    if (sx1 - sx0 <= (sy1 - sy0) * 1.5) continue;
+    const sepY = (sy0 + sy1) / 2;
+
+    for (const reg of page.regions) {
+      if (reg.region_type === "separator" || reg.region_type === "ornament") continue;
+      if (reg.lines.length < 2) continue;
+      const regBbox = getPolygonBbox(reg.polygon, page.width, page.height);
+      if (regBbox) {
+        const [rx0, , rx1] = regBbox;
+        if (Math.min(sx1, rx1) <= Math.max(sx0, rx0)) continue;
+      }
+      let sawAbove = false;
+      let targetLineId: string | null = null;
+      for (const ln of reg.lines) {
+        if (!ln.text.trim()) continue;
+        const midY = getLineMidY(ln, page.width, page.height);
+        if (midY === null) continue;
+        if (midY < sepY) {
+          sawAbove = true;
+        } else if (midY > sepY && sawAbove) {
+          if (!regBbox) {
+            const lx = getLineXRange(ln);
+            if (lx && Math.min(sx1, lx[1]) <= Math.max(sx0, lx[0])) {
+              targetLineId = null;
+              break;
+            }
+          }
+          targetLineId = ln.id;
+          break;
+        }
+      }
+      if (targetLineId) {
+        const list = inlineBeforeLine.get(targetLineId) ?? [];
+        list.push(sepReg.id);
+        inlineBeforeLine.set(targetLineId, list);
+        inlineSepIds.add(sepReg.id);
+      }
+    }
+  }
+  return { inlineBeforeLine, inlineSepIds };
 }
 
 function computeMedian(values: number[]): number {
@@ -802,6 +877,11 @@ export function ReadingView({
     return out;
   }, [page]);
 
+  const { inlineBeforeLine, inlineSepIds } = useMemo(
+    () => computeInlineSeparators(page),
+    [page]
+  );
+
   const isSvgFormat = previewFormat === "reprint-pdf" || previewFormat === "pdf";
 
   // Batched SVG width adjustment: shrink font-size gently before spacing/glyph scaling
@@ -1408,6 +1488,7 @@ export function ReadingView({
           ) : (
             page.regions.map((reg, idx) => {
               if (reg.region_type === "separator") {
+                if (inlineSepIds.has(reg.id)) return null;
                 return <hr key={reg.id} className="reading-separator" />;
               }
               const nonEmpty = reg.lines.filter((ln) => ln.text.trim());
@@ -1429,15 +1510,25 @@ export function ReadingView({
                   }
                 >
                   {needFootnoteSep && <hr className="reading-separator reading-footnote-sep" />}
-                  {nonEmpty.map((ln) =>
-                    renderLineRow(
+                  {nonEmpty.map((ln) => {
+                    const row = renderLineRow(
                       ln,
                       isHeading
                         ? "docx-line docx-line-heading archival-text"
                         : "docx-line archival-text",
                       false
-                    )
-                  )}
+                    );
+                    const sepIds = inlineBeforeLine.get(ln.id);
+                    if (!sepIds || sepIds.length === 0) return row;
+                    return (
+                      <Fragment key={`wrap-${ln.id}`}>
+                        {sepIds.map((sid) => (
+                          <hr key={`sep-${sid}`} className="reading-separator" />
+                        ))}
+                        {row}
+                      </Fragment>
+                    );
+                  })}
                 </section>
               );
             })
@@ -1474,6 +1565,7 @@ export function ReadingView({
         ) : (
           page.regions.map((reg, idx) => {
             if (reg.region_type === "separator") {
+              if (inlineSepIds.has(reg.id)) return null;
               return <hr key={reg.id} className="reading-separator" />;
             }
             const isFootnote = reg.region_type === "footnote";
@@ -1486,7 +1578,18 @@ export function ReadingView({
                 className={isFootnote ? "reading-region reading-region-footnote" : "reading-region"}
               >
                 {needFootnoteSep && <hr className="reading-separator reading-footnote-sep" />}
-                {reg.lines.map((line) => renderLineRow(line))}
+                {reg.lines.map((line) => {
+                  const sepIds = inlineBeforeLine.get(line.id);
+                  if (!sepIds || sepIds.length === 0) return renderLineRow(line);
+                  return (
+                    <Fragment key={`wrap-${line.id}`}>
+                      {sepIds.map((sid) => (
+                        <hr key={`sep-${sid}`} className="reading-separator" />
+                      ))}
+                      {renderLineRow(line)}
+                    </Fragment>
+                  );
+                })}
               </section>
             );
           })
@@ -1770,6 +1873,7 @@ export function ReadingView({
             type="button"
             className="tb-btn"
             disabled={!copyPayload}
+            title={isSourceActive ? t.previewCopyCode : t.copyPageText}
             onClick={() => void handleCopy()}
           >
             {copied ? <Check size={15} /> : <Copy size={15} />}

@@ -500,21 +500,20 @@ export function ExportModal({
         </>
       )}
 
-      <label className="field">
-        <span>{t.exportScopeLabel}</span>
-        <CustomSelect
-          size="md"
-          value={scope}
-          options={scopeOptions}
-          onChange={setScope}
-          ariaLabel={t.exportScopeLabel}
-        />
-      </label>
-
-      {(selected === "pdf" ||
-        selected === "reprint-pdf" ||
-        selected === "train-bundle") && (
-        <div className="form-grid-2">
+      {selected === "pdf" ||
+      selected === "reprint-pdf" ||
+      selected === "train-bundle" ? (
+        <div className="form-grid-2 export-options-row">
+          <label className="field">
+            <span>{t.exportScopeLabel}</span>
+            <CustomSelect
+              size="md"
+              value={scope}
+              options={scopeOptions}
+              onChange={setScope}
+              ariaLabel={t.exportScopeLabel}
+            />
+          </label>
           {(selected === "pdf" || selected === "reprint-pdf") && (
             <label className="field">
               <span>{t.exportDpi}</span>
@@ -538,6 +537,17 @@ export function ExportModal({
             </label>
           )}
         </div>
+      ) : (
+        <label className="field">
+          <span>{t.exportScopeLabel}</span>
+          <CustomSelect
+            size="md"
+            value={scope}
+            options={scopeOptions}
+            onChange={setScope}
+            ariaLabel={t.exportScopeLabel}
+          />
+        </label>
       )}
 
       {selected === "reprint-pdf" && (

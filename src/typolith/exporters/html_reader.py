@@ -698,6 +698,71 @@ _READER_INDEX_HTML = """<!doctype html>
 """
 
 
+def _poly_bbox(pts: list[tuple[int, int]]) -> tuple[int, int, int, int] | None:
+    if not pts:
+        return None
+    xs = [p[0] for p in pts]
+    ys = [p[1] for p in pts]
+    x0, y0, x1, y1 = min(xs), min(ys), max(xs), max(ys)
+    if x1 <= x0 + 1 or y1 <= y0 + 1:
+        return None
+    return (x0, y0, x1, y1)
+
+
+def _compute_inline_separators(page: Any) -> tuple[dict[str, list[Any]], set[str]]:
+    """Map horizontal separator regions that bisect a paragraph to the first line below them."""
+    inline_before_line: dict[str, list[Any]] = {}
+    inline_sep_ids: set[str] = set()
+    for sep_reg in sorted(page.regions, key=lambda r: r.reading_order):
+        if sep_reg.region_type != "separator":
+            continue
+        if any(ln.text.strip() for ln in sep_reg.lines):
+            continue
+        sep_bbox = _poly_bbox(sep_reg.polygon)
+        if sep_bbox is None:
+            continue
+        sx0, sy0, sx1, sy1 = sep_bbox
+        if sx1 - sx0 <= (sy1 - sy0) * 1.5:
+            continue
+        sep_y = (sy0 + sy1) / 2.0
+
+        for reg in sorted(page.regions, key=lambda r: r.reading_order):
+            if reg.region_type in {"separator", "ornament"}:
+                continue
+            lines_sorted = sorted(reg.lines, key=lambda item: item.reading_order)
+            if len(lines_sorted) < 2:
+                continue
+            reg_bbox = _poly_bbox(reg.polygon)
+            if reg_bbox is not None:
+                rx0, _, rx1, _ = reg_bbox
+                if min(sx1, rx1) <= max(sx0, rx0):
+                    continue
+            saw_above = False
+            target_line_id: str | None = None
+            for ln in lines_sorted:
+                if not ln.text.strip():
+                    continue
+                pts = ln.polygon or ln.baseline
+                if not pts:
+                    continue
+                ys = [p[1] for p in pts]
+                mid_y = (min(ys) + max(ys)) / 2.0
+                if mid_y < sep_y:
+                    saw_above = True
+                elif mid_y > sep_y and saw_above:
+                    if reg_bbox is None:
+                        xs = [p[0] for p in pts]
+                        if min(sx1, max(xs)) <= max(sx0, min(xs)):
+                            target_line_id = None
+                            break
+                    target_line_id = ln.id
+                    break
+            if target_line_id is not None:
+                inline_before_line.setdefault(target_line_id, []).append(sep_reg)
+                inline_sep_ids.add(sep_reg.id)
+    return inline_before_line, inline_sep_ids
+
+
 def _normalize_line_with_styles(text: str, styles: list[Any]) -> tuple[str, list[dict[str, Any]]]:
     """NFC-normalize text and remap ColorSpan code-point offsets onto the normalized string."""
     nfc_text, norm_spans = normalize_text_and_spans(text, list(styles))
@@ -747,9 +812,12 @@ def export_html_reader(
             image_entries.append((f"images/{page.id}.jpg", buf.getvalue()))
 
         script_profile = project.manifest.script_profile
+        inline_before_line, inline_sep_ids = _compute_inline_separators(page)
         lines_payload: list[dict[str, Any]] = []
         for reg in sorted(page.regions, key=lambda r: r.reading_order):
             if reg.region_type == "separator" and not any(ln.text.strip() for ln in reg.lines):
+                if reg.id in inline_sep_ids:
+                    continue
                 lines_payload.append(
                     {
                         "id": f"sep_{reg.id}",
@@ -764,6 +832,19 @@ def export_html_reader(
                 )
                 continue
             for ln in sorted(reg.lines, key=lambda item: item.reading_order):
+                for sep_reg in inline_before_line.get(ln.id, ()):
+                    lines_payload.append(
+                        {
+                            "id": f"sep_{sep_reg.id}",
+                            "region_id": sep_reg.id,
+                            "region_type": "separator",
+                            "reading_order": ln.reading_order,
+                            "text": "",
+                            "polygon": [],
+                            "styles": [],
+                            "status": "ok",
+                        }
+                    )
                 total_lines += 1
                 filtered_styles = filter_spans_for_profile(ln.styles, script_profile)
                 nfc_text, styles_payload = _normalize_line_with_styles(ln.text, filtered_styles)
