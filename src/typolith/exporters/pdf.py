@@ -450,6 +450,9 @@ def export_searchable_pdf(
         preferred=font_path,
         script_profile=script_profile,
     )
+    open_fonts = [fp for fp in font_paths if not _is_proprietary_system_font(fp)]
+    if open_fonts:
+        font_paths = open_fonts
     cmaps = [_load_font_cmap(fp) for fp in font_paths]
     routed_chunks: list[list[str]] = [[] for _ in font_paths]
     if font_paths:
@@ -690,7 +693,7 @@ def _split_line_runs(
 
 
 def _clamp_fontsize(val: float) -> float:
-    return max(6.0, min(72.0, val))
+    return max(2.0, min(72.0, val))
 
 
 def _region_base_fontsize(
@@ -878,6 +881,9 @@ def export_reprint_pdf(
         preferred=font_path,
         script_profile=script_profile,
     )
+    open_fonts = [fp for fp in font_paths if not _is_proprietary_system_font(fp)]
+    if open_fonts:
+        font_paths = open_fonts
     cmaps = [_load_font_cmap(fp) for fp in font_paths]
     slavonic_slot_idx = next((i for i, fp in enumerate(font_paths) if _is_slavonic_font(fp)), None)
     use_vector_lozenge = "\u25ca" in all_text and not any(
@@ -1036,10 +1042,10 @@ def export_reprint_pdf(
                 is_flexible = reg.region_type in {"heading", "drop-capital"}
                 if not is_flexible and page_body_fs is not None and page_body_h is not None:
                     if reg.region_type in {"footnote", "marginalia"}:
-                        min_fs, max_fs = max(6.0, 0.72 * page_body_fs), min(72.0, 1.05 * page_body_fs)
+                        min_fs, max_fs = max(2.0, 0.72 * page_body_fs), min(72.0, 1.05 * page_body_fs)
                         min_h, max_h = 0.72 * page_body_h, 1.05 * page_body_h
                     else:
-                        min_fs, max_fs = max(6.0, 0.82 * page_body_fs), min(72.0, 1.18 * page_body_fs)
+                        min_fs, max_fs = max(2.0, 0.82 * page_body_fs), min(72.0, 1.18 * page_body_fs)
                         min_h, max_h = 0.82 * page_body_h, 1.18 * page_body_h
                     region_fs = max(min_fs, min(max_fs, region_fs))
                     median_h = max(min_h, min(max_h, median_h))
@@ -1062,6 +1068,8 @@ def export_reprint_pdf(
                     else:
                         clamped_h = max(median_h * 0.88, min(median_h * 1.14, box_h))
                         fs = _clamp_fontsize(clamped_h * factor * scale)
+                        if page_body_fs is not None:
+                            fs = max(min_fs, min(max_fs, fs))
 
                     base_y = _baseline_y(line, y0, y1)
                     target_w = max(8.0, float(x1 - x0) * scale)
@@ -1072,7 +1080,7 @@ def export_reprint_pdf(
                     primary_fobj = slot_fonts[0][2] if slot_fonts else None
                     natural_w = 0.0
                     for run_txt, run_color, is_bold, is_italic, is_spaced, is_superscript, is_cs in runs:
-                        run_fs = max(4.5, fs * 0.72) if is_superscript else fs
+                        run_fs = max(1.8, fs * 0.72) if is_superscript else fs
                         tok_list: list[tuple[str, int, bool]] = []
                         for tok in _TOKEN_WS_RE.findall(run_txt):
                             if tok.isspace() or not slot_fonts:
@@ -1122,11 +1130,11 @@ def export_reprint_pdf(
                         if ratio >= 0.70:
                             sx = ratio
                         else:
-                            min_readable_fs = max(6.5, fs * 0.72)
+                            min_readable_fs = max(2.0, fs * 0.72)
                             active_fs = max(min_readable_fs, fs * (ratio / 0.70))
                             new_w = 0.0
                             for _rt, _rc, _bd, _it, is_spc, is_sup, tok_list in tokenized_runs:
-                                run_active_fs = max(4.5, active_fs * 0.72) if is_sup else active_fs
+                                run_active_fs = max(1.8, active_fs * 0.72) if is_sup else active_fs
                                 for tok, slot_idx, use_it in tok_list:
                                     if slot_idx == -1:
                                         new_w += _measure_token_with_spacing(tok, None, run_active_fs, False)
@@ -1140,7 +1148,12 @@ def export_reprint_pdf(
                                         font_paths, slot_idx, prefer_primary_clusters
                                     )
                                     new_w += _measure_token_with_spacing(tok, fobj, s_fs, is_spc)
-                            sx = max(0.55, min(1.0, target_w / max(1.0, new_w)))
+                            raw_sx = target_w / max(1.0, new_w)
+                            if raw_sx < 0.60:
+                                active_fs = max(1.8, active_fs * (raw_sx / 0.65))
+                                sx = 0.65
+                            else:
+                                sx = min(1.0, raw_sx)
                     elif (
                         reg.region_type in {"paragraph", "footnote", "marginalia"}
                         and idx < last_non_empty_idx
@@ -1164,6 +1177,8 @@ def export_reprint_pdf(
                             "active_fs": active_fs,
                             "sx": sx,
                             "extra_gap": extra_gap,
+                            "target_w": target_w,
+                            "natural_w_per_pt": natural_w / max(1e-6, fs),
                             "tokenized_runs": tokenized_runs,
                         }
                     )
@@ -1190,12 +1205,29 @@ def export_reprint_pdf(
                     fs_i = float(rec_i["active_fs"])
                     fs_j = float(rec_j["active_fs"])
                     if dy_pt < max(fs_i, fs_j) * 1.05:
-                        cap_fs = max(5.5, dy_pt / 1.08)
+                        cap_fs = max(1.8, dy_pt / 1.12)
                         if fs_i > cap_fs:
                             rec_i["active_fs"] = cap_fs
                         if fs_j > cap_fs * 1.15:
-                            rec_j["active_fs"] = max(5.5, min(fs_j, cap_fs * 1.05))
+                            rec_j["active_fs"] = max(1.8, min(fs_j, cap_fs * 1.02))
                     break
+
+            for rec in prepared_lines:
+                fs_orig = float(rec["fs"])
+                act_fs = float(rec["active_fs"])
+                if act_fs < fs_orig - 1e-4:
+                    eff_w = float(rec["natural_w_per_pt"]) * act_fs
+                    tw = float(rec["target_w"])
+                    rec["extra_gap"] = 0.0
+                    if eff_w > tw * 1.01 and eff_w > 0.0:
+                        raw_sx = tw / max(1.0, eff_w)
+                        if raw_sx < 0.60:
+                            rec["active_fs"] = max(1.8, act_fs * (raw_sx / 0.65))
+                            rec["sx"] = 0.65
+                        else:
+                            rec["sx"] = min(1.0, raw_sx)
+                    else:
+                        rec["sx"] = 1.0
 
             segments_for_page: list[str] = []
             for rec in prepared_lines:
@@ -1207,7 +1239,7 @@ def export_reprint_pdf(
                 tokenized_runs = rec["tokenized_runs"]  # type: ignore[assignment]
                 exported_lines += 1
                 for _run_txt, run_color, is_bold, is_italic, is_spaced, is_superscript, tok_list in tokenized_runs:
-                    draw_fs = max(4.5, active_fs * 0.72) if is_superscript else active_fs
+                    draw_fs = max(1.8, active_fs * 0.72) if is_superscript else active_fs
                     draw_y = (pdf_y - 0.30 * active_fs) if is_superscript else pdf_y
                     for tok, slot_idx, use_it in tok_list:
                         if slot_idx == -1 and tok == "\u25ca":

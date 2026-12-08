@@ -190,3 +190,87 @@ def test_docx_noto_serif_epub_polytonic_html_fold_and_cli_missing_page(tmp_path:
     )
     assert proc.returncode == 1
     assert "Error:" in proc.stderr
+
+
+def test_searchable_pdf_no_proprietary_font_and_reprint_low_dpi_two_column_no_collisions(
+    tmp_path: Path,
+) -> None:
+    proj = TypolithProject.create_project(
+        tmp_path / "lowdpi_pdf",
+        name="Low DPI 2Col",
+        script_profile="belarusian-hist",
+    )
+    img_p = tmp_path / "p1.png"
+    Image.new("RGB", (770, 1088), (255, 255, 255)).save(img_p)
+    proj.import_source(img_p)
+
+    pg = proj.get_page("p0001")
+    left_lines = [
+        TextLine(
+            id=f"l_L{i}",
+            reading_order=i,
+            baseline=[(65, 190 + i * 14), (370, 190 + i * 14)],
+            polygon=[(65, 174 + i * 14), (370, 174 + i * 14), (370, 194 + i * 14), (65, 194 + i * 14)],
+            text="СОНІЕ, я, с. ср. ◊ Сонъ, сновидѣніе, весьма длинная строка словаря для проверки",
+            conf=0.98,
+            status="verified",
+        )
+        for i in range(6)
+    ]
+    right_lines = [
+        TextLine(
+            id=f"l_R{i}",
+            reading_order=i,
+            baseline=[(395, 190 + i * 14), (710, 190 + i * 14)],
+            polygon=[(395, 174 + i * 14), (710, 174 + i * 14), (710, 194 + i * 14), (395, 194 + i * 14)],
+            text="СООБРАЖАТЬ, жаю, жаетъ, сообразиться съ кемъ либо въ делахъ правыхъ",
+            conf=0.98,
+            status="verified",
+        )
+        for i in range(6)
+    ]
+    pg.regions = [
+        TextRegion(
+            id="r_left",
+            reading_order=0,
+            region_type="paragraph",
+            polygon=[(65, 170), (375, 170), (375, 290), (65, 290)],
+            lines=left_lines,
+        ),
+        TextRegion(
+            id="r_right",
+            reading_order=1,
+            region_type="paragraph",
+            polygon=[(395, 170), (715, 170), (715, 290), (395, 290)],
+            lines=right_lines,
+        ),
+    ]
+    proj.save_page(pg)
+
+    out_searchable = tmp_path / "searchable.pdf"
+    export_project(proj, "pdf", out_searchable, dpi=300)
+    s_doc = pymupdf.open(out_searchable)
+    s_fonts = [f[3] for p in s_doc for f in p.get_fonts()]
+    assert not any("TimesNewRoman" in fn or "Times New Roman" in fn for fn in s_fonts), s_fonts
+    assert "◊" in s_doc[0].get_text("text")
+    s_doc.close()
+
+    out_reprint = tmp_path / "reprint_2col.pdf"
+    export_project(proj, "reprint-pdf", out_reprint, dpi=300)
+    r_doc = pymupdf.open(out_reprint)
+    pdf_w = r_doc[0].rect.width
+    spans = [
+        sp
+        for blk in r_doc[0].get_text("dict").get("blocks", [])
+        for ln in blk.get("lines", [])
+        for sp in ln.get("spans", [])
+        if sp.get("text", "").strip()
+    ]
+    left_spans = [sp for sp in spans if "СОНІЕ" in sp["text"] or "проверки" in sp["text"] or sp["bbox"][0] < pdf_w * 0.45]
+    assert left_spans
+    assert all(sp["bbox"][2] <= pdf_w * 0.52 for sp in left_spans), [sp["bbox"] for sp in left_spans]
+    # Consecutive lines in left column must not collide vertically
+    left_by_y = sorted({round(sp["bbox"][1], 2): sp["bbox"] for sp in left_spans}.items())
+    for (_, b1), (_, b2) in zip(left_by_y, left_by_y[1:]):
+        assert b1[3] <= b2[1] + 0.6, (b1, b2)
+    r_doc.close()
