@@ -55,6 +55,10 @@ interface LineStripEditorProps {
     reviewSpans?: ReviewSpan[]
   ) => Promise<void>;
   onRevertLexicalEdit?: (lineId: string, editIndex?: number) => Promise<void>;
+  onResolveReviewWordAcrossBook?: (
+    targetWord: string,
+    replacement: string | null
+  ) => Promise<void>;
   onConfirmAndAdvance: (
     lineId: string,
     text: string,
@@ -88,6 +92,7 @@ export function LineStripEditor({
   onToggleShowMinorReviews,
   onSave,
   onRevertLexicalEdit,
+  onResolveReviewWordAcrossBook,
   onConfirmAndAdvance,
   onPrevLine,
   onNextLine,
@@ -269,6 +274,20 @@ export function LineStripEditor({
       }
     },
     [line, draft, draftStyles, draftReviewSpans, draftStatus, onSave]
+  );
+
+  const applyReviewAcrossBook = useCallback(
+    async (word: string, replacement: string | null) => {
+      if (!onResolveReviewWordAcrossBook || !word.trim()) return;
+      setSaving(true);
+      setActiveReview(null);
+      try {
+        await onResolveReviewWordAcrossBook(word, replacement);
+      } finally {
+        setSaving(false);
+      }
+    },
+    [onResolveReviewWordAcrossBook]
   );
 
   useEffect(() => {
@@ -796,22 +815,34 @@ export function LineStripEditor({
           {activeSpan.candidates && activeSpan.candidates.length > 0 ? (
             <div className="review-popover-cands">
               {activeSpan.candidates.map((cand) => (
-                <button
-                  key={cand}
-                  type="button"
-                  disabled={saving}
-                  className="review-cand-btn"
-                  title={t.reviewApplyCandidateTitle}
-                  onClick={() => void applyReviewCandidate(activeReview.idx, cand)}
-                >
-                  {cand}
-                </button>
+                <span key={cand} className="review-cand-group">
+                  <button
+                    type="button"
+                    disabled={saving}
+                    className="review-cand-btn"
+                    title={t.reviewApplyCandidateTitle}
+                    onClick={() => void applyReviewCandidate(activeReview.idx, cand)}
+                  >
+                    {cand}
+                  </button>
+                  {onResolveReviewWordAcrossBook && activeWord && (
+                    <button
+                      type="button"
+                      disabled={saving}
+                      className="review-book-btn"
+                      title={t.reviewApplyAllBookTitle}
+                      onClick={() => void applyReviewAcrossBook(activeWord, cand)}
+                    >
+                      {t.reviewApplyAllBookShort}
+                    </button>
+                  )}
+                </span>
               ))}
             </div>
           ) : (
             <span className="review-popover-head">{t.reviewNoCandidates}</span>
           )}
-          <div>
+          <div className="review-popover-actions">
             <button
               type="button"
               disabled={saving}
@@ -822,6 +853,18 @@ export function LineStripEditor({
               <Check size={12} />
               <span>{t.reviewKeepAsIs}</span>
             </button>
+            {onResolveReviewWordAcrossBook && activeWord && (
+              <button
+                type="button"
+                disabled={saving}
+                className="review-dismiss-btn"
+                title={t.reviewKeepAllBookTitle}
+                onClick={() => void applyReviewAcrossBook(activeWord, null)}
+              >
+                <CheckCircle2 size={12} />
+                <span>{t.reviewKeepAllBook}</span>
+              </button>
+            )}
           </div>
         </div>
       )}

@@ -3021,6 +3021,35 @@ button:disabled {
   gap: 5px;
 }
 
+.review-cand-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+}
+
+.review-book-btn {
+  border: 1px dashed var(--border-strong);
+  background: transparent;
+  color: var(--ink-secondary);
+  border-radius: 5px;
+  padding: 2px 5px;
+  font-size: 11px;
+  cursor: pointer;
+  transition: background 110ms ease, border-color 110ms ease, color 110ms ease;
+}
+
+.review-book-btn:hover:not(:disabled) {
+  border-color: var(--accent);
+  color: var(--ink-primary);
+  background: var(--surface-hover);
+}
+
+.review-popover-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
 .review-badge {
   display: inline-flex;
   align-items: center;

@@ -423,6 +423,13 @@ class BookLmTrainRequest(BaseModel):
     force: bool = False
 
 
+class ResolveReviewWordBookRequest(BaseModel):
+    target_word: str = Field(..., min_length=1)
+    replacement: str | None = None
+    include_minor: bool = True
+    case_sensitive: bool = True
+
+
 class BookLmToggleRequest(BaseModel):
     enabled: bool
 
@@ -1461,6 +1468,19 @@ def create_app(
             )
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=_exc_message(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=_exc_message(exc)) from exc
+
+    @app.post("/api/project/review-spans/resolve-book")
+    def resolve_review_word_book_endpoint(body: ResolveReviewWordBookRequest) -> dict:
+        proj = _project()
+        try:
+            return proj.resolve_review_word_across_book(
+                target_word=body.target_word,
+                replacement=body.replacement,
+                include_minor=body.include_minor,
+                case_sensitive=body.case_sensitive,
+            )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=_exc_message(exc)) from exc
 

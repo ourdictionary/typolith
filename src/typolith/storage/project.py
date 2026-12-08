@@ -32,6 +32,7 @@ from typolith.ir.models import (
     Point,
     ProjectManifest,
     RegionType,
+    ReviewSpan,
     TextLine,
     TextRegion,
 )
@@ -139,6 +140,52 @@ def _accepts_kwarg(fn: Any, kwarg: str) -> bool:
     except (TypeError, ValueError):
         return False
     return any(p.name == kwarg or p.kind == inspect.Parameter.VAR_KEYWORD for p in params)
+
+
+def _base_letter_count(word: str) -> int:
+    """Count Unicode base letters (excluding combining marks) in a word."""
+    return sum(
+        1
+        for ch in unicodedata.normalize("NFD", word)
+        if unicodedata.category(ch).startswith("L")
+    )
+
+
+def _shift_spans_after_replace(
+    styles: list[ColorSpan],
+    review_spans: list[ReviewSpan],
+    *,
+    start: int,
+    end: int,
+    replacement_len: int,
+    drop_span_idx: int,
+) -> tuple[list[ColorSpan], list[ReviewSpan]]:
+    """Shift style and review spans after replacing text[start:end]."""
+    delta = replacement_len - (end - start)
+    next_styles: list[ColorSpan] = []
+    for s in styles:
+        s_end = s.offset + s.length
+        if s.offset >= end:
+            next_styles.append(s.model_copy(update={"offset": s.offset + delta}))
+        elif s_end <= start:
+            next_styles.append(s.model_copy())
+        else:
+            new_len = max(0, s.length + delta)
+            if new_len > 0:
+                next_styles.append(s.model_copy(update={"length": new_len}))
+
+    next_reviews: list[ReviewSpan] = []
+    for idx, r in enumerate(review_spans):
+        if idx == drop_span_idx:
+            continue
+        r_end = r.offset + r.length
+        if r.offset < end and r_end > start:
+            continue
+        if r.offset >= end:
+            next_reviews.append(r.model_copy(update={"offset": r.offset + delta}))
+        else:
+            next_reviews.append(r.model_copy())
+    return next_styles, next_reviews
 
 
 def parse_page_range(spec: str, total_pages: int) -> list[int]:
@@ -1883,6 +1930,10 @@ class TypolithProject:
                 reg.lines = new_reg_lines
             self._commit_ocr_result(pg, xml_mtime_before, snapshot)
 
+        autoclear = self.autoclear_book_review_spans(page_ids=target_ids)
+        lines_resolved += autoclear["lines_autocleared"]
+        still_flagged = max(0, still_flagged - autoclear["lines_autocleared"])
+
         return {
             "pass1_pages": pass1_pages,
             "pass1_lines": pass1_lines,
@@ -1891,7 +1942,218 @@ class TypolithProject:
             "pass2_lines_refined": pass2_lines_refined,
             "lines_resolved": lines_resolved,
             "still_flagged": still_flagged,
+            "review_spans_autocleared": autoclear["review_spans_autocleared"],
+            "lines_autocleared": autoclear["lines_autocleared"],
             "elapsed_s": round(time.monotonic() - t0, 3),
+        }
+
+    @_locked
+    def autoclear_book_review_spans(
+        self,
+        page_ids: list[str] | None = None,
+        *,
+        min_verified_count: int = 2,
+        min_ok_count: int = 12,
+        max_verified_letter_risk: float = 0.35,
+        max_ok_stratum_a_risk: float = 0.45,
+    ) -> dict[str, int]:
+        """Auto-clear low-risk repeated review highlights matching confirmed words in the book."""
+        from typolith.engines.decoder import compute_structural_penalty
+        from typolith.engines.lex_checker import _WORD_SPAN_RE
+
+        verified_counts: Counter[str] = Counter()
+        ok_counts: Counter[str] = Counter()
+
+        for pid in self.manifest.pages:
+            try:
+                pg = self.get_page(pid)
+            except FileNotFoundError:
+                continue
+            for reg in pg.regions:
+                for ln in reg.lines:
+                    txt = unicodedata.normalize("NFC", ln.text or "")
+                    if not txt:
+                        continue
+                    is_verified = ln.status == "verified"
+                    is_conf_ok = ln.status == "ok" and (
+                        ln.conf is None or float(ln.conf) >= 0.90
+                    )
+                    if not (is_verified or is_conf_ok):
+                        continue
+                    flagged_intervals = [
+                        (sp.offset, sp.offset + sp.length) for sp in ln.review_spans
+                    ]
+                    for m in _WORD_SPAN_RE.finditer(txt):
+                        w = m.group(0)
+                        if _base_letter_count(w) < 3 or compute_structural_penalty(w) > 0.0:
+                            continue
+                        key = w.strip().casefold()
+                        if is_verified:
+                            verified_counts[key] += 1
+                        else:
+                            w_start, w_end = m.start(), m.end()
+                            if any(
+                                fs < w_end and fe > w_start for fs, fe in flagged_intervals
+                            ):
+                                continue
+                            ok_counts[key] += 1
+
+        target_ids = list(page_ids) if page_ids is not None else list(self.manifest.pages)
+        pages_updated = 0
+        lines_autocleared = 0
+        review_spans_autocleared = 0
+
+        for pid in target_ids:
+            pg = self.get_page(pid)
+            page_dirty = False
+            for reg in pg.regions:
+                for ln in reg.lines:
+                    if ln.status == "verified" or not ln.review_spans:
+                        continue
+                    txt = unicodedata.normalize("NFC", ln.text or "")
+                    kept: list[ReviewSpan] = []
+                    for sp in ln.review_spans:
+                        if (
+                            sp.offset < 0
+                            or sp.length <= 0
+                            or sp.offset + sp.length > len(txt)
+                        ):
+                            kept.append(sp)
+                            continue
+                        word_slice = txt[sp.offset : sp.offset + sp.length]
+                        if (
+                            _base_letter_count(word_slice) < 3
+                            or compute_structural_penalty(word_slice) > 0.0
+                        ):
+                            kept.append(sp)
+                            continue
+                        key = word_slice.strip().casefold()
+                        v_cnt = verified_counts[key]
+                        ok_cnt = ok_counts[key]
+                        has_cands = bool(sp.candidates)
+                        clear_by_verified = (v_cnt >= min_verified_count) and (
+                            sp.severity == "minor"
+                            or (float(sp.risk) <= max_verified_letter_risk and not has_cands)
+                        )
+                        clear_by_ok = (ok_cnt >= min_ok_count) and (
+                            sp.severity == "minor"
+                            or (
+                                sp.stratum == "A"
+                                and float(sp.risk) <= max_ok_stratum_a_risk
+                                and not has_cands
+                            )
+                        )
+                        if clear_by_verified or clear_by_ok:
+                            review_spans_autocleared += 1
+                        else:
+                            kept.append(sp)
+                    if len(kept) != len(ln.review_spans):
+                        ln.review_spans = kept
+                        if not kept and ln.status in ("low_conf", "disagree"):
+                            ln.status = "ok"
+                            lines_autocleared += 1
+                        page_dirty = True
+            if page_dirty:
+                self.save_page(pg)
+                pages_updated += 1
+
+        return {
+            "pages_updated": pages_updated,
+            "lines_autocleared": lines_autocleared,
+            "review_spans_autocleared": review_spans_autocleared,
+        }
+
+    @_locked
+    def resolve_review_word_across_book(
+        self,
+        target_word: str,
+        replacement: str | None = None,
+        *,
+        include_minor: bool = True,
+        case_sensitive: bool = True,
+    ) -> dict[str, Any]:
+        """Dismiss or replace all matching highlighted review spans for a word across the book."""
+        norm_target = unicodedata.normalize("NFC", str(target_word or "")).strip()
+        if not norm_target:
+            raise ValueError("target_word must not be empty")
+        norm_repl: str | None = None
+        if replacement is not None:
+            norm_repl = unicodedata.normalize("NFC", str(replacement))
+            if not norm_repl.strip():
+                raise ValueError("replacement must not be empty")
+
+        pages_updated = 0
+        lines_updated = 0
+        spans_resolved = 0
+
+        for pid in self.manifest.pages:
+            pg = self.get_page(pid)
+            page_dirty = False
+            for reg in pg.regions:
+                for ln in reg.lines:
+                    if ln.status == "verified" or not ln.review_spans:
+                        continue
+                    cur_text = unicodedata.normalize("NFC", ln.text or "")
+                    cur_styles = list(ln.styles)
+                    cur_spans = list(ln.review_spans)
+                    matched_indices: list[tuple[int, int]] = []
+                    for idx, sp in enumerate(cur_spans):
+                        if (
+                            sp.offset < 0
+                            or sp.length <= 0
+                            or sp.offset + sp.length > len(cur_text)
+                        ):
+                            continue
+                        if not include_minor and sp.severity != "letter":
+                            continue
+                        slice_w = cur_text[sp.offset : sp.offset + sp.length]
+                        matches = (
+                            slice_w == norm_target
+                            if case_sensitive
+                            else slice_w.casefold() == norm_target.casefold()
+                        )
+                        if matches:
+                            matched_indices.append((sp.offset, idx))
+                    if not matched_indices:
+                        continue
+                    for _, idx in sorted(matched_indices, key=lambda item: item[0], reverse=True):
+                        if idx >= len(cur_spans):
+                            continue
+                        sp = cur_spans[idx]
+                        start = sp.offset
+                        end = sp.offset + sp.length
+                        if norm_repl is None:
+                            cur_spans = [r for j, r in enumerate(cur_spans) if j != idx]
+                        else:
+                            cur_text = cur_text[:start] + norm_repl + cur_text[end:]
+                            cur_styles, cur_spans = _shift_spans_after_replace(
+                                cur_styles,
+                                cur_spans,
+                                start=start,
+                                end=end,
+                                replacement_len=len(norm_repl),
+                                drop_span_idx=idx,
+                            )
+                        spans_resolved += 1
+
+                    ln.text = unicodedata.normalize("NFC", cur_text)
+                    ln.styles = cur_styles
+                    ln.review_spans = cur_spans
+                    if not cur_spans and ln.status in ("low_conf", "disagree"):
+                        ln.status = "ok"
+                    lines_updated += 1
+                    page_dirty = True
+            if page_dirty:
+                self.save_page(pg)
+                pages_updated += 1
+
+        return {
+            "target_word": norm_target,
+            "replacement": norm_repl,
+            "pages_updated": pages_updated,
+            "lines_updated": lines_updated,
+            "spans_resolved": spans_resolved,
+            "stats": self.index.get_stats(),
         }
 
     def export_dual_layer_text(self, *, pack_dir: Path | None = None) -> dict[str, Any]:

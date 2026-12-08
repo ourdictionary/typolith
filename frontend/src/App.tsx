@@ -616,6 +616,43 @@ export default function App() {
     [activePageId, lang, loadOverview]
   );
 
+  const handleResolveReviewWordAcrossBook = useCallback(
+    async (targetWord: string, replacement: string | null) => {
+      if (!targetWord.trim()) return;
+      try {
+        const res = await fetch(apiUrl("/api/project/review-spans/resolve-book"), {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            target_word: targetWord,
+            replacement,
+          }),
+        });
+        if (!res.ok) {
+          throw await extractApiError(res, lang, "saveLine");
+        }
+        const data = (await res.json()) as {
+          spans_resolved: number;
+          pages_updated: number;
+        };
+        await loadOverview();
+        if (activePageId) {
+          const pageRes = await fetch(apiUrl(`/api/pages/${encodeURIComponent(activePageId)}`));
+          if (pageRes.ok) {
+            const updatedPage = (await pageRes.json()) as Page;
+            setActivePage(updatedPage);
+          }
+        }
+        showNotice(
+          `${t.reviewBookResolvedNotice}: ${data.spans_resolved} (${data.pages_updated} ${t.pagesCount})`
+        );
+      } catch (err) {
+        setError(formatUserError(err, lang, "saveLine"));
+      }
+    },
+    [activePageId, lang, loadOverview, showNotice, t.pagesCount, t.reviewBookResolvedNotice]
+  );
+
   const handleConfirmAndAdvance = useCallback(
     async (lineId: string, text: string, styles?: ColorSpan[]) => {
       if (!activePageId) return;
@@ -2577,6 +2614,7 @@ export default function App() {
             onToggleShowMinorReviews={() => setShowMinorReviews((v) => !v)}
             onSave={handleSaveLine}
             onRevertLexicalEdit={handleRevertLexicalEdit}
+            onResolveReviewWordAcrossBook={handleResolveReviewWordAcrossBook}
             onConfirmAndAdvance={handleConfirmAndAdvance}
             onPrevLine={handlePrevLine}
             onNextLine={handleNextLine}
