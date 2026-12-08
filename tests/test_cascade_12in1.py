@@ -5,6 +5,7 @@ from __future__ import annotations
 import io
 import json
 from pathlib import Path
+from typing import Any
 
 import httpx
 import numpy as np
@@ -23,6 +24,7 @@ from typolith.engines.cascade_12in1 import (
     encode_text_for_alphabet,
     extract_center_span,
     generate_micro_tta_views,
+    normalize_profile_script_homoglyphs,
     recrop_word_window,
     run_book_retro_pass,
     score_arbiter_candidates,
@@ -1090,6 +1092,174 @@ def test_score_arbiter_candidates_uses_doc_prior_tie_breaker() -> None:
         doc_prior=_FakeDocPrior(),
     )
     assert winner == "благодати"
+
+
+def test_decode_ctc_word_metrics_vectorized_tie_guard_and_blank_amb() -> None:
+    alphabet = ["", "а", "б"]
+    # Step 0: 'а' peak; Step 1: transition blank next to 'а' (suppressed -> 0.0);
+    # Step 2: uncertain blank with competitor 'б' isolated by Step 3 confident blank -> amb > 0.3;
+    # Step 4: 'б' peak.
+    logits = np.array(
+        [
+            [-4.0, 5.0, -4.0],   # 0: 'а' peak
+            [1.0, 0.8, -5.0],    # 1: blank adjacent to 'а' -> transition suppressed (amb=0.0)
+            [0.4, -5.0, 0.3],    # 2: interior uncertain blank (adj=0,0, top2='б') -> amb > 0.3
+            [5.0, -5.0, -5.0],   # 3: confident blank separator
+            [-4.0, -4.0, 6.0],   # 4: 'б' peak
+        ],
+        dtype=np.float32,
+    )
+    dec = decode_ctc_word_metrics(logits, alphabet, blank_index=0, normalize_unicode="NFC", with_beam=False)
+    assert dec["text"] == "аб"
+    assert len(dec["char_confs"]) == 2
+    assert len(dec["char_margins"]) == 2
+    assert dec["char_frame_ranges"] == [(0, 0), (4, 4)]
+    assert dec["blank_amb_frames"][1] == pytest.approx(0.0)
+    assert dec["blank_amb_frames"][2] > 0.3
+
+
+def test_normalize_profile_script_homoglyphs_belarusian_hist() -> None:
+    src = "Киев, 187I, Жураўскі А. I., Вастокава, I. І. Сразнеўскага, XIX ст., Том I., I. Jan"
+    fixed = normalize_profile_script_homoglyphs(src, "belarusian-hist")
+    assert fixed == "Киев, 1871, Жураўскі А. І., Вастокава, І. І. Сразнеўскага, XIX ст., Том I., I. Jan"
+    assert len(fixed) == len(src)
+    # Other profiles remain untouched
+    assert normalize_profile_script_homoglyphs(src, "cu-synodal") == src
+    assert normalize_profile_script_homoglyphs(src, None) == src
+
+
+def test_int8_engine_skips_auto_coreml(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from typolith.engines import optical as opt_mod
+
+    fp32_path = tmp_path / "m.onnx"
+    int8_path = tmp_path / "m.int8.onnx"
+    fp32_path.write_bytes(b"0" * 1_500_000)
+    int8_path.write_bytes(b"0" * 800_000)
+    meta_path = tmp_path / "m.typolith-model.json"
+    meta_path.write_text(
+        json.dumps(
+            {
+                "model_id": "test_int8",
+                "alphabet": ["", "а", " "],
+                "prefer_coreml": True,
+                "auto_int8_cpu": True,
+                "int8_model": "m.int8.onnx",
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    class _FakeIO:
+        def __init__(self, name: str, shape: list[Any] | None = None) -> None:
+            self.name = name
+            self.shape = shape or ["N", 1, 48, "W"]
+
+    class _FakeSess:
+        def get_inputs(self):
+            return [_FakeIO("input")]
+
+        def get_outputs(self):
+            return [_FakeIO("logits")]
+
+    monkeypatch.setattr("onnxruntime.get_available_providers", lambda: ["CoreMLExecutionProvider", "CPUExecutionProvider"])
+    monkeypatch.setattr("onnxruntime.InferenceSession", lambda *a, **kw: _FakeSess())
+    monkeypatch.setattr(opt_mod.sys, "platform", "darwin")
+    monkeypatch.delenv("TYPOLITH_ONNX_USE_COREML", raising=False)
+    monkeypatch.delenv("TYPOLITH_ONNX_PRECISION", raising=False)
+    opt_mod.clear_optical_session_cache()
+
+    eng_auto = OnnxCtcOpticalEngine(fp32_path, meta_path, power_mode="normal")
+    assert eng_auto.precision == "int8"
+    assert eng_auto._coreml_enabled is False
+
+    monkeypatch.setenv("TYPOLITH_ONNX_USE_COREML", "1")
+    eng_forced = OnnxCtcOpticalEngine(fp32_path, meta_path, power_mode="normal")
+    assert eng_forced._coreml_enabled is True
+
+
+def test_recognize_lines_12in1_normal_matches_quiet_parity(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    dummy = tmp_path / "tea.onnx"
+    dummy.write_bytes(b"stub")
+    alphabet = ["", "а", "б", "в", "г", " "]
+    meta_path = tmp_path / "tea.typolith-model.json"
+    meta_path.write_text(
+        json.dumps(
+            {
+                "model_id": "tea_par",
+                "alphabet": alphabet,
+                "input_height": 32,
+                "channels": 3,
+                "pad_x": 4,
+                "width_multiple": 4,
+                "prefer_coreml": False,
+                "script_profile": "belarusian-hist",
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    class _DummyIO:
+        def __init__(self, name: str, shape: list[Any] | None = None) -> None:
+            self.name = name
+            self.shape = shape or ["N", 3, 32, "W"]
+
+    class _FakeSession:
+        def get_inputs(self):
+            return [_DummyIO("input")]
+
+        def get_outputs(self):
+            return [_DummyIO("logits")]
+
+    monkeypatch.setattr("onnxruntime.InferenceSession", lambda *a, **kw: _FakeSession())
+    monkeypatch.setattr("typolith.engines.optical.resolve_char_lm_path", lambda *a, **kw: None)
+
+    words = ["а", "б", "в", "г", "а", "б"]
+    t_tot = 72
+    stu_logits = np.full((t_tot, len(alphabet)), -6.0, dtype=np.float32)
+    skep_logits = np.full((t_tot, len(alphabet)), -6.0, dtype=np.float32)
+    for wi, w in enumerate(words):
+        t0 = wi * 12 + 2
+        idx_c = alphabet.index(w)
+        stu_logits[t0, idx_c] = 4.0
+        # Force adjacent disagreement on words 1 and 2, plus word 5
+        skep_logits[t0, (idx_c + 1) if wi in (1, 2, 5) else idx_c] = 4.0
+        if wi < len(words) - 1:
+            stu_logits[t0 + 6, alphabet.index(" ")] = 4.0
+            skep_logits[t0 + 6, alphabet.index(" ")] = 4.0
+    for mat in (stu_logits, skep_logits):
+        for t in range(t_tot):
+            if np.max(mat[t, 1:]) < 0:
+                mat[t, 0] = 4.0
+
+    page_path = tmp_path / "p.png"
+    page_img = Image.fromarray(np.full((60, 400, 3), 245, dtype=np.uint8), mode="RGB")
+    page_img.save(page_path)
+    lines = [
+        TextLine(id=f"l{i}", baseline=[(10, 42), (390, 42)], polygon=[(10, 10), (390, 10), (390, 50), (10, 50)])
+        for i in range(4)
+    ]
+
+    results_by_mode = {}
+    stats_by_mode = {}
+    for mode in ("quiet", "normal"):
+        eng_stu = OnnxCtcOpticalEngine(dummy, meta_path, power_mode=mode)
+        eng_skep = OnnxCtcOpticalEngine(dummy, meta_path, power_mode=mode)
+        eng_tea = OnnxCtcOpticalEngine(dummy, meta_path, power_mode=mode)
+        eng_tea._student_engine = eng_stu
+        eng_tea._skeptic_engine = eng_skep
+        monkeypatch.setattr(eng_stu, "_run_outputs", lambda ten: (stu_logits[None, :, :], None))
+        monkeypatch.setattr(eng_skep, "_run_outputs", lambda ten: (skep_logits[None, :, :], None))
+        monkeypatch.setattr(eng_tea, "_run_teacher_with_enc", lambda ten: (stu_logits[None, :, :], None))
+        monkeypatch.setenv("TYPOLITH_DISABLE_MICRO_TTA", "1")
+        out_lns = eng_tea.recognize_lines(page_path, lines, page_image=page_img, restore_scan="off")
+        results_by_mode[mode] = [(ln.id, ln.text, ln.conf, ln.status) for ln in out_lns]
+        stats_by_mode[mode] = dict(eng_tea.last_cascade_stats or {})
+
+    assert results_by_mode["normal"] == results_by_mode["quiet"]
+    assert stats_by_mode["normal"] == stats_by_mode["quiet"]
 
 
 

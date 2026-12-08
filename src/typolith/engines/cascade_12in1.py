@@ -17,6 +17,7 @@ import difflib
 import json
 import math
 import os
+import re
 import unicodedata
 from collections import Counter, defaultdict
 from pathlib import Path
@@ -55,6 +56,21 @@ PRIOR_WEIGHTS_B = np.array([0.22, 0.16, 0.24, 0.14, 0.12, 0.12], dtype=np.float6
 
 def _norm_nfc(text: str) -> str:
     return unicodedata.normalize("NFC", text or "")
+
+
+_RE_DIGIT_LATIN_I = re.compile(r"(?<=\d{2})I(?=$|[^\w])|(?<=\d)I(?=\d)")
+_RE_CYR_INIT_AFTER = re.compile(r"(?<=[А-ЯЁІЎ]\.\s)I(?=\.)")
+_RE_CYR_INIT_BEFORE = re.compile(r"(?<!\w)I(?=\.\s+[А-ЯЁІЎ]\.)")
+
+
+def normalize_profile_script_homoglyphs(text: str, script_profile: str | None) -> str:
+    """Fix unambiguous script-homoglyph confusions scoped to specific historical profiles."""
+    if not text or (script_profile or "").strip().lower() != "belarusian-hist":
+        return text
+    out = _RE_DIGIT_LATIN_I.sub("1", text)
+    out = _RE_CYR_INIT_AFTER.sub("І", out)
+    out = _RE_CYR_INIT_BEFORE.sub("І", out)
+    return out
 
 
 def _norm_align_key(text: str) -> str:
@@ -308,42 +324,56 @@ def decode_ctc_word_metrics(
     probs, log_probs = _to_probs_and_log_probs(arr, temperature=temperature)
     t_len, vocab = probs.shape
     best_idx = np.argmax(probs, axis=-1)
-    top2_idx = np.argpartition(probs, -2, axis=-1)[:, -2] if vocab >= 2 else best_idx
+    if vocab >= 2:
+        top2_idx = np.argpartition(probs, -2, axis=-1)[:, -2]
+        top2_prob = probs[np.arange(t_len), top2_idx]
+    else:
+        top2_idx = best_idx
+        top2_prob = np.zeros(t_len, dtype=np.float32)
 
-    blank_amb_frames: list[float] = []
-    for t in range(t_len):
-        if int(best_idx[t]) != blank_index:
-            blank_amb_frames.append(0.0)
-            continue
-        t2 = int(top2_idx[t])
-        adj_prev = int(best_idx[t - 1]) if t > 0 else blank_index
-        adj_next = int(best_idx[t + 1]) if t + 1 < t_len else blank_index
-        if t2 != blank_index and (t2 == adj_prev or t2 == adj_next):
-            blank_amb_frames.append(0.0)
-        else:
-            blank_amb_frames.append(max(0.0, min(1.0, float(1.0 - probs[t, blank_index]))))
+    blank_amb_arr = np.zeros(t_len, dtype=np.float32)
+    if 0 <= blank_index < vocab:
+        blank_mask = best_idx == blank_index
+        if bool(np.any(blank_mask)):
+            adj_prev = np.empty(t_len, dtype=best_idx.dtype)
+            adj_prev[0] = blank_index
+            if t_len > 1:
+                adj_prev[1:] = best_idx[:-1]
+            adj_next = np.empty(t_len, dtype=best_idx.dtype)
+            adj_next[-1] = blank_index
+            if t_len > 1:
+                adj_next[:-1] = best_idx[1:]
+            trans = (top2_idx != blank_index) & ((top2_idx == adj_prev) | (top2_idx == adj_next))
+            interior = blank_mask & (~trans)
+            if bool(np.any(interior)):
+                blank_amb_arr[interior] = np.clip(1.0 - probs[interior, blank_index], 0.0, 1.0)
+    blank_amb_frames: list[float] = blank_amb_arr.tolist()
 
     raw_chars: list[str] = []
     raw_confs: list[float] = []
     raw_margins: list[float] = []
     raw_frames: list[int] = []
 
-    prev_cls = -1
-    run_cls = blank_index
-    run_start = 0
+    if t_len == 1:
+        changes = np.empty(0, dtype=np.intp)
+    else:
+        changes = np.flatnonzero(best_idx[1:] != best_idx[:-1]) + 1
+    starts = np.concatenate((np.array([0], dtype=np.intp), changes))
+    ends = np.concatenate((changes, np.array([t_len], dtype=np.intp)))
+    n_alpha = len(alphabet)
 
-    def _flush(cls_id: int, t0: int, t1: int) -> None:
-        if cls_id == blank_index or cls_id < 0 or cls_id >= len(alphabet):
-            return
+    for t0_val, t1_val in zip(starts.tolist(), ends.tolist()):
+        cls_id = int(best_idx[t0_val])
+        if cls_id == blank_index or cls_id < 0 or cls_id >= n_alpha:
+            continue
         tok = alphabet[cls_id]
         if not tok:
-            return
-        pk = t0 + int(np.argmax(probs[t0:t1, cls_id]))
+            continue
+        pk = t0_val + int(np.argmax(probs[t0_val:t1_val, cls_id]))
         p1 = float(probs[pk, cls_id])
-        row = probs[pk]
         if vocab >= 2:
-            top2_v = float(np.partition(row, -2)[-2])
-            if abs(top2_v - p1) < 1e-7 and int(np.sum(row >= p1 - 1e-7)) == 1:
+            top2_v = float(top2_prob[pk])
+            if abs(top2_v - p1) < 1e-7 and int(np.sum(probs[pk] >= p1 - 1e-7)) == 1:
                 top2_v = 1e-6
             p2 = max(1e-6, top2_v)
         else:
@@ -354,17 +384,6 @@ def decode_ctc_word_metrics(
             raw_confs.append(p1)
             raw_margins.append(margin)
             raw_frames.append(pk)
-
-    for t in range(t_len):
-        cls_id = int(best_idx[t])
-        if cls_id != prev_cls:
-            if run_cls != blank_index:
-                _flush(run_cls, run_start, t)
-            run_cls = cls_id
-            run_start = t
-            prev_cls = cls_id
-    if run_cls != blank_index:
-        _flush(run_cls, run_start, t_len)
 
     text, char_confs, char_margins, char_frame_ranges = _fold_nfd_clusters_to_nfc(
         raw_chars,
