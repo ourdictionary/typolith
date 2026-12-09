@@ -7,6 +7,7 @@ import {
   Columns2,
   Download,
   GitCompareArrows,
+  Info,
   Plus,
   RefreshCw,
   Search,
@@ -80,7 +81,7 @@ export function StructureModal({
   onSpreadsSplit,
   onClose,
 }: StructureModalProps) {
-  const [tab, setTab] = useState<StructureTab>("alphabet");
+  const [tab, setTab] = useState<StructureTab>("lexicon");
   const [alphabet, setAlphabet] = useState<DictionaryAlphabetProfile>("auto");
   const [showAllHeadwords, setShowAllHeadwords] = useState(false);
   const [auditData, setAuditData] = useState<DictionaryAuditResponse | null>(null);
@@ -650,90 +651,103 @@ export function StructureModal({
 
   return (
     <ModalFrame title={t.structureTitle} subtitle={t.structureSub} onClose={onClose} wide>
-      <div className="struct-tabs" role="tablist">
-        <button
-          type="button"
-          role="tab"
-          aria-selected={tab === "alphabet"}
-          className={tab === "alphabet" ? "filter-pill active" : "filter-pill"}
-          onClick={() => setTab("alphabet")}
-        >
-          <BookA size={14} />
-          <span>{t.structTabAlphabet}</span>
-        </button>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={tab === "entries"}
-          className={tab === "entries" ? "filter-pill active" : "filter-pill"}
-          onClick={() => setTab("entries")}
-        >
-          <BookOpen size={14} />
-          <span>{t.structTabEntries}</span>
-        </button>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={tab === "dehyphen"}
-          className={tab === "dehyphen" ? "filter-pill active" : "filter-pill"}
-          onClick={() => setTab("dehyphen")}
-        >
-          <WrapText size={14} />
-          <span>{t.structTabDehyphen}</span>
-        </button>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={tab === "styles"}
-          className={tab === "styles" ? "filter-pill active" : "filter-pill"}
-          onClick={() => setTab("styles")}
-        >
-          <Sparkles size={14} />
-          <span>{t.structTabStyles}</span>
-        </button>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={tab === "lexicon"}
-          className={tab === "lexicon" ? "filter-pill active" : "filter-pill"}
-          onClick={() => setTab("lexicon")}
-        >
-          <BookMarked size={14} />
-          <span>{t.structTabLexicon}</span>
-        </button>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={tab === "spreads"}
-          className={tab === "spreads" ? "filter-pill active" : "filter-pill"}
-          onClick={() => setTab("spreads")}
-        >
-          <Columns2 size={14} />
-          <span>{t.structTabSpreads}</span>
-        </button>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={tab === "notes"}
-          className={tab === "notes" ? "filter-pill active" : "filter-pill"}
-          onClick={() => setTab("notes")}
-        >
-          <StickyNote size={14} />
-          <span>{t.structTabNotes}</span>
-        </button>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={tab === "collate"}
-          className={tab === "collate" ? "filter-pill active" : "filter-pill"}
-          onClick={() => setTab("collate")}
-        >
-          <GitCompareArrows size={14} />
-          <span>{t.structTabCollate}</span>
-        </button>
-      </div>
+      <div className="struct-layout">
+        <nav className="struct-nav" role="tablist" aria-orientation="vertical">
+          <div className="struct-nav-group">
+            <div className="struct-nav-group-label">{t.structGroupText}</div>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={tab === "lexicon"}
+              className={tab === "lexicon" ? "struct-nav-btn active" : "struct-nav-btn"}
+              onClick={() => setTab("lexicon")}
+            >
+              <BookMarked size={15} />
+              <span>{t.structTabLexicon}</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={tab === "styles"}
+              className={tab === "styles" ? "struct-nav-btn active" : "struct-nav-btn"}
+              onClick={() => setTab("styles")}
+            >
+              <Sparkles size={15} />
+              <span>{t.structTabStyles}</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={tab === "dehyphen"}
+              className={tab === "dehyphen" ? "struct-nav-btn active" : "struct-nav-btn"}
+              onClick={() => setTab("dehyphen")}
+            >
+              <WrapText size={15} />
+              <span>{t.structTabDehyphen}</span>
+            </button>
+          </div>
 
-      {error && <div className="clusters-error-banner">{error}</div>}
+          <div className="struct-nav-group">
+            <div className="struct-nav-group-label">{t.structGroupPages}</div>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={tab === "spreads"}
+              className={tab === "spreads" ? "struct-nav-btn active" : "struct-nav-btn"}
+              onClick={() => setTab("spreads")}
+            >
+              <Columns2 size={15} />
+              <span>{t.structTabSpreads}</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={tab === "notes"}
+              className={tab === "notes" ? "struct-nav-btn active" : "struct-nav-btn"}
+              onClick={() => setTab("notes")}
+            >
+              <StickyNote size={15} />
+              <span>{t.structTabNotes}</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={tab === "entries"}
+              className={tab === "entries" ? "struct-nav-btn active" : "struct-nav-btn"}
+              onClick={() => setTab("entries")}
+            >
+              <BookOpen size={15} />
+              <span>{t.structTabEntries}</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={tab === "alphabet"}
+              className={tab === "alphabet" ? "struct-nav-btn active" : "struct-nav-btn"}
+              onClick={() => setTab("alphabet")}
+            >
+              <BookA size={15} />
+              <span>{t.structTabAlphabet}</span>
+            </button>
+          </div>
+
+          <div className="struct-nav-group">
+            <div className="struct-nav-group-label">{t.structGroupCollation}</div>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={tab === "collate"}
+              className={tab === "collate" ? "struct-nav-btn active" : "struct-nav-btn"}
+              onClick={() => setTab("collate")}
+            >
+              <GitCompareArrows size={15} />
+              <span>{t.structTabCollate}</span>
+            </button>
+          </div>
+        </nav>
+
+        <div className="struct-content">
+          {error && <div className="clusters-error-banner">{error}</div>}
 
       {tab === "alphabet" && (
         <div className="struct-panel">
@@ -1196,10 +1210,21 @@ export function StructureModal({
       {tab === "lexicon" && (
         <div className="struct-panel">
           {bookAdapterData && (
-            <div className="struct-row">
+            <section className="struct-card">
               <div className="struct-row-main">
                 <div className="struct-row-title">
                   <strong>{t.structBookAdaptTitle}</strong>
+                  <span
+                    className="scholarly-tip-anchor"
+                    tabIndex={0}
+                    role="note"
+                    aria-label={t.structBookAdaptBestForTip}
+                  >
+                    <Info size={15} className="scholarly-tip-icon" />
+                    <span className="scholarly-tip-bubble" role="tooltip">
+                      {t.structBookAdaptBestForTip}
+                    </span>
+                  </span>
                   <span className="muted mono-num">
                     {t.structBookAdaptVerifiedSummary}{" "}
                     {bookAdapterData.verified_lines} ({bookAdapterData.corrected_lines}{" "}
@@ -1269,6 +1294,7 @@ export function StructureModal({
                     <button
                       type="button"
                       className="btn-primary"
+                      title={t.structBookAdaptBestForTip}
                       disabled={
                         bookAdaptBusy ||
                         loading ||
@@ -1315,11 +1341,11 @@ export function StructureModal({
                   </div>
                 </div>
               </div>
-            </div>
+            </section>
           )}
 
           {bookLmData && (
-            <div className="struct-row">
+            <section className="struct-card">
               <div className="struct-row-main">
                 <div className="struct-row-title">
                   <strong>{t.structBookLmTitle}</strong>
@@ -1378,7 +1404,7 @@ export function StructureModal({
                   </div>
                 </div>
               </div>
-            </div>
+            </section>
           )}
 
           {lexiconData && (
@@ -2017,6 +2043,9 @@ export function StructureModal({
           )}
         </div>
       )}
+
+        </div>
+      </div>
 
       <div className="modal-actions-row">
         <button type="button" className="tb-btn" onClick={onClose}>

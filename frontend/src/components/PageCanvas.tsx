@@ -10,6 +10,7 @@ import {
   Contrast,
   Eye,
   Hash,
+  Loader2,
   Maximize,
   MousePointer2,
   MoveHorizontal,
@@ -35,6 +36,7 @@ import type {
   PageScanStatus,
   Point,
   RegionType,
+  ScanEnhanceMode,
   TextLine,
   TextRegion,
 } from "../types";
@@ -53,6 +55,7 @@ interface PageCanvasProps {
   imageView?: CanvasImageView;
   imageVersion?: number;
   busy?: boolean;
+  enhancing?: boolean;
   canFullProcess?: boolean;
   t: Messages;
   onChangeTool: (tool: CanvasTool) => void;
@@ -72,7 +75,7 @@ interface PageCanvasProps {
   onSegmentCurrent?: () => void;
   onFullProcessCurrent?: () => void;
   onChangeImageView?: (view: CanvasImageView) => void;
-  onQuickEnhanceCurrent?: (mode: "light" | "deep") => void;
+  onQuickEnhanceCurrent?: (mode: ScanEnhanceMode) => void;
   onOpenImport: () => void;
 }
 
@@ -187,6 +190,7 @@ export function PageCanvas({
   imageView = "auto",
   imageVersion = 0,
   busy = false,
+  enhancing = false,
   canFullProcess = false,
   t,
   onChangeTool,
@@ -1164,6 +1168,33 @@ export function PageCanvas({
             <Contrast size={17} />
           </button>
         </div>
+
+        {onQuickEnhanceCurrent && (
+          <>
+            <div className="hud-sep" />
+            <div className="hud-group">
+              <button
+                type="button"
+                className={scanStatus?.enhanced ? "hud-btn hud-tool-btn active" : "hud-btn hud-tool-btn"}
+                disabled={busy}
+                aria-pressed={Boolean(scanStatus?.enhanced)}
+                onClick={() => {
+                  if (scanStatus?.enhanced) {
+                    onQuickEnhanceCurrent("off");
+                  } else {
+                    const targetMode = scanStatus?.recommended_mode === "deep" ? "deep" : "light";
+                    onQuickEnhanceCurrent(targetMode);
+                  }
+                }}
+                title={scanStatus?.enhanced ? t.quickScanRevertTip : t.quickScanEnhanceTip}
+                aria-label={scanStatus?.enhanced ? t.quickScanRevertTip : t.quickScanEnhanceTip}
+              >
+                {enhancing ? <Loader2 size={16} className="spin" /> : <Wand2 size={16} />}
+                <span className="hud-tool-label">{t.quickScanBtn}</span>
+              </button>
+            </div>
+          </>
+        )}
       </div>
     </div>
   );

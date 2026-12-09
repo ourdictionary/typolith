@@ -2595,6 +2595,7 @@ export default function App() {
                 imageView={canvasImageView}
                 imageVersion={imageVersion}
                 busy={busyAction !== null}
+                enhancing={busyAction === "enhance"}
                 canFullProcess={Boolean(selectedModel)}
                 t={t}
                 onChangeTool={setCanvasTool}

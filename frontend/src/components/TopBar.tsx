@@ -979,6 +979,7 @@ export function TopBar({
                     </div>
                   )}
                   <div className="popover-sep" />
+                  <div className="popover-label">{t.recognizeToolsSection}</div>
                   <button
                     type="button"
                     className="popover-item popover-item-icon"
@@ -994,6 +995,7 @@ export function TopBar({
               ) : (
                 <div className="popover-empty">
                   <p>{t.noLocalModels}</p>
+                  <div className="popover-label">{t.recognizeToolsSection}</div>
                   <button
                     type="button"
                     className="popover-item popover-item-icon"
@@ -1007,7 +1009,6 @@ export function TopBar({
                   </button>
                 </div>
               )}
-              <div className="popover-sep" />
               <button
                 type="button"
                 className="popover-item popover-item-icon"
@@ -1020,8 +1021,6 @@ export function TopBar({
                 <Target size={15} />
                 <span>{t.accuracyBtn}</span>
               </button>
-              <div className="popover-sep" />
-              <div className="popover-label">{t.recognizeVlmSection}</div>
               <button
                 type="button"
                 className="popover-item popover-item-icon"
@@ -1033,6 +1032,18 @@ export function TopBar({
               >
                 <Sparkles size={15} />
                 <span>{t.recognizeVlmAction}</span>
+              </button>
+              <button
+                type="button"
+                className="popover-item popover-item-icon"
+                disabled={(project?.stats.pages ?? 0) === 0 || busyAction !== null}
+                onClick={() => {
+                  setOpenMenu(null);
+                  onOpenTrain();
+                }}
+              >
+                <GraduationCap size={15} />
+                <span>{t.trainBtn}</span>
               </button>
             </div>
           )}
@@ -1060,18 +1071,6 @@ export function TopBar({
         >
           {busyAction === "export" ? <Loader2 size={17} className="spin" /> : <Download size={17} />}
           <span>{t.exportBtn}</span>
-        </button>
-
-        <button
-          type="button"
-          className="tb-btn"
-          disabled={(project?.stats.pages ?? 0) === 0 || busyAction !== null}
-          onClick={onOpenTrain}
-          data-tooltip={t.trainBtn}
-          aria-label={t.trainBtn}
-        >
-          <GraduationCap size={17} />
-          <span>{t.trainBtn}</span>
         </button>
       </div>
 
@@ -1283,19 +1282,11 @@ export function TopBar({
             type="button"
             className="device-pill mono-num"
             onClick={onOpenProcessingLog}
-            data-tooltip={`${t.deviceActiveLabel}: ${activeDeviceBadge} · ${t.processingLogBtn}`}
+            data-tooltip={`${t.processingLogBtn} · ${t.deviceActiveLabel}: ${activeDeviceBadge}`}
             aria-label={t.processingLogBtn}
           >
-            {activeDeviceBadge}
-          </button>
-          <button
-            type="button"
-            className="tb-icon-btn"
-            onClick={onOpenProcessingLog}
-            data-tooltip={t.processingLogBtn}
-            aria-label={t.processingLogBtn}
-          >
-            <History size={18} />
+            <History size={14} />
+            <span>{activeDeviceBadge}</span>
           </button>
           <button
             type="button"

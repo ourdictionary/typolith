@@ -383,6 +383,16 @@ const EXPORT_CARDS: Array<{
   },
 ];
 
+const EXPORT_READING_IDS = new Set<ExportFormat>([
+  "pdf",
+  "reprint-pdf",
+  "docx",
+  "epub3",
+  "html-reader",
+  "markdown",
+  "dual-layer",
+]);
+
 export function ExportModal({
   t,
   busy,
@@ -443,41 +453,56 @@ export function ExportModal({
         ? [activePageId]
         : null;
 
+  const renderExportCard = ({
+    id,
+    title,
+    ext,
+    descRu,
+    descEn,
+    Icon,
+  }: (typeof EXPORT_CARDS)[number]) => {
+    const cardTitle =
+      id === "epub3"
+        ? t.exportEpub3Label
+        : id === "dual-layer"
+          ? t.exportDualLayerLabel
+          : title;
+    const cardExt = id === "epub3" ? t.exportEpub3Badge : ext;
+    const cardDesc =
+      id === "epub3"
+        ? t.exportEpub3Desc
+        : id === "dual-layer"
+          ? t.exportDualLayerDesc
+          : isRu
+            ? descRu
+            : descEn;
+    return (
+      <button
+        key={id}
+        type="button"
+        className={selected === id ? "export-card active" : "export-card"}
+        onClick={() => setSelected(id)}
+      >
+        <div className="export-card-top">
+          <Icon size={17} />
+          <strong>{cardTitle}</strong>
+          <span className="export-ext mono-num">{cardExt}</span>
+        </div>
+        <p>{cardDesc}</p>
+      </button>
+    );
+  };
+
   return (
     <ModalFrame title={t.exportTitle} subtitle={t.exportSub} onClose={onClose} wide>
+      <div className="export-group-heading">{t.exportGroupReading}</div>
       <div className="export-grid">
-        {EXPORT_CARDS.map(({ id, title, ext, descRu, descEn, Icon }) => {
-          const cardTitle =
-            id === "epub3"
-              ? t.exportEpub3Label
-              : id === "dual-layer"
-                ? t.exportDualLayerLabel
-                : title;
-          const cardExt = id === "epub3" ? t.exportEpub3Badge : ext;
-          const cardDesc =
-            id === "epub3"
-              ? t.exportEpub3Desc
-              : id === "dual-layer"
-                ? t.exportDualLayerDesc
-                : isRu
-                  ? descRu
-                  : descEn;
-          return (
-            <button
-              key={id}
-              type="button"
-              className={selected === id ? "export-card active" : "export-card"}
-              onClick={() => setSelected(id)}
-            >
-              <div className="export-card-top">
-                <Icon size={17} />
-                <strong>{cardTitle}</strong>
-                <span className="export-ext mono-num">{cardExt}</span>
-              </div>
-              <p>{cardDesc}</p>
-            </button>
-          );
-        })}
+        {EXPORT_CARDS.filter((c) => EXPORT_READING_IDS.has(c.id)).map(renderExportCard)}
+      </div>
+
+      <div className="export-group-heading">{t.exportGroupScholarly}</div>
+      <div className="export-grid">
+        {EXPORT_CARDS.filter((c) => !EXPORT_READING_IDS.has(c.id)).map(renderExportCard)}
       </div>
 
       {exportPlugins.length > 0 && (
@@ -2095,7 +2120,7 @@ export function QaModal({ t, onJumpIssue, onClose }: QaModalProps) {
           </div>
 
           {passport.unprocessed_pages > 0 && (
-            <div className="muted mono-num" style={{ fontSize: 12, marginBottom: 6 }}>
+            <div className="muted mono-num" style={{ fontSize: 13, marginBottom: 8 }}>
               {t.passportUnprocessedNote}: {passport.unprocessed_pages}
             </div>
           )}
