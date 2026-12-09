@@ -18,9 +18,11 @@ import json
 import math
 import os
 import re
+import tempfile
 import unicodedata
 from collections import Counter, defaultdict
 from collections.abc import Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
@@ -1764,6 +1766,8 @@ class BookRidgeHeadAdapter:
         residual_gain: float = 4.0,
         max_delta: float = 3.5,
         blank_weight_ratio: float = 0.20,
+        error_weight_mult: float = 2.5,
+        error_conf_threshold: float = 0.85,
     ) -> None:
         self.vocab_size = max(2, int(vocab_size))
         self.blank_index = int(blank_index)
@@ -1774,6 +1778,8 @@ class BookRidgeHeadAdapter:
         self.residual_gain = float(residual_gain)
         self.max_delta = max(0.1, float(max_delta))
         self.blank_weight_ratio = max(0.0, min(1.0, float(blank_weight_ratio)))
+        self.error_weight_mult = max(1.0, float(error_weight_mult))
+        self.error_conf_threshold = float(max(0.0, min(1.0, error_conf_threshold)))
 
         self._feat_dim: int | None = None
         self._xtx: np.ndarray | None = None
@@ -1781,9 +1787,11 @@ class BookRidgeHeadAdapter:
         self._class_counts = np.zeros((self.vocab_size,), dtype=np.int64)
         self._total_frames = 0
         self._verified_frames = 0
+        self._error_frames = 0
         self._recomputes = 0
         self._active_classes = 0
         self._weights: np.ndarray | None = None
+        self._observed_line_ids: set[str] = set()
         self._dirty = False
 
     def reset(self) -> None:
@@ -1794,9 +1802,11 @@ class BookRidgeHeadAdapter:
         self._class_counts.fill(0)
         self._total_frames = 0
         self._verified_frames = 0
+        self._error_frames = 0
         self._recomputes = 0
         self._active_classes = 0
         self._weights = None
+        self._observed_line_ids.clear()
         self._dirty = False
 
     @property
@@ -1824,9 +1834,13 @@ class BookRidgeHeadAdapter:
         base_logits: np.ndarray | None = None,
         weight: float = 1.0,
         is_verified: bool = False,
+        error_weight_mult: float | None = None,
+        line_id: str | None = None,
     ) -> int:
         """Accumulate normal-equation statistics `(X^T W X, X^T W R)` for labeled frames."""
         if weight <= 0.0:
+            return 0
+        if line_id is not None and str(line_id) in self._observed_line_ids:
             return 0
         feat_2d = self._flatten_feat(enc_feat)
         cls_arr = np.asarray(class_ids, dtype=np.int64).reshape(-1)
@@ -1853,6 +1867,8 @@ class BookRidgeHeadAdapter:
 
         targets = np.zeros((n_frames, self.vocab_size), dtype=np.float64)
         targets[np.arange(n_frames), cls_arr] = 1.0
+        err_mask: np.ndarray | None = None
+        eff_err_mult = self.error_weight_mult if error_weight_mult is None else max(1.0, float(error_weight_mult))
         if base_logits is not None:
             lg = np.asarray(base_logits, dtype=np.float32)
             if lg.ndim == 3:
@@ -1861,6 +1877,12 @@ class BookRidgeHeadAdapter:
                 lg_valid = lg[valid] if not bool(np.all(valid)) else lg
                 probs = _to_probs_only(lg_valid, temperature=1.0)
                 residual = self.residual_gain * (targets - probs.astype(np.float64))
+                if eff_err_mult > 1.0:
+                    pred_cls = np.argmax(probs, axis=-1)
+                    assigned_p = probs[np.arange(n_frames), cls_arr]
+                    err_mask = (cls_arr != self.blank_index) & (
+                        (pred_cls != cls_arr) | (assigned_p < self.error_conf_threshold)
+                    )
             else:
                 residual = self.residual_gain * (targets - (1.0 / float(self.vocab_size)))
         else:
@@ -1871,6 +1893,9 @@ class BookRidgeHeadAdapter:
             float(weight) * self.blank_weight_ratio,
             float(weight),
         )
+        if err_mask is not None and bool(np.any(err_mask)):
+            w_vec = np.where(err_mask, w_vec * eff_err_mult, w_vec)
+            self._error_frames += int(np.sum(err_mask))
         xw = x_aug * w_vec[:, None]
         assert self._xtx is not None and self._xty is not None
         self._xtx += xw.T @ x_aug
@@ -1880,6 +1905,8 @@ class BookRidgeHeadAdapter:
         self._total_frames += n_frames
         if is_verified:
             self._verified_frames += n_frames
+        if line_id is not None:
+            self._observed_line_ids.add(str(line_id))
         self._dirty = True
         return n_frames
 
@@ -1914,8 +1941,12 @@ class BookRidgeHeadAdapter:
         min_frame_prob: float = 0.88,
         weight: float = 1.0,
         is_verified: bool = False,
+        error_weight_mult: float | None = None,
+        line_id: str | None = None,
     ) -> int:
         """Observe frames using CTC forced alignment when ``text`` is given, else high-confidence frames."""
+        if line_id is not None and str(line_id) in self._observed_line_ids:
+            return 0
         feat_2d = self._flatten_feat(enc_feat)
         lg_2d = np.asarray(base_logits, dtype=np.float32)
         if lg_2d.ndim == 3:
@@ -1944,6 +1975,8 @@ class BookRidgeHeadAdapter:
                 base_logits=lg_2d,
                 weight=weight,
                 is_verified=is_verified,
+                error_weight_mult=error_weight_mult,
+                line_id=line_id,
             )
 
         best_idx = np.argmax(probs, axis=-1)
@@ -1957,6 +1990,8 @@ class BookRidgeHeadAdapter:
             base_logits=lg_2d[keep],
             weight=weight,
             is_verified=is_verified,
+            error_weight_mult=error_weight_mult,
+            line_id=line_id,
         )
 
     def recompute(self) -> bool:
@@ -2028,7 +2063,399 @@ class BookRidgeHeadAdapter:
             "ready": self.is_ready,
             "total_frames": self._total_frames,
             "verified_frames": self._verified_frames,
+            "error_frames": self._error_frames,
+            "observed_lines": len(self._observed_line_ids),
             "active_classes": self._active_classes,
             "recomputes": self._recomputes,
             "feat_dim": self._feat_dim,
+            "ridge_lambda": self.ridge_lambda,
+            "blend_alpha": self.blend_alpha,
         }
+
+    def save(
+        self,
+        path: str | Path,
+        *,
+        extra_meta: dict[str, Any] | None = None,
+    ) -> Path:
+        """Atomically persist accumulated statistics and fitted weights as compressed `.npz`."""
+        target = Path(path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        meta = {
+            "version": 1,
+            "vocab_size": self.vocab_size,
+            "blank_index": self.blank_index,
+            "ridge_lambda": self.ridge_lambda,
+            "min_total_frames": self.min_total_frames,
+            "min_class_frames": self.min_class_frames,
+            "blend_alpha": self.blend_alpha,
+            "residual_gain": self.residual_gain,
+            "max_delta": self.max_delta,
+            "blank_weight_ratio": self.blank_weight_ratio,
+            "error_weight_mult": self.error_weight_mult,
+            "error_conf_threshold": self.error_conf_threshold,
+            "feat_dim": self._feat_dim,
+            "total_frames": self._total_frames,
+            "verified_frames": self._verified_frames,
+            "error_frames": self._error_frames,
+            "recomputes": self._recomputes,
+            "active_classes": self._active_classes,
+            "observed_line_ids": sorted(self._observed_line_ids),
+            "extra_meta": dict(extra_meta) if extra_meta else {},
+        }
+        arrays: dict[str, np.ndarray] = {
+            "meta_json": np.array(json.dumps(meta, ensure_ascii=False)),
+            "class_counts": self._class_counts.astype(np.int64, copy=False),
+        }
+        if self._xtx is not None:
+            arrays["xtx"] = self._xtx.astype(np.float64, copy=False)
+        if self._xty is not None:
+            arrays["xty"] = self._xty.astype(np.float64, copy=False)
+        if self._weights is not None:
+            arrays["weights"] = self._weights.astype(np.float32, copy=False)
+
+        with tempfile.NamedTemporaryFile(
+            mode="wb",
+            dir=target.parent,
+            prefix=f".{target.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as tf:
+            tmp_path = Path(tf.name)
+            np.savez_compressed(tf, **arrays)
+        try:
+            os.replace(tmp_path, target)
+        except BaseException:
+            if tmp_path.exists():
+                tmp_path.unlink()
+            raise
+        return target
+
+    @classmethod
+    def load(cls, path: str | Path) -> tuple[BookRidgeHeadAdapter, dict[str, Any]]:
+        """Load a persisted `.npz` book adapter and its companion extra metadata."""
+        with np.load(Path(path), allow_pickle=False) as data:
+            meta = json.loads(str(data["meta_json"].item()))
+            adapter = cls(
+                vocab_size=int(meta["vocab_size"]),
+                blank_index=int(meta.get("blank_index", 0)),
+                ridge_lambda=float(meta.get("ridge_lambda", 25.0)),
+                min_total_frames=int(meta.get("min_total_frames", 64)),
+                min_class_frames=int(meta.get("min_class_frames", 4)),
+                blend_alpha=float(meta.get("blend_alpha", 0.30)),
+                residual_gain=float(meta.get("residual_gain", 4.0)),
+                max_delta=float(meta.get("max_delta", 3.5)),
+                blank_weight_ratio=float(meta.get("blank_weight_ratio", 0.20)),
+                error_weight_mult=float(meta.get("error_weight_mult", 2.5)),
+                error_conf_threshold=float(meta.get("error_conf_threshold", 0.85)),
+            )
+            adapter._feat_dim = int(meta["feat_dim"]) if meta.get("feat_dim") is not None else None
+            adapter._class_counts = np.asarray(data["class_counts"], dtype=np.int64).copy()
+            adapter._xtx = np.asarray(data["xtx"], dtype=np.float64).copy() if "xtx" in data else None
+            adapter._xty = np.asarray(data["xty"], dtype=np.float64).copy() if "xty" in data else None
+            adapter._weights = np.asarray(data["weights"], dtype=np.float32).copy() if "weights" in data else None
+            adapter._total_frames = int(meta.get("total_frames", 0))
+            adapter._verified_frames = int(meta.get("verified_frames", 0))
+            adapter._error_frames = int(meta.get("error_frames", 0))
+            adapter._recomputes = int(meta.get("recomputes", 0))
+            adapter._active_classes = int(meta.get("active_classes", 0))
+            adapter._observed_line_ids = set(str(x) for x in meta.get("observed_line_ids", []))
+            adapter._dirty = False
+            extra = meta.get("extra_meta")
+            return adapter, (dict(extra) if isinstance(extra, dict) else {})
+
+
+@dataclass
+class BookAdapterSample:
+    """Single pre-extracted line sample for fitting and calibrating a book optical adapter."""
+
+    enc_feat: np.ndarray
+    base_logits: np.ndarray
+    text: str
+    line_id: str
+    is_corrected: bool = False
+
+
+def _ctc_greedy_decode_text(
+    logits_2d: np.ndarray,
+    alphabet: list[str],
+    *,
+    blank_index: int = 0,
+    normalize_unicode: str = "NFC",
+) -> str:
+    lg = np.asarray(logits_2d, dtype=np.float32)
+    if lg.ndim == 3:
+        lg = lg[0]
+    if lg.ndim != 2 or lg.shape[0] == 0:
+        return ""
+    best = np.argmax(lg, axis=-1)
+    chars: list[str] = []
+    prev = -1
+    n_alpha = len(alphabet)
+    for raw_idx in best:
+        idx = int(raw_idx)
+        if idx != blank_index and idx != prev and 0 <= idx < n_alpha:
+            tok = alphabet[idx]
+            if tok:
+                chars.append(tok)
+        prev = idx
+    return unicodedata.normalize(normalize_unicode, "".join(chars))
+
+
+def _char_edit_distance(a: str, b: str) -> int:
+    if a == b:
+        return 0
+    la, lb = len(a), len(b)
+    if la == 0:
+        return lb
+    if lb == 0:
+        return la
+    if la > lb:
+        a, b = b, a
+        la, lb = lb, la
+    prev = list(range(la + 1))
+    for j in range(1, lb + 1):
+        ch_b = b[j - 1]
+        cur = [j]
+        for i in range(1, la + 1):
+            cost = 0 if a[i - 1] == ch_b else 1
+            cur.append(min(cur[i - 1] + 1, prev[i] + 1, prev[i - 1] + cost))
+        prev = cur
+    return prev[la]
+
+
+def fit_and_calibrate_book_adapter(
+    samples: Sequence[BookAdapterSample],
+    *,
+    vocab_size: int,
+    alphabet: list[str],
+    blank_index: int = 0,
+    normalize_unicode: str = "NFC",
+    weight: float = 4.0,
+    error_weight_mult: float = 2.5,
+    min_calibration_lines: int = 12,
+    min_total_frames: int = 32,
+    min_class_frames: int = 3,
+    lambda_grid: tuple[float, ...] = (10.0, 25.0, 60.0),
+    alpha_grid: tuple[float, ...] = (0.0, 0.20, 0.35, 0.50, 0.65),
+) -> tuple[BookRidgeHeadAdapter, dict[str, Any]]:
+    """Fit a book optical adapter with stratified holdout calibration and anti-regression safety gate."""
+    aligned_items: list[tuple[BookAdapterSample, np.ndarray, np.ndarray, np.ndarray, str]] = []
+    for sample in samples:
+        norm_txt = unicodedata.normalize(normalize_unicode, sample.text or "").strip()
+        if not norm_txt:
+            continue
+        feat_2d = BookRidgeHeadAdapter._flatten_feat(sample.enc_feat).astype(np.float32, copy=False)
+        lg_2d = np.asarray(sample.base_logits, dtype=np.float32)
+        if lg_2d.ndim == 3:
+            lg_2d = lg_2d[0]
+        if (
+            lg_2d.ndim != 2
+            or lg_2d.shape[0] != feat_2d.shape[0]
+            or lg_2d.shape[1] != vocab_size
+        ):
+            continue
+        target_ids = BookRidgeHeadAdapter._encode_text_for_alphabet(
+            norm_txt,
+            alphabet,
+            blank_index=blank_index,
+            normalize_unicode=normalize_unicode,
+        )
+        if not target_ids:
+            continue
+        _, log_probs = _to_probs_and_log_probs(lg_2d, temperature=1.0)
+        aligned = _ctc_forced_align_frames(log_probs, target_ids, blank_index=blank_index)
+        if aligned is None:
+            continue
+        aligned_items.append((sample, feat_2d, lg_2d, aligned, norm_txt))
+
+    total_lines = len(aligned_items)
+    corrected_lines = sum(1 for item in aligned_items if item[0].is_corrected)
+
+    if total_lines >= min_calibration_lines:
+        corr_bucket = [it for it in aligned_items if it[0].is_corrected]
+        clean_bucket = [it for it in aligned_items if not it[0].is_corrected]
+        train_items: list[tuple[BookAdapterSample, np.ndarray, np.ndarray, np.ndarray, str]] = []
+        val_items: list[tuple[BookAdapterSample, np.ndarray, np.ndarray, np.ndarray, str]] = []
+        for bucket in (corr_bucket, clean_bucket):
+            for idx, it in enumerate(bucket):
+                if idx % 5 == 0:
+                    val_items.append(it)
+                else:
+                    train_items.append(it)
+        while len(val_items) < 3 and len(train_items) > 1:
+            val_items.append(train_items.pop())
+
+        tmp = BookRidgeHeadAdapter(
+            vocab_size=vocab_size,
+            blank_index=blank_index,
+            ridge_lambda=float(lambda_grid[0]),
+            min_total_frames=min_total_frames,
+            min_class_frames=min_class_frames,
+            blend_alpha=0.0,
+            error_weight_mult=error_weight_mult,
+        )
+        for sample, feat_2d, lg_2d, aligned, _norm_txt in train_items:
+            tmp.observe_frames(
+                feat_2d,
+                aligned,
+                base_logits=lg_2d,
+                weight=weight,
+                is_verified=True,
+                error_weight_mult=error_weight_mult,
+                line_id=sample.line_id,
+            )
+
+        val_prepared: list[tuple[np.ndarray, np.ndarray, np.ndarray, str, np.ndarray]] = []
+        for _sample, feat_2d, lg_2d, aligned, norm_txt in val_items:
+            n_fr, f_dim = feat_2d.shape
+            x_aug = np.empty((n_fr, f_dim + 1), dtype=np.float32)
+            x_aug[:, :f_dim] = feat_2d
+            x_aug[:, f_dim] = 1.0
+            non_blank_idx = np.nonzero(aligned != blank_index)[0]
+            eval_idx = non_blank_idx if len(non_blank_idx) > 0 else np.arange(len(aligned))
+            val_prepared.append((x_aug, lg_2d, aligned, norm_txt, eval_idx))
+
+        def _eval_val(deltas: list[np.ndarray] | None, alpha: float) -> tuple[float, float]:
+            tot_ed = 0
+            tot_chars = 0
+            tot_nll = 0.0
+            tot_eval_frames = 0
+            for idx_v, (_x_aug, lg_2d, aligned, norm_txt, eval_idx) in enumerate(val_prepared):
+                if deltas is None or alpha <= 0.0:
+                    eff_lg = lg_2d
+                else:
+                    eff_lg = (lg_2d + np.float32(alpha) * deltas[idx_v]).astype(np.float32)
+                pred_txt = _ctc_greedy_decode_text(
+                    eff_lg,
+                    alphabet,
+                    blank_index=blank_index,
+                    normalize_unicode=normalize_unicode,
+                )
+                tot_ed += _char_edit_distance(pred_txt, norm_txt)
+                tot_chars += max(1, len(norm_txt))
+                _, lp = _to_probs_and_log_probs(eff_lg, temperature=1.0)
+                tot_nll += float(-np.sum(lp[eval_idx, aligned[eval_idx]]))
+                tot_eval_frames += len(eval_idx)
+            cer = float(tot_ed) / float(max(1, tot_chars))
+            nll = tot_nll / float(max(1, tot_eval_frames))
+            return cer, nll
+
+        base_val_cer, base_val_nll = _eval_val(None, 0.0)
+        best_cer = base_val_cer
+        best_nll = base_val_nll
+        best_lam = 25.0 if 25.0 in lambda_grid else float(lambda_grid[0])
+        best_alpha = 0.0
+        found_strict_cer = False
+
+        for lam in lambda_grid:
+            tmp.ridge_lambda = max(1e-3, float(lam))
+            if not tmp.recompute() or tmp._weights is None:
+                continue
+            w_mat = tmp._weights
+            deltas = [
+                np.clip(x_aug @ w_mat, -tmp.max_delta, tmp.max_delta).astype(np.float32)
+                for x_aug, _lg, _al, _nt, _ei in val_prepared
+            ]
+            for alpha in alpha_grid:
+                a_val = float(max(0.0, min(1.0, alpha)))
+                if a_val <= 0.0:
+                    continue
+                v_cer, v_nll = _eval_val(deltas, a_val)
+                if v_cer > base_val_cer + 1e-12:
+                    continue
+                if v_cer < base_val_cer - 1e-12:
+                    key_cur = (v_cer, v_nll, a_val, -float(lam))
+                    key_best = (best_cer, best_nll, best_alpha, -best_lam)
+                    if not found_strict_cer or key_cur < key_best:
+                        found_strict_cer = True
+                        best_cer, best_nll, best_lam, best_alpha = v_cer, v_nll, float(lam), a_val
+                elif not found_strict_cer and v_nll <= base_val_nll * 0.99:
+                    if best_alpha == 0.0 or (v_nll, a_val, -float(lam)) < (best_nll, best_alpha, -best_lam):
+                        best_cer, best_nll, best_lam, best_alpha = v_cer, v_nll, float(lam), a_val
+
+        final_adapter = BookRidgeHeadAdapter(
+            vocab_size=vocab_size,
+            blank_index=blank_index,
+            ridge_lambda=best_lam,
+            min_total_frames=min_total_frames,
+            min_class_frames=min_class_frames,
+            blend_alpha=best_alpha,
+            error_weight_mult=error_weight_mult,
+        )
+        for sample, feat_2d, lg_2d, aligned, _norm_txt in aligned_items:
+            final_adapter.observe_frames(
+                feat_2d,
+                aligned,
+                base_logits=lg_2d,
+                weight=weight,
+                is_verified=True,
+                error_weight_mult=error_weight_mult,
+                line_id=sample.line_id,
+            )
+        final_adapter.recompute()
+        st = final_adapter.stats()
+        base_cer_pct = round(base_val_cer * 100.0, 2)
+        adapted_cer_pct = round(best_cer * 100.0, 2)
+        report = {
+            "calibrated": True,
+            "safety_passed": bool(best_cer <= base_val_cer + 1e-12),
+            "safety_gated_noop": bool(best_alpha <= 0.0),
+            "train_lines": len(train_items),
+            "val_lines": len(val_items),
+            "total_lines": total_lines,
+            "corrected_lines": corrected_lines,
+            "base_cer_pct": base_cer_pct,
+            "adapted_cer_pct": adapted_cer_pct,
+            "cer_delta_pct": round(adapted_cer_pct - base_cer_pct, 2),
+            "base_nll": round(base_val_nll, 4),
+            "adapted_nll": round(best_nll, 4),
+            "selected_lambda": best_lam,
+            "selected_alpha": best_alpha,
+            "active_classes": st["active_classes"],
+            "total_frames": st["total_frames"],
+            "error_frames": st["error_frames"],
+        }
+        return final_adapter, report
+
+    final_adapter = BookRidgeHeadAdapter(
+        vocab_size=vocab_size,
+        blank_index=blank_index,
+        ridge_lambda=35.0,
+        min_total_frames=min_total_frames,
+        min_class_frames=min_class_frames,
+        blend_alpha=0.25,
+        error_weight_mult=error_weight_mult,
+    )
+    for sample, feat_2d, lg_2d, aligned, _norm_txt in aligned_items:
+        final_adapter.observe_frames(
+            feat_2d,
+            aligned,
+            base_logits=lg_2d,
+            weight=weight,
+            is_verified=True,
+            error_weight_mult=error_weight_mult,
+            line_id=sample.line_id,
+        )
+    final_adapter.recompute()
+    st = final_adapter.stats()
+    report = {
+        "calibrated": False,
+        "safety_passed": True,
+        "safety_gated_noop": False,
+        "train_lines": total_lines,
+        "val_lines": 0,
+        "total_lines": total_lines,
+        "corrected_lines": corrected_lines,
+        "base_cer_pct": None,
+        "adapted_cer_pct": None,
+        "cer_delta_pct": None,
+        "base_nll": None,
+        "adapted_nll": None,
+        "selected_lambda": final_adapter.ridge_lambda,
+        "selected_alpha": final_adapter.blend_alpha,
+        "active_classes": st["active_classes"],
+        "total_frames": st["total_frames"],
+        "error_frames": st["error_frames"],
+    }
+    return final_adapter, report

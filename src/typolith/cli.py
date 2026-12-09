@@ -44,6 +44,7 @@ from typolith.proofread import (
     audit_dictionary_order,
     collate_witnesses,
     delete_book_char_lm,
+    delete_book_optical_adapter,
     detect_page_styles,
     export_collation_html,
     export_collation_json,
@@ -52,10 +53,13 @@ from typolith.proofread import (
     extract_witness_from_path,
     extract_witness_from_project,
     format_table_markdown,
+    get_book_adapter_status,
     get_book_lm_status,
     learn_book_lexicon,
     link_book_notes,
     parse_project_dictionary,
+    run_book_self_adaptation,
+    set_book_adapter_enabled,
     set_book_lm_enabled,
     train_book_char_lm,
 )
@@ -302,6 +306,48 @@ def _cmd_adapt_lm(args: argparse.Namespace) -> int:
         f"Book LM [{state}]: verified={res['verified_pages']}/{res['min_verified_pages']} pp "
         f"({res['verified_lines']} lines) | trained={res['trained_lines']} lines "
         f"weight={res['book_weight']:.2f} size={res['size_bytes']} B"
+    )
+    return 0
+
+
+def _cmd_adapt_book(args: argparse.Namespace) -> int:
+    proj = TypolithProject.open_project(Path(args.project))
+    action = args.action
+    if action == "status":
+        res = get_book_adapter_status(
+            proj,
+            model_path=args.model,
+            min_verified_lines=args.min_lines,
+        )
+    elif action == "enable":
+        res = set_book_adapter_enabled(proj, True)
+    elif action == "disable":
+        res = set_book_adapter_enabled(proj, False)
+    elif action == "delete":
+        res = delete_book_optical_adapter(proj)
+    else:
+        res = run_book_self_adaptation(
+            proj,
+            model_path=args.model,
+            device=args.device,
+            power_mode=args.power_mode,
+            train_optical=True,
+            train_lm=not args.no_lm,
+            refine_flagged=args.refine_flagged,
+        )
+    if args.json:
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return 0
+    opt = res["optical_adapter"] if "optical_adapter" in res else res
+    state = "enabled" if opt.get("enabled") else ("disabled" if opt.get("exists") else "not built")
+    cer_info = (
+        f" | val_CER {opt['base_cer_pct']}%->{opt['adapted_cer_pct']}%"
+        if opt.get("calibrated") and opt.get("base_cer_pct") is not None
+        else ""
+    )
+    print(
+        f"Book Adapter [{state}]: verified={opt.get('verified_lines', 0)} lines "
+        f"(corrected={opt.get('corrected_lines', 0)}){cer_info}"
     )
     return 0
 
@@ -2052,6 +2098,28 @@ def build_parser() -> argparse.ArgumentParser:
     p_alm.add_argument("--delete", action="store_true", help="Delete persisted book LM files")
     p_alm.add_argument("--json", action="store_true", help="Print full machine-readable JSON output")
     p_alm.set_defaults(func=_cmd_adapt_lm)
+
+    p_abk = sub.add_parser(
+        "adapt-book",
+        help="Adapt optical recognition and book models from verified lines in this project",
+    )
+    p_abk.add_argument("project", help="Existing Typolith project directory")
+    p_abk.add_argument(
+        "action",
+        nargs="?",
+        default="train",
+        choices=["status", "train", "enable", "disable", "delete"],
+        help="Action to perform (default: train)",
+    )
+    p_abk.add_argument("--model", default=None, help="Path to installed .onnx optical model")
+    p_abk.add_argument("--device", default="auto", help="Compute device (auto, cpu, gpu)")
+    p_abk.add_argument("--power-mode", default="normal", choices=["quiet", "normal", "max"], help="CPU power mode")
+    p_abk.add_argument("--min-lines", type=int, default=8, help="Minimum verified lines (default: 8)")
+    p_abk.add_argument("--max-lines", type=int, default=320, help="Maximum lines used for training (default: 320)")
+    p_abk.add_argument("--no-lm", action="store_true", help="Skip updating book language model")
+    p_abk.add_argument("--refine-flagged", action="store_true", help="Immediately re-check flagged lines after training")
+    p_abk.add_argument("--json", action="store_true", help="Print full machine-readable JSON output")
+    p_abk.set_defaults(func=_cmd_adapt_book)
 
     p_ih = sub.add_parser("import-hypotheses", help="Import secondary model readings from TSV and flag disagreements")
     p_ih.add_argument("project", help="Existing Typolith project directory")

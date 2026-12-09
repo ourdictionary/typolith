@@ -1527,32 +1527,54 @@ class TypolithProject:
         optical_engine: Any,
         *,
         exclude_page_ids: set[str] | None = None,
-        max_lines: int = 48,
+        max_lines: int = 96,
         weight: float = 4.0,
     ) -> int:
-        """Warm-start the engine's analytical book adapter from already-verified project lines."""
+        """Warm-start the engine's analytical book adapter from persisted weights and verified lines."""
         adapter = getattr(optical_engine, "book_adapter", None)
         observe_fn = getattr(optical_engine, "observe_verified_crop", None)
         if adapter is None or not callable(observe_fn):
             return 0
 
         from typolith.engines.optical import dewarp_baseline_crop
+        from typolith.proofread.book_adapt import (
+            _collect_verified_lines_detailed,
+            _select_prioritized_lines,
+            load_active_book_adapter_path,
+        )
 
         excluded = set(exclude_page_ids or set())
+        loaded_from_disk = False
+        active_saved = load_active_book_adapter_path(self)
+        if active_saved is not None:
+            adapter_path, saved_meta = active_saved
+            trained_pids = {str(p) for p in (saved_meta.get("trained_page_ids") or [])}
+            load_fn = getattr(optical_engine, "load_book_adapter_file", None)
+            if callable(load_fn) and not (excluded & trained_pids):
+                if load_fn(adapter_path):
+                    loaded_from_disk = True
+                    adapter = getattr(optical_engine, "book_adapter", None)
+
+        if adapter is None:
+            return 0
+
+        observed_ids = set(getattr(adapter, "_observed_line_ids", set()) or set())
+        _, verified_items = _collect_verified_lines_detailed(self, exclude_page_ids=excluded)
+        unseen_items = [
+            it
+            for it in verified_items
+            if f"{it['page_id']}:{it['line_id']}" not in observed_ids
+        ]
+        selected_items = _select_prioritized_lines(unseen_items, max_lines)
+        supports_line_id = _accepts_kwarg(observe_fn, "line_id")
+
         used_lines = 0
         total_observed_frames = 0
-        for pid in self.manifest.pages:
-            if pid in excluded or used_lines >= max_lines:
-                continue
-            try:
-                pg = self.get_page(pid)
-            except Exception:
-                continue
-            verified_lines = [
-                ln for r in pg.regions for ln in r.lines if ln.status == "verified" and ln.text.strip()
-            ]
-            if not verified_lines:
-                continue
+        by_page: dict[str, list[dict[str, Any]]] = {}
+        for it in selected_items:
+            by_page.setdefault(it["page_id"], []).append(it)
+
+        for pid, page_items in by_page.items():
             try:
                 img_path = self.effective_page_image_path(pid)
                 with Image.open(img_path) as im:
@@ -1560,12 +1582,13 @@ class TypolithProject:
                     rgb_img.load()
             except Exception:
                 continue
-            for ln in verified_lines:
-                if used_lines >= max_lines:
-                    break
+            for it in page_items:
                 try:
-                    crop, _ = dewarp_baseline_crop(rgb_img, ln)
-                    obs = observe_fn(crop, ln.text, weight=weight, recompute=False)
+                    crop, _ = dewarp_baseline_crop(rgb_img, it["line"])
+                    obs_kw: dict[str, Any] = {"weight": weight, "recompute": False}
+                    if supports_line_id:
+                        obs_kw["line_id"] = f"{pid}:{it['line_id']}"
+                    obs = observe_fn(crop, it["text"], **obs_kw)
                 except Exception:
                     continue
                 total_observed_frames += int(obs or 0)
@@ -1577,6 +1600,8 @@ class TypolithProject:
                 recompute_fn()
             else:
                 adapter.recompute()
+        elif loaded_from_disk and used_lines == 0:
+            return len(getattr(adapter, "_observed_line_ids", set()) or set())
         return used_lines
 
     def _commit_ocr_result(
@@ -1919,6 +1944,9 @@ class TypolithProject:
             extra_lm["char_lm_override"] = (
                 BlendedCharLM(base_lm, book_lm, book_weight) if base_lm is not None else book_lm
             )
+
+        # Warm-start book adapter before Pass 1 when verified pages or persisted adapter exist
+        self._warm_start_book_adapter(engine)
 
         # Pass 1: fast draft across all segmented pages
         pass1_pages = 0

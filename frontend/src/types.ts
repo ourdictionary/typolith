@@ -1136,6 +1136,57 @@ export interface BookLmStatus {
   path: string | null;
 }
 
+export interface BookAdapterStatus {
+  exists: boolean;
+  enabled: boolean;
+  compatible: boolean | null;
+  ready_to_train: boolean;
+  min_verified_lines: number;
+  verified_pages: number;
+  verified_lines: number;
+  corrected_lines: number;
+  stale_new_verified_lines: number;
+  trained_at: string | null;
+  trained_pages: number;
+  trained_lines: number;
+  trained_corrected_lines: number;
+  trained_page_ids: string[];
+  model_name: string | null;
+  alphabet_sha: string | null;
+  calibrated: boolean;
+  safety_passed: boolean;
+  safety_gated_noop: boolean;
+  base_cer_pct: number | null;
+  adapted_cer_pct: number | null;
+  cer_delta_pct: number | null;
+  selected_lambda: number | null;
+  selected_alpha: number | null;
+  active_classes: number;
+  total_frames: number;
+  error_frames: number;
+  size_bytes: number;
+  path: string | null;
+}
+
+export interface BookSelfAdaptResponse {
+  optical_adapter: BookAdapterStatus;
+  optical_skipped_reason: string | null;
+  book_lm: BookLmStatus;
+  lm_skipped_reason: string | null;
+  lexicon: {
+    ready: boolean;
+    rules_count: number;
+    total_matches: number;
+  };
+  refinement: {
+    pages_touched: number;
+    lines_refined: number;
+    lines_resolved: number;
+    still_flagged: number;
+  } | null;
+  stats: ProjectStats;
+}
+
 export interface FootnoteLink {
   marker: string;
   raw_marker: string;

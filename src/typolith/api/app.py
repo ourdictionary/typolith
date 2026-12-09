@@ -54,6 +54,7 @@ from typolith.proofread import (
     build_dehyphenated_page,
     collate_witnesses,
     delete_book_char_lm,
+    delete_book_optical_adapter,
     detect_page_styles,
     export_collation_html,
     export_collation_tei_app,
@@ -61,13 +62,17 @@ from typolith.proofread import (
     extract_page_tables,
     extract_witness_from_project,
     extract_witness_from_text,
+    get_book_adapter_status,
     get_book_lm_status,
     learn_book_lexicon,
     link_book_notes,
     link_page_notes,
     parse_project_dictionary,
+    run_book_self_adaptation,
+    set_book_adapter_enabled,
     set_book_lm_enabled,
     train_book_char_lm,
+    train_book_optical_adapter,
 )
 from typolith.proofread.collab import merge_quire_into_project, split_project_into_quires
 from typolith.proofread.clusters import apply_disputed_card_fix, build_disputed_proofread_cards
@@ -447,6 +452,31 @@ class BookLmToggleRequest(BaseModel):
     enabled: bool
 
 
+class BookAdapterTrainRequest(BaseModel):
+    model_path: str | None = None
+    backend: str = "auto"
+    device: str = "auto"
+    power_mode: Literal["quiet", "normal", "max"] = "normal"
+    min_verified_lines: int = Field(default=8, ge=1, le=500)
+    max_lines: int = Field(default=320, ge=8, le=2000)
+
+
+class BookAdapterToggleRequest(BaseModel):
+    enabled: bool
+
+
+class BookSelfAdaptRequest(BaseModel):
+    model_path: str | None = None
+    backend: str = "auto"
+    device: str = "auto"
+    power_mode: Literal["quiet", "normal", "max"] = "normal"
+    train_optical: bool = True
+    train_lm: bool = True
+    refine_flagged: bool = False
+    page_ids: list[str] | None = None
+    review_strictness: Literal["strict", "standard", "fast"] | None = None
+
+
 class CollateWitnessRequest(BaseModel):
     siglum: str
     label: str = ""
@@ -654,6 +684,20 @@ def create_app(
                 detail="Model path is not among installed local models",
             )
         return cand
+
+    def _resolve_default_or_explicit_model(raw_model: str | None) -> Path | None:
+        raw = (raw_model or "").strip()
+        if raw:
+            return _resolve_installed_model(raw)
+        proj = _project()
+        local_models = _discover_local_models()
+        if not local_models:
+            return None
+        registry = load_model_registry(proj_models_dir, repo_models_dir, local_models)
+        ordered = _sort_models_for_profile(
+            local_models, registry, proj.manifest.script_profile
+        )
+        return Path(ordered[0]).resolve() if ordered else Path(local_models[0]).resolve()
 
     def _exc_message(exc: Exception) -> str:
         if isinstance(exc, KeyError) and exc.args:
@@ -1538,21 +1582,12 @@ def create_app(
         proj = _project()
         req = body or RecognizeTwoPassRequest()
         try:
-            raw_model = (req.model_path or "").strip()
-            if raw_model:
-                resolved_model = _resolve_installed_model(raw_model)
-            else:
-                local_models = _discover_local_models()
-                registry = load_model_registry(proj_models_dir, repo_models_dir, local_models)
-                ordered = _sort_models_for_profile(
-                    local_models, registry, proj.manifest.script_profile
+            resolved_model = _resolve_default_or_explicit_model(req.model_path)
+            if resolved_model is None:
+                raise HTTPException(
+                    status_code=400,
+                    detail="No local optical model installed",
                 )
-                if not ordered:
-                    raise HTTPException(
-                        status_code=400,
-                        detail="No local optical model installed",
-                    )
-                resolved_model = Path(ordered[0]).resolve()
             return proj.recognize_book_two_pass(
                 page_ids=req.page_ids,
                 model_path=resolved_model,
@@ -1986,6 +2021,77 @@ def create_app(
     def delete_book_lm_endpoint() -> dict:
         proj = _project()
         return delete_book_char_lm(proj)
+
+    @app.get("/api/project/book-adapter")
+    def get_book_adapter_endpoint(
+        model_path: str | None = Query(default=None),
+        min_verified_lines: int = Query(default=8, ge=1, le=500),
+    ) -> dict:
+        proj = _project()
+        resolved_model = _resolve_default_or_explicit_model(model_path)
+        return get_book_adapter_status(
+            proj,
+            model_path=resolved_model,
+            min_verified_lines=min_verified_lines,
+        )
+
+    @app.post("/api/project/book-adapter/train")
+    def train_book_adapter_endpoint(body: BookAdapterTrainRequest | None = None) -> dict:
+        proj = _project()
+        req = body or BookAdapterTrainRequest()
+        resolved_model = _resolve_default_or_explicit_model(req.model_path)
+        if resolved_model is None:
+            raise HTTPException(status_code=400, detail="No local optical model installed")
+        try:
+            return train_book_optical_adapter(
+                proj,
+                model_path=resolved_model,
+                backend=req.backend,
+                device=req.device,
+                power_mode=req.power_mode,
+                min_verified_lines=req.min_verified_lines,
+                max_lines=req.max_lines,
+            )
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=_exc_message(exc)) from exc
+        except (ValueError, RuntimeError) as exc:
+            raise HTTPException(status_code=400, detail=_exc_message(exc)) from exc
+
+    @app.post("/api/project/book-adapter/toggle")
+    def toggle_book_adapter_endpoint(body: BookAdapterToggleRequest) -> dict:
+        proj = _project()
+        try:
+            return set_book_adapter_enabled(proj, enabled=body.enabled)
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=_exc_message(exc)) from exc
+
+    @app.delete("/api/project/book-adapter")
+    def delete_book_adapter_endpoint() -> dict:
+        proj = _project()
+        return delete_book_optical_adapter(proj)
+
+    @app.post("/api/project/self-adapt")
+    def self_adapt_book_endpoint(body: BookSelfAdaptRequest | None = None) -> dict:
+        proj = _project()
+        req = body or BookSelfAdaptRequest()
+        resolved_model = _resolve_default_or_explicit_model(req.model_path)
+        try:
+            return run_book_self_adaptation(
+                proj,
+                model_path=resolved_model,
+                backend=req.backend,
+                device=req.device,
+                power_mode=req.power_mode,
+                train_optical=req.train_optical,
+                train_lm=req.train_lm,
+                refine_flagged=req.refine_flagged,
+                page_ids=req.page_ids,
+                review_strictness=req.review_strictness,
+            )
+        except (KeyError, FileNotFoundError) as exc:
+            raise HTTPException(status_code=404, detail=_exc_message(exc)) from exc
+        except (ValueError, RuntimeError) as exc:
+            raise HTTPException(status_code=400, detail=_exc_message(exc)) from exc
 
     @app.post("/api/eval/verified")
     def eval_verified_endpoint(body: EvalVerifiedRequest | None = None) -> dict:

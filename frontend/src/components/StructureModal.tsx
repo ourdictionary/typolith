@@ -22,13 +22,16 @@ import type { Messages } from "../i18n";
 import { apiUrl } from "../platform";
 import type {
   AmbiguousStyleSuggestion,
+  BookAdapterStatus,
   BookLexiconApplyResponse,
   BookLexiconResponse,
   BookLmStatus,
   BookNoteLinksResponse,
+  BookSelfAdaptResponse,
   CollationMode,
   CollationResponse,
   CollationWitnessInput,
+  ComputeDevice,
   DehyphenatedPageResponse,
   DetectStylesResponse,
   DictionaryAlphabetProfile,
@@ -36,6 +39,7 @@ import type {
   DictionaryEntriesResponse,
   LangCode,
   PageNoteLinksResponse,
+  PowerMode,
   SplitSpreadsResponse,
 } from "../types";
 import { CustomSelect, type SelectOption } from "./CustomSelect";
@@ -55,6 +59,9 @@ interface StructureModalProps {
   t: Messages;
   lang: LangCode;
   activePageId: string | null;
+  selectedModel?: string;
+  computeDevice?: ComputeDevice;
+  powerMode?: PowerMode;
   onJumpLine: (pageId: string, lineId: string) => void;
   onRefreshPage: () => Promise<void>;
   onSpreadsSplit?: (res: SplitSpreadsResponse) => Promise<void>;
@@ -65,6 +72,9 @@ export function StructureModal({
   t,
   lang,
   activePageId,
+  selectedModel,
+  computeDevice = "auto",
+  powerMode = "normal",
   onJumpLine,
   onRefreshPage,
   onSpreadsSplit,
@@ -89,6 +99,10 @@ export function StructureModal({
   );
   const [bookLmData, setBookLmData] = useState<BookLmStatus | null>(null);
   const [bookLmBusy, setBookLmBusy] = useState(false);
+  const [bookAdapterData, setBookAdapterData] = useState<BookAdapterStatus | null>(null);
+  const [bookAdaptBusy, setBookAdaptBusy] = useState(false);
+  const [refineFlagged, setRefineFlagged] = useState(false);
+  const [selfAdaptResult, setSelfAdaptResult] = useState<BookSelfAdaptResponse | null>(null);
   const [spreadData, setSpreadData] = useState<SplitSpreadsResponse | null>(null);
   const [selectedSpreads, setSelectedSpreads] = useState<Record<string, boolean>>({});
   const [spreadApplyResult, setSpreadApplyResult] = useState<SplitSpreadsResponse | null>(null);
@@ -249,9 +263,13 @@ export function StructureModal({
     setLoading(true);
     setError(null);
     try {
-      const [res, lmRes] = await Promise.all([
+      const adapterQuery = selectedModel
+        ? `?model_path=${encodeURIComponent(selectedModel)}`
+        : "";
+      const [res, lmRes, adRes] = await Promise.all([
         fetch(apiUrl("/api/project/book-lexicon")),
         fetch(apiUrl("/api/project/book-lm")),
+        fetch(apiUrl(`/api/project/book-adapter${adapterQuery}`)),
       ]);
       if (!res.ok) throw await extractApiError(res, lang, "structure");
       const payload = (await res.json()) as BookLexiconResponse;
@@ -264,10 +282,83 @@ export function StructureModal({
       if (lmRes.ok) {
         setBookLmData((await lmRes.json()) as BookLmStatus);
       }
+      if (adRes.ok) {
+        setBookAdapterData((await adRes.json()) as BookAdapterStatus);
+      }
     } catch (err) {
       setError(formatUserError(err, lang, "structure"));
     } finally {
       setLoading(false);
+    }
+  }, [lang, selectedModel]);
+
+  const runSelfAdapt = useCallback(async () => {
+    setBookAdaptBusy(true);
+    setError(null);
+    try {
+      const res = await fetch(apiUrl("/api/project/self-adapt"), {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          model_path: selectedModel || null,
+          device: computeDevice,
+          power_mode: powerMode,
+          train_optical: true,
+          train_lm: true,
+          refine_flagged: refineFlagged,
+        }),
+      });
+      if (!res.ok) throw await extractApiError(res, lang, "structure");
+      const payload = (await res.json()) as BookSelfAdaptResponse;
+      setSelfAdaptResult(payload);
+      setBookAdapterData(payload.optical_adapter);
+      setBookLmData(payload.book_lm);
+      if (payload.refinement && payload.refinement.lines_refined > 0) {
+        await onRefreshPage();
+      }
+      await loadLexicon();
+    } catch (err) {
+      setError(formatUserError(err, lang, "structure"));
+    } finally {
+      setBookAdaptBusy(false);
+    }
+  }, [selectedModel, computeDevice, powerMode, refineFlagged, lang, onRefreshPage, loadLexicon]);
+
+  const runToggleBookAdapter = useCallback(
+    async (enabled: boolean) => {
+      setBookAdaptBusy(true);
+      setError(null);
+      try {
+        const res = await fetch(apiUrl("/api/project/book-adapter/toggle"), {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ enabled }),
+        });
+        if (!res.ok) throw await extractApiError(res, lang, "structure");
+        setBookAdapterData((await res.json()) as BookAdapterStatus);
+      } catch (err) {
+        setError(formatUserError(err, lang, "structure"));
+      } finally {
+        setBookAdaptBusy(false);
+      }
+    },
+    [lang]
+  );
+
+  const runDeleteBookAdapter = useCallback(async () => {
+    setBookAdaptBusy(true);
+    setError(null);
+    try {
+      const res = await fetch(apiUrl("/api/project/book-adapter"), {
+        method: "DELETE",
+      });
+      if (!res.ok) throw await extractApiError(res, lang, "structure");
+      setBookAdapterData((await res.json()) as BookAdapterStatus);
+      setSelfAdaptResult(null);
+    } catch (err) {
+      setError(formatUserError(err, lang, "structure"));
+    } finally {
+      setBookAdaptBusy(false);
     }
   }, [lang]);
 
@@ -1104,6 +1195,129 @@ export function StructureModal({
 
       {tab === "lexicon" && (
         <div className="struct-panel">
+          {bookAdapterData && (
+            <div className="struct-row">
+              <div className="struct-row-main">
+                <div className="struct-row-title">
+                  <strong>{t.structBookAdaptTitle}</strong>
+                  <span className="muted mono-num">
+                    {t.structBookAdaptVerifiedSummary}{" "}
+                    {bookAdapterData.verified_lines} ({bookAdapterData.corrected_lines}{" "}
+                    {t.structBookAdaptCorrectedUnit})
+                  </span>
+                </div>
+                <div className="muted">{t.structBookAdaptDesc}</div>
+
+                {bookAdapterData.exists &&
+                  bookAdapterData.calibrated &&
+                  bookAdapterData.base_cer_pct !== null &&
+                  bookAdapterData.adapted_cer_pct !== null && (
+                    <div className="struct-kpis">
+                      <span
+                        className={
+                          bookAdapterData.safety_passed ? "struct-kpi ok" : "struct-kpi warn"
+                        }
+                      >
+                        {t.structBookAdaptCerLabel}{" "}
+                        <strong>
+                          {bookAdapterData.base_cer_pct.toFixed(2)}% →{" "}
+                          {bookAdapterData.adapted_cer_pct.toFixed(2)}%
+                        </strong>
+                      </span>
+                    </div>
+                  )}
+
+                {bookAdapterData.exists && bookAdapterData.safety_gated_noop && (
+                  <div className="muted">{t.structBookAdaptSafetyNoop}</div>
+                )}
+
+                {bookAdapterData.exists && bookAdapterData.compatible === false && (
+                  <div className="muted">{t.structBookAdaptIncompatible}</div>
+                )}
+
+                {bookAdapterData.exists && bookAdapterData.stale_new_verified_lines > 0 && (
+                  <div className="muted mono-num">
+                    {t.structBookAdaptStaleNotice} +{bookAdapterData.stale_new_verified_lines}
+                  </div>
+                )}
+
+                {!bookAdapterData.exists && !bookAdapterData.ready_to_train && (
+                  <div className="muted">
+                    {t.structBookAdaptNeedMore} {bookAdapterData.min_verified_lines}{" "}
+                    {t.structBookLmLinesUnit}.
+                  </div>
+                )}
+
+                {selfAdaptResult && (
+                  <div className="struct-ok-box">
+                    <CheckCircle2 size={16} />
+                    <span>
+                      {t.structBookAdaptDoneMsg}
+                      {selfAdaptResult.refinement
+                        ? ` ${t.structBookAdaptRefinedMsg} ${selfAdaptResult.refinement.lines_refined} (OK: ${selfAdaptResult.refinement.lines_resolved})`
+                        : ""}
+                    </span>
+                  </div>
+                )}
+
+                {selfAdaptResult?.optical_skipped_reason && (
+                  <div className="muted">{selfAdaptResult.optical_skipped_reason}</div>
+                )}
+
+                <div className="struct-toolbar">
+                  <div className="struct-actions">
+                    <button
+                      type="button"
+                      className="btn-primary"
+                      disabled={
+                        bookAdaptBusy ||
+                        loading ||
+                        (!bookAdapterData.ready_to_train && bookAdapterData.verified_lines < 10)
+                      }
+                      onClick={() => void runSelfAdapt()}
+                    >
+                      {bookAdaptBusy
+                        ? t.structBookAdaptRunning
+                        : bookAdapterData.exists
+                          ? t.structBookAdaptRebuildBtn
+                          : t.structBookAdaptBtn}
+                    </button>
+                    <label className="struct-row-title">
+                      <input
+                        type="checkbox"
+                        checked={refineFlagged}
+                        disabled={bookAdaptBusy || loading}
+                        onChange={(e) => setRefineFlagged(e.target.checked)}
+                      />
+                      <span>{t.structBookAdaptRefineLabel}</span>
+                    </label>
+                    {bookAdapterData.exists && (
+                      <>
+                        <label className="struct-row-title">
+                          <input
+                            type="checkbox"
+                            checked={bookAdapterData.enabled}
+                            disabled={bookAdaptBusy || loading}
+                            onChange={(e) => void runToggleBookAdapter(e.target.checked)}
+                          />
+                          <span>{t.structBookAdaptEnabledLabel}</span>
+                        </label>
+                        <button
+                          type="button"
+                          className="tb-btn"
+                          disabled={bookAdaptBusy || loading}
+                          onClick={() => void runDeleteBookAdapter()}
+                        >
+                          {t.structBookAdaptDeleteBtn}
+                        </button>
+                      </>
+                    )}
+                  </div>
+                </div>
+              </div>
+            </div>
+          )}
+
           {bookLmData && (
             <div className="struct-row">
               <div className="struct-row-main">

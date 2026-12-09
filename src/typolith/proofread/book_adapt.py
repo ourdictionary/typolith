@@ -12,7 +12,7 @@ from collections import defaultdict
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from typolith.engines.decoder import CharNgramLM
+from typolith.engines.decoder import BlendedCharLM, CharNgramLM
 from typolith.ir.models import ColorSpan, Hypothesis
 from typolith.proofread.clusters import tokenize_words
 
@@ -20,6 +20,11 @@ BOOK_LM_FILENAME = "book.charlm.json.gz"
 BOOK_LM_META_FILENAME = "book.charlm.meta.json"
 DEFAULT_BOOK_LM_MIN_PAGES = 5
 DEFAULT_BOOK_LM_WEIGHT = 0.45
+
+BOOK_ADAPTER_FILENAME = "book.optical_adapter.npz"
+BOOK_ADAPTER_META_FILENAME = "book.optical_adapter.meta.json"
+DEFAULT_BOOK_ADAPTER_MIN_LINES = 8
+DEFAULT_BOOK_ADAPTER_MAX_LINES = 320
 
 if TYPE_CHECKING:
     from typolith.storage.project import TypolithProject
@@ -518,3 +523,546 @@ def load_active_book_lm(project: TypolithProject) -> tuple[CharNgramLM, float] |
     except Exception:
         return None
     return lm, max(0.0, min(1.0, weight))
+
+
+def _book_adapter_paths(project: TypolithProject) -> tuple[Path, Path]:
+    models_dir = project.root / "models"
+    return models_dir / BOOK_ADAPTER_FILENAME, models_dir / BOOK_ADAPTER_META_FILENAME
+
+
+def _collect_verified_lines_detailed(
+    project: TypolithProject,
+    *,
+    exclude_page_ids: set[str] | None = None,
+) -> tuple[int, list[dict[str, Any]]]:
+    excluded = set(exclude_page_ids or set())
+    verified_pages = 0
+    items: list[dict[str, Any]] = []
+    for pid in project.manifest.pages:
+        if pid in excluded:
+            continue
+        try:
+            page = project.get_page(pid)
+        except Exception:
+            continue
+        page_has_verified = False
+        for reg in sorted(page.regions, key=lambda r: r.reading_order):
+            for ln in sorted(reg.lines, key=lambda item: item.reading_order):
+                if ln.status != "verified":
+                    continue
+                norm_ver = unicodedata.normalize("NFC", ln.text or "").strip()
+                if not norm_ver:
+                    continue
+                page_has_verified = True
+                opt = next(
+                    (h for h in ln.hypotheses if h.source == "optical" and h.text.strip()),
+                    None,
+                )
+                norm_opt = unicodedata.normalize("NFC", opt.text).strip() if opt is not None else None
+                is_corrected = bool(norm_opt is not None and norm_ver != norm_opt)
+                items.append(
+                    {
+                        "page_id": page.id,
+                        "line_id": ln.id,
+                        "line": ln,
+                        "text": norm_ver,
+                        "is_corrected": is_corrected,
+                    }
+                )
+        if page_has_verified:
+            verified_pages += 1
+    return verified_pages, items
+
+
+def _uniform_subsample(seq: list[dict[str, Any]], limit: int) -> list[dict[str, Any]]:
+    if limit <= 0 or not seq:
+        return []
+    if len(seq) <= limit:
+        return list(seq)
+    if limit == 1:
+        return [seq[0]]
+    n = len(seq)
+    picked: list[dict[str, Any]] = []
+    seen_idx: set[int] = set()
+    for step in range(limit):
+        idx = int((step * (n - 1)) // (limit - 1))
+        if idx not in seen_idx:
+            seen_idx.add(idx)
+            picked.append(seq[idx])
+    return picked
+
+
+def _select_prioritized_lines(items: list[dict[str, Any]], max_lines: int) -> list[dict[str, Any]]:
+    if max_lines <= 0 or not items:
+        return []
+    if len(items) <= max_lines:
+        return list(items)
+    corrected = [it for it in items if it.get("is_corrected")]
+    clean = [it for it in items if not it.get("is_corrected")]
+    chosen_corr = _uniform_subsample(corrected, max_lines)
+    rem = max(0, max_lines - len(chosen_corr))
+    chosen_clean = _uniform_subsample(clean, rem) if rem > 0 else []
+    selected_ids = {(it["page_id"], it["line_id"]) for it in chosen_corr} | {
+        (it["page_id"], it["line_id"]) for it in chosen_clean
+    }
+    return [it for it in items if (it["page_id"], it["line_id"]) in selected_ids]
+
+
+def _model_fingerprint_from_path(model_path: str | Path | None) -> dict[str, Any] | None:
+    if not model_path:
+        return None
+    p = Path(model_path)
+    if not p.is_file():
+        return None
+    from typolith.engines.optical import OnnxModelMeta, compute_alphabet_sha, resolve_model_meta_path
+
+    meta_p = resolve_model_meta_path(p)
+    if not meta_p.is_file():
+        return None
+    try:
+        meta = OnnxModelMeta.model_validate_json(meta_p.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+    return {
+        "model_name": p.name,
+        "vocab_size": len(meta.alphabet),
+        "blank_index": int(meta.blank_index),
+        "alphabet_sha": compute_alphabet_sha(meta.alphabet),
+    }
+
+
+def get_book_adapter_status(
+    project: TypolithProject,
+    *,
+    model_path: str | Path | None = None,
+    min_verified_lines: int = DEFAULT_BOOK_ADAPTER_MIN_LINES,
+) -> dict[str, Any]:
+    """Return persisted book optical adapter readiness, metrics, and compatibility."""
+    verified_pages, items = _collect_verified_lines_detailed(project)
+    corrected_lines = sum(1 for it in items if it.get("is_corrected"))
+    adapter_path, meta_path = _book_adapter_paths(project)
+    exists = adapter_path.is_file()
+    size_bytes = adapter_path.stat().st_size if exists else 0
+
+    meta: dict[str, Any] = {}
+    if meta_path.is_file():
+        try:
+            loaded = json.loads(meta_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                meta = loaded
+        except (OSError, json.JSONDecodeError):
+            meta = {}
+
+    enabled = bool(exists and meta.get("enabled", True))
+    compatible: bool | None = None
+    if exists and model_path:
+        fp = _model_fingerprint_from_path(model_path)
+        if fp is not None:
+            saved_sha = meta.get("alphabet_sha")
+            saved_vocab = meta.get("vocab_size")
+            saved_blank = meta.get("blank_index")
+            compatible = bool(
+                (saved_sha is None or str(saved_sha) == str(fp["alphabet_sha"]))
+                and (saved_vocab is None or int(saved_vocab) == int(fp["vocab_size"]))
+                and (saved_blank is None or int(saved_blank) == int(fp["blank_index"]))
+            )
+
+    trained_lines = int(meta.get("trained_lines", 0)) if exists else 0
+    stale_new_verified_lines = max(0, len(items) - trained_lines) if exists else 0
+    return {
+        "exists": exists,
+        "enabled": enabled,
+        "compatible": compatible,
+        "ready_to_train": len(items) >= int(min_verified_lines),
+        "min_verified_lines": int(min_verified_lines),
+        "verified_pages": verified_pages,
+        "verified_lines": len(items),
+        "corrected_lines": corrected_lines,
+        "stale_new_verified_lines": stale_new_verified_lines,
+        "trained_at": meta.get("trained_at") if exists else None,
+        "trained_pages": int(meta.get("trained_pages", 0)) if exists else 0,
+        "trained_lines": trained_lines,
+        "trained_corrected_lines": int(meta.get("trained_corrected_lines", 0)) if exists else 0,
+        "trained_page_ids": list(meta.get("trained_page_ids", [])) if exists else [],
+        "model_name": meta.get("model_name") if exists else None,
+        "alphabet_sha": meta.get("alphabet_sha") if exists else None,
+        "calibrated": bool(meta.get("calibrated", False)) if exists else False,
+        "safety_passed": bool(meta.get("safety_passed", True)) if exists else True,
+        "safety_gated_noop": bool(meta.get("safety_gated_noop", False)) if exists else False,
+        "base_cer_pct": meta.get("base_cer_pct") if exists else None,
+        "adapted_cer_pct": meta.get("adapted_cer_pct") if exists else None,
+        "cer_delta_pct": meta.get("cer_delta_pct") if exists else None,
+        "selected_lambda": meta.get("selected_lambda") if exists else None,
+        "selected_alpha": meta.get("selected_alpha") if exists else None,
+        "active_classes": int(meta.get("active_classes", 0)) if exists else 0,
+        "total_frames": int(meta.get("total_frames", 0)) if exists else 0,
+        "error_frames": int(meta.get("error_frames", 0)) if exists else 0,
+        "size_bytes": size_bytes,
+        "path": str(adapter_path) if exists else None,
+    }
+
+
+def train_book_optical_adapter(
+    project: TypolithProject,
+    *,
+    model_path: str | Path,
+    backend: str = "auto",
+    device: str = "auto",
+    power_mode: str = "normal",
+    min_verified_lines: int = DEFAULT_BOOK_ADAPTER_MIN_LINES,
+    max_lines: int = DEFAULT_BOOK_ADAPTER_MAX_LINES,
+    rubric_preprocess: str = "auto",
+    normalize_dark: bool = False,
+    restore_scan: str = "off",
+    engine: Any | None = None,
+) -> dict[str, Any]:
+    """Fit, calibrate, and persist a book optical adapter from verified project lines."""
+    from PIL import Image
+
+    from typolith.engines.cascade_12in1 import BookAdapterSample, fit_and_calibrate_book_adapter
+    from typolith.engines.optical import dewarp_baseline_crop, load_optical_engine
+
+    if min_verified_lines < 1:
+        raise ValueError("min_verified_lines must be >= 1")
+    _, items = _collect_verified_lines_detailed(project)
+    if len(items) < int(min_verified_lines):
+        raise ValueError(
+            f"Need at least {min_verified_lines} verified lines (got {len(items)}) to adapt optical recognition."
+        )
+
+    eff_engine = engine or load_optical_engine(
+        model_path=Path(model_path),
+        backend=backend,
+        power_mode=power_mode,  # type: ignore[arg-type]
+        device=device,
+    )
+    if not getattr(eff_engine, "has_enc_feat_output", False) or getattr(eff_engine, "book_adapter", None) is None:
+        raise ValueError("Selected model does not support optical book adaptation.")
+
+    selected = _select_prioritized_lines(items, max(int(min_verified_lines), int(max_lines)))
+    by_page: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for it in selected:
+        by_page[it["page_id"]].append(it)
+
+    samples: list[BookAdapterSample] = []
+    trained_page_ids: list[str] = []
+    for pid, page_items in by_page.items():
+        img_path = project.effective_page_image_path(pid)
+        with Image.open(img_path) as im:
+            rgb_img = im.convert("RGB")
+            rgb_img.load()
+        page_used = False
+        for it in page_items:
+            crop, _ = dewarp_baseline_crop(rgb_img, it["line"])
+            extracted = eff_engine.extract_teacher_features_for_crop(
+                crop,
+                rubric_preprocess=rubric_preprocess,
+                normalize_dark=normalize_dark,
+                restore_scan=restore_scan,
+            )
+            if extracted is None:
+                continue
+            lg_2d, ef_2d = extracted
+            samples.append(
+                BookAdapterSample(
+                    enc_feat=ef_2d,
+                    base_logits=lg_2d,
+                    text=it["text"],
+                    line_id=f"{pid}:{it['line_id']}",
+                    is_corrected=bool(it.get("is_corrected", False)),
+                )
+            )
+            page_used = True
+        if page_used:
+            trained_page_ids.append(pid)
+
+    if len(samples) < int(min_verified_lines):
+        raise ValueError(
+            f"Only {len(samples)} verified line(s) could be aligned for optical adaptation (need {min_verified_lines})."
+        )
+
+    adapter, report = fit_and_calibrate_book_adapter(
+        samples,
+        vocab_size=len(eff_engine.meta.alphabet),
+        alphabet=eff_engine.meta.alphabet,
+        blank_index=eff_engine.meta.blank_index,
+        normalize_unicode=eff_engine.meta.normalize_unicode,
+    )
+    eff_engine._book_adapter = adapter
+
+    adapter_path, meta_path = _book_adapter_paths(project)
+    fp = eff_engine.model_adapter_fingerprint()
+    extra_meta = {
+        **fp,
+        "trained_page_ids": trained_page_ids,
+        "trained_lines": int(report["total_lines"]),
+        "trained_corrected_lines": int(report["corrected_lines"]),
+    }
+    eff_engine.save_book_adapter_file(adapter_path, extra_meta=extra_meta)
+
+    meta_payload = {
+        "version": 1,
+        "enabled": True,
+        "trained_at": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
+        "trained_pages": len(trained_page_ids),
+        "trained_page_ids": trained_page_ids,
+        "trained_lines": int(report["total_lines"]),
+        "trained_corrected_lines": int(report["corrected_lines"]),
+        **fp,
+        **report,
+    }
+    _atomic_write_json(meta_path, meta_payload)
+    return get_book_adapter_status(
+        project,
+        model_path=model_path,
+        min_verified_lines=min_verified_lines,
+    )
+
+
+def set_book_adapter_enabled(project: TypolithProject, enabled: bool) -> dict[str, Any]:
+    """Enable or disable a previously trained optical book adapter."""
+    adapter_path, meta_path = _book_adapter_paths(project)
+    if not adapter_path.is_file():
+        raise FileNotFoundError("Book optical adapter has not been built yet")
+    meta: dict[str, Any] = {}
+    if meta_path.is_file():
+        try:
+            loaded = json.loads(meta_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                meta = loaded
+        except (OSError, json.JSONDecodeError):
+            meta = {}
+    meta["enabled"] = bool(enabled)
+    _atomic_write_json(meta_path, meta)
+    return get_book_adapter_status(project)
+
+
+def delete_book_optical_adapter(project: TypolithProject) -> dict[str, Any]:
+    """Remove persisted optical book adapter and metadata files."""
+    adapter_path, meta_path = _book_adapter_paths(project)
+    for fp in (adapter_path, meta_path):
+        if fp.is_file():
+            fp.unlink()
+    return get_book_adapter_status(project)
+
+
+def load_active_book_adapter_path(project: TypolithProject) -> tuple[Path, dict[str, Any]] | None:
+    """Return ``(adapter_path, meta)`` if a book optical adapter exists and is enabled."""
+    adapter_path, meta_path = _book_adapter_paths(project)
+    if not adapter_path.is_file():
+        return None
+    meta: dict[str, Any] = {}
+    if meta_path.is_file():
+        try:
+            loaded = json.loads(meta_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                meta = loaded
+        except (OSError, json.JSONDecodeError):
+            meta = {}
+    if not bool(meta.get("enabled", True)):
+        return None
+    return adapter_path, meta
+
+
+def run_book_self_adaptation(
+    project: TypolithProject,
+    *,
+    model_path: str | Path | None = None,
+    backend: str = "auto",
+    device: str = "auto",
+    power_mode: str = "normal",
+    train_optical: bool = True,
+    train_lm: bool = True,
+    refine_flagged: bool = False,
+    page_ids: list[str] | None = None,
+    review_strictness: str | float | None = None,
+    low_conf_threshold: float = 0.85,
+    detect_rubric: bool = True,
+    rubric_preprocess: str = "auto",
+    normalize_dark: bool = False,
+    restore_scan: str | None = None,
+) -> dict[str, Any]:
+    """Run unified 1-click book adaptation: optical calibration + book LM + lexicon + optional flagged re-check."""
+    from PIL import Image
+
+    from typolith.engines.lex_checker import DocumentLexiconPrior
+    from typolith.engines.optical import load_optical_engine
+    from typolith.engines.preprocess import DEFAULT_RESTORE_MODE
+    from typolith.storage.project import _accepts_kwarg, _line_snapshot
+
+    resolved_model = Path(model_path) if model_path else None
+    engine: Any | None = None
+    if resolved_model is not None and (train_optical or refine_flagged):
+        engine = load_optical_engine(
+            model_path=resolved_model,
+            backend=backend,
+            power_mode=power_mode,  # type: ignore[arg-type]
+            device=device,
+        )
+
+    optical_skipped_reason: str | None = None
+    if train_optical:
+        if resolved_model is None or engine is None:
+            optical_skipped_reason = "No local optical model selected"
+            optical_status = get_book_adapter_status(project)
+        else:
+            try:
+                optical_status = train_book_optical_adapter(
+                    project,
+                    model_path=resolved_model,
+                    backend=backend,
+                    device=device,
+                    power_mode=power_mode,
+                    rubric_preprocess=rubric_preprocess,
+                    normalize_dark=normalize_dark,
+                    restore_scan=restore_scan if (restore_scan and restore_scan != "off") else "off",
+                    engine=engine,
+                )
+            except ValueError as exc:
+                optical_skipped_reason = str(exc)
+                optical_status = get_book_adapter_status(project, model_path=resolved_model)
+    else:
+        optical_status = get_book_adapter_status(project, model_path=resolved_model)
+
+    lm_skipped_reason: str | None = None
+    if train_lm:
+        _, verified_lines = _collect_verified_book_lines(project)
+        if len(verified_lines) >= 10:
+            try:
+                book_lm_status = train_book_char_lm(project, force=True)
+            except ValueError as exc:
+                lm_skipped_reason = str(exc)
+                book_lm_status = get_book_lm_status(project)
+        else:
+            lm_skipped_reason = f"Need at least 10 verified lines to build book language model (got {len(verified_lines)})."
+            book_lm_status = get_book_lm_status(project)
+    else:
+        book_lm_status = get_book_lm_status(project)
+
+    lex_preview = learn_book_lexicon(project, min_verified_pages=1, min_count=2, min_precision=0.85)
+    lex_summary = {
+        "ready": bool(lex_preview.get("ready")),
+        "rules_count": int(lex_preview.get("rules_count", 0)),
+        "total_matches": int(lex_preview.get("total_matches", 0)),
+    }
+
+    refinement: dict[str, int] | None = None
+    if refine_flagged:
+        if engine is None:
+            raise ValueError("An optical model is required to refine flagged lines.")
+        if getattr(engine, "book_adapter", None) is not None and not engine.book_adapter.is_ready:
+            project._warm_start_book_adapter(engine)
+
+        full_doc_prior = DocumentLexiconPrior()
+        for existing_pid in project.manifest.pages:
+            try:
+                ex_pg = project.get_page(existing_pid)
+                full_doc_prior.observe_page(ex_pg)
+                for reg in ex_pg.regions:
+                    for ln in reg.lines:
+                        if ln.status == "ok" and ln.text and ln.conf is not None:
+                            full_doc_prior.observe_line(
+                                ln.text,
+                                float(ln.conf),
+                                float(ln.conf),
+                                verified=False,
+                            )
+            except Exception:
+                continue
+
+        extra_lm: dict[str, Any] = {}
+        active_book_lm = load_active_book_lm(project)
+        if active_book_lm is not None and _accepts_kwarg(engine.recognize_lines, "char_lm_override"):
+            book_lm, book_weight = active_book_lm
+            base_lm = getattr(engine, "char_lm", None)
+            extra_lm["char_lm_override"] = (
+                BlendedCharLM(base_lm, book_lm, book_weight) if base_lm is not None else book_lm
+            )
+
+        supports_only_ids = _accepts_kwarg(engine.recognize_lines, "only_line_ids")
+        supports_doc_prior = _accepts_kwarg(engine.recognize_lines, "doc_prior")
+        supports_page_img = _accepts_kwarg(engine.recognize_lines, "page_image")
+        supports_fast_draft = _accepts_kwarg(engine.recognize_lines, "fast_draft")
+        supports_review_strictness = _accepts_kwarg(engine.recognize_lines, "review_strictness")
+        eff_restore = DEFAULT_RESTORE_MODE if restore_scan is None else restore_scan
+        target_ids = list(page_ids) if page_ids is not None else list(project.manifest.pages)
+
+        pages_touched = 0
+        lines_refined = 0
+        lines_resolved = 0
+        still_flagged = 0
+        for pid in target_ids:
+            pg = project.get_page(pid)
+            all_lines = [ln for reg in pg.regions for ln in reg.lines]
+            flagged_ids = {ln.id for ln in all_lines if ln.status in ("disagree", "low_conf")}
+            if not flagged_ids:
+                continue
+            pages_touched += 1
+            lines_refined += len(flagged_ids)
+            xml_mtime_before = project._xml_mtime(pid)
+            snapshot = _line_snapshot(pg)
+            p_restore = eff_restore
+            enh_info = project.page_enhance_info(pid)
+            if enh_info["enhanced"] and p_restore == "neural" and enh_info.get("mode") == "deep":
+                p_restore = "off"
+            kw: dict[str, Any] = {**extra_lm}
+            if p_restore != "off":
+                kw["restore_scan"] = p_restore
+            if supports_doc_prior:
+                kw["doc_prior"] = full_doc_prior
+            if supports_fast_draft:
+                kw["fast_draft"] = False
+            if review_strictness is not None and supports_review_strictness:
+                kw["review_strictness"] = review_strictness
+            if supports_page_img:
+                with Image.open(project.effective_page_image_path(pid)) as im:
+                    rgb = im.convert("RGB")
+                    rgb.load()
+                kw["page_image"] = rgb
+            if supports_only_ids:
+                kw["only_line_ids"] = flagged_ids
+                target_input = all_lines
+            else:
+                target_input = [ln for ln in all_lines if ln.id in flagged_ids]
+
+            refined = engine.recognize_lines(
+                image_path=project.effective_page_image_path(pid),
+                lines=target_input,
+                low_conf_threshold=low_conf_threshold,
+                detect_rubric=detect_rubric,
+                rubric_preprocess=rubric_preprocess,
+                normalize_dark=normalize_dark,
+                **kw,
+            )
+            by_id = {ln.id: ln for ln in refined}
+            for reg in pg.regions:
+                new_reg_lines = []
+                for old_ln in reg.lines:
+                    if old_ln.id in flagged_ids and old_ln.id in by_id:
+                        upd_ln = by_id[old_ln.id]
+                        if upd_ln.status in ("ok", "verified"):
+                            lines_resolved += 1
+                        else:
+                            still_flagged += 1
+                        new_reg_lines.append(upd_ln)
+                    else:
+                        new_reg_lines.append(old_ln)
+                reg.lines = new_reg_lines
+            project._commit_ocr_result(pg, xml_mtime_before, snapshot)
+
+        refinement = {
+            "pages_touched": pages_touched,
+            "lines_refined": lines_refined,
+            "lines_resolved": lines_resolved,
+            "still_flagged": still_flagged,
+        }
+
+    return {
+        "optical_adapter": optical_status,
+        "optical_skipped_reason": optical_skipped_reason,
+        "book_lm": book_lm_status,
+        "lm_skipped_reason": lm_skipped_reason,
+        "lexicon": lex_summary,
+        "refinement": refinement,
+        "stats": project.index.get_stats(),
+    }

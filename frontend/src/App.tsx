@@ -2849,6 +2849,9 @@ export default function App() {
           t={t}
           lang={lang}
           activePageId={activePageId}
+          selectedModel={selectedModel}
+          computeDevice={computeDevice}
+          powerMode={powerMode}
           onJumpLine={(pid, lid) => {
             setActivePageId(pid);
             setSelectedLineId(lid);

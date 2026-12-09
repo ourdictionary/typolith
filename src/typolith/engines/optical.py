@@ -92,6 +92,11 @@ from typolith.storage.pagexml import read_page_xml, write_page_xml
 PowerMode = Literal["quiet", "normal", "max"]
 
 
+def compute_alphabet_sha(alphabet: list[str]) -> str:
+    """Return a short stable hash identifying the character vocabulary."""
+    return hashlib.sha256("\n".join(alphabet).encode("utf-8")).hexdigest()[:16]
+
+
 class OnnxModelMeta(BaseModel):
     """Sidecar schema stored alongside an exported ONNX optical recognition model."""
 
@@ -1217,6 +1222,34 @@ class OnnxCtcOpticalEngine:
 
     def _run_outputs(self, tensor: np.ndarray) -> tuple[np.ndarray, np.ndarray | None]:
         """Run inference returning primary CTC logits and optional aux style logits."""
+        use_book_adapter = bool(
+            self._book_adapter is not None
+            and self._book_adapter.is_ready
+            and self.has_enc_feat_output
+        )
+        if use_book_adapter:
+            assert self._book_adapter is not None
+            aux_names = (
+                [
+                    o.name
+                    for o in self.session.get_outputs()[1:]
+                    if o.name != "enc_feat"
+                ][:1]
+                if self.has_aux_style_head
+                else []
+            )
+            req_names = [self.output_name, "enc_feat", *aux_names]
+            outs = self.session.run(req_names, {self.input_name: tensor})
+            raw_logits = np.asarray(outs[0], dtype=np.float32)
+            enc_feat = np.asarray(outs[1], dtype=np.float32)
+            logits = self._book_adapter.adapt_logits(enc_feat, raw_logits)
+            style_logits = (
+                np.asarray(outs[2], dtype=np.float32)
+                if (aux_names and len(outs) >= 3)
+                else None
+            )
+            return logits, style_logits
+
         if self.has_aux_style_head:
             if self._coreml_enabled:
                 w_axis = 3 if self.meta.input_layout == "NCHW" else 2
@@ -1269,6 +1302,69 @@ class OnnxCtcOpticalEngine:
         """Optional zero-gradient analytical book adapter backed by Teacher ``enc_feat``."""
         return self._book_adapter
 
+    def model_adapter_fingerprint(self) -> dict[str, Any]:
+        """Return compatibility fingerprint matching persisted book adapters to this model."""
+        return {
+            "model_name": self.model_path.name,
+            "vocab_size": len(self.meta.alphabet),
+            "blank_index": int(self.meta.blank_index),
+            "alphabet_sha": compute_alphabet_sha(self.meta.alphabet),
+            "has_enc_feat": bool(self.has_enc_feat_output),
+        }
+
+    def load_book_adapter_file(self, path: str | Path) -> bool:
+        """Load a persisted book adapter from disk if compatible with this model."""
+        if self._book_adapter is None or not self.has_enc_feat_output:
+            return False
+        try:
+            loaded, extra_meta = BookRidgeHeadAdapter.load(path)
+        except Exception:
+            return False
+        fp = self.model_adapter_fingerprint()
+        if loaded.vocab_size != fp["vocab_size"] or loaded.blank_index != fp["blank_index"]:
+            return False
+        saved_sha = extra_meta.get("alphabet_sha")
+        if saved_sha and str(saved_sha) != str(fp["alphabet_sha"]):
+            return False
+        self._book_adapter = loaded
+        return True
+
+    def save_book_adapter_file(
+        self,
+        path: str | Path,
+        *,
+        extra_meta: dict[str, Any] | None = None,
+    ) -> Path:
+        """Save the active book adapter atomically alongside compatibility metadata."""
+        if self._book_adapter is None:
+            raise RuntimeError("This model does not support optical book adaptation")
+        merged_meta = {**self.model_adapter_fingerprint(), **(dict(extra_meta) if extra_meta else {})}
+        return self._book_adapter.save(path, extra_meta=merged_meta)
+
+    def extract_teacher_features_for_crop(
+        self,
+        crop: Image.Image,
+        *,
+        rubric_preprocess: Literal["auto", "off", "cinnabar"] = "auto",
+        normalize_dark: bool = False,
+        restore_scan: RestoreMode = "off",
+    ) -> tuple[np.ndarray, np.ndarray] | None:
+        """Run base Teacher session returning ``(logits_2d, enc_feat_2d)`` when ``enc_feat`` is available."""
+        if not self.has_enc_feat_output:
+            return None
+        ten = self._prepare_tensor(
+            crop,
+            rubric_preprocess=rubric_preprocess,
+            normalize_dark=normalize_dark,
+            restore_scan=restore_scan,
+        )
+        raw_logits, enc_feat = self._run_teacher_with_enc(ten)
+        if enc_feat is None:
+            return None
+        lg_2d = np.asarray(raw_logits[0] if raw_logits.ndim == 3 else raw_logits, dtype=np.float32)
+        ef_2d = np.asarray(enc_feat[0] if enc_feat.ndim == 3 else enc_feat, dtype=np.float32)
+        return lg_2d, ef_2d
+
     def reset_book_adapter(self) -> None:
         """Reset accumulated book adaptation statistics when switching books."""
         if self._book_adapter is not None:
@@ -1286,6 +1382,8 @@ class OnnxCtcOpticalEngine:
         verified_text: str,
         *,
         weight: float = 4.0,
+        error_weight_mult: float | None = None,
+        line_id: str | None = None,
         rubric_preprocess: Literal["auto", "off", "cinnabar"] = "auto",
         normalize_dark: bool = False,
         restore_scan: RestoreMode = "off",
@@ -1311,6 +1409,8 @@ class OnnxCtcOpticalEngine:
             normalize_unicode=self.meta.normalize_unicode,
             weight=weight,
             is_verified=True,
+            error_weight_mult=error_weight_mult,
+            line_id=line_id,
         )
         if observed > 0 and recompute:
             self._book_adapter.recompute()
@@ -1368,8 +1468,13 @@ class OnnxCtcOpticalEngine:
 
         prepared = [prepared_map[line.id] for _, line in items]
 
+        use_book_adapter = bool(
+            self._book_adapter is not None
+            and self._book_adapter.is_ready
+            and self.has_enc_feat_output
+        )
         results: dict[str, tuple[np.ndarray, np.ndarray | None, tuple[float, float]]] = {}
-        if self._coreml_enabled and self._coreml_batch_size > 1:
+        if not use_book_adapter and self._coreml_enabled and self._coreml_batch_size > 1:
             w_axis = 3 if self.meta.input_layout == "NCHW" else 2
             by_bucket: dict[int, list[tuple[int, TextLine, np.ndarray, tuple[float, float]]]] = {}
             cpu_overflow: list[tuple[int, TextLine, np.ndarray, tuple[float, float]]] = []
@@ -1405,7 +1510,11 @@ class OnnxCtcOpticalEngine:
                 self._coreml_enabled = False
                 results.clear()
 
-        batch_size = self._resolve_batch_size() if (self._dynamic_batch and not self._coreml_enabled) else 1
+        batch_size = (
+            self._resolve_batch_size()
+            if (self._dynamic_batch and not self._coreml_enabled and not use_book_adapter)
+            else 1
+        )
         if batch_size > 1 and len(prepared) > 1:
             ordered = sorted(prepared, key=lambda item: (-int(item[2].shape[-1]), item[0]))
             outs_all = self._run_outputs_batch([it[2] for it in ordered], batch_size)
@@ -1893,7 +2002,19 @@ class OnnxCtcOpticalEngine:
                         normalize_dark=normalize_dark,
                         restore_scan=restore_scan,
                     )
-                    v_lg = self._run_logits(v_ten)
+                    if (
+                        self._book_adapter is not None
+                        and self._book_adapter.is_ready
+                        and self.has_enc_feat_output
+                    ):
+                        v_lg_raw, v_enc = self._run_teacher_with_enc(v_ten)
+                        v_lg = (
+                            self._book_adapter.adapt_logits(v_enc, v_lg_raw)
+                            if v_enc is not None
+                            else v_lg_raw
+                        )
+                    else:
+                        v_lg = self._run_logits(v_ten)
                     p_v = _to_probs_only(v_lg, temperature=float(self.meta.temperature))
                     if p_v.shape == prob_acc.shape:
                         prob_acc += p_v
@@ -1969,7 +2090,12 @@ class OnnxCtcOpticalEngine:
 
             if kind == "empty":
                 t_ten, t_x_span = _get_teacher_line_tensor(orig_line.id, base_crop)
-                t_lg, _ = self._run_teacher_with_enc(t_ten)
+                t_lg_raw, t_enc = self._run_teacher_with_enc(t_ten)
+                t_lg = (
+                    self._book_adapter.adapt_logits(t_enc, t_lg_raw)
+                    if (self._book_adapter is not None and t_enc is not None)
+                    else t_lg_raw
+                )
                 return kind, line_pos, None, (t_lg, t_x_span)
 
             if kind == "full_line":
@@ -3350,7 +3476,12 @@ class OnnxCtcOpticalEngine:
             return updated
 
         # CoreML bucket batching path (B=4 by default on dominant buckets, B=1 for remainders 1..2).
-        if self._coreml_enabled and self._coreml_batch_size > 1:
+        use_book_adapter = bool(
+            self._book_adapter is not None
+            and self._book_adapter.is_ready
+            and self.has_enc_feat_output
+        )
+        if not use_book_adapter and self._coreml_enabled and self._coreml_batch_size > 1:
             w_axis = 3 if self.meta.input_layout == "NCHW" else 2
             by_bucket: dict[int, list[tuple[int, TextLine, np.ndarray, tuple[float, float]]]] = {}
             cpu_overflow: list[tuple[int, TextLine, np.ndarray, tuple[float, float]]] = []
@@ -3441,7 +3572,11 @@ class OnnxCtcOpticalEngine:
                     self.last_aux_styled_line_ids = aux_styled_ids
                     return [ln for ln in out if ln is not None]
 
-        batch_size = self._resolve_batch_size() if (self._dynamic_batch and not self._coreml_enabled) else 1
+        batch_size = (
+            self._resolve_batch_size()
+            if (self._dynamic_batch and not self._coreml_enabled and not use_book_adapter)
+            else 1
+        )
         if batch_size > 1 and len(pending) > 1:
             ordered = sorted(pending, key=lambda item: (-int(item[2].shape[-1]), item[0]))
             outs_all = self._run_outputs_batch([it[2] for it in ordered], batch_size)
