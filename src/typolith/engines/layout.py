@@ -615,6 +615,7 @@ class EynollahLayoutEngine:
             "backend": self.name,
             "model_id": "eynollah",
             "model_file": self.models_dir.name if self.models_dir is not None else "default",
+            "models_dir": str(self.models_dir) if self.models_dir is not None else None,
             "precision": "fp32",
             "requested_device": self.requested_device,
             "device": self.active_device,
@@ -647,6 +648,9 @@ class EynollahLayoutEngine:
 
         with Image.open(image_path) as im:
             _, height = im.size
+
+        if self.models_dir is not None and not self.models_dir.is_dir():
+            raise RuntimeError(f"Eynollah models folder does not exist: {self.models_dir}")
 
         with tempfile.TemporaryDirectory(prefix="typolith_eynollah_") as td:
             td_path = Path(td)

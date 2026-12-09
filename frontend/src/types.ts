@@ -147,6 +147,7 @@ export interface ProjectManifest {
   script_profile: string;
   raise_top_px: number;
   auto_raise_top?: boolean;
+  eynollah_models_dir?: string | null;
   pages: string[];
 }
 
@@ -325,6 +326,9 @@ export interface EnginesInfo {
     blla: boolean;
   };
   layout_models?: LayoutModelInfo[];
+  eynollah_models_dir?: string | null;
+  eynollah_models_source?: "project" | "env" | "default";
+  eynollah_models_valid?: boolean | null;
   optical: {
     onnxruntime: boolean;
     onnx_providers: string[];

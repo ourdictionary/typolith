@@ -99,6 +99,7 @@ class ProjectUpdateRequest(BaseModel):
     script_profile: str | None = None
     raise_top_px: int | None = None
     auto_raise_top: bool | None = None
+    eynollah_models_dir: str | None = None
 
 
 class LineUpdateRequest(BaseModel):
@@ -750,14 +751,26 @@ def create_app(
         local_models = _discover_local_models()
         registry = load_model_registry(proj_models_dir, repo_models_dir, local_models)
         try:
-            proj_profile = _project().manifest.script_profile
+            proj = _project()
+            proj_profile = proj.manifest.script_profile
+            eyn_dir, eyn_src = proj.effective_eynollah_models_dir()
         except HTTPException:
             proj_profile = ""
+            raw_env_eyn = os.environ.get("TYPOLITH_EYNOLLAH_MODELS", "").strip()
+            if raw_env_eyn:
+                eyn_dir = Path(raw_env_eyn).expanduser().resolve()
+                eyn_src = "env"
+            else:
+                eyn_dir = None
+                eyn_src = "default"
         ordered_models = _sort_models_for_profile(local_models, registry, proj_profile)
 
         return {
             "layout": available_layout_backends(),
             "layout_models": discover_layout_models(project_root=resolved_dir),
+            "eynollah_models_dir": str(eyn_dir) if eyn_dir is not None else None,
+            "eynollah_models_source": eyn_src,
+            "eynollah_models_valid": (eyn_dir.is_dir() if eyn_dir is not None else None),
             "optical": available_optical_backends(),
             "hardware": detect_hardware_profile(),
             "registry": registry.model_dump(),
@@ -1047,6 +1060,7 @@ def create_app(
                 script_profile=body.script_profile,
                 raise_top_px=body.raise_top_px,
                 auto_raise_top=body.auto_raise_top,
+                eynollah_models_dir=body.eynollah_models_dir,
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=_exc_message(exc)) from exc

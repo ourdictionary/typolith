@@ -1079,6 +1079,7 @@ interface SettingsDrawerProps {
     script_profile: ScriptProfile;
     raise_top_px: number;
     auto_raise_top: boolean;
+    eynollah_models_dir?: string | null;
   }) => Promise<void>;
   onNotify?: (msg: string) => void;
   onReindex: () => Promise<void>;
@@ -1157,6 +1158,9 @@ export function SettingsDrawer({
   );
   const [raiseTop, setRaiseTop] = useState(project?.manifest.raise_top_px ?? 52);
   const [autoRaiseTop, setAutoRaiseTop] = useState(project?.manifest.auto_raise_top ?? true);
+  const [eynollahModelsDir, setEynollahModelsDir] = useState(
+    project?.manifest.eynollah_models_dir ?? ""
+  );
   const [showAdvancedLayout, setShowAdvancedLayout] = useState(false);
   const [showEngineDiag, setShowEngineDiag] = useState(false);
 
@@ -1166,6 +1170,7 @@ export function SettingsDrawer({
       setProfile((project.manifest.script_profile as ScriptProfile) || "cu-synodal");
       setRaiseTop(project.manifest.raise_top_px);
       setAutoRaiseTop(project.manifest.auto_raise_top ?? true);
+      setEynollahModelsDir(project.manifest.eynollah_models_dir ?? "");
     }
   }, [project]);
 
@@ -1254,6 +1259,7 @@ export function SettingsDrawer({
         script_profile: nextProfile,
         raise_top_px: nextRaiseTop,
         auto_raise_top: autoRaiseTop,
+        eynollah_models_dir: eynollahModelsDir.trim(),
       });
     }
     onNotify?.(`${t.presetAppliedNotice} ${presetLabels[preset.id].title}`);
@@ -1368,7 +1374,7 @@ export function SettingsDrawer({
               <span className="collapsible-adv-title">
                 <SlidersHorizontal size={13} />
                 <span>{t.advancedLayoutBtn}</span>
-                {(rubricPreprocess !== "auto" || !autoRaiseTop) && (
+                {(rubricPreprocess !== "auto" || !autoRaiseTop || Boolean(eynollahModelsDir.trim())) && (
                   <span className="tb-btn-dot" aria-hidden="true" />
                 )}
               </span>
@@ -1432,6 +1438,45 @@ export function SettingsDrawer({
                   </div>
                   <small className="field-help">{t.rubricPreprocessHint}</small>
                 </div>
+
+                <div className="field">
+                  <div className="field-label-row">
+                    <span>{t.eynollahModelsDirLabel}</span>
+                    {engines?.eynollah_models_source === "env" && (
+                      <span className="pill-muted">{t.eynollahModelsDirFromEnv}</span>
+                    )}
+                    {engines?.eynollah_models_dir && engines.eynollah_models_valid === true && (
+                      <span className="pill-ok" title={engines.eynollah_models_dir}>
+                        {t.eynollahModelsDirFound}
+                      </span>
+                    )}
+                    {engines?.eynollah_models_dir && engines.eynollah_models_valid === false && (
+                      <span className="pill-muted" title={engines.eynollah_models_dir}>
+                        {t.eynollahModelsDirMissing}
+                      </span>
+                    )}
+                  </div>
+                  <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
+                    <input
+                      type="text"
+                      value={eynollahModelsDir}
+                      placeholder={t.eynollahModelsDirPlaceholder}
+                      onChange={(e) => setEynollahModelsDir(e.target.value)}
+                      style={{ flex: 1 }}
+                    />
+                    {eynollahModelsDir.trim() && (
+                      <button
+                        type="button"
+                        className="tb-btn"
+                        disabled={busy}
+                        onClick={() => setEynollahModelsDir("")}
+                      >
+                        {t.eynollahModelsDirClear}
+                      </button>
+                    )}
+                  </div>
+                  <small className="field-help">{t.eynollahModelsDirHelp}</small>
+                </div>
               </div>
             )}
 
@@ -1446,6 +1491,7 @@ export function SettingsDrawer({
                     script_profile: profile,
                     raise_top_px: raiseTop,
                     auto_raise_top: autoRaiseTop,
+                    eynollah_models_dir: eynollahModelsDir.trim(),
                   })
                 }
               >
@@ -1603,7 +1649,7 @@ export function SettingsDrawer({
                         {engines.layout["onnx-layout"] ? t.engineDiagReady : t.notInstalled}
                       </span>
                     </div>
-                    <div className="engine-row">
+                    <div className="engine-row" title={engines.eynollah_models_dir ?? undefined}>
                       <span className="engine-name">{t.engineDiagLayout}: Eynollah (SBB)</span>
                       <span className={engines.layout.eynollah ? "pill-ok" : "pill-muted"}>
                         {engines.layout.eynollah ? t.engineDiagReady : t.notInstalled}

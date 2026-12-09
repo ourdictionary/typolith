@@ -1342,6 +1342,7 @@ class TypolithProject:
         auto_raise_top: bool | None = None,
         overwrite_verified: bool = False,
         layout_model_path: Path | None = None,
+        eynollah_models_dir: Path | None = None,
         device: str = "auto",
     ) -> tuple[Page, str]:
         """Run layout segmentation on a page and persist updated PAGE XML + index."""
@@ -1362,6 +1363,11 @@ class TypolithProject:
         layout_kw: dict[str, Any] = {"backend": backend}
         if _accepts_kwarg(get_layout_engine, "layout_model_path"):
             layout_kw["layout_model_path"] = layout_model_path
+        if _accepts_kwarg(get_layout_engine, "eynollah_models_dir"):
+            eff_eyn_dir = eynollah_models_dir
+            if eff_eyn_dir is None and self.manifest.eynollah_models_dir:
+                eff_eyn_dir = Path(self.manifest.eynollah_models_dir)
+            layout_kw["eynollah_models_dir"] = eff_eyn_dir
         if _accepts_kwarg(get_layout_engine, "device"):
             layout_kw["device"] = device
         engine = get_layout_engine(**layout_kw)
@@ -2317,6 +2323,7 @@ class TypolithProject:
         *,
         layout_backend: str = "auto",
         layout_model_path: Path | None = None,
+        eynollah_models_dir: Path | None = None,
         raise_top_px: int | None = None,
         auto_raise_top: bool | None = None,
         overwrite_verified: bool = False,
@@ -2376,6 +2383,11 @@ class TypolithProject:
         layout_kw: dict[str, Any] = {"backend": layout_backend}
         if _accepts_kwarg(get_layout_engine, "layout_model_path"):
             layout_kw["layout_model_path"] = layout_model_path
+        if _accepts_kwarg(get_layout_engine, "eynollah_models_dir"):
+            eff_eyn_dir = eynollah_models_dir
+            if eff_eyn_dir is None and self.manifest.eynollah_models_dir:
+                eff_eyn_dir = Path(self.manifest.eynollah_models_dir)
+            layout_kw["eynollah_models_dir"] = eff_eyn_dir
         if _accepts_kwarg(get_layout_engine, "device"):
             layout_kw["device"] = device
         layout_engine = get_layout_engine(**layout_kw)
@@ -3041,6 +3053,16 @@ class TypolithProject:
             "stats": stats,
         }
 
+    def effective_eynollah_models_dir(self) -> tuple[Path | None, Literal["project", "env", "default"]]:
+        """Resolve effective Eynollah models folder from project manifest or environment."""
+        raw_proj = (self.manifest.eynollah_models_dir or "").strip()
+        if raw_proj:
+            return Path(raw_proj).expanduser().resolve(), "project"
+        raw_env = os.environ.get("TYPOLITH_EYNOLLAH_MODELS", "").strip()
+        if raw_env:
+            return Path(raw_env).expanduser().resolve(), "env"
+        return None, "default"
+
     @_locked
     def update_manifest(
         self,
@@ -3048,6 +3070,7 @@ class TypolithProject:
         script_profile: str | None = None,
         raise_top_px: int | None = None,
         auto_raise_top: bool | None = None,
+        eynollah_models_dir: str | None = None,
     ) -> ProjectManifest:
         """Validate and persist updates to project manifest metadata."""
         manifest = self.manifest.model_copy(deep=True)
@@ -3068,6 +3091,11 @@ class TypolithProject:
             manifest.raise_top_px = int(raise_top_px)
         if auto_raise_top is not None:
             manifest.auto_raise_top = bool(auto_raise_top)
+        if eynollah_models_dir is not None:
+            if "\x00" in eynollah_models_dir:
+                raise ValueError("eynollah_models_dir cannot contain NUL bytes")
+            cleaned_dir = eynollah_models_dir.strip()
+            manifest.eynollah_models_dir = cleaned_dir or None
         self._write_manifest(manifest)
         return manifest
 

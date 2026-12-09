@@ -2181,6 +2181,7 @@ export default function App() {
       script_profile: ScriptProfile;
       raise_top_px: number;
       auto_raise_top: boolean;
+      eynollah_models_dir?: string | null;
     }) => {
       setBusyAction("settings");
       try {

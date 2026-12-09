@@ -144,4 +144,5 @@ class ProjectManifest(BaseModel):
     script_profile: str = "cu-synodal"
     raise_top_px: int = Field(default=52, ge=0)
     auto_raise_top: bool = True
+    eynollah_models_dir: str | None = None
     pages: list[str] = Field(default_factory=list)
