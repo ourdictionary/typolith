@@ -11,6 +11,7 @@ from typolith.engines.layout_onnx import (
     REGION_CLASSES,
     _assign_lines_reading_order,
     _detect_vertical_separators,
+    _snap_line_endpoints_to_ink,
     _split_wide_or_multi_row_component,
     _stitch_collinear_baselines,
     resolve_default_layout_model_path,
@@ -373,3 +374,71 @@ def test_bundled_default_layout_model_resolves_to_v3(monkeypatch) -> None:
     monkeypatch.delenv("TYPOLITH_LAYOUT_MODEL", raising=False)
     resolved = resolve_default_layout_model_path()
     assert resolved is not None and resolved.name == "typolith_layout_v3.onnx"
+
+
+def _make_snap_line(lid: str, x0: int, x1: int, y: int, roof: float = 36.0) -> dict:
+    return {
+        "id": lid,
+        "region_type": "paragraph",
+        "baseline": [(x0, y), (x1, y)],
+        "polygon": [(x0, int(y - roof)), (x1, int(y - roof)), (x1, y + 8), (x0, y + 8)],
+        "roof_pts": [roof, roof],
+        "desc_pts": [8.0, 8.0],
+        "roof_avg": roof,
+        "desc_avg": 8.0,
+        "x0": x0,
+        "x1": x1,
+        "x_mid": 0.5 * (x0 + x1),
+        "y_med": float(y),
+        "rubric_ratio": 0.0,
+    }
+
+
+def test_snap_line_endpoints_captures_hanging_capital_and_stops_at_divider() -> None:
+    w, h = 1000, 300
+    gray = np.full((h, w), 240, dtype=np.uint8)
+    # Thin vertical column divider at x=250..252 spanning full height
+    gray[20:280, 250:253] = 30
+    # Hanging bold capital at x=260..274 for right-column line starting at x0=282, y=150
+    gray[116:152, 260:275] = 35
+    # Normal body ink inside baseline x=282..500
+    gray[122:150, 282:500] = 45
+
+    ln = _make_snap_line("l_right", x0=282, x1=500, y=150, roof=36.0)
+    _snap_line_endpoints_to_ink(
+        [ln],
+        page_gray=gray,
+        vert_seps_orig=[(248, 20, 255, 280)],
+        orig_w=w,
+        orig_h=h,
+    )
+    # Must snap left to cover x=260 (-pad) while staying cleanly right of divider x=253
+    assert 255 <= ln["x0"] <= 260
+    assert ln["baseline"][0][0] == ln["x0"]
+    assert min(p[0] for p in ln["polygon"]) == ln["x0"]
+
+
+def test_snap_line_endpoints_respects_adjacent_column_line() -> None:
+    w, h = 1000, 300
+    gray = np.full((h, w), 240, dtype=np.uint8)
+    gray[120:152, 100:255] = 40
+    # Dark ink near x=268 (close to left-column line ending at 262)
+    gray[120:152, 265:276] = 40
+    gray[120:152, 285:500] = 40
+
+    left_ln = _make_snap_line("l_left", x0=100, x1=262, y=150, roof=36.0)
+    right_ln = _make_snap_line("l_right", x0=285, x1=500, y=150, roof=36.0)
+    _snap_line_endpoints_to_ink([left_ln, right_ln], page_gray=gray, vert_seps_orig=[], orig_w=w, orig_h=h)
+    assert right_ln["x0"] > left_ln["x1"]
+
+
+def test_snap_line_endpoints_ignores_distant_margin_speck() -> None:
+    w, h = 1000, 300
+    gray = np.full((h, w), 240, dtype=np.uint8)
+    gray[122:150, 300:500] = 40
+    # Distant isolated dust block 28 px to the left (> max_gap ~12 px for roof=36)
+    gray[122:150, 260:272] = 35
+
+    ln = _make_snap_line("l_clean", x0=300, x1=500, y=150, roof=36.0)
+    _snap_line_endpoints_to_ink([ln], page_gray=gray, vert_seps_orig=[], orig_w=w, orig_h=h)
+    assert ln["x0"] == 300

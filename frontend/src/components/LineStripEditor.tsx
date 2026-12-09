@@ -1048,7 +1048,6 @@ export function LineStripEditor({
       )}
 
       <div className="strip-actions">
-        <span className="hotkey-hint">{t.hotkeyStripHint}</span>
         <button
           type="button"
           disabled={saving}

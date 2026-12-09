@@ -6,7 +6,7 @@
   --font-ui: "Inter", -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Roboto, "Lucida Grande", "Arial Unicode MS", "Noto Serif", "Ponomar Marks", "Gentium Plus", sans-serif;
   --font-archival: "Gentium Plus", "Noto Serif", "Ponomar Marks", "Charis SIL", "PT Serif", "DejaVu Serif", "Times New Roman", "Lucida Grande", "Ponomar Unicode", Georgia, serif;
   --font-mono: ui-monospace, "SFMono-Regular", Menlo, Monaco, Consolas, "Noto Serif", "Ponomar Marks", "Gentium Plus", "Lucida Grande", "Ponomar Unicode", monospace;
-  --sidebar-w: 278px;
+  --sidebar-w: 246px;
 
   --surface-bg: #F3F2EE;
   --surface-panel: #FFFFFF;
@@ -405,8 +405,8 @@ body,
 .studio-topbar {
   width: 100%;
   max-width: 100%;
-  height: 60px;
-  min-height: 60px;
+  height: 50px;
+  min-height: 50px;
   background: var(--surface-panel);
   border-bottom: 1px solid var(--border-subtle);
   display: flex;
@@ -456,7 +456,7 @@ body,
 
 .brand-name {
   font-weight: 700;
-  font-size: 17px;
+  font-size: 15.5px;
   letter-spacing: -0.02em;
   color: var(--ink-primary);
   white-space: nowrap;
@@ -1168,8 +1168,8 @@ button:disabled {
 }
 
 .topbar-pipeline .tb-btn {
-  height: 34px;
-  padding: 0 9px;
+  height: 33px;
+  padding: 0 10px;
   font-size: 13px;
   gap: 5px;
 }
@@ -2131,16 +2131,16 @@ button:disabled {
 }
 
 .canvas-top-strip {
-  min-height: 48px;
+  min-height: 40px;
   height: auto;
-  padding: 6px 12px;
+  padding: 4px 10px;
   background: var(--surface-panel);
   border-bottom: 1px solid var(--border-subtle);
   display: flex;
   align-items: center;
   justify-content: space-between;
   flex-wrap: wrap;
-  gap: 6px 10px;
+  gap: 4px 8px;
   min-width: 0;
 }
 
@@ -2202,15 +2202,15 @@ button:disabled {
 }
 
 .canvas-region-select {
-  height: 30px;
-  min-width: 104px;
-  max-width: 136px;
+  height: 27px;
+  min-width: 96px;
+  max-width: 124px;
 }
 
 .canvas-top-strip .mini-action-btn {
-  height: 30px;
-  min-width: 30px;
-  padding: 0 8px;
+  height: 27px;
+  min-width: 27px;
+  padding: 0 6px;
   font-size: 12px;
 }
 
@@ -2295,14 +2295,14 @@ button:disabled {
 
 .canvas-bottom-dock {
   flex-shrink: 0;
-  min-height: 56px;
-  padding: 8px 14px;
+  min-height: 44px;
+  padding: 5px 10px;
   background: var(--surface-panel);
   border-top: 1px solid var(--border-strong);
   display: flex;
   align-items: center;
   justify-content: safe center;
-  gap: 10px;
+  gap: 7px;
   overflow-x: auto;
   scrollbar-width: none;
   z-index: 10;
@@ -2322,7 +2322,7 @@ button:disabled {
 
 .hud-sep {
   width: 1px;
-  height: 24px;
+  height: 20px;
   background: var(--border-strong);
   flex-shrink: 0;
 }
@@ -2331,21 +2331,21 @@ button:disabled {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  height: 36px;
-  min-width: 36px;
-  padding: 0 10px;
-  gap: 6px;
+  height: 30px;
+  min-width: 30px;
+  padding: 0 8px;
+  gap: 5px;
   border: 1px solid var(--btn-border);
   border-radius: 7px;
   background: var(--btn-bg);
   color: var(--ink-secondary);
-  font-size: 13px;
+  font-size: 12.5px;
   font-weight: 500;
   box-shadow: var(--btn-shadow);
 }
 
 .hud-tool-btn {
-  padding: 0 13px;
+  padding: 0 10px;
 }
 
 .hud-btn:hover:not(:disabled) {
@@ -2375,10 +2375,10 @@ button:disabled {
 }
 
 .hud-zoom {
-  font-size: 13px;
-  min-width: 56px;
-  height: 36px;
-  padding: 0 8px;
+  font-size: 12.5px;
+  min-width: 48px;
+  height: 30px;
+  padding: 0 6px;
   text-align: center;
   color: var(--ink-primary);
   font-weight: 600;
@@ -2600,8 +2600,8 @@ button:disabled {
 
 .line-row-text {
   margin-top: 4px;
-  font-size: 16.5px;
-  line-height: 1.45;
+  font-size: 15px;
+  line-height: 1.38;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -2616,10 +2616,10 @@ button:disabled {
 
 .strip-pane {
   background: var(--surface-panel);
-  padding: 12px 16px;
+  padding: 8px 12px;
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: 7px;
   min-width: 0;
   max-width: 100%;
   max-height: 55vh;
@@ -2638,7 +2638,7 @@ button:disabled {
   justify-content: space-between;
   align-items: center;
   flex-wrap: wrap;
-  gap: 8px;
+  gap: 6px;
 }
 
 .strip-meta {
@@ -2650,7 +2650,7 @@ button:disabled {
 
 .strip-line-id {
   font-weight: 700;
-  font-size: 13.5px;
+  font-size: 13px;
 }
 
 .unsaved-pill {
@@ -2664,10 +2664,10 @@ button:disabled {
 }
 
 .status-select.csel-trigger-sm {
-  height: 32px;
-  padding: 0 11px;
+  height: 28px;
+  padding: 0 9px;
   border-radius: 999px;
-  font-size: 12.5px;
+  font-size: 12px;
   font-weight: 600;
   border: 1px solid var(--border-subtle);
   background: var(--surface-subtle);
@@ -2717,17 +2717,17 @@ button:disabled {
 .strip-tools {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 4px;
   flex-wrap: wrap;
 }
 
 .strip-image-box {
   flex-shrink: 0;
-  min-height: 64px;
+  min-height: 54px;
   background: var(--surface-scan-well);
   border: 1px solid var(--border-subtle);
   border-radius: var(--radius-md);
-  padding: 8px 12px;
+  padding: 6px 10px;
   min-width: 0;
   max-width: 100%;
   overflow-x: auto;
@@ -2859,8 +2859,8 @@ button:disabled {
   border: 1px solid var(--btn-border);
   background: var(--btn-bg);
   border-radius: 7px;
-  padding: 9px 14px;
-  font-size: 15.5px;
+  padding: 6px 11px;
+  font-size: 14px;
   text-align: left;
   max-width: 100%;
   word-break: break-word;
@@ -3134,7 +3134,7 @@ button:disabled {
   justify-content: flex-end;
   align-items: center;
   flex-wrap: wrap;
-  gap: 8px 10px;
+  gap: 8px;
 }
 
 .strip-actions .tb-btn {
@@ -4051,7 +4051,7 @@ kbd {
 
 @media (max-width: 1580px) {
   :root {
-    --sidebar-w: 266px;
+    --sidebar-w: 236px;
   }
 
   .brand-version {
@@ -4099,9 +4099,9 @@ kbd {
 
   .topbar-pipeline .tb-btn {
     padding: 0 9px;
-    font-size: 13px;
+    font-size: 12.5px;
     gap: 5px;
-    height: 34px;
+    height: 32px;
   }
 
   .topbar-pipeline .tb-btn > svg:first-child {
@@ -4124,7 +4124,7 @@ kbd {
 
 @media (max-width: 1360px) {
   :root {
-    --sidebar-w: 254px;
+    --sidebar-w: 224px;
   }
 
   .studio-topbar {
@@ -4142,10 +4142,10 @@ kbd {
   }
 
   .topbar-pipeline .tb-btn {
-    padding: 0 8px;
-    font-size: 12.5px;
+    padding: 0 7px;
+    font-size: 12px;
     gap: 4px;
-    height: 33px;
+    height: 31px;
   }
 
   .topbar-pipeline .tb-btn > svg:first-child {
@@ -4176,7 +4176,7 @@ kbd {
 
 @media (max-width: 1240px) {
   :root {
-    --sidebar-w: 228px;
+    --sidebar-w: 212px;
   }
 
   .topbar-main {

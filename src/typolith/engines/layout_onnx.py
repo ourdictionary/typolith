@@ -923,6 +923,237 @@ def _deduplicate_overlapping_baselines(pre_lines: list[dict[str, Any]]) -> list[
     return [pl for i, pl in enumerate(pre_lines) if i in kept_set]
 
 
+def _build_line_polygon(
+    baseline: list[tuple[int, int]],
+    roofs: list[float],
+    descs: list[float],
+    orig_h: int,
+) -> list[tuple[int, int]]:
+    top_pts = [
+        (ox, max(0, int(round(float(oy) - rk))))
+        for (ox, oy), rk in zip(baseline, roofs)
+    ]
+    bot_pts = [
+        (ox, min(orig_h - 1, int(round(float(oy) + dk))))
+        for (ox, oy), dk in zip(baseline, descs)
+    ]
+    return top_pts + list(reversed(bot_pts))
+
+
+def _snap_line_endpoints_to_ink(
+    built_lines: list[dict[str, Any]],
+    page_gray: np.ndarray,
+    vert_seps_orig: list[tuple[int, int, int, int]],
+    orig_w: int,
+    orig_h: int,
+) -> None:
+    """Snap clipped left/right line endpoints onto adjacent glyph ink without crossing column rules."""
+    if not built_lines or page_gray.ndim != 2 or page_gray.shape != (orig_h, orig_w):
+        return
+
+    global_bg = float(np.percentile(page_gray, 88.0))
+    n_lines = len(built_lines)
+
+    for i in range(n_lines):
+        ln = built_lines[i]
+        if ln["region_type"] in ("ornament", "separator", "table"):
+            continue
+        if (ln["x1"] - ln["x0"]) < 16 or len(ln["baseline"]) < 2:
+            continue
+
+        bl = list(ln["baseline"])
+        roofs = list(ln["roof_pts"])
+        descs = list(ln["desc_pts"])
+
+        lx_body0 = max(0, min(orig_w - 1, int(ln["x0"])))
+        lx_body1 = max(lx_body0 + 1, min(orig_w, int(ln["x1"])))
+        ly_med = int(round(ln["y_med"]))
+        r_avg = max(10.0, float(ln["roof_avg"]))
+        by0 = max(0, int(round(ly_med - r_avg)))
+        by1 = min(orig_h, int(round(ly_med + max(4.0, float(ln["desc_avg"])))))
+        if by1 > by0 and lx_body1 > lx_body0:
+            local_bg = float(np.percentile(page_gray[by0:by1, lx_body0:lx_body1], 85.0))
+        else:
+            local_bg = global_bg
+        ink_thr = max(40.0, min(205.0, min(global_bg, local_bg) * 0.78))
+
+        changed = False
+
+        # --- Left endpoint snap (captures hanging-indent dictionary capitals) ---
+        x0, y0 = bl[0]
+        roof_l = max(10.0, float(roofs[0]))
+        desc_l = max(3.0, float(descs[0]))
+        yt = max(0, int(round(y0 - 0.88 * roof_l)))
+        yb = min(orig_h, int(round(y0 + min(0.35 * desc_l, 0.20 * roof_l) + 2)))
+        if yb - yt >= 6 and x0 > 2:
+            max_ext = int(round(min(max(24.0, 1.85 * roof_l), 0.06 * orig_w)))
+            hard_left = max(2, x0 - max_ext)
+            min_sep = max(4, int(round(0.20 * roof_l)))
+            for j in range(n_lines):
+                if j == i:
+                    continue
+                other = built_lines[j]
+                if abs(other["y_med"] - float(y0)) > 0.75 * max(roof_l, float(other["roof_avg"])):
+                    continue
+                if other["x1"] <= x0:
+                    hard_left = max(hard_left, int(other["x1"]) + min_sep)
+            for sx0, sy0, sx1, sy1 in vert_seps_orig:
+                if sy0 <= yb and sy1 >= yt and sx0 < x0 and sx1 <= x0 + int(round(0.5 * roof_l)):
+                    hard_left = max(hard_left, max(2, sx0 - 2))
+
+            if x0 - hard_left >= 4:
+                col_ink = (page_gray[yt:yb, hard_left:x0] < ink_thr).sum(axis=0)
+                tall_yt = max(0, int(round(y0 - 2.4 * roof_l)))
+                tall_yb = min(orig_h, int(round(y0 + 1.8 * roof_l)))
+                tall_frac = (page_gray[tall_yt:tall_yb, hard_left:x0] < ink_thr).mean(axis=0)
+                min_col_ink = max(2, int(round(0.08 * (yb - yt))))
+                max_gap = max(6, int(round(0.35 * roof_l)))
+
+                wall_left = hard_left
+                best_x: int | None = None
+                dark_cols = 0
+                ink_area = 0
+                gap = 0
+                for x in range(x0 - 1, hard_left - 1, -1):
+                    idx = x - hard_left
+                    if tall_frac[idx] >= 0.52:
+                        wall_left = max(wall_left, x + 3)
+                        break
+                    c_cnt = int(col_ink[idx])
+                    if c_cnt >= min_col_ink:
+                        best_x = x
+                        dark_cols += 1
+                        ink_area += c_cnt
+                        gap = 0
+                    else:
+                        gap += 1
+                        if gap > max_gap:
+                            break
+
+                if (
+                    best_x is not None
+                    and dark_cols >= 3
+                    and ink_area >= max(10, int(round(0.35 * roof_l)))
+                ):
+                    pad = min(4, max(2, int(round(0.08 * roof_l))))
+                    new_x0 = max(wall_left, hard_left, best_x - pad)
+                    if new_x0 < x0 - 1:
+                        # Raise left roof only if contiguous ink on the captured cap extends higher.
+                        new_roof_l = roof_l
+                        min_gap_above = roof_l * 1.25
+                        for j in range(n_lines):
+                            if j == i:
+                                continue
+                            other = built_lines[j]
+                            if min(x0, other["x1"]) - max(new_x0, other["x0"]) <= 2:
+                                continue
+                            if other["y_med"] < float(y0) - 2.0:
+                                min_gap_above = min(min_gap_above, float(y0) - other["y_med"] - 3.0)
+                        cap_yt = max(0, int(round(y0 - min(roof_l * 1.25, max(roof_l, min_gap_above)))))
+                        cap_base = max(cap_yt, int(round(y0 - 0.75 * roof_l)))
+                        if cap_base > cap_yt:
+                            row_has_ink = (page_gray[cap_yt:cap_base, new_x0:x0] < ink_thr).any(axis=1)
+                            empty_run = 0
+                            highest_y = int(round(y0 - roof_l))
+                            for ry in range(cap_base - 1, cap_yt - 1, -1):
+                                if row_has_ink[ry - cap_yt]:
+                                    highest_y = ry
+                                    empty_run = 0
+                                else:
+                                    empty_run += 1
+                                    if empty_run >= 3:
+                                        break
+                            needed_roof = float(y0 - highest_y) + 2.0
+                            if needed_roof > roof_l:
+                                new_roof_l = min(needed_roof, max(roof_l, min_gap_above))
+
+                        if float(x0 - new_x0) > roof_l:
+                            bl.insert(0, (new_x0, y0))
+                            roofs.insert(0, new_roof_l)
+                            descs.insert(0, desc_l)
+                        else:
+                            bl[0] = (new_x0, y0)
+                            roofs[0] = new_roof_l
+                        ln["x0"] = new_x0
+                        changed = True
+
+        # --- Right endpoint snap ---
+        x1, y1 = bl[-1]
+        roof_r = max(10.0, float(roofs[-1]))
+        desc_r = max(3.0, float(descs[-1]))
+        yt_r = max(0, int(round(y1 - 0.88 * roof_r)))
+        yb_r = min(orig_h, int(round(y1 + min(0.35 * desc_r, 0.20 * roof_r) + 2)))
+        if yb_r - yt_r >= 6 and x1 < orig_w - 2:
+            max_ext_r = int(round(min(max(18.0, 1.15 * roof_r), 0.04 * orig_w)))
+            hard_right = min(orig_w - 2, x1 + max_ext_r)
+            min_sep_r = max(4, int(round(0.20 * roof_r)))
+            for j in range(n_lines):
+                if j == i:
+                    continue
+                other = built_lines[j]
+                if abs(other["y_med"] - float(y1)) > 0.75 * max(roof_r, float(other["roof_avg"])):
+                    continue
+                if other["x0"] >= x1:
+                    hard_right = min(hard_right, int(other["x0"]) - min_sep_r)
+            for sx0, sy0, sx1, sy1 in vert_seps_orig:
+                if sy0 <= yb_r and sy1 >= yt_r and sx1 > x1 and sx0 >= x1 - int(round(0.5 * roof_r)):
+                    hard_right = min(hard_right, min(orig_w - 2, sx1 + 2))
+
+            if hard_right - x1 >= 4:
+                col_ink_r = (page_gray[yt_r:yb_r, x1:hard_right] < ink_thr).sum(axis=0)
+                tall_yt_r = max(0, int(round(y1 - 2.4 * roof_r)))
+                tall_yb_r = min(orig_h, int(round(y1 + 1.8 * roof_r)))
+                tall_frac_r = (page_gray[tall_yt_r:tall_yb_r, x1:hard_right] < ink_thr).mean(axis=0)
+                min_col_ink_r = max(2, int(round(0.08 * (yb_r - yt_r))))
+                max_gap_r = max(5, int(round(0.24 * roof_r)))
+
+                wall_right = hard_right
+                best_x_r: int | None = None
+                dark_cols_r = 0
+                ink_area_r = 0
+                gap_r = 0
+                for x in range(x1, hard_right):
+                    idx = x - x1
+                    if tall_frac_r[idx] >= 0.52:
+                        wall_right = min(wall_right, x - 3)
+                        break
+                    c_cnt = int(col_ink_r[idx])
+                    if c_cnt >= min_col_ink_r:
+                        best_x_r = x + 1
+                        dark_cols_r += 1
+                        ink_area_r += c_cnt
+                        gap_r = 0
+                    else:
+                        gap_r += 1
+                        if gap_r > max_gap_r:
+                            break
+
+                if (
+                    best_x_r is not None
+                    and dark_cols_r >= 2
+                    and ink_area_r >= max(6, int(round(0.20 * roof_r)))
+                ):
+                    pad_r = min(4, max(2, int(round(0.08 * roof_r))))
+                    new_x1 = min(wall_right, hard_right, best_x_r + pad_r)
+                    if new_x1 > x1 + 1:
+                        if float(new_x1 - x1) > roof_r:
+                            bl.append((new_x1, y1))
+                            roofs.append(roof_r)
+                            descs.append(desc_r)
+                        else:
+                            bl[-1] = (new_x1, y1)
+                        ln["x1"] = new_x1
+                        changed = True
+
+        if changed:
+            ln["baseline"] = bl
+            ln["roof_pts"] = roofs
+            ln["desc_pts"] = descs
+            ln["roof_avg"] = sum(roofs) / float(len(roofs))
+            ln["x_mid"] = 0.5 * float(ln["x0"] + ln["x1"])
+            ln["polygon"] = _build_line_polygon(bl, roofs, descs, orig_h)
+
+
 def vectorize_layout(
     line_probs: np.ndarray,
     geom_pred: np.ndarray,
@@ -934,6 +1165,7 @@ def vectorize_layout(
     out_stride: int = OUT_STRIDE,
     geom_scale_px: float = GEOM_SCALE_PX,
     baseline_thresh: float = 0.40,
+    page_gray: np.ndarray | None = None,
 ) -> dict[str, Any]:
     """Convert raw multi-task layout probabilities into baselines, polygons, regions, and reading order."""
     _, gh, gw = line_probs.shape
@@ -1105,15 +1337,7 @@ def vectorize_layout(
         roofs_sm = pl["roofs_sm"]
         descs_sm = pl["descs_sm"]
         it = pl["it"]
-        top_pts = [
-            (ox, max(0, int(round(float(oy) - rk))))
-            for (ox, oy), rk in zip(bl_orig, roofs_sm)
-        ]
-        bot_pts = [
-            (ox, min(orig_h - 1, int(round(float(oy) + dk))))
-            for (ox, oy), dk in zip(bl_orig, descs_sm)
-        ]
-        poly = top_pts + list(reversed(bot_pts))
+        poly = _build_line_polygon(bl_orig, roofs_sm, descs_sm, orig_h)
 
         built_lines.append(
             {
@@ -1131,6 +1355,15 @@ def vectorize_layout(
                 "y_med": pl["y_med"],
                 "rubric_ratio": float(it["rubric_votes"]) / float(max(1, it["rubric_count"])),
             }
+        )
+
+    if page_gray is not None:
+        _snap_line_endpoints_to_ink(
+            built_lines,
+            page_gray=page_gray,
+            vert_seps_orig=vert_seps_orig,
+            orig_w=orig_w,
+            orig_h=orig_h,
         )
 
     struct_regions: list[dict[str, Any]] = []
@@ -1273,6 +1506,7 @@ class OnnxLayoutEngine:
         page_image: Image.Image | None = None,
     ) -> list[TextRegion]:
         if page_image is not None:
+            page_gray = np.asarray(page_image.convert("L"), dtype=np.uint8)
             tensor, scale_x, scale_y, resized_w, resized_h, orig_w, orig_h = preprocess_page_for_layout(
                 page_image,
                 max_side=self.max_side,
@@ -1280,6 +1514,7 @@ class OnnxLayoutEngine:
             )
         else:
             with Image.open(image_path) as im:
+                page_gray = np.asarray(im.convert("L"), dtype=np.uint8)
                 tensor, scale_x, scale_y, resized_w, resized_h, orig_w, orig_h = preprocess_page_for_layout(
                     im,
                     max_side=self.max_side,
@@ -1309,6 +1544,7 @@ class OnnxLayoutEngine:
             out_stride=self.out_stride,
             geom_scale_px=self.geom_scale_px,
             baseline_thresh=self.baseline_thresh,
+            page_gray=page_gray,
         )
 
         regions: list[TextRegion] = []
