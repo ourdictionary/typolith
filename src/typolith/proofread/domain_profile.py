@@ -14,7 +14,7 @@ from typolith.proofread.clusters import _is_combining, _is_word_base, tokenize_w
 if TYPE_CHECKING:
     from typolith.storage.project import TypolithProject
 
-_COMBINING_MARKS_RE = re.compile(r"[\u0300-\u036f\u0483-\u0489\u2de0-\u2dff\ua670-\ua67d]+")
+_COMBINING_MARKS_RE = re.compile(r"[\u0300-\u036f\u0483-\u0489\u2de0-\u2dff\ua66f-\ua67d]+")
 
 _SHARED_CYRILLIC_MAP: dict[str, str] = {
     "і": "и",
@@ -52,6 +52,9 @@ _SHARED_CYRILLIC_MAP: dict[str, str] = {
     "ꙙ": "я",
     "ꙛ": "ю",
     "ꙝ": "я",
+    "ѽ": "о",
+    "ꙉ": "д",
+    "\ua67f": "",
 }
 
 _CU_ABBREVIATIONS: dict[str, str] = {
@@ -208,6 +211,75 @@ BUILTIN_DOMAIN_PROFILES: dict[str, dict[str, Any]] = {
         ],
         "custom_rules": [],
     },
+    "cu_early_print": {
+        "id": "cu_early_print",
+        "name": "Старопечатная кириллица XV–XIX вв.",
+        "strip_final_hard_sign": True,
+        "char_map": dict(_SHARED_CYRILLIC_MAP),
+        "digraph_map": {"оу": "у"},
+        "abbreviations": dict(_CU_ABBREVIATIONS),
+        "palette": [
+            {
+                "group": "Старопечатные литеры XV–XIX вв.",
+                "chars": [
+                    {"char": "ѣ", "label": "ѣ (ять)"},
+                    {"char": "і", "label": "і (и десятиричное)"},
+                    {"char": "ї", "label": "ї (ижеи)"},
+                    {"char": "ѡ", "label": "ѡ (омега)"},
+                    {"char": "ѻ", "label": "ѻ (он широкое)"},
+                    {"char": "ѽ", "label": "ѽ (отмега с титлом)"},
+                    {"char": "ѿ", "label": "ѿ (от)"},
+                    {"char": "ꙍ", "label": "ꙍ (омега широкая)"},
+                    {"char": "ꙋ", "label": "ꙋ (монограф ук)"},
+                    {"char": "ѹ", "label": "ѹ (диграф ук)"},
+                    {"char": "ѧ", "label": "ѧ (юс малый)"},
+                    {"char": "ѫ", "label": "ѫ (юс большой)"},
+                    {"char": "ѩ", "label": "ѩ (юс малый йотированный)"},
+                    {"char": "ѭ", "label": "ѭ (юс большой йотированный)"},
+                    {"char": "ꙗ", "label": "ꙗ (а йотированное)"},
+                    {"char": "ѥ", "label": "ѥ (е йотированное)"},
+                    {"char": "ꙁ", "label": "ꙁ (земля)"},
+                    {"char": "ѕ", "label": "ѕ (зело)"},
+                    {"char": "ꙉ", "label": "ꙉ (джервь)"},
+                    {"char": "ґ", "label": "ґ (гэ твёрдое)"},
+                    {"char": "ѳ", "label": "ѳ (фита)"},
+                    {"char": "ѵ", "label": "ѵ (ижица)"},
+                    {"char": "ѯ", "label": "ѯ (кси)"},
+                    {"char": "ѱ", "label": "ѱ (пси)"},
+                    {"char": "ҁ", "label": "ҁ (коппа)"},
+                ],
+            },
+            {
+                "group": "Титла, диакритика и паерки",
+                "chars": [
+                    {"char": "\u0483", "label": "◌҃ (титло)"},
+                    {"char": "\u0486", "label": "◌҆ (псили)"},
+                    {"char": "\u0485", "label": "◌҅ (дасия)"},
+                    {"char": "\u0301", "label": "◌́ (оксия)"},
+                    {"char": "\u0300", "label": "◌̀ (вария)"},
+                    {"char": "\u0311", "label": "◌̑ (камора)"},
+                    {"char": "\u030f", "label": "◌̏ (кендема)"},
+                    {"char": "\u0487", "label": "◌҇ (покрытие)"},
+                    {"char": "\u033e", "label": "◌̾ (ерок)"},
+                    {"char": "\ua66f", "label": "◌꙯ (взмет)"},
+                    {"char": "\ua67c", "label": "◌꙼ (кавыка)"},
+                    {"char": "\ua67d", "label": "◌꙽ (паерок комбинирующий)"},
+                    {"char": "\ua67f", "label": "ꙿ (паерок выносной)"},
+                ],
+            },
+            {
+                "group": "Пунктуация и счёт",
+                "chars": [
+                    {"char": "\u00b7", "label": "· (средняя точка)"},
+                    {"char": "\u0482", "label": "҂ (знак тысяч)"},
+                    {"char": "\u2056", "label": "⁖ (троеточие)"},
+                    {"char": "\u2058", "label": "⁘ (знак завершения статьи)"},
+                    {"char": "\ua673", "label": "꙳ (звёздочка)"},
+                ],
+            },
+        ],
+        "custom_rules": [],
+    },
     "ru_prereform": {
         "id": "ru_prereform",
         "name": "Дореформенная русская печать (до 1918 г.)",
@@ -349,6 +421,12 @@ _PROFILE_ALIASES: dict[str, str] = {
     "cu_prenikon": "cu_prenikon",
     "cu-prenikon": "cu_prenikon",
     "prenikon": "cu_prenikon",
+    "early-cyrillic": "cu_early_print",
+    "early_cyrillic": "cu_early_print",
+    "early_cyrillic_v1": "cu_early_print",
+    "cu-early-print": "cu_early_print",
+    "cu_early_print": "cu_early_print",
+    "church_slavonic_early": "cu_early_print",
     "ru_prereform": "ru_prereform",
     "ru-prereform": "ru_prereform",
     "prereform": "ru_prereform",
@@ -419,6 +497,8 @@ def resolve_domain_profile_key(script_profile: str | None) -> str:
     raw = (script_profile or "").strip().lower()
     if raw in _PROFILE_ALIASES:
         return _PROFILE_ALIASES[raw]
+    if any(tok in raw for tok in ("early_cyrillic", "early-cyrillic", "early_print", "early-print", "slavonic_early")):
+        return "cu_early_print"
     if "prenikon" in raw or "donikon" in raw:
         return "cu_prenikon"
     if "prereform" in raw or "1918" in raw:
@@ -679,7 +759,7 @@ def lint_text_for_profile(
                     }
                 )
 
-        if pid in ("cu_synodal", "cu_prenikon") and has_cyr and not has_lat:
+        if pid in ("cu_synodal", "cu_prenikon", "cu_early_print") and has_cyr and not has_lat:
             if any(ch in tok_plain for ch in ("ё", "э")):
                 issues.append(
                     {

@@ -15,7 +15,12 @@ def is_civil_historical_profile(script_profile: str) -> bool:
 def is_church_slavonic_profile(script_profile: str) -> bool:
     """Return True for Church Slavonic script profiles."""
     low = (script_profile or "").lower()
-    return low.startswith(("cu", "church")) or "synodal" in low or "prenikon" in low
+    return (
+        low.startswith(("cu", "church"))
+        or "synodal" in low
+        or "prenikon" in low
+        or any(tok in low for tok in ("early-cyrillic", "early_cyrillic", "early-print", "early_print"))
+    )
 
 
 def filter_spans_for_profile(styles: list[ColorSpan], script_profile: str) -> list[ColorSpan]:
