@@ -1220,13 +1220,18 @@ class OnnxCtcOpticalEngine:
         outputs = self.session.run([self.output_name], {self.input_name: tensor})
         return np.asarray(outputs[0], dtype=np.float32)
 
-    def _run_outputs(self, tensor: np.ndarray) -> tuple[np.ndarray, np.ndarray | None]:
-        """Run inference returning primary CTC logits and optional aux style logits."""
-        use_book_adapter = bool(
+    def _has_active_book_adapter(self) -> bool:
+        """Return True when a calibrated non-noop book adapter is ready on Teacher enc_feat."""
+        return bool(
             self._book_adapter is not None
             and self._book_adapter.is_ready
+            and float(self._book_adapter.blend_alpha) > 0.0
             and self.has_enc_feat_output
         )
+
+    def _run_outputs(self, tensor: np.ndarray) -> tuple[np.ndarray, np.ndarray | None]:
+        """Run inference returning primary CTC logits and optional aux style logits."""
+        use_book_adapter = self._has_active_book_adapter()
         if use_book_adapter:
             assert self._book_adapter is not None
             aux_names = (
@@ -1468,11 +1473,7 @@ class OnnxCtcOpticalEngine:
 
         prepared = [prepared_map[line.id] for _, line in items]
 
-        use_book_adapter = bool(
-            self._book_adapter is not None
-            and self._book_adapter.is_ready
-            and self.has_enc_feat_output
-        )
+        use_book_adapter = self._has_active_book_adapter()
         results: dict[str, tuple[np.ndarray, np.ndarray | None, tuple[float, float]]] = {}
         if not use_book_adapter and self._coreml_enabled and self._coreml_batch_size > 1:
             w_axis = 3 if self.meta.input_layout == "NCHW" else 2
@@ -1541,6 +1542,165 @@ class OnnxCtcOpticalEngine:
             results[line.id] = (lg, aux_lg, x_span)
         return results
 
+    def _recognize_lines_book_adapter_direct(
+        self,
+        *,
+        out: list[TextLine | None],
+        pending_items: list[tuple[int, TextLine]],
+        crops_by_id: dict[str, Image.Image],
+        rgb_np: np.ndarray,
+        low_conf_threshold: float,
+        effective_detect_rubric: bool,
+        effective_rubric_preprocess: Literal["auto", "off", "cinnabar"],
+        normalize_dark: bool,
+        restore_scan: RestoreMode,
+        char_lm_override: CharNgramLM | BlendedCharLM | None,
+        doc_prior: DocumentLexiconPrior | None,
+        enable_lexical_checker: bool,
+        lexicon_override: CompactLexicon | None,
+    ) -> list[TextLine]:
+        """Run Teacher + active book optical adapter directly without Student/Skeptic bypass."""
+        assert self._book_adapter is not None
+        min_char_confs: dict[str, float] = {}
+        max_blank_ambs: dict[str, float] = {}
+        aux_styled_ids: set[str] = set()
+        crc_flagged_spans = 0
+        crc_flagged_letter_spans = 0
+        crc_flagged_minor_spans = 0
+        crc_flagged_lines = 0
+
+        for orig_idx, orig_line in pending_items:
+            base_crop = crops_by_id[orig_line.id]
+            x_span = _compute_tensor_content_span(base_crop.size[0], base_crop.size[1], self.meta)
+            ten = self._prepare_tensor(
+                base_crop,
+                rubric_preprocess=effective_rubric_preprocess,
+                normalize_dark=normalize_dark,
+                restore_scan=restore_scan,
+            )
+            lg_raw, enc = self._run_teacher_with_enc(ten)
+            adapted_lg = (
+                self._book_adapter.adapt_logits(enc, lg_raw)
+                if enc is not None
+                else lg_raw
+            )
+
+            if restore_scan == "off" and measure_crop_contrast(base_crop) < 90.0:
+                flat_crop, flat_ok = flatten_illumination_crop(base_crop, mode="restore")
+                if flat_ok:
+                    alt_ten = self._prepare_tensor(
+                        flat_crop,
+                        rubric_preprocess=effective_rubric_preprocess,
+                        normalize_dark=normalize_dark,
+                        restore_scan="off",
+                    )
+                    alt_raw, alt_enc = self._run_teacher_with_enc(alt_ten)
+                    alt_adapted = (
+                        self._book_adapter.adapt_logits(alt_enc, alt_raw)
+                        if alt_enc is not None
+                        else alt_raw
+                    )
+                    raw_m = decode_ctc_word_metrics(
+                        adapted_lg,
+                        self.meta.alphabet,
+                        blank_index=self.meta.blank_index,
+                        normalize_unicode=self.meta.normalize_unicode,
+                        temperature=float(self.meta.temperature),
+                        with_beam=False,
+                    )
+                    alt_m = decode_ctc_word_metrics(
+                        alt_adapted,
+                        self.meta.alphabet,
+                        blank_index=self.meta.blank_index,
+                        normalize_unicode=self.meta.normalize_unicode,
+                        temperature=float(self.meta.temperature),
+                        with_beam=False,
+                    )
+                    if float(alt_m.get("mean_conf", 0.0)) > float(raw_m.get("mean_conf", 0.0)) + 1e-4:
+                        adapted_lg = alt_adapted
+
+            updated = self._decode_logits_to_line(
+                orig_line,
+                adapted_lg,
+                rgb_np=rgb_np,
+                low_conf_threshold=low_conf_threshold,
+                detect_rubric=effective_detect_rubric,
+                content_x_span=x_span,
+                char_lm_override=char_lm_override,
+                doc_prior=doc_prior,
+                enable_lexical_checker=enable_lexical_checker,
+                lexicon_override=lexicon_override,
+                min_char_conf_out=min_char_confs,
+                max_blank_amb_out=max_blank_ambs,
+                aux_styled_out=aux_styled_ids,
+            )
+
+            review_spans: list[ReviewSpan] = []
+            if updated.text:
+                tea_dec = decode_ctc_word_metrics(
+                    adapted_lg,
+                    self.meta.alphabet,
+                    blank_index=self.meta.blank_index,
+                    normalize_unicode=self.meta.normalize_unicode,
+                    temperature=float(self.meta.temperature),
+                    with_beam=False,
+                )
+                tea_text = str(tea_dec.get("text") or "")
+                tea_confs = [float(c) for c in (tea_dec.get("char_confs") or [])]
+                exact_align = tea_text == updated.text and len(tea_confs) == len(updated.text)
+                for w_str, s_off, e_off in word_spans(updated.text):
+                    if exact_align:
+                        w_confs = tea_confs[s_off:e_off]
+                        min_cc = float(min(w_confs)) if w_confs else float(tea_dec.get("min_char_conf", 0.0))
+                        w_for_confs = w_str
+                    else:
+                        min_cc, _, w_confs, _, w_for_confs = extract_center_char_metrics(tea_dec, w_str)
+                    if min_cc < float(low_conf_threshold):
+                        sev = classify_review_span_severity(w_str, (), w_confs, w_for_confs)
+                        if sev == "letter":
+                            crc_flagged_letter_spans += 1
+                        else:
+                            crc_flagged_minor_spans += 1
+                        cands = collect_review_candidates(w_str, ())
+                        review_spans.append(
+                            ReviewSpan(
+                                offset=s_off,
+                                length=max(1, e_off - s_off),
+                                severity=sev,
+                                risk=round(max(0.0, 1.0 - min_cc), 5),
+                                stratum="B",
+                                candidates=cands,
+                            )
+                        )
+            updated.review_spans = review_spans
+            if review_spans:
+                crc_flagged_spans += len(review_spans)
+                crc_flagged_lines += 1
+                if updated.status == "ok":
+                    updated.status = "low_conf"
+            out[orig_idx] = updated
+
+        adapter_stats = self._book_adapter.stats()
+        self.last_cascade_stats = {
+            "mode": "book_adapter_direct",
+            "lines": len(pending_items),
+            "student_accepted": 0,
+            "tier0_skipped_skeptic": 0,
+            "teacher_escalated": len(pending_items),
+            "total": len(pending_items),
+            "crc_flagged_spans": crc_flagged_spans,
+            "crc_flagged_letter_spans": crc_flagged_letter_spans,
+            "crc_flagged_minor_spans": crc_flagged_minor_spans,
+            "crc_flagged_lines": crc_flagged_lines,
+            "book_adapter": adapter_stats,
+            "book_adapter_frames": int(adapter_stats["total_frames"]),
+            "book_adapter_ready": int(bool(adapter_stats["ready"])),
+        }
+        self._last_min_char_confs = min_char_confs
+        self._last_max_blank_ambiguities = max_blank_ambs
+        self.last_aux_styled_line_ids = aux_styled_ids
+        return [ln for ln in out if ln is not None]
+
     def _recognize_lines_12in1(
         self,
         *,
@@ -1568,6 +1728,30 @@ class OnnxCtcOpticalEngine:
 
         for _, orig_line in pending_items:
             crops_by_id[orig_line.id].load()
+
+        if (
+            self._book_adapter is not None
+            and self._book_adapter._dirty
+            and self._book_adapter._total_frames >= self._book_adapter.min_total_frames
+        ):
+            self._book_adapter.recompute()
+
+        if self._has_active_book_adapter() and not fast_draft:
+            return self._recognize_lines_book_adapter_direct(
+                out=out,
+                pending_items=pending_items,
+                crops_by_id=crops_by_id,
+                rgb_np=rgb_np,
+                low_conf_threshold=low_conf_threshold,
+                effective_detect_rubric=effective_detect_rubric,
+                effective_rubric_preprocess=effective_rubric_preprocess,
+                normalize_dark=normalize_dark,
+                restore_scan=restore_scan,
+                char_lm_override=char_lm_override,
+                doc_prior=doc_prior,
+                enable_lexical_checker=enable_lexical_checker,
+                lexicon_override=lexicon_override,
+            )
 
         share_stu_skep = _same_tensor_prep_meta(stu.meta, skep.meta)
         share_tea = share_stu_skep and _same_tensor_prep_meta(stu.meta, self.meta)
@@ -3368,7 +3552,7 @@ class OnnxCtcOpticalEngine:
                 review_strictness=review_strictness,
             )
 
-        if self._student_engine is not None and pending_items:
+        if self._student_engine is not None and pending_items and not (self._has_active_book_adapter() and not fast_draft):
             missing_crop_lines = [it[1] for it in pending_items if it[1].id not in crops_by_id]
             if missing_crop_lines:
                 crop_workers = min(4, self.line_workers) if (len(missing_crop_lines) >= 8 and self.line_workers > 1) else 1
@@ -3476,11 +3660,7 @@ class OnnxCtcOpticalEngine:
             return updated
 
         # CoreML bucket batching path (B=4 by default on dominant buckets, B=1 for remainders 1..2).
-        use_book_adapter = bool(
-            self._book_adapter is not None
-            and self._book_adapter.is_ready
-            and self.has_enc_feat_output
-        )
+        use_book_adapter = self._has_active_book_adapter()
         if not use_book_adapter and self._coreml_enabled and self._coreml_batch_size > 1:
             w_axis = 3 if self.meta.input_layout == "NCHW" else 2
             by_bucket: dict[int, list[tuple[int, TextLine, np.ndarray, tuple[float, float]]]] = {}

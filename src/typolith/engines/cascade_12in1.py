@@ -21,7 +21,7 @@ import re
 import tempfile
 import unicodedata
 from collections import Counter, defaultdict
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
@@ -1856,10 +1856,11 @@ class BookRidgeHeadAdapter:
 
         if self._feat_dim is None:
             self._feat_dim = feat_dim
-            self._xtx = np.zeros((feat_dim + 1, feat_dim + 1), dtype=np.float64)
-            self._xty = np.zeros((feat_dim + 1, self.vocab_size), dtype=np.float64)
         elif self._feat_dim != feat_dim:
             return 0
+        if self._xtx is None or self._xty is None:
+            self._xtx = np.zeros((feat_dim + 1, feat_dim + 1), dtype=np.float64)
+            self._xty = np.zeros((feat_dim + 1, self.vocab_size), dtype=np.float64)
 
         x_aug = np.empty((n_frames, feat_dim + 1), dtype=np.float64)
         x_aug[:, :feat_dim] = feat_2d
@@ -2019,6 +2020,42 @@ class BookRidgeHeadAdapter:
         self._dirty = False
         self._recomputes += 1
         return True
+
+    def set_fitted_weights(
+        self,
+        weights: np.ndarray,
+        *,
+        active_classes: int,
+        total_frames: int,
+        verified_frames: int,
+        error_frames: int,
+        blend_alpha: float,
+        max_delta: float | None = None,
+        ridge_lambda: float | None = None,
+        observed_line_ids: Iterable[str] = (),
+    ) -> None:
+        """Install pre-fitted residual head weights (e.g. from convex CE calibration)."""
+        w_arr = np.asarray(weights, dtype=np.float32)
+        if w_arr.ndim != 2 or w_arr.shape[0] < 2 or w_arr.shape[1] != self.vocab_size:
+            raise ValueError(
+                f"Expected weights shape (feat_dim+1, {self.vocab_size}), got {w_arr.shape}"
+            )
+        self._feat_dim = int(w_arr.shape[0] - 1)
+        self._weights = w_arr.copy()
+        self._xtx = None
+        self._xty = None
+        self._active_classes = max(0, int(active_classes))
+        self._total_frames = max(0, int(total_frames))
+        self._verified_frames = max(0, int(verified_frames))
+        self._error_frames = max(0, int(error_frames))
+        self.blend_alpha = float(max(0.0, min(1.0, blend_alpha)))
+        if max_delta is not None:
+            self.max_delta = max(0.1, float(max_delta))
+        if ridge_lambda is not None:
+            self.ridge_lambda = max(1e-5, float(ridge_lambda))
+        self._observed_line_ids = {str(lid) for lid in observed_line_ids}
+        self._dirty = False
+        self._recomputes += 1
 
     def adapt_logits(
         self,
@@ -2224,6 +2261,84 @@ def _char_edit_distance(a: str, b: str) -> int:
     return prev[la]
 
 
+def _fit_residual_ce_weights(
+    x_mat: np.ndarray,
+    z_mat: np.ndarray,
+    y_vec: np.ndarray,
+    *,
+    vocab_size: int,
+    blank_index: int = 0,
+    l2_reg: float = 0.03,
+    steps: int = 50,
+    lr: float = 0.08,
+    blank_weight: float = 0.35,
+    error_weight_mult: float = 2.0,
+    min_class_frames: int = 2,
+) -> tuple[np.ndarray, int, int]:
+    """Fit L2-regularized convex residual Cross-Entropy weights over frozen encoder features."""
+    x_arr = np.asarray(x_mat, dtype=np.float32)
+    z_arr = np.asarray(z_mat, dtype=np.float32)
+    y_arr = np.asarray(y_vec, dtype=np.int64).reshape(-1)
+    n_frames, feat_dim = x_arr.shape
+    w_zero = np.zeros((feat_dim + 1, vocab_size), dtype=np.float32)
+    if n_frames == 0:
+        return w_zero, 0, 0
+
+    feat_scale = np.maximum(np.std(x_arr, axis=0, keepdims=True), np.float32(1e-3)).astype(np.float32)
+    xn = np.empty((n_frames, feat_dim + 1), dtype=np.float32)
+    xn[:, :feat_dim] = x_arr / feat_scale
+    xn[:, feat_dim] = np.float32(1.0)
+
+    base_pred = np.argmax(z_arr, axis=-1)
+    w_frame = np.where(y_arr == blank_index, np.float32(blank_weight), np.float32(1.0))
+    err_mask = (y_arr != blank_index) & (base_pred != y_arr)
+    error_frames = int(np.sum(err_mask))
+    if error_weight_mult > 1.0 and error_frames > 0:
+        w_frame = np.where(err_mask, w_frame * np.float32(error_weight_mult), w_frame)
+    w_norm = (w_frame / np.float32(max(float(np.sum(w_frame)), 1.0))).astype(np.float32)
+
+    cls_counts = np.bincount(y_arr, minlength=vocab_size)
+    wrong_counts = (
+        np.bincount(base_pred[err_mask], minlength=vocab_size)
+        if error_frames > 0
+        else np.zeros((vocab_size,), dtype=np.int64)
+    )
+    active_mask = (cls_counts >= int(min_class_frames)) | (wrong_counts >= int(min_class_frames))
+    active_classes = int(np.sum(active_mask))
+    if active_classes == 0:
+        return w_zero, 0, error_frames
+
+    w_opt = np.zeros((feat_dim + 1, vocab_size), dtype=np.float32)
+    m_acc = np.zeros_like(w_opt)
+    v_acc = np.zeros_like(w_opt)
+    row_idx = np.arange(n_frames)
+    reg_vec = np.full((feat_dim + 1, 1), np.float32(max(1e-5, float(l2_reg))), dtype=np.float32)
+    reg_vec[feat_dim, 0] = np.float32(max(1e-6, 0.05 * float(l2_reg)))
+
+    n_steps = max(1, int(steps))
+    for step in range(1, n_steps + 1):
+        logits = z_arr + xn @ w_opt
+        logits -= np.max(logits, axis=-1, keepdims=True)
+        exp_l = np.exp(logits)
+        probs = exp_l / np.sum(exp_l, axis=-1, keepdims=True)
+        probs[row_idx, y_arr] -= np.float32(1.0)
+        probs *= w_norm[:, None]
+        grad = xn.T @ probs + reg_vec * w_opt
+        grad[:, ~active_mask] = np.float32(0.0)
+
+        cur_lr = float(lr) * 0.5 * (1.0 + math.cos(math.pi * float(step - 1) / float(n_steps)))
+        m_acc = np.float32(0.9) * m_acc + np.float32(0.1) * grad
+        v_acc = np.float32(0.999) * v_acc + np.float32(0.001) * (grad * grad)
+        m_hat = m_acc / np.float32(1.0 - 0.9 ** step)
+        v_hat = v_acc / np.float32(1.0 - 0.999 ** step)
+        w_opt -= np.float32(cur_lr) * m_hat / (np.sqrt(v_hat) + np.float32(1e-7))
+        w_opt[:, ~active_mask] = np.float32(0.0)
+
+    w_raw = w_opt.copy()
+    w_raw[:feat_dim, :] /= feat_scale.T
+    return w_raw, active_classes, error_frames
+
+
 def fit_and_calibrate_book_adapter(
     samples: Sequence[BookAdapterSample],
     *,
@@ -2232,14 +2347,17 @@ def fit_and_calibrate_book_adapter(
     blank_index: int = 0,
     normalize_unicode: str = "NFC",
     weight: float = 4.0,
-    error_weight_mult: float = 2.5,
+    error_weight_mult: float = 2.0,
     min_calibration_lines: int = 12,
     min_total_frames: int = 32,
-    min_class_frames: int = 3,
-    lambda_grid: tuple[float, ...] = (10.0, 25.0, 60.0),
-    alpha_grid: tuple[float, ...] = (0.0, 0.20, 0.35, 0.50, 0.65),
+    min_class_frames: int = 2,
+    lambda_grid: tuple[float, ...] = (0.01, 0.03, 0.10, 0.30),
+    alpha_grid: tuple[float, ...] = (0.0, 0.35, 0.65, 0.85, 1.0),
+    max_delta: float = 10.0,
+    ce_steps: int = 50,
 ) -> tuple[BookRidgeHeadAdapter, dict[str, Any]]:
-    """Fit a book optical adapter with stratified holdout calibration and anti-regression safety gate."""
+    """Fit a book optical adapter via residual Cross-Entropy with dual anti-regression safety gate."""
+    del weight  # Kept for signature compatibility with earlier MSE Ridge callers.
     aligned_items: list[tuple[BookAdapterSample, np.ndarray, np.ndarray, np.ndarray, str]] = []
     for sample in samples:
         norm_txt = unicodedata.normalize(normalize_unicode, sample.text or "").strip()
@@ -2271,6 +2389,41 @@ def fit_and_calibrate_book_adapter(
 
     total_lines = len(aligned_items)
     corrected_lines = sum(1 for item in aligned_items if item[0].is_corrected)
+    eff_max_delta = max(0.1, float(max_delta))
+
+    if total_lines == 0:
+        empty_adapter = BookRidgeHeadAdapter(
+            vocab_size=vocab_size,
+            blank_index=blank_index,
+            ridge_lambda=0.06,
+            min_total_frames=min_total_frames,
+            min_class_frames=min_class_frames,
+            blend_alpha=0.0,
+            max_delta=eff_max_delta,
+            error_weight_mult=error_weight_mult,
+        )
+        return empty_adapter, {
+            "calibrated": False,
+            "safety_passed": True,
+            "safety_gated_noop": True,
+            "train_lines": 0,
+            "val_lines": 0,
+            "total_lines": 0,
+            "corrected_lines": 0,
+            "base_cer_pct": None,
+            "adapted_cer_pct": None,
+            "cer_delta_pct": None,
+            "base_nll": None,
+            "adapted_nll": None,
+            "selected_lambda": 0.06,
+            "selected_alpha": 0.0,
+            "active_classes": 0,
+            "total_frames": 0,
+            "error_frames": 0,
+        }
+
+    total_frames_all = sum(int(it[1].shape[0]) for it in aligned_items)
+    feat_dim = int(aligned_items[0][1].shape[1])
 
     if total_lines >= min_calibration_lines:
         corr_bucket = [it for it in aligned_items if it[0].is_corrected]
@@ -2286,25 +2439,9 @@ def fit_and_calibrate_book_adapter(
         while len(val_items) < 3 and len(train_items) > 1:
             val_items.append(train_items.pop())
 
-        tmp = BookRidgeHeadAdapter(
-            vocab_size=vocab_size,
-            blank_index=blank_index,
-            ridge_lambda=float(lambda_grid[0]),
-            min_total_frames=min_total_frames,
-            min_class_frames=min_class_frames,
-            blend_alpha=0.0,
-            error_weight_mult=error_weight_mult,
-        )
-        for sample, feat_2d, lg_2d, aligned, _norm_txt in train_items:
-            tmp.observe_frames(
-                feat_2d,
-                aligned,
-                base_logits=lg_2d,
-                weight=weight,
-                is_verified=True,
-                error_weight_mult=error_weight_mult,
-                line_id=sample.line_id,
-            )
+        x_tr = np.concatenate([it[1] for it in train_items], axis=0).astype(np.float32, copy=False)
+        z_tr = np.concatenate([it[2] for it in train_items], axis=0).astype(np.float32, copy=False)
+        y_tr = np.concatenate([it[3] for it in train_items], axis=0).astype(np.int64, copy=False)
 
         val_prepared: list[tuple[np.ndarray, np.ndarray, np.ndarray, str, np.ndarray]] = []
         for _sample, feat_2d, lg_2d, aligned, norm_txt in val_items:
@@ -2312,8 +2449,7 @@ def fit_and_calibrate_book_adapter(
             x_aug = np.empty((n_fr, f_dim + 1), dtype=np.float32)
             x_aug[:, :f_dim] = feat_2d
             x_aug[:, f_dim] = 1.0
-            non_blank_idx = np.nonzero(aligned != blank_index)[0]
-            eval_idx = non_blank_idx if len(non_blank_idx) > 0 else np.arange(len(aligned))
+            eval_idx = np.arange(len(aligned))
             val_prepared.append((x_aug, lg_2d, aligned, norm_txt, eval_idx))
 
         def _eval_val(deltas: list[np.ndarray] | None, alpha: float) -> tuple[float, float]:
@@ -2344,17 +2480,26 @@ def fit_and_calibrate_book_adapter(
         base_val_cer, base_val_nll = _eval_val(None, 0.0)
         best_cer = base_val_cer
         best_nll = base_val_nll
-        best_lam = 25.0 if 25.0 in lambda_grid else float(lambda_grid[0])
+        best_lam = 0.10 if 0.10 in lambda_grid else float(lambda_grid[0])
         best_alpha = 0.0
-        found_strict_cer = False
 
         for lam in lambda_grid:
-            tmp.ridge_lambda = max(1e-3, float(lam))
-            if not tmp.recompute() or tmp._weights is None:
+            eff_l2 = max(1e-5, float(lam))
+            w_try, active_cls, _err_fr = _fit_residual_ce_weights(
+                x_tr,
+                z_tr,
+                y_tr,
+                vocab_size=vocab_size,
+                blank_index=blank_index,
+                l2_reg=eff_l2,
+                steps=ce_steps,
+                error_weight_mult=error_weight_mult,
+                min_class_frames=min_class_frames,
+            )
+            if active_cls == 0:
                 continue
-            w_mat = tmp._weights
             deltas = [
-                np.clip(x_aug @ w_mat, -tmp.max_delta, tmp.max_delta).astype(np.float32)
+                np.clip(x_aug @ w_try, -eff_max_delta, eff_max_delta).astype(np.float32)
                 for x_aug, _lg, _al, _nt, _ei in val_prepared
             ]
             for alpha in alpha_grid:
@@ -2362,17 +2507,16 @@ def fit_and_calibrate_book_adapter(
                 if a_val <= 0.0:
                     continue
                 v_cer, v_nll = _eval_val(deltas, a_val)
-                if v_cer > base_val_cer + 1e-12:
+                # Dual Anti-Regression Safety Gate:
+                # Require BOTH strict held-out CER improvement AND >= 8% full-frame NLL reduction.
+                if v_cer >= base_val_cer - 1e-12:
                     continue
-                if v_cer < base_val_cer - 1e-12:
-                    key_cur = (v_cer, v_nll, a_val, -float(lam))
-                    key_best = (best_cer, best_nll, best_alpha, -best_lam)
-                    if not found_strict_cer or key_cur < key_best:
-                        found_strict_cer = True
-                        best_cer, best_nll, best_lam, best_alpha = v_cer, v_nll, float(lam), a_val
-                elif not found_strict_cer and v_nll <= base_val_nll * 0.99:
-                    if best_alpha == 0.0 or (v_nll, a_val, -float(lam)) < (best_nll, best_alpha, -best_lam):
-                        best_cer, best_nll, best_lam, best_alpha = v_cer, v_nll, float(lam), a_val
+                if v_nll > base_val_nll * 0.92:
+                    continue
+                key_cur = (v_cer, v_nll, a_val, -eff_l2)
+                key_best = (best_cer, best_nll, best_alpha, -best_lam)
+                if best_alpha == 0.0 or key_cur < key_best:
+                    best_cer, best_nll, best_lam, best_alpha = v_cer, v_nll, eff_l2, a_val
 
         final_adapter = BookRidgeHeadAdapter(
             vocab_size=vocab_size,
@@ -2381,22 +2525,56 @@ def fit_and_calibrate_book_adapter(
             min_total_frames=min_total_frames,
             min_class_frames=min_class_frames,
             blend_alpha=best_alpha,
+            max_delta=eff_max_delta,
             error_weight_mult=error_weight_mult,
         )
-        for sample, feat_2d, lg_2d, aligned, _norm_txt in aligned_items:
-            final_adapter.observe_frames(
-                feat_2d,
-                aligned,
-                base_logits=lg_2d,
-                weight=weight,
-                is_verified=True,
+        line_ids = [it[0].line_id for it in aligned_items]
+        if best_alpha > 0.0:
+            x_all = np.concatenate([it[1] for it in aligned_items], axis=0).astype(np.float32, copy=False)
+            z_all = np.concatenate([it[2] for it in aligned_items], axis=0).astype(np.float32, copy=False)
+            y_all = np.concatenate([it[3] for it in aligned_items], axis=0).astype(np.int64, copy=False)
+            w_full, active_cls, err_frames = _fit_residual_ce_weights(
+                x_all,
+                z_all,
+                y_all,
+                vocab_size=vocab_size,
+                blank_index=blank_index,
+                l2_reg=best_lam,
+                steps=ce_steps + 5,
                 error_weight_mult=error_weight_mult,
-                line_id=sample.line_id,
+                min_class_frames=min_class_frames,
             )
-        final_adapter.recompute()
+            final_adapter.set_fitted_weights(
+                w_full,
+                active_classes=active_cls,
+                total_frames=total_frames_all,
+                verified_frames=total_frames_all,
+                error_frames=err_frames,
+                blend_alpha=best_alpha,
+                max_delta=eff_max_delta,
+                ridge_lambda=best_lam,
+                observed_line_ids=line_ids,
+            )
+        else:
+            z_all = np.concatenate([it[2] for it in aligned_items], axis=0).astype(np.float32, copy=False)
+            y_all = np.concatenate([it[3] for it in aligned_items], axis=0).astype(np.int64, copy=False)
+            err_frames = int(np.sum((y_all != blank_index) & (np.argmax(z_all, axis=-1) != y_all)))
+            final_adapter.set_fitted_weights(
+                np.zeros((feat_dim + 1, vocab_size), dtype=np.float32),
+                active_classes=0,
+                total_frames=total_frames_all,
+                verified_frames=total_frames_all,
+                error_frames=err_frames,
+                blend_alpha=0.0,
+                max_delta=eff_max_delta,
+                ridge_lambda=best_lam,
+                observed_line_ids=line_ids,
+            )
+
         st = final_adapter.stats()
         base_cer_pct = round(base_val_cer * 100.0, 2)
-        adapted_cer_pct = round(best_cer * 100.0, 2)
+        adapted_cer_pct = round((base_val_cer if best_alpha <= 0.0 else best_cer) * 100.0, 2)
+        adapted_nll_val = base_val_nll if best_alpha <= 0.0 else best_nll
         report = {
             "calibrated": True,
             "safety_passed": bool(best_cer <= base_val_cer + 1e-12),
@@ -2409,7 +2587,7 @@ def fit_and_calibrate_book_adapter(
             "adapted_cer_pct": adapted_cer_pct,
             "cer_delta_pct": round(adapted_cer_pct - base_cer_pct, 2),
             "base_nll": round(base_val_nll, 4),
-            "adapted_nll": round(best_nll, 4),
+            "adapted_nll": round(adapted_nll_val, 4),
             "selected_lambda": best_lam,
             "selected_alpha": best_alpha,
             "active_classes": st["active_classes"],
@@ -2418,31 +2596,49 @@ def fit_and_calibrate_book_adapter(
         }
         return final_adapter, report
 
+    small_l2 = 0.10
+    small_alpha = 0.35
+    small_max_delta = min(6.0, eff_max_delta)
+    x_all = np.concatenate([it[1] for it in aligned_items], axis=0).astype(np.float32, copy=False)
+    z_all = np.concatenate([it[2] for it in aligned_items], axis=0).astype(np.float32, copy=False)
+    y_all = np.concatenate([it[3] for it in aligned_items], axis=0).astype(np.int64, copy=False)
+    w_small, active_cls, err_frames = _fit_residual_ce_weights(
+        x_all,
+        z_all,
+        y_all,
+        vocab_size=vocab_size,
+        blank_index=blank_index,
+        l2_reg=small_l2,
+        steps=40,
+        error_weight_mult=error_weight_mult,
+        min_class_frames=min_class_frames,
+    )
     final_adapter = BookRidgeHeadAdapter(
         vocab_size=vocab_size,
         blank_index=blank_index,
-        ridge_lambda=35.0,
+        ridge_lambda=small_l2,
         min_total_frames=min_total_frames,
         min_class_frames=min_class_frames,
-        blend_alpha=0.25,
+        blend_alpha=small_alpha if active_cls > 0 else 0.0,
+        max_delta=small_max_delta,
         error_weight_mult=error_weight_mult,
     )
-    for sample, feat_2d, lg_2d, aligned, _norm_txt in aligned_items:
-        final_adapter.observe_frames(
-            feat_2d,
-            aligned,
-            base_logits=lg_2d,
-            weight=weight,
-            is_verified=True,
-            error_weight_mult=error_weight_mult,
-            line_id=sample.line_id,
-        )
-    final_adapter.recompute()
+    final_adapter.set_fitted_weights(
+        w_small,
+        active_classes=active_cls,
+        total_frames=total_frames_all,
+        verified_frames=total_frames_all,
+        error_frames=err_frames,
+        blend_alpha=small_alpha if active_cls > 0 else 0.0,
+        max_delta=small_max_delta,
+        ridge_lambda=small_l2,
+        observed_line_ids=[it[0].line_id for it in aligned_items],
+    )
     st = final_adapter.stats()
     report = {
         "calibrated": False,
         "safety_passed": True,
-        "safety_gated_noop": False,
+        "safety_gated_noop": bool(final_adapter.blend_alpha <= 0.0),
         "train_lines": total_lines,
         "val_lines": 0,
         "total_lines": total_lines,

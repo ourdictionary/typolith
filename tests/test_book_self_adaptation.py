@@ -607,3 +607,145 @@ def test_live_hsbm_typolith_pack_book_adapter_smoke(
     disk_st = get_book_adapter_status(proj, model_path=onnx_cand)
     assert disk_st["compatible"] is True
     assert disk_st["safety_passed"] is True
+
+
+def test_fitted_weights_max_delta_roundtrip_without_xtx(tmp_path: Path) -> None:
+    vocab = 4
+    feat_dim = 8
+    adapter = BookRidgeHeadAdapter(vocab_size=vocab, blank_index=0, min_total_frames=8, min_class_frames=1)
+    rng = np.random.default_rng(123)
+    w = rng.normal(0.0, 0.4, size=(feat_dim + 1, vocab)).astype(np.float32)
+    adapter.set_fitted_weights(
+        w,
+        active_classes=3,
+        total_frames=24,
+        verified_frames=24,
+        error_frames=4,
+        blend_alpha=0.85,
+        max_delta=9.5,
+        ridge_lambda=0.02,
+        observed_line_ids=("p1:l1", "p1:l2"),
+    )
+    assert adapter.is_ready is True
+    assert adapter.max_delta == pytest.approx(9.5)
+
+    out_path = tmp_path / BOOK_ADAPTER_FILENAME
+    adapter.save(out_path, extra_meta={"trained_page_ids": ["p1"]})
+    loaded, extra = BookRidgeHeadAdapter.load(out_path)
+    assert extra == {"trained_page_ids": ["p1"]}
+    assert loaded.is_ready is True
+    assert loaded.max_delta == pytest.approx(9.5)
+    assert loaded.blend_alpha == pytest.approx(0.85)
+    assert loaded._xtx is None and loaded._xty is None
+
+    feat = rng.normal(0.0, 1.0, size=(6, feat_dim)).astype(np.float32)
+    lg = np.zeros((6, vocab), dtype=np.float32)
+    assert np.allclose(adapter.adapt_logits(feat, lg), loaded.adapt_logits(feat, lg), atol=1e-5)
+
+
+def test_dual_safety_gate_blocks_when_val_nll_worsens_or_ties_flat() -> None:
+    alphabet = ["", "а", "б", "в"]
+    vocab = len(alphabet)
+    rng = np.random.default_rng(19)
+    samples: list[BookAdapterSample] = []
+    # Train lines push class 1 up / class 2 down on frame 1; held-out val lines truly need class 2,
+    # so any positive alpha worsens held-out val NLL/CER and must be blocked by the safety gate.
+    for i in range(15):
+        feat = rng.normal(0.0, 0.2, size=(8, 6)).astype(np.float32)
+        logits = np.full((8, vocab), -4.0, dtype=np.float32)
+        logits[0, 0] = 6.0
+        logits[2, 0] = 6.0
+        logits[3, 2] = 4.0
+        logits[4:, 0] = 6.0
+        is_val = (i % 5 == 0)
+        if is_val:
+            logits[1, 2] = 2.0
+            logits[1, 1] = 1.4
+            txt = "бб"
+        else:
+            logits[1, 1] = 0.5
+            logits[1, 2] = 1.2
+            txt = "аб"
+        samples.append(
+            BookAdapterSample(
+                enc_feat=feat,
+                base_logits=logits,
+                text=txt,
+                line_id=f"p1:gate_{i}",
+                is_corrected=False,
+            )
+        )
+
+    adapter, report = fit_and_calibrate_book_adapter(
+        samples,
+        vocab_size=vocab,
+        alphabet=alphabet,
+        blank_index=0,
+        min_calibration_lines=12,
+    )
+    assert report["calibrated"] is True
+    assert report["safety_passed"] is True
+    assert report["safety_gated_noop"] is True
+    assert report["selected_alpha"] == 0.0
+    assert float(adapter.blend_alpha) == 0.0
+
+
+def test_cascade_routing_uses_direct_teacher_only_when_adapter_non_noop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pytest.importorskip("onnx")
+    monkeypatch.setenv("TYPOLITH_ONNX_USE_COREML", "0")
+    alphabet = ["", "а", "б", " "]
+    # Teacher outputs "а б", while Student/Skeptic outputs "б б" unless bypassed by active adapter.
+    tea_path = _write_test_model_with_meta(tmp_path / "m", "m_tea", [1, 0, 3, 2, 0, 0], alphabet, with_enc_feat=True)
+    stu_path = _write_test_model_with_meta(tmp_path / "m", "m_stu", [2, 0, 3, 2, 0, 0], alphabet, with_enc_feat=False)
+    skep_path = _write_test_model_with_meta(tmp_path / "m", "m_skep", [2, 0, 3, 2, 0, 0], alphabet, with_enc_feat=False)
+
+    tea = OnnxCtcOpticalEngine(tea_path, power_mode="normal")
+    stu = OnnxCtcOpticalEngine(stu_path, power_mode="normal")
+    skep = OnnxCtcOpticalEngine(skep_path, power_mode="normal")
+    tea._student_engine = stu
+    tea._skeptic_engine = skep
+
+    img_path = tmp_path / "route_page.png"
+    im = Image.new("RGB", (180, 48), (242, 240, 235))
+    ImageDraw.Draw(im).rectangle((10, 12, 160, 28), fill=(25, 25, 25))
+    im.save(img_path)
+    line = TextLine(
+        id="l1",
+        polygon=[[8, 8], [164, 8], [164, 32], [8, 32]],
+        baseline=[[8, 28], [164, 28]],
+        text="",
+    )
+
+    # 1. With blend_alpha == 0.0 (safety-gated no-op), cascade stays on normal Tier-1 -> "б б"
+    assert tea.book_adapter is not None
+    tea.book_adapter.set_fitted_weights(
+        np.zeros((9, len(alphabet)), dtype=np.float32),
+        active_classes=0,
+        total_frames=20,
+        verified_frames=20,
+        error_frames=0,
+        blend_alpha=0.0,
+    )
+    res_noop = tea.recognize_lines(img_path, [line], page_image=im, low_conf_threshold=0.9999)
+    assert res_noop[0].text == "б б"
+    assert tea.last_cascade_stats is not None
+    assert tea.last_cascade_stats.get("mode") != "book_adapter_direct"
+
+    # 2. With active adapter (blend_alpha > 0), routes directly through Teacher & builds review_spans
+    tea.book_adapter.set_fitted_weights(
+        np.zeros((9, len(alphabet)), dtype=np.float32),
+        active_classes=2,
+        total_frames=80,
+        verified_frames=80,
+        error_frames=2,
+        blend_alpha=0.65,
+    )
+    res_direct = tea.recognize_lines(img_path, [line], page_image=im, low_conf_threshold=0.9999)
+    assert res_direct[0].text == "а б"
+    assert tea.last_cascade_stats is not None
+    assert tea.last_cascade_stats.get("mode") == "book_adapter_direct"
+    assert len(res_direct[0].review_spans) >= 1
+    assert res_direct[0].status == "low_conf"
+
