@@ -292,8 +292,8 @@ export default function App() {
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [canvasTool, setCanvasTool] = useState<CanvasTool>("select");
 
-  const [lineListWidth, setLineListWidth] = useState(320);
-  const [stripHeight, setStripHeight] = useState(265);
+  const [lineListWidth, setLineListWidth] = useState(288);
+  const [stripHeight, setStripHeight] = useState(238);
 
   const [query, setQuery] = useState("");
   const [searchMode, setSearchMode] = useState<SearchMode>("both");
