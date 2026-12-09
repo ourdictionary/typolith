@@ -1935,6 +1935,7 @@ class TypolithProject:
         supports_doc_prior = _accepts_kwarg(engine.recognize_lines, "doc_prior")
         supports_page_img = _accepts_kwarg(engine.recognize_lines, "page_image")
         supports_review_strictness = _accepts_kwarg(engine.recognize_lines, "review_strictness")
+        supports_book_m7 = _accepts_kwarg(engine.recognize_lines, "book_m7_context")
 
         active_book_lm = load_active_book_lm(self) if use_book_lm else None
         extra_lm: dict[str, Any] = {}
@@ -1951,6 +1952,7 @@ class TypolithProject:
         # Pass 1: fast draft across all segmented pages
         pass1_pages = 0
         pass1_lines = 0
+        pass1_records: dict[str, dict[str, Any]] = {}
         for pid in target_ids:
             pg = self.get_page(pid)
             lines = [ln for reg in pg.regions for ln in reg.lines]
@@ -1980,6 +1982,9 @@ class TypolithProject:
                 normalize_dark=normalize_dark,
                 **kw,
             )
+            eng_p1_recs = getattr(engine, "last_pass1_line_records", None)
+            if isinstance(eng_p1_recs, dict):
+                pass1_records.update(eng_p1_recs)
             by_id = {ln.id: ln for ln in recognized}
             for reg in pg.regions:
                 reg.lines = [by_id.get(ln.id, ln) for ln in reg.lines]
@@ -1987,9 +1992,11 @@ class TypolithProject:
 
         # Build whole-book lexicon prior from every page after Pass 1 (verified + confident ok lines)
         full_doc_prior = DocumentLexiconPrior()
+        all_pages: list[Page] = []
         for existing_pid in self.manifest.pages:
             try:
                 ex_pg = self.get_page(existing_pid)
+                all_pages.append(ex_pg)
                 full_doc_prior.observe_page(ex_pg)
                 for reg in ex_pg.regions:
                     for ln in reg.lines:
@@ -2003,6 +2010,36 @@ class TypolithProject:
             except Exception:
                 continue
         book_vocab_terms = int(len(getattr(full_doc_prior, "_counts", {})))
+
+        book_m7_context = None
+        pass2_extra_lm = dict(extra_lm)
+        if use_book_lm and all_pages:
+            from typolith.engines.book_m7_arbiter import build_book_m7_context_from_pages
+
+            eng_meta = getattr(engine, "meta", None)
+            norm_u = str(getattr(eng_meta, "normalize_unicode", "NFC") or "NFC")
+            ov_lm = active_book_lm[0] if active_book_lm is not None else None
+            ov_w = active_book_lm[1] if active_book_lm is not None else None
+            book_m7_context = build_book_m7_context_from_pages(
+                all_pages,
+                pass1_records=pass1_records or None,
+                normalize_unicode=norm_u,
+                override_book_lm=ov_lm,
+                override_book_weight=ov_w,
+            )
+            if (
+                "char_lm_override" not in pass2_extra_lm
+                and book_m7_context.book_lm is not None
+                and _accepts_kwarg(engine.recognize_lines, "char_lm_override")
+            ):
+                base_lm = getattr(engine, "char_lm", None)
+                bw = max(0.0, min(0.50, float(book_m7_context.rel_info.get("book_lm_weight", 0.20) or 0.0)))
+                if bw > 0.0:
+                    pass2_extra_lm["char_lm_override"] = (
+                        BlendedCharLM(base_lm, book_m7_context.book_lm, bw)
+                        if base_lm is not None
+                        else book_m7_context.book_lm
+                    )
 
         self._warm_start_book_adapter(engine)
 
@@ -2026,7 +2063,7 @@ class TypolithProject:
             enh_info = self.page_enhance_info(pid)
             if enh_info["enhanced"] and p_restore == "neural" and enh_info.get("mode") == "deep":
                 p_restore = "off"
-            kw = {**extra_lm}
+            kw = {**pass2_extra_lm}
             if p_restore != "off":
                 kw["restore_scan"] = p_restore
             if supports_doc_prior:
@@ -2035,6 +2072,8 @@ class TypolithProject:
                 kw["fast_draft"] = False
             if review_strictness is not None and supports_review_strictness:
                 kw["review_strictness"] = review_strictness
+            if book_m7_context is not None and supports_book_m7:
+                kw["book_m7_context"] = book_m7_context
             if supports_page_img:
                 with Image.open(self.effective_page_image_path(pid)) as im:
                     rgb = im.convert("RGB")

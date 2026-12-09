@@ -179,33 +179,31 @@ def ctc_sequence_log_prob(
     if any(cid < 0 or cid >= vocab for cid in ids):
         return -1e9
     s_len = len(ids) * 2 + 1
-    ext = [blank_index] * s_len
-    for pos, cid in enumerate(ids):
-        ext[2 * pos + 1] = cid
+    ext = np.full((s_len,), blank_index, dtype=np.int64)
+    ext[1::2] = ids
+    skip2 = np.zeros((s_len,), dtype=bool)
+    if s_len > 2:
+        skip2[2:] = (ext[2:] != blank_index) & (ext[2:] != ext[:-2])
 
-    neg_inf = -float("inf")
-    dp = [neg_inf] * s_len
-    dp[0] = float(arr[0, blank_index])
+    arr64 = arr.astype(np.float64, copy=False)
+    dp = np.full((s_len,), -np.inf, dtype=np.float64)
+    dp[0] = arr64[0, blank_index]
     if s_len > 1:
-        dp[1] = float(arr[0, ext[1]])
+        dp[1] = arr64[0, ext[1]]
 
     for t in range(1, t_len):
-        row = arr[t]
-        ndp = [neg_inf] * s_len
-        for s in range(s_len):
-            val = dp[s]
-            if s > 0:
-                val = _logsumexp2(val, dp[s - 1])
-            if s > 1 and ext[s] != blank_index and ext[s] != ext[s - 2]:
-                val = _logsumexp2(val, dp[s - 2])
-            if math.isfinite(val):
-                ndp[s] = val + float(row[ext[s]])
-        dp = ndp
+        val = dp.copy()
+        if s_len > 1:
+            val[1:] = np.logaddexp(val[1:], dp[:-1])
+        if s_len > 2:
+            s2_vals = np.where(skip2[2:], dp[:-2], -np.inf)
+            val[2:] = np.logaddexp(val[2:], s2_vals)
+        dp = val + arr64[t, ext]
 
-    ans = dp[-1]
+    ans = float(dp[-1])
     if s_len > 1:
-        ans = _logsumexp2(ans, dp[-2])
-    return float(ans) if math.isfinite(ans) else -1e9
+        ans = float(np.logaddexp(ans, dp[-2]))
+    return ans if math.isfinite(ans) else -1e9
 
 
 def word_spans(text: str) -> list[tuple[str, int, int]]:
@@ -2655,3 +2653,44 @@ def fit_and_calibrate_book_adapter(
         "error_frames": st["error_frames"],
     }
     return final_adapter, report
+
+
+def arbitrate_book_m7_line(
+    *,
+    line_id: str,
+    cascade_text: str,
+    stu_text: str,
+    skep_text: str,
+    tea_logits: np.ndarray | None,
+    stu_logits: np.ndarray | None,
+    skep_logits: np.ndarray | None,
+    alphabet: Sequence[str],
+    blank_index: int = 0,
+    normalize_unicode: str = "NFC",
+    static_lm: Any = None,
+    book_m7_context: Any = None,
+) -> tuple[str, float]:
+    """Arbitrate one disputed line using Zero-AED Multi-CTC book calibration (``M7_unified``)."""
+    if book_m7_context is None:
+        return cascade_text, 0.0
+    from typolith.engines.book_m7_arbiter import decode_m7_unified_arbiter
+
+    row = {
+        "line_id": line_id,
+        "cascade_pred": cascade_text,
+        "stu_pred": stu_text,
+        "skep_pred": skep_text,
+    }
+    return decode_m7_unified_arbiter(
+        row,
+        tea_logits,
+        stu_logits=stu_logits,
+        skep_logits=skep_logits,
+        alphabet=alphabet,
+        blank_index=blank_index,
+        normalize_unicode=normalize_unicode,
+        static_lm=static_lm,
+        book_lm=getattr(book_m7_context, "book_lm", None),
+        clusters=book_m7_context.clusters,
+        rel_info=book_m7_context.rel_info,
+    )

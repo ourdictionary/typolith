@@ -33,6 +33,7 @@ from typolith.engines.cascade_12in1 import (
     BookRidgeHeadAdapter,
     MondrianConformalGate,
     align_tier1_words,
+    arbitrate_book_m7_line,
     build_tier0_student_spans,
     classify_review_span_severity,
     collect_review_candidates,
@@ -1010,6 +1011,7 @@ class OnnxCtcOpticalEngine:
             o.name == "enc_feat" for o in self.session.get_outputs()[1:]
         )
         self.last_cascade_stats: dict[str, int] | None = None
+        self.last_pass1_line_records: dict[str, dict[str, Any]] = {}
         self.last_aux_styled_line_ids: set[str] = set()
         self._student_engine: OnnxCtcOpticalEngine | None = None
         self._skeptic_engine: OnnxCtcOpticalEngine | None = None
@@ -1720,6 +1722,7 @@ class OnnxCtcOpticalEngine:
         lexicon_override: CompactLexicon | None,
         fast_draft: bool = False,
         review_strictness: str | float | None = None,
+        book_m7_context: Any | None = None,
     ) -> list[TextLine]:
         """Run full 12-in-1 v2 cascade: multi-core Student||Skeptic -> parallel Word-Window Teacher+AED -> Mondrian CRC."""
         stu = self._student_engine
@@ -1968,6 +1971,7 @@ class OnnxCtcOpticalEngine:
                 line_low_contrast = False
             return stu_dec, skep_dec, spans, stratum_a_flags, n_stratum_b_est, line_low_contrast
 
+        skep_logits_by_pos: dict[int, np.ndarray] = {}
         if skep_pending_positions:
             if (
                 unpatched_collect
@@ -1994,15 +1998,18 @@ class OnnxCtcOpticalEngine:
 
                 def _run_skep_job(
                     job: tuple[int, int, np.ndarray],
-                ) -> tuple[int, tuple[dict[str, Any], dict[str, Any], list[dict[str, Any]], list[bool], int, bool]]:
+                ) -> tuple[int, tuple[dict[str, Any], dict[str, Any], list[dict[str, Any]], list[bool], int, bool], np.ndarray | None]:
                     _, line_pos, ten = job
                     skep_lg, _ = skep._run_outputs(ten)
-                    return line_pos, _align_line_with_skep(line_pos, skep_lg)
+                    keep_lg = skep_lg if (not fast_draft and book_m7_context is not None) else None
+                    return line_pos, _align_line_with_skep(line_pos, skep_lg), keep_lg
 
-                for line_pos, aligned in _get_optical_pool(min(self.line_workers, len(skep_jobs))).map(
+                for line_pos, aligned, keep_lg in _get_optical_pool(min(self.line_workers, len(skep_jobs))).map(
                     _run_skep_job, skep_jobs
                 ):
                     t1_decoded_opt[line_pos] = aligned
+                    if keep_lg is not None:
+                        skep_logits_by_pos[line_pos] = keep_lg
             else:
                 skep_pending_items = [pending_items[p] for p in skep_pending_positions]
                 if unpatched_collect:
@@ -2025,10 +2032,11 @@ class OnnxCtcOpticalEngine:
 
                 def _decode_skep_pos(
                     line_pos: int,
-                ) -> tuple[int, tuple[dict[str, Any], dict[str, Any], list[dict[str, Any]], list[bool], int, bool]]:
+                ) -> tuple[int, tuple[dict[str, Any], dict[str, Any], list[dict[str, Any]], list[bool], int, bool], np.ndarray | None]:
                     lid = pending_items[line_pos][1].id
                     skep_lg, _, _ = skep_outputs[lid]
-                    return line_pos, _align_line_with_skep(line_pos, skep_lg)
+                    keep_lg = skep_lg if (not fast_draft and book_m7_context is not None) else None
+                    return line_pos, _align_line_with_skep(line_pos, skep_lg), keep_lg
 
                 if self.power_mode != "quiet" and self.line_workers > 1 and len(skep_pending_positions) >= 8:
                     skep_iter = _get_optical_pool(min(self.line_workers, len(skep_pending_positions))).map(
@@ -2036,8 +2044,10 @@ class OnnxCtcOpticalEngine:
                     )
                 else:
                     skep_iter = map(_decode_skep_pos, skep_pending_positions)
-                for line_pos, aligned in skep_iter:
+                for line_pos, aligned, keep_lg in skep_iter:
                     t1_decoded_opt[line_pos] = aligned
+                    if keep_lg is not None:
+                        skep_logits_by_pos[line_pos] = keep_lg
 
         t1_decoded: list[tuple[dict[str, Any], dict[str, Any], list[dict[str, Any]], list[bool], int, bool]] = [
             item for item in t1_decoded_opt if item is not None
@@ -2392,7 +2402,11 @@ class OnnxCtcOpticalEngine:
                             exp_r=False,
                             exp_t=0,
                         )
-                return kind, line_pos, None, {"dual_win": dual_win, "span_slices": span_slices}
+                return kind, line_pos, None, {
+                    "dual_win": dual_win,
+                    "span_slices": span_slices,
+                    "full_tea_lg": full_tea_lg_2d if book_m7_context is not None else None,
+                }
 
             si = int(payload)
             total_frames = max(1, len(stu_dec["blank_amb_frames"]), len(skep_dec["blank_amb_frames"]))
@@ -2446,6 +2460,9 @@ class OnnxCtcOpticalEngine:
         crc_flagged_lines = 0
         edge_expanded_spans = 0
         dual_view_restored_wins = 0
+        m7_arbitrated = 0
+        m7_changed = 0
+        pass1_records: dict[str, dict[str, Any]] = {}
 
         for line_pos, (orig_idx, orig_line) in enumerate(pending_items):
             stu_lg, stu_aux, stu_x_span = stu_outputs[orig_line.id]
@@ -2469,7 +2486,7 @@ class OnnxCtcOpticalEngine:
                     crc_flagged_lines += 1
                     continue
                 t_lg, t_x_span = empty_results[line_pos]
-                out[orig_idx] = self._decode_logits_to_line(
+                res_empty_ln = self._decode_logits_to_line(
                     orig_line,
                     t_lg,
                     rgb_np=rgb_np,
@@ -2484,6 +2501,41 @@ class OnnxCtcOpticalEngine:
                     max_blank_amb_out=max_blank_ambs,
                     aux_styled_out=aux_styled_ids,
                 )
+                if book_m7_context is not None:
+                    m7_arbitrated += 1
+                    m7_txt, _ = arbitrate_book_m7_line(
+                        line_id=orig_line.id,
+                        cascade_text=res_empty_ln.text,
+                        stu_text=str(stu_dec.get("text") or ""),
+                        skep_text=str(skep_dec.get("text") or ""),
+                        tea_logits=t_lg,
+                        stu_logits=stu_lg,
+                        skep_logits=skep_logits_by_pos.get(line_pos),
+                        alphabet=self.meta.alphabet,
+                        blank_index=self.meta.blank_index,
+                        normalize_unicode=self.meta.normalize_unicode,
+                        static_lm=self.char_lm,
+                        book_m7_context=book_m7_context,
+                    )
+                    m7_norm = normalize_profile_script_homoglyphs(m7_txt, self.meta.script_profile)
+                    if m7_norm and m7_norm != res_empty_ln.text:
+                        m7_changed += 1
+                        res_empty_ln.hypotheses.append(
+                            Hypothesis(
+                                source="optical_alt",
+                                text=res_empty_ln.text,
+                                conf=res_empty_ln.conf,
+                                model_id=f"{self.meta.model_id}:cascade",
+                            )
+                        )
+                        res_empty_ln.text = m7_norm
+                        _upsert_optical_hypothesis(
+                            res_empty_ln,
+                            text=m7_norm,
+                            conf=float(res_empty_ln.conf or 0.0),
+                            model_id=self.meta.model_id,
+                        )
+                out[orig_idx] = res_empty_ln
                 continue
 
             if line_pos in full_results:
@@ -2813,6 +2865,48 @@ class OnnxCtcOpticalEngine:
 
             line_text = normalize_profile_script_homoglyphs(line_text, self.meta.script_profile)
 
+            if not fast_draft and book_m7_context is not None and (line_escalated or line_crc_flagged):
+                full_tea_lg = (
+                    full_results[line_pos].get("full_tea_lg")
+                    if line_pos in full_results
+                    else None
+                )
+                if full_tea_lg is None:
+                    ft_ten, _ = _get_teacher_line_tensor(orig_line.id, crops_by_id[orig_line.id])
+                    ft_lg_raw, ft_enc = self._run_teacher_with_enc(ft_ten)
+                    full_tea_lg_raw_2d = ft_lg_raw[0] if ft_lg_raw.ndim == 3 else ft_lg_raw
+                    full_tea_enc_2d = (
+                        (ft_enc[0] if ft_enc.ndim == 3 else ft_enc)
+                        if ft_enc is not None
+                        else None
+                    )
+                    full_tea_lg = (
+                        self._book_adapter.adapt_logits(full_tea_enc_2d, full_tea_lg_raw_2d)
+                        if (self._book_adapter is not None and self._book_adapter.is_ready and full_tea_enc_2d is not None)
+                        else full_tea_lg_raw_2d
+                    )
+                m7_arbitrated += 1
+                m7_txt, _m7_margin = arbitrate_book_m7_line(
+                    line_id=orig_line.id,
+                    cascade_text=line_text,
+                    stu_text=str(stu_dec.get("text") or ""),
+                    skep_text=str(skep_dec.get("text") or ""),
+                    tea_logits=full_tea_lg,
+                    stu_logits=stu_lg,
+                    skep_logits=skep_logits_by_pos.get(line_pos),
+                    alphabet=self.meta.alphabet,
+                    blank_index=self.meta.blank_index,
+                    normalize_unicode=self.meta.normalize_unicode,
+                    static_lm=self.char_lm,
+                    book_m7_context=book_m7_context,
+                )
+                m7_norm = normalize_profile_script_homoglyphs(m7_txt, self.meta.script_profile)
+                if m7_norm and m7_norm != line_text:
+                    m7_changed += 1
+                    if raw_text_for_alt is None:
+                        raw_text_for_alt = line_text
+                    line_text = m7_norm
+
             final_review_spans: list[ReviewSpan] = []
             if raw_review_items and line_text:
                 if line_text == raw_joined_text:
@@ -2868,7 +2962,7 @@ class OnnxCtcOpticalEngine:
 
             updated = orig_line.model_copy(deep=True)
             _upsert_optical_hypothesis(updated, text=line_text, conf=mean_conf, model_id=self.meta.model_id)
-            if lexical_edits and raw_text_for_alt is not None:
+            if raw_text_for_alt is not None and raw_text_for_alt != line_text:
                 updated.hypotheses.append(
                     Hypothesis(
                         source="optical_alt",
@@ -2955,9 +3049,20 @@ class OnnxCtcOpticalEngine:
                 updated.styles = coalesce_color_spans(styles, text=updated.text)
             if doc_prior is not None and line_text:
                 doc_prior.observe_line(line_text, mean_conf, min_ch_conf, verified=False)
+            pass1_records[orig_line.id] = {
+                "line_id": orig_line.id,
+                "cascade_pred": line_text,
+                "stu_pred": str(stu_dec.get("text") or ""),
+                "skep_pred": str(skep_dec.get("text") or ""),
+                "stu_min_char_conf": float(stu_dec.get("min_char_conf", 0.0)),
+                "skep_min_char_conf": float(skep_dec.get("min_char_conf", 0.0)),
+                "conf": round(max(0.0, min(1.0, mean_conf)), 4),
+                "status": updated.status,
+            }
             out[orig_idx] = updated
 
         adapter_stats = self._book_adapter.stats() if self._book_adapter is not None else None
+        self.last_pass1_line_records = pass1_records
         self.last_cascade_stats = {
             "student_accepted": accepted_cnt,
             "tier0_skipped_skeptic": tier0_skipped_cnt,
@@ -2974,6 +3079,8 @@ class OnnxCtcOpticalEngine:
             "edge_expanded_spans": edge_expanded_spans,
             "dual_view_restored_wins": dual_view_restored_wins,
             "fast_draft": int(bool(fast_draft)),
+            "m7_arbitrated": m7_arbitrated,
+            "m7_changed": m7_changed,
             "book_adapter_frames": int(adapter_stats["total_frames"]) if adapter_stats is not None else 0,
             "book_adapter_ready": int(bool(adapter_stats["ready"])) if adapter_stats is not None else 0,
         }
@@ -3496,6 +3603,7 @@ class OnnxCtcOpticalEngine:
         fast_draft: bool = False,
         only_line_ids: set[str] | None = None,
         review_strictness: str | float | None = None,
+        book_m7_context: Any | None = None,
     ) -> list[TextLine]:
         rgb_img, rgb_np = _load_page_rgb(image_path, page_image)
         min_char_confs: dict[str, float] = {}
@@ -3550,6 +3658,7 @@ class OnnxCtcOpticalEngine:
                 lexicon_override=lexicon_override,
                 fast_draft=fast_draft,
                 review_strictness=review_strictness,
+                book_m7_context=book_m7_context,
             )
 
         if self._student_engine is not None and pending_items and not (self._has_active_book_adapter() and not fast_draft):

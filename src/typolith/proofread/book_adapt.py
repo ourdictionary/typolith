@@ -954,9 +954,11 @@ def run_book_self_adaptation(
             project._warm_start_book_adapter(engine)
 
         full_doc_prior = DocumentLexiconPrior()
+        all_pages = []
         for existing_pid in project.manifest.pages:
             try:
                 ex_pg = project.get_page(existing_pid)
+                all_pages.append(ex_pg)
                 full_doc_prior.observe_page(ex_pg)
                 for reg in ex_pg.regions:
                     for ln in reg.lines:
@@ -984,6 +986,19 @@ def run_book_self_adaptation(
         supports_page_img = _accepts_kwarg(engine.recognize_lines, "page_image")
         supports_fast_draft = _accepts_kwarg(engine.recognize_lines, "fast_draft")
         supports_review_strictness = _accepts_kwarg(engine.recognize_lines, "review_strictness")
+        supports_book_m7 = _accepts_kwarg(engine.recognize_lines, "book_m7_context")
+        book_m7_context = None
+        if all_pages and supports_book_m7:
+            from typolith.engines.book_m7_arbiter import build_book_m7_context_from_pages
+
+            eng_meta = getattr(engine, "meta", None)
+            norm_u = str(getattr(eng_meta, "normalize_unicode", "NFC") or "NFC")
+            book_m7_context = build_book_m7_context_from_pages(
+                all_pages,
+                normalize_unicode=norm_u,
+                override_book_lm=active_book_lm[0] if active_book_lm is not None else None,
+                override_book_weight=active_book_lm[1] if active_book_lm is not None else None,
+            )
         eff_restore = DEFAULT_RESTORE_MODE if restore_scan is None else restore_scan
         target_ids = list(page_ids) if page_ids is not None else list(project.manifest.pages)
 
@@ -1014,6 +1029,8 @@ def run_book_self_adaptation(
                 kw["fast_draft"] = False
             if review_strictness is not None and supports_review_strictness:
                 kw["review_strictness"] = review_strictness
+            if book_m7_context is not None and supports_book_m7:
+                kw["book_m7_context"] = book_m7_context
             if supports_page_img:
                 with Image.open(project.effective_page_image_path(pid)) as im:
                     rgb = im.convert("RGB")
