@@ -1,5 +1,5 @@
 import { useVirtualizer } from "@tanstack/react-virtual";
-import { ArrowDown, ArrowUp, ArrowUpDown, CheckCheck, PanelRightClose, PanelRightOpen, ScanText } from "lucide-react";
+import { ArrowUpDown, CheckCheck, PanelRightClose, PanelRightOpen, ScanText } from "lucide-react";
 import { type CSSProperties, type ReactNode, useEffect, useMemo, useRef } from "react";
 import type { Messages } from "../i18n";
 import type { ColorSpan, FlaggedSortMode, ReviewSpan, ReviewSpanSeverity, TextLine } from "../types";
@@ -20,7 +20,6 @@ interface VirtualizedLineListProps {
   onToggleShowMinorReviews?: () => void;
   onToggleCollapse?: () => void;
   onSelectLine: (lineId: string) => void;
-  onReorderLine: (lineId: string, direction: "up" | "down") => Promise<void>;
   onVerifyPage: () => Promise<void>;
   onSegmentCurrent?: () => void;
 }
@@ -165,7 +164,6 @@ export function VirtualizedLineList({
   onToggleShowMinorReviews,
   onToggleCollapse,
   onSelectLine,
-  onReorderLine,
   onVerifyPage,
   onSegmentCurrent,
 }: VirtualizedLineListProps) {
@@ -351,36 +349,6 @@ export function VirtualizedLineList({
                     <span className="line-id mono-num">{shortId}</span>
                     {hasRubric && <span className="rubric-dot" data-tooltip={t.rubricCount} />}
                     {hasOtherStyle && <span className="style-dot" data-tooltip={t.stylesCount} />}
-                    {isSelected && !onlyFlagged && (
-                      <div className="line-reorder-group">
-                        <button
-                          type="button"
-                          className="tiny-icon-btn"
-                          disabled={vRow.index === 0 || busy}
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            void onReorderLine(item.id, "up");
-                          }}
-                          data-tooltip={t.moveLineUp}
-                          aria-label={t.moveLineUp}
-                        >
-                          <ArrowUp size={12} />
-                        </button>
-                        <button
-                          type="button"
-                          className="tiny-icon-btn"
-                          disabled={vRow.index >= lines.length - 1 || busy}
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            void onReorderLine(item.id, "down");
-                          }}
-                          data-tooltip={t.moveLineDown}
-                          aria-label={t.moveLineDown}
-                        >
-                          <ArrowDown size={12} />
-                        </button>
-                      </div>
-                    )}
                     {item.conf !== null && (
                       <span className="conf-mini mono-num">{(item.conf * 100).toFixed(0)}%</span>
                     )}

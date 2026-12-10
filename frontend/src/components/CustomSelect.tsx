@@ -21,6 +21,7 @@ interface CustomSelectProps<T extends string = string> {
   menuClassName?: string;
   size?: "sm" | "md";
   ariaLabel?: string;
+  tooltip?: string;
 }
 
 interface MenuCoords {
@@ -41,6 +42,7 @@ export function CustomSelect<T extends string = string>({
   menuClassName = "",
   size = "md",
   ariaLabel,
+  tooltip,
 }: CustomSelectProps<T>) {
   const [open, setOpen] = useState(false);
   const [coords, setCoords] = useState<MenuCoords | null>(null);
@@ -170,6 +172,7 @@ export function CustomSelect<T extends string = string>({
         aria-expanded={open}
         aria-haspopup="listbox"
         aria-label={ariaLabel}
+        data-tooltip={tooltip}
         disabled={disabled}
         className={[
           "csel-trigger",

@@ -317,17 +317,6 @@ export function BatchModal({
         <span className="collapsible-adv-title">
           <Settings2 size={13} />
           <span>{t.advancedSettingsBtn}</span>
-          {(layoutBackend !== defaultLayoutBackend ||
-            layoutModelPath !== defaultLayoutModel ||
-            device !== defaultDevice ||
-            powerMode !== defaultPowerMode ||
-            restoreScan !== defaultRestoreScan ||
-            reviewStrictness !== defaultReviewStrictness ||
-            overwriteVerified ||
-            autoRouteScripts ||
-            (totalPages > 1 && !twoPass)) && (
-            <span className="tb-btn-dot" aria-hidden="true" />
-          )}
         </span>
         <ChevronDown
           size={13}

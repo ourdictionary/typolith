@@ -119,7 +119,6 @@ interface TopBarProps {
   onOpenAccuracy: () => void;
   onOpenShortcuts: () => void;
   onOpenQuickReview: () => void;
-  onJumpFlagged: () => void;
   onChangeWorkspaceMode: (m: WorkspaceMode) => void;
   onUndo: () => void;
   onRedo: () => void;
@@ -190,7 +189,6 @@ export function TopBar({
   onOpenAccuracy,
   onOpenShortcuts,
   onOpenQuickReview,
-  onJumpFlagged,
   onChangeWorkspaceMode,
   onUndo,
   onRedo,
@@ -289,9 +287,6 @@ export function TopBar({
   }, [engines?.local_models, engines?.registry.models, lang]);
 
   const stats = project?.stats;
-  const totalLines = stats?.lines ?? 0;
-  const verifiedPct = totalLines > 0 ? ((stats?.verified ?? 0) / totalLines) * 100 : 0;
-  const flaggedPct = totalLines > 0 ? ((stats?.flagged ?? 0) / totalLines) * 100 : 0;
 
   const selectedPageSet = useMemo(() => new Set(selectedPageIds), [selectedPageIds]);
   const activePageSummary = useMemo(
@@ -379,7 +374,6 @@ export function TopBar({
         : allWithLinesCount > 0;
   const scanBusy = busyAction === "enhance" || busyAction === "styles";
   const scanHasActive = Boolean(activeScanStatus?.enhanced);
-  const scanHasHint = !scanHasActive && Boolean(activeScanStatus?.recommended_mode && activeScanStatus.recommended_mode !== "none");
 
   return (
     <header className="studio-topbar" ref={menuHostRef}>
@@ -394,36 +388,6 @@ export function TopBar({
       </div>
 
       <div className="topbar-main">
-        {project && stats && (
-          <div
-            className="project-progress-box"
-            data-tooltip={`${project.manifest.name} · ${stats.verified}/${stats.lines} ${t.verifiedOf}`}
-            aria-label={`${project.manifest.name} · ${stats.verified}/${stats.lines} ${t.verifiedOf}`}
-          >
-            <div className="progress-labels">
-              <span className="mono-num">
-                {stats.verified}/{stats.lines}
-              </span>
-              <span className="progress-caption">{t.verifiedOf}</span>
-              {stats.flagged > 0 && (
-                <button
-                  type="button"
-                  className="flagged-mini-btn mono-num"
-                  onClick={onJumpFlagged}
-                  data-tooltip={t.jumpFlaggedTitle}
-                  aria-label={t.jumpFlaggedTitle}
-                >
-                  {stats.flagged} {t.flaggedCount}
-                </button>
-              )}
-            </div>
-            <div className="progress-track">
-              <div className="progress-fill-verified" style={{ width: `${verifiedPct}%` }} />
-              <div className="progress-fill-flagged" style={{ width: `${flaggedPct}%` }} />
-            </div>
-          </div>
-        )}
-
       <div className="topbar-pipeline">
         <button
           type="button"
@@ -439,7 +403,7 @@ export function TopBar({
         <div className="dropdown-anchor">
           <button
             type="button"
-            className={`tb-btn ${scanBusy ? "is-busy" : ""}`}
+            className={`tb-btn ${scanHasActive ? "tb-btn-active" : ""} ${scanBusy ? "is-busy" : ""}`.trim()}
             disabled={busyAction !== null || (project?.stats.pages ?? 0) === 0}
             aria-expanded={openMenu === "scan"}
             onClick={() => setOpenMenu((m) => (m === "scan" ? null : "scan"))}
@@ -448,8 +412,6 @@ export function TopBar({
           >
             {scanBusy ? <Loader2 size={17} className="spin" /> : <Wand2 size={17} />}
             <span>{t.scanToolsBtn}</span>
-            {scanHasActive && <span className="tb-btn-dot" aria-hidden="true" />}
-            {scanHasHint && <span className="tb-btn-dot tb-btn-dot-warn" aria-hidden="true" />}
             <ChevronDown size={14} />
           </button>
           {openMenu === "scan" && (
@@ -673,9 +635,6 @@ export function TopBar({
                 <span className="collapsible-adv-title">
                   <Settings2 size={13} />
                   <span>{t.advancedSettingsBtn}</span>
-                  {(layoutBackend !== "auto" || Boolean(selectedLayoutModel)) && (
-                    <span className="tb-btn-dot" aria-hidden="true" />
-                  )}
                 </span>
                 <ChevronDown
                   size={13}
@@ -829,14 +788,6 @@ export function TopBar({
                     <span className="collapsible-adv-title">
                       <Settings2 size={13} />
                       <span>{t.advancedSettingsBtn}</span>
-                      {(dualModelEnabled ||
-                        autoRouteScripts ||
-                        powerMode !== "normal" ||
-                        restoreScan !== "off" ||
-                        reviewStrictness !== "standard" ||
-                        computeDevice !== "auto") && (
-                        <span className="tb-btn-dot" aria-hidden="true" />
-                      )}
                     </span>
                     <ChevronDown
                       size={13}

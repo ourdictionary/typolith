@@ -2060,36 +2060,6 @@ export default function App() {
     [activePageId, activePage, pushPageUndo, loadOverview, lang]
   );
 
-  const handleReorderLine = useCallback(
-    async (lineId: string, direction: "up" | "down") => {
-      if (!activePageId) return;
-      const beforePage = activePage;
-      try {
-        const res = await fetch(
-          apiUrl(
-            `/api/pages/${encodeURIComponent(activePageId)}/lines/${encodeURIComponent(lineId)}/reorder`
-          ),
-          {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ direction }),
-          }
-        );
-        if (!res.ok) {
-          throw await extractApiError(res, lang, "reorderLine");
-        }
-        const data = (await res.json()) as { page: Page };
-        setActivePage(data.page);
-        setSelectedLineId(lineId);
-        pushPageUndo(`order ${lineId}`, beforePage, data.page, lineId);
-        await loadOverview();
-      } catch (err) {
-        setError(formatUserError(err, lang, "reorderLine"));
-      }
-    },
-    [activePageId, activePage, pushPageUndo, loadOverview, lang]
-  );
-
   const handleUpdateRegionType = useCallback(
     async (lineId: string, regionType: RegionType) => {
       if (!activePageId) return;
@@ -2544,7 +2514,6 @@ export default function App() {
         onOpenAccuracy={() => setActiveModal("accuracy")}
         onOpenShortcuts={() => setActiveModal("shortcuts")}
         onOpenQuickReview={() => setActiveModal("quick-review")}
-        onJumpFlagged={() => void handleNextFlagged()}
         onChangeWorkspaceMode={setWorkspaceMode}
         onUndo={() => void handleUndo()}
         onRedo={() => void handleRedo()}
@@ -2565,6 +2534,7 @@ export default function App() {
       <div className="studio-body">
         <PageSidebar
             pages={pages}
+            stats={project?.stats ?? null}
             activePageId={activePageId}
             selectedPageIds={selectedPageIds}
             query={query}
@@ -2592,6 +2562,7 @@ export default function App() {
             onOpenClusters={() => setActiveModal("clusters")}
             onOpenQuickReview={() => setActiveModal("quick-review")}
             onOpenStructure={() => setActiveModal("structure")}
+            onJumpFlagged={() => void handleNextFlagged()}
             searchInputRef={searchInputRef}
           />
 
@@ -2652,7 +2623,6 @@ export default function App() {
                 onNextPage={handleNextPage}
                 onUpdateGeometry={handleUpdateGeometry}
                 onUpdateRegionType={handleUpdateRegionType}
-                onReorderLine={handleReorderLine}
                 onAddLine={handleAddLine}
                 onDeleteLine={handleDeleteLine}
                 onSplitLine={handleSplitLine}
@@ -2695,7 +2665,6 @@ export default function App() {
                     onToggleShowMinorReviews={() => setShowMinorReviews((v) => !v)}
                     onToggleCollapse={() => setLineListCollapsed((c) => !c)}
                     onSelectLine={setSelectedLineId}
-                    onReorderLine={handleReorderLine}
                     onVerifyPage={handleVerifyPageLines}
                     onSegmentCurrent={() => void handleSegmentCurrent()}
                   />

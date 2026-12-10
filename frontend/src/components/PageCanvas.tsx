@@ -1,7 +1,5 @@
 import {
-  ArrowDown,
   ArrowDownFromLine,
-  ArrowUp,
   ArrowUpFromLine,
   ChevronLeft,
   ChevronRight,
@@ -67,7 +65,6 @@ interface PageCanvasProps {
     payload: { polygon?: Point[]; baseline?: Point[]; raise_top_delta?: number }
   ) => Promise<void>;
   onUpdateRegionType: (lineId: string, regionType: RegionType) => Promise<void>;
-  onReorderLine: (lineId: string, direction: "up" | "down") => Promise<void>;
   onAddLine: (polygon: Point[]) => Promise<void>;
   onDeleteLine: (lineId: string) => Promise<void>;
   onSplitLine: (lineId: string, axis: "horizontal" | "vertical") => Promise<void>;
@@ -199,7 +196,6 @@ export function PageCanvas({
   onNextPage,
   onUpdateGeometry,
   onUpdateRegionType,
-  onReorderLine,
   onAddLine,
   onDeleteLine,
   onSplitLine,
@@ -260,7 +256,6 @@ export function PageCanvas({
     return (Object.keys(REGION_STYLE) as RegionType[]).map((rtype) => ({
       value: rtype,
       label: labels[rtype].label,
-      dotColor: REGION_STYLE[rtype].color,
     }));
   }, [t]);
 
@@ -936,27 +931,8 @@ export function PageCanvas({
               options={regionOptions}
               onChange={(nextType) => void onUpdateRegionType(selectedLine.id, nextType)}
               ariaLabel={t.regionClassLabel}
+              tooltip={t.regionClassTip}
             />
-            <button
-              type="button"
-              className="mini-action-btn"
-              disabled={allLines[0]?.id === selectedLine.id}
-              onClick={() => void onReorderLine(selectedLine.id, "up")}
-              data-tooltip={t.moveLineUp}
-              aria-label={t.moveLineUp}
-            >
-              <ArrowUp size={15} />
-            </button>
-            <button
-              type="button"
-              className="mini-action-btn"
-              disabled={allLines[allLines.length - 1]?.id === selectedLine.id}
-              onClick={() => void onReorderLine(selectedLine.id, "down")}
-              data-tooltip={t.moveLineDown}
-              aria-label={t.moveLineDown}
-            >
-              <ArrowDown size={15} />
-            </button>
             <button
               type="button"
               className="mini-action-btn"

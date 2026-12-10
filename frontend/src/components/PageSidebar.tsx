@@ -13,11 +13,12 @@ import {
   ShieldCheck,
   SpellCheck2,
   Trash2,
+  Wand2,
 } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { Messages } from "../i18n";
 import { pageThumbUrl } from "../platform";
-import type { PageSummary, SearchHit, SearchMatchedSpan, SearchMode } from "../types";
+import type { PageSummary, ProjectStats, SearchHit, SearchMatchedSpan, SearchMode } from "../types";
 
 type PageFilter = "all" | "flagged" | "done";
 type SidebarView = "thumbs" | "list";
@@ -48,6 +49,7 @@ function renderHighlightedHitText(text: string, spans?: SearchMatchedSpan[]): Re
 
 interface PageSidebarProps {
   pages: PageSummary[];
+  stats?: ProjectStats | null;
   activePageId: string | null;
   selectedPageIds: string[];
   query: string;
@@ -72,11 +74,13 @@ interface PageSidebarProps {
   onOpenClusters: () => void;
   onOpenQuickReview: () => void;
   onOpenStructure: () => void;
+  onJumpFlagged?: () => void;
   searchInputRef: React.RefObject<HTMLInputElement | null>;
 }
 
 export function PageSidebar({
   pages,
+  stats = null,
   activePageId,
   selectedPageIds,
   query,
@@ -101,6 +105,7 @@ export function PageSidebar({
   onOpenClusters,
   onOpenQuickReview,
   onOpenStructure,
+  onJumpFlagged,
   searchInputRef,
 }: PageSidebarProps) {
   const [filter, setFilter] = useState<PageFilter>("all");
@@ -152,6 +157,11 @@ export function PageSidebar({
     );
   }
 
+  const totalBookLines = stats?.lines ?? 0;
+  const verifiedBookPct = totalBookLines > 0 ? Math.round(((stats?.verified ?? 0) / totalBookLines) * 100) : 0;
+  const verifiedBarPct = totalBookLines > 0 ? ((stats?.verified ?? 0) / totalBookLines) * 100 : 0;
+  const flaggedBarPct = totalBookLines > 0 ? ((stats?.flagged ?? 0) / totalBookLines) * 100 : 0;
+
   return (
     <aside className="sidebar">
       <div className="sidebar-head">
@@ -172,6 +182,32 @@ export function PageSidebar({
             </button>
           </div>
         </div>
+        {stats && stats.lines > 0 && (
+          <div className="sidebar-progress-box">
+            <div className="sidebar-progress-row">
+              <span className="sidebar-progress-text mono-num">
+                <strong>{stats.verified}</strong>/{stats.lines}{" "}
+                <span className="muted">{t.verifiedOf}</span>{" "}
+                <span className="sidebar-progress-pct">· {verifiedBookPct}%</span>
+              </span>
+              {stats.flagged > 0 && onJumpFlagged && (
+                <button
+                  type="button"
+                  className="sidebar-flagged-pill mono-num"
+                  onClick={onJumpFlagged}
+                  data-tooltip={t.jumpFlaggedTitle}
+                  aria-label={t.jumpFlaggedTitle}
+                >
+                  {stats.flagged} {t.flaggedCount}
+                </button>
+              )}
+            </div>
+            <div className="sidebar-progress-track">
+              <div className="progress-fill-verified" style={{ width: `${verifiedBarPct}%` }} />
+              <div className="progress-fill-flagged" style={{ width: `${flaggedBarPct}%` }} />
+            </div>
+          </div>
+        )}
         <div className="search-input-wrap">
           <Search size={15} className="search-icon" />
           <input
@@ -369,9 +405,11 @@ export function PageSidebar({
                         <span className="mono-num">{p.id}</span>
                         {p.enhanced_mode && (
                           <span
-                            className="nav-enhanced-dot"
+                            className="nav-enhanced-badge"
                             data-tooltip={p.enhanced_mode === "deep" ? t.scanEnhanceDeep : t.scanEnhanceLight}
-                          />
+                          >
+                            <Wand2 size={11} />
+                          </span>
                         )}
                       </span>
                       <span className="nav-title-right">

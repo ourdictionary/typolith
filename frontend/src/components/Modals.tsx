@@ -1399,9 +1399,6 @@ export function SettingsDrawer({
               <span className="collapsible-adv-title">
                 <SlidersHorizontal size={13} />
                 <span>{t.advancedLayoutBtn}</span>
-                {(rubricPreprocess !== "auto" || !autoRaiseTop || Boolean(eynollahModelsDir.trim())) && (
-                  <span className="tb-btn-dot" aria-hidden="true" />
-                )}
               </span>
               <ChevronDown
                 size={13}

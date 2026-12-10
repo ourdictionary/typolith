@@ -6,14 +6,17 @@ import {
   Contrast,
   Highlighter,
   Keyboard,
+  Minus,
   MoonStar,
+  Plus,
   RotateCcw,
   ScanSearch,
   Sparkles,
   X,
   ZoomIn,
 } from "lucide-react";
-import { type MutableRefObject, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { type CSSProperties, type MutableRefObject, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { computeSideDiff } from "../diff";
 import type { Messages } from "../i18n";
 import { lineCropUrl } from "../platform";
@@ -29,6 +32,29 @@ import {
 import { CodeMirrorLineEditor, type CodeMirrorLineEditorHandle } from "./CodeMirrorLineEditor";
 import { CustomSelect, type SelectOption } from "./CustomSelect";
 import { GraphemePalette } from "./GraphemePalette";
+
+const LOUPE_ZOOM_STEPS = [1, 1.5, 2, 3] as const;
+type LoupeZoom = (typeof LOUPE_ZOOM_STEPS)[number];
+
+function charIndexAtFrac(
+  frac: number,
+  textLen: number,
+  charPositions?: number[] | null
+): number {
+  if (textLen <= 0) return 0;
+  let targetIdx = Math.min(textLen - 1, Math.max(0, Math.round(frac * Math.max(1, textLen - 1))));
+  if (charPositions && charPositions.length === textLen) {
+    let bestDist = Infinity;
+    for (let i = 0; i < charPositions.length; i += 1) {
+      const d = Math.abs(charPositions[i] - frac);
+      if (d < bestDist) {
+        bestDist = d;
+        targetIdx = i;
+      }
+    }
+  }
+  return targetIdx;
+}
 
 export interface UnsavedDraftSnapshot {
   text: string;
@@ -127,13 +153,31 @@ export function LineStripEditor({
   const [cropInvert, setCropInvert] = useState<boolean>(
     () => localStorage.getItem("typolith_crop_invert") === "1"
   );
-  const [showLexicalEdits, setShowLexicalEdits] = useState<boolean>(
-    () => localStorage.getItem("typolith_show_lexical_edits") !== "0"
-  );
+  const [showLexicalEdits, setShowLexicalEdits] = useState<boolean>(false);
   const [cursorPos, setCursorPos] = useState(0);
   const [loupeEnabled, setLoupeEnabled] = useState<boolean>(
-    () => localStorage.getItem("typolith_char_loupe") !== "0"
+    () => localStorage.getItem("typolith_char_loupe") === "1"
   );
+  const [loupeZoom, setLoupeZoom] = useState<LoupeZoom>(1);
+  const [loupePan, setLoupePan] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
+  const [loupeDragging, setLoupeDragging] = useState(false);
+  const [hoverFrac, setHoverFrac] = useState<number | null>(null);
+  const [floatingCoords, setFloatingCoords] = useState<{
+    palette: CSSProperties | null;
+    lexical: CSSProperties | null;
+    loupe: CSSProperties | null;
+  }>({ palette: null, lexical: null, loupe: null });
+  const stripPaneRef = useRef<HTMLDivElement | null>(null);
+  const paletteBtnRef = useRef<HTMLButtonElement | null>(null);
+  const lexicalBtnRef = useRef<HTMLButtonElement | null>(null);
+  const palettePopoverRef = useRef<HTMLDivElement | null>(null);
+  const lexicalPopoverRef = useRef<HTMLDivElement | null>(null);
+  const loupeDragRef = useRef<{
+    startX: number;
+    startY: number;
+    origX: number;
+    origY: number;
+  } | null>(null);
   const [autoUtn41, setAutoUtn41] = useState<boolean>(() => {
     const saved = localStorage.getItem("typolith_auto_utn41");
     if (saved === "1") return true;
@@ -157,8 +201,8 @@ export function LineStripEditor({
   }, [scriptProfile]);
 
   useEffect(() => {
-    localStorage.setItem("typolith_show_lexical_edits", showLexicalEdits ? "1" : "0");
-  }, [showLexicalEdits]);
+    setLoupePan({ x: 0, y: 0 });
+  }, [cursorPos]);
 
   useEffect(() => {
     localStorage.setItem("typolith_crop_scale", String(cropScale));
@@ -211,6 +255,9 @@ export function LineStripEditor({
     setDraftReviewSpans(nextReviewSpans);
     setDraftStatus(nextStatus);
     setActiveReview(null);
+    setShowLexicalEdits(false);
+    setLoupePan({ x: 0, y: 0 });
+    setHoverFrac(null);
     setCursorPos(0);
     setPredictiveDismissedAt(null);
     snapshotRef.current = line
@@ -242,6 +289,96 @@ export function LineStripEditor({
       window.removeEventListener("keydown", onEsc);
     };
   }, [activeReview]);
+
+  useEffect(() => {
+    if (!paletteOpen && !showLexicalEdits) return;
+    const onDocClick = (e: MouseEvent) => {
+      const target = e.target as Node | null;
+      if (!target) return;
+      if (
+        palettePopoverRef.current?.contains(target) ||
+        paletteBtnRef.current?.contains(target) ||
+        lexicalPopoverRef.current?.contains(target) ||
+        lexicalBtnRef.current?.contains(target)
+      ) {
+        return;
+      }
+      setPaletteOpen(false);
+      setShowLexicalEdits(false);
+    };
+    const onEsc = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setPaletteOpen(false);
+        setShowLexicalEdits(false);
+      }
+    };
+    document.addEventListener("mousedown", onDocClick);
+    window.addEventListener("keydown", onEsc);
+    return () => {
+      document.removeEventListener("mousedown", onDocClick);
+      window.removeEventListener("keydown", onEsc);
+    };
+  }, [paletteOpen, showLexicalEdits]);
+
+  const computeFloatingAnchor = useCallback(
+    (anchorEl: HTMLElement | null, width: number, alignRight = false): CSSProperties | null => {
+      if (!anchorEl) return null;
+      const rect = anchorEl.getBoundingClientRect();
+      const vw = window.innerWidth || 1200;
+      const vh = window.innerHeight || 800;
+      const clampedWidth = Math.min(width, vw - 24);
+      const rawLeft = alignRight ? rect.right - clampedWidth : rect.left;
+      const left = Math.max(12, Math.min(vw - clampedWidth - 12, rawLeft));
+      const bottom = Math.max(12, vh - rect.top + 8);
+      const maxHeight = Math.max(160, rect.top - 20);
+      return {
+        left: `${Math.round(left)}px`,
+        bottom: `${Math.round(bottom)}px`,
+        maxHeight: `${Math.round(maxHeight)}px`,
+      };
+    },
+    []
+  );
+
+  useLayoutEffect(() => {
+    if (!paletteOpen && !showLexicalEdits && !loupeEnabled) return;
+    const syncCoords = () => {
+      setFloatingCoords({
+        palette: paletteOpen ? computeFloatingAnchor(paletteBtnRef.current, 600, true) : null,
+        lexical: showLexicalEdits ? computeFloatingAnchor(lexicalBtnRef.current, 540, false) : null,
+        loupe: loupeEnabled ? computeFloatingAnchor(stripPaneRef.current, 312, true) : null,
+      });
+    };
+    syncCoords();
+    window.addEventListener("resize", syncCoords);
+    window.addEventListener("scroll", syncCoords, true);
+    return () => {
+      window.removeEventListener("resize", syncCoords);
+      window.removeEventListener("scroll", syncCoords, true);
+    };
+  }, [paletteOpen, showLexicalEdits, loupeEnabled, line?.id, computeFloatingAnchor]);
+
+  useEffect(() => {
+    const onMove = (e: MouseEvent) => {
+      const d = loupeDragRef.current;
+      if (!d) return;
+      const dx = Math.max(-240, Math.min(240, d.origX + (e.clientX - d.startX)));
+      const dy = Math.max(-140, Math.min(140, d.origY + (e.clientY - d.startY)));
+      setLoupePan({ x: dx, y: dy });
+    };
+    const onUp = () => {
+      if (loupeDragRef.current) {
+        loupeDragRef.current = null;
+        setLoupeDragging(false);
+      }
+    };
+    window.addEventListener("mousemove", onMove);
+    window.addEventListener("mouseup", onUp);
+    return () => {
+      window.removeEventListener("mousemove", onMove);
+      window.removeEventListener("mouseup", onUp);
+    };
+  }, []);
 
   const applyReviewCandidate = useCallback(
     async (spanIdx: number, replacement: string | null) => {
@@ -672,9 +809,17 @@ export function LineStripEditor({
     return Math.max(0.01, Math.min(0.99, (clampIdx + 0.5) / Math.max(1, draft.length)));
   }, [draft, cursorPos, line?.char_positions]);
 
-  const activeClusterInfo = useMemo(
-    () => (draft ? describeGraphemeCluster(draft, cursorPos, lang) : null),
-    [draft, cursorPos, lang]
+  const loupeCharIdx = useMemo(() => {
+    if (!draft) return 0;
+    if (hoverFrac !== null) {
+      return charIndexAtFrac(hoverFrac, draft.length, line?.char_positions);
+    }
+    return cursorPos;
+  }, [draft, hoverFrac, cursorPos, line?.char_positions]);
+
+  const loupeClusterInfo = useMemo(
+    () => (draft ? describeGraphemeCluster(draft, loupeCharIdx, lang) : null),
+    [draft, loupeCharIdx, lang]
   );
 
   const utn41Dirty = useMemo(() => hasUtn41OrderIssue(draft), [draft]);
@@ -686,23 +831,45 @@ export function LineStripEditor({
       const rect = (img ?? e.currentTarget).getBoundingClientRect();
       if (rect.width <= 4) return;
       const frac = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
-      let targetIdx = Math.min(draft.length - 1, Math.max(0, Math.round(frac * Math.max(1, draft.length - 1))));
-      const cp = line?.char_positions;
-      if (cp && cp.length === draft.length) {
-        let bestDist = Infinity;
-        for (let i = 0; i < cp.length; i += 1) {
-          const d = Math.abs(cp[i] - frac);
-          if (d < bestDist) {
-            bestDist = d;
-            targetIdx = i;
-          }
-        }
-      }
+      const targetIdx = charIndexAtFrac(frac, draft.length, line?.char_positions);
+      setLoupePan({ x: 0, y: 0 });
       setCursorPos(targetIdx);
       editorRef.current?.setCursor(targetIdx);
     },
     [draft, line?.char_positions]
   );
+
+  const handleCropHover = useCallback(
+    (e: React.MouseEvent<HTMLDivElement>) => {
+      if (!loupeEnabled || !draft) return;
+      const img = cropImgRef.current;
+      const rect = (img ?? e.currentTarget).getBoundingClientRect();
+      if (rect.width <= 4) return;
+      const frac = Math.max(0.01, Math.min(0.99, (e.clientX - rect.left) / rect.width));
+      setHoverFrac(frac);
+    },
+    [loupeEnabled, draft]
+  );
+
+  const stepLoupeChar = useCallback(
+    (delta: -1 | 1) => {
+      if (!draft) return;
+      const next = Math.max(0, Math.min(draft.length - 1, cursorPos + delta));
+      setHoverFrac(null);
+      setLoupePan({ x: 0, y: 0 });
+      setCursorPos(next);
+      editorRef.current?.setCursor(next);
+    },
+    [draft, cursorPos]
+  );
+
+  const stepLoupeZoom = useCallback((dir: -1 | 1) => {
+    setLoupeZoom((z) => {
+      const idx = LOUPE_ZOOM_STEPS.indexOf(z);
+      const nextIdx = Math.max(0, Math.min(LOUPE_ZOOM_STEPS.length - 1, idx + dir));
+      return LOUPE_ZOOM_STEPS[nextIdx];
+    });
+  }, []);
 
   const isDirty = Boolean(line && draft !== line.text);
 
@@ -781,16 +948,20 @@ export function LineStripEditor({
     activeSpan && activeSpan.offset >= 0 && activeSpan.offset + activeSpan.length <= draft.length
       ? draft.slice(activeSpan.offset, activeSpan.offset + activeSpan.length)
       : "";
-  const lensW = 132;
-  const lensH = 52;
+  const lensW = 288;
+  const lensH = 108;
   const naturalAspect = cropNatural && cropNatural.h > 0 ? cropNatural.w / cropNatural.h : 10;
-  const zoomedH = 148;
+  const zoomedH = Math.round(lensH * loupeZoom);
   const zoomedW = Math.max(lensW, Math.round(zoomedH * naturalAspect));
-  const lensLeft = Math.round(lensW / 2 - caretFrac * zoomedW);
-  const lensTop = Math.round((lensH - zoomedH) / 2);
+  const focusFrac = hoverFrac ?? caretFrac;
+  const lensLeft = Math.round(lensW / 2 - focusFrac * zoomedW + loupePan.x);
+  const lensTop = Math.round((lensH - zoomedH) / 2 + loupePan.y);
+  const hasMultipleHypotheses = Boolean(
+    (optical && (opticalAlt || vlm)) || (opticalAlt && vlm) || line.status === "disagree"
+  );
 
   return (
-    <div className="strip-pane" style={{ minHeight: `${heightPx}px` }}>
+    <div ref={stripPaneRef} className="strip-pane" style={{ minHeight: `${heightPx}px` }}>
       <div className="strip-header">
         <div className="strip-meta">
           <div className="pager-group">
@@ -874,15 +1045,34 @@ export function LineStripEditor({
             ))}
           {line.lexical_edits && line.lexical_edits.length > 0 && (
             <button
+              ref={lexicalBtnRef}
               type="button"
               className={showLexicalEdits ? "mini-action-btn active" : "mini-action-btn"}
-              onClick={() => setShowLexicalEdits((v) => !v)}
+              aria-expanded={showLexicalEdits}
+              onClick={() =>
+                setShowLexicalEdits((v) => {
+                  const next = !v;
+                  if (next) setPaletteOpen(false);
+                  return next;
+                })
+              }
               data-tooltip={t.lexicalEditsTitle}
             >
               <RotateCcw size={12} />
               <span>
                 {t.lexicalEditsToggle}: {line.lexical_edits.length}
               </span>
+            </button>
+          )}
+          {!hasMultipleHypotheses && optical && draft !== optical.text && (
+            <button
+              type="button"
+              className="mini-action-btn strip-reset-ocr-btn"
+              onClick={() => setDraft(optical.text)}
+              data-tooltip={`${t.resetToOcrTip}${optical.model_id ? ` · ${optical.model_id}` : ""}`}
+            >
+              <RotateCcw size={12} />
+              <span>{t.resetToOcrBtn}</span>
             </button>
           )}
         </div>
@@ -999,10 +1189,17 @@ export function LineStripEditor({
               <span>UTN</span>
             </button>
             <button
+              ref={paletteBtnRef}
               type="button"
               className={paletteOpen ? "mini-action-btn active" : "mini-action-btn"}
               aria-expanded={paletteOpen}
-              onClick={() => setPaletteOpen((v) => !v)}
+              onClick={() =>
+                setPaletteOpen((v) => {
+                  const next = !v;
+                  if (next) setShowLexicalEdits(false);
+                  return next;
+                })
+              }
               data-tooltip={t.paletteToggleTitle}
             >
               <Keyboard size={14} />
@@ -1021,11 +1218,13 @@ export function LineStripEditor({
         </div>
       </div>
 
-      <div className={loupeEnabled ? "strip-image-row with-loupe" : "strip-image-row"}>
+      <div className="strip-image-row">
         <div className="strip-image-box">
           <div
             className="strip-image-stage"
             onClick={handleCropClick}
+            onMouseMove={handleCropHover}
+            onMouseLeave={() => setHoverFrac(null)}
             data-tooltip={loupeEnabled ? t.loupeClickHint : undefined}
           >
             <img
@@ -1052,57 +1251,15 @@ export function LineStripEditor({
                 aria-hidden="true"
               />
             )}
+            {loupeEnabled && hoverFrac !== null && (
+              <span
+                className="strip-hover-guide"
+                style={{ left: `${(hoverFrac * 100).toFixed(2)}%` }}
+                aria-hidden="true"
+              />
+            )}
           </div>
         </div>
-
-        {loupeEnabled && (
-          <div className="char-loupe-dock">
-            <div className="char-loupe-lens" aria-hidden="true">
-              <img
-                src={lineCropUrl(pageId, line.id, 8, cropVersion)}
-                alt=""
-                style={{
-                  position: "absolute",
-                  width: `${zoomedW}px`,
-                  height: `${zoomedH}px`,
-                  left: `${lensLeft}px`,
-                  top: `${lensTop}px`,
-                  maxWidth: "none",
-                  filter: filterCss || undefined,
-                }}
-              />
-              <span className="char-loupe-crosshair" />
-            </div>
-            <div className="char-loupe-meta">
-              {activeClusterInfo ? (
-                <>
-                  <div className="char-loupe-top">
-                    <span className="char-loupe-glyph archival-text">{activeClusterInfo.cluster}</span>
-                    {utn41Dirty && (
-                      <button
-                        type="button"
-                        className="utn41-fix-pill"
-                        onClick={() => setDraft(normalizeUtn41(draft))}
-                        data-tooltip={t.loupeFixUtn41Title}
-                      >
-                        {t.loupeFixUtn41}
-                      </button>
-                    )}
-                  </div>
-                  <div className="char-loupe-codes">
-                    {activeClusterInfo.parts.map((part, idx) => (
-                      <span key={`${part.codepoint}-${idx}`} className="char-loupe-code-chip">
-                        <span className="mono-num">{part.codepoint}</span> {part.name}
-                      </span>
-                    ))}
-                  </div>
-                </>
-              ) : (
-                <span className="muted char-loupe-empty">{t.loupeEmptyChar}</span>
-              )}
-            </div>
-          </div>
-        )}
       </div>
 
       <div className="strip-editor-row">
@@ -1324,63 +1481,7 @@ export function LineStripEditor({
         </div>
       )}
 
-      {paletteOpen && (
-        <GraphemePalette
-          scriptProfile={scriptProfile}
-          lang={lang}
-          onInsert={(snippet) =>
-            autoUtn41
-              ? editorRef.current?.insertWithUtn41(snippet)
-              : editorRef.current?.insertText(snippet)
-          }
-        />
-      )}
-
-      {showLexicalEdits && line.lexical_edits && line.lexical_edits.length > 0 && (
-        <div className="lexical-edits-bar">
-          <span className="hyp-tag">{t.lexicalEditsHeading}:</span>
-          {line.lexical_edits.map((ed, idx) => {
-            const srcLabel =
-              ed.source === "doc_prior"
-                ? t.lexicalSourceDocPrior
-                : ed.source === "lm"
-                ? t.lexicalSourceLm
-                : t.lexicalSourceLexicon;
-            return (
-              <span key={`${ed.offset}-${idx}`} className="lex-edit-pill">
-                <span className="lex-edit-src">{srcLabel}</span>
-                <span className="archival-text lex-edit-orig">{ed.original}</span>
-                <span aria-hidden="true">→</span>
-                <span className="archival-text lex-edit-repl">{ed.replacement}</span>
-                {onRevertLexicalEdit && (
-                  <button
-                    type="button"
-                    className="lex-edit-revert-btn"
-                    disabled={saving}
-                    onClick={() => void onRevertLexicalEdit(line.id, idx)}
-                  >
-                    <RotateCcw size={12} />
-                    <span>{t.lexicalEditRevert}</span>
-                  </button>
-                )}
-              </span>
-            );
-          })}
-          {onRevertLexicalEdit && line.lexical_edits.length > 1 && (
-            <button
-              type="button"
-              className="mini-action-btn"
-              disabled={saving}
-              onClick={() => void onRevertLexicalEdit(line.id)}
-            >
-              <RotateCcw size={13} />
-              <span>{t.lexicalEditRevertAll}</span>
-            </button>
-          )}
-        </div>
-      )}
-
-      {(optical || opticalAlt || vlm) && (
+      {hasMultipleHypotheses && (optical || opticalAlt || vlm) && (
         <div className="hypotheses">
           {line.status === "disagree" && (
             <div className="disagree-badge">
@@ -1457,6 +1558,264 @@ export function LineStripEditor({
           )}
         </div>
       )}
+
+      {loupeEnabled &&
+        floatingCoords.loupe &&
+        createPortal(
+          <div
+            className="char-loupe-floating"
+            data-typolith-portal="true"
+            style={floatingCoords.loupe}
+          >
+            <div className="char-loupe-head">
+              <div className="char-loupe-head-left">
+                <span className="char-loupe-title">{t.loupeToggle}</span>
+                <button
+                  type="button"
+                  className="mini-action-btn"
+                  disabled={!draft || cursorPos <= 0}
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => stepLoupeChar(-1)}
+                  data-tooltip={t.loupePrevChar}
+                  aria-label={t.loupePrevChar}
+                >
+                  <ChevronLeft size={13} />
+                </button>
+                <button
+                  type="button"
+                  className="mini-action-btn"
+                  disabled={!draft || cursorPos >= Math.max(0, draft.length - 1)}
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => stepLoupeChar(1)}
+                  data-tooltip={t.loupeNextChar}
+                  aria-label={t.loupeNextChar}
+                >
+                  <ChevronRight size={13} />
+                </button>
+              </div>
+              <div className="char-loupe-controls">
+                <button
+                  type="button"
+                  className="mini-action-btn"
+                  disabled={loupeZoom === LOUPE_ZOOM_STEPS[0]}
+                  onClick={() => stepLoupeZoom(-1)}
+                  data-tooltip={t.loupeZoomOut}
+                  aria-label={t.loupeZoomOut}
+                >
+                  <Minus size={12} />
+                </button>
+                <span className="char-loupe-zoom-val mono-num">{loupeZoom}×</span>
+                <button
+                  type="button"
+                  className="mini-action-btn"
+                  disabled={loupeZoom === LOUPE_ZOOM_STEPS[LOUPE_ZOOM_STEPS.length - 1]}
+                  onClick={() => stepLoupeZoom(1)}
+                  data-tooltip={t.loupeZoomIn}
+                  aria-label={t.loupeZoomIn}
+                >
+                  <Plus size={12} />
+                </button>
+                {(loupeZoom !== 1 || loupePan.x !== 0 || loupePan.y !== 0) && (
+                  <button
+                    type="button"
+                    className="mini-action-btn"
+                    onClick={() => {
+                      setLoupeZoom(1);
+                      setLoupePan({ x: 0, y: 0 });
+                    }}
+                    data-tooltip={t.loupeResetView}
+                    aria-label={t.loupeResetView}
+                  >
+                    <RotateCcw size={12} />
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="mini-action-btn"
+                  onClick={() => setLoupeEnabled(false)}
+                  aria-label={t.modalClose}
+                >
+                  <X size={13} />
+                </button>
+              </div>
+            </div>
+            <div
+              className={loupeDragging ? "char-loupe-lens is-dragging" : "char-loupe-lens"}
+              onWheel={(e) => {
+                e.preventDefault();
+                stepLoupeZoom(e.deltaY < 0 ? 1 : -1);
+              }}
+              onMouseDown={(e) => {
+                if (e.button !== 0) return;
+                e.preventDefault();
+                loupeDragRef.current = {
+                  startX: e.clientX,
+                  startY: e.clientY,
+                  origX: loupePan.x,
+                  origY: loupePan.y,
+                };
+                setLoupeDragging(true);
+              }}
+            >
+              <img
+                src={lineCropUrl(pageId, line.id, 8, cropVersion)}
+                alt=""
+                draggable={false}
+                style={{
+                  position: "absolute",
+                  width: `${zoomedW}px`,
+                  height: `${zoomedH}px`,
+                  left: `${lensLeft}px`,
+                  top: `${lensTop}px`,
+                  maxWidth: "none",
+                  filter: filterCss || undefined,
+                }}
+              />
+              <span className="char-loupe-crosshair" />
+            </div>
+            <div className="char-loupe-meta">
+              {loupeClusterInfo ? (
+                <>
+                  <div className="char-loupe-top">
+                    <span className="char-loupe-glyph archival-text">{loupeClusterInfo.cluster}</span>
+                    {utn41Dirty && (
+                      <button
+                        type="button"
+                        className="utn41-fix-pill"
+                        onClick={() => setDraft(normalizeUtn41(draft))}
+                        data-tooltip={t.loupeFixUtn41Title}
+                      >
+                        {t.loupeFixUtn41}
+                      </button>
+                    )}
+                  </div>
+                  <div className="char-loupe-codes">
+                    {loupeClusterInfo.parts.map((part, idx) => (
+                      <span key={`${part.codepoint}-${idx}`} className="char-loupe-code-chip">
+                        <span className="mono-num">{part.codepoint}</span> {part.name}
+                      </span>
+                    ))}
+                  </div>
+                </>
+              ) : (
+                <span className="muted char-loupe-empty">{t.loupeEmptyChar}</span>
+              )}
+              <div className="char-loupe-hint">{t.loupeDragHint}</div>
+            </div>
+          </div>,
+          document.body
+        )}
+
+      {paletteOpen &&
+        floatingCoords.palette &&
+        createPortal(
+          <div
+            ref={palettePopoverRef}
+            className="strip-floating-popover palette-popover"
+            data-typolith-portal="true"
+            style={floatingCoords.palette}
+          >
+            <div className="strip-popover-head">
+              <div className="strip-popover-title-row">
+                <Keyboard size={14} />
+                <span>{t.paletteToggle}</span>
+                <kbd className="review-kbd">Alt+G</kbd>
+              </div>
+              <button
+                type="button"
+                className="mini-action-btn"
+                onClick={() => setPaletteOpen(false)}
+                aria-label={t.modalClose}
+              >
+                <X size={13} />
+              </button>
+            </div>
+            <div className="strip-popover-body">
+              <GraphemePalette
+                compact
+                scriptProfile={scriptProfile}
+                lang={lang}
+                onInsert={(snippet) =>
+                  autoUtn41
+                    ? editorRef.current?.insertWithUtn41(snippet)
+                    : editorRef.current?.insertText(snippet)
+                }
+              />
+            </div>
+          </div>,
+          document.body
+        )}
+
+      {showLexicalEdits &&
+        line.lexical_edits &&
+        line.lexical_edits.length > 0 &&
+        floatingCoords.lexical &&
+        createPortal(
+          <div
+            ref={lexicalPopoverRef}
+            className="strip-floating-popover lexical-popover"
+            data-typolith-portal="true"
+            style={floatingCoords.lexical}
+          >
+            <div className="strip-popover-head">
+              <div className="strip-popover-title-row">
+                <RotateCcw size={13} />
+                <span>{t.lexicalEditsHeading}</span>
+              </div>
+              <div className="strip-popover-head-actions">
+                {onRevertLexicalEdit && line.lexical_edits.length > 1 && (
+                  <button
+                    type="button"
+                    className="mini-action-btn"
+                    disabled={saving}
+                    onClick={() => void onRevertLexicalEdit(line.id)}
+                  >
+                    <RotateCcw size={12} />
+                    <span>{t.lexicalEditRevertAll}</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="mini-action-btn"
+                  onClick={() => setShowLexicalEdits(false)}
+                  aria-label={t.modalClose}
+                >
+                  <X size={13} />
+                </button>
+              </div>
+            </div>
+            <div className="strip-popover-body lexical-edits-bar">
+              {line.lexical_edits.map((ed, idx) => {
+                const srcLabel =
+                  ed.source === "doc_prior"
+                    ? t.lexicalSourceDocPrior
+                    : ed.source === "lm"
+                    ? t.lexicalSourceLm
+                    : t.lexicalSourceLexicon;
+                return (
+                  <span key={`${ed.offset}-${idx}`} className="lex-edit-pill">
+                    <span className="lex-edit-src">{srcLabel}</span>
+                    <span className="archival-text lex-edit-orig">{ed.original}</span>
+                    <span aria-hidden="true">→</span>
+                    <span className="archival-text lex-edit-repl">{ed.replacement}</span>
+                    {onRevertLexicalEdit && (
+                      <button
+                        type="button"
+                        className="lex-edit-revert-btn"
+                        disabled={saving}
+                        onClick={() => void onRevertLexicalEdit(line.id, idx)}
+                      >
+                        <RotateCcw size={12} />
+                        <span>{t.lexicalEditRevert}</span>
+                      </button>
+                    )}
+                  </span>
+                );
+              })}
+            </div>
+          </div>,
+          document.body
+        )}
 
     </div>
   );
