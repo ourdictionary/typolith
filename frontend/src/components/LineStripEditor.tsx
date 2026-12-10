@@ -12,7 +12,6 @@ import {
   RotateCcw,
   ScanSearch,
   Sparkles,
-  X,
   ZoomIn,
 } from "lucide-react";
 import { type CSSProperties, type MutableRefObject, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
@@ -170,8 +169,10 @@ export function LineStripEditor({
   const stripPaneRef = useRef<HTMLDivElement | null>(null);
   const paletteBtnRef = useRef<HTMLButtonElement | null>(null);
   const lexicalBtnRef = useRef<HTMLButtonElement | null>(null);
+  const loupeBtnRef = useRef<HTMLButtonElement | null>(null);
   const palettePopoverRef = useRef<HTMLDivElement | null>(null);
   const lexicalPopoverRef = useRef<HTMLDivElement | null>(null);
+  const loupePopoverRef = useRef<HTMLDivElement | null>(null);
   const loupeDragRef = useRef<{
     startX: number;
     startY: number;
@@ -319,6 +320,33 @@ export function LineStripEditor({
       window.removeEventListener("keydown", onEsc);
     };
   }, [paletteOpen, showLexicalEdits]);
+
+  useEffect(() => {
+    if (!loupeEnabled) return;
+    const onDocClick = (e: MouseEvent) => {
+      const target = e.target as Node | null;
+      if (!target) return;
+      if (
+        loupePopoverRef.current?.contains(target) ||
+        loupeBtnRef.current?.contains(target) ||
+        stripPaneRef.current?.contains(target)
+      ) {
+        return;
+      }
+      setLoupeEnabled(false);
+    };
+    const onEsc = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setLoupeEnabled(false);
+      }
+    };
+    document.addEventListener("mousedown", onDocClick);
+    window.addEventListener("keydown", onEsc);
+    return () => {
+      document.removeEventListener("mousedown", onDocClick);
+      window.removeEventListener("keydown", onEsc);
+    };
+  }, [loupeEnabled]);
 
   const computeFloatingAnchor = useCallback(
     (anchorEl: HTMLElement | null, width: number, alignRight = false): CSSProperties | null => {
@@ -1109,6 +1137,7 @@ export function LineStripEditor({
               <MoonStar size={14} />
             </button>
             <button
+              ref={loupeBtnRef}
               type="button"
               className={loupeEnabled ? "mini-action-btn active" : "mini-action-btn"}
               onClick={() => setLoupeEnabled((v) => !v)}
@@ -1355,14 +1384,6 @@ export function LineStripEditor({
         >
           <div className="review-popover-head">
             <span className="archival-text review-span-word">{activeWord}</span>
-            <button
-              type="button"
-              className="mini-action-btn"
-              onClick={() => setActiveReview(null)}
-              aria-label="Close"
-            >
-              <X size={13} />
-            </button>
           </div>
           {activeSpan.candidates && activeSpan.candidates.length > 0 ? (
             <div className="review-popover-cands">
@@ -1563,6 +1584,7 @@ export function LineStripEditor({
         floatingCoords.loupe &&
         createPortal(
           <div
+            ref={loupePopoverRef}
             className="char-loupe-floating"
             data-typolith-portal="true"
             style={floatingCoords.loupe}
@@ -1629,14 +1651,6 @@ export function LineStripEditor({
                     <RotateCcw size={12} />
                   </button>
                 )}
-                <button
-                  type="button"
-                  className="mini-action-btn"
-                  onClick={() => setLoupeEnabled(false)}
-                  aria-label={t.modalClose}
-                >
-                  <X size={13} />
-                </button>
               </div>
             </div>
             <div
@@ -1721,14 +1735,6 @@ export function LineStripEditor({
                 <span>{t.paletteToggle}</span>
                 <kbd className="review-kbd">Alt+G</kbd>
               </div>
-              <button
-                type="button"
-                className="mini-action-btn"
-                onClick={() => setPaletteOpen(false)}
-                aria-label={t.modalClose}
-              >
-                <X size={13} />
-              </button>
             </div>
             <div className="strip-popover-body">
               <GraphemePalette
@@ -1774,14 +1780,6 @@ export function LineStripEditor({
                     <span>{t.lexicalEditRevertAll}</span>
                   </button>
                 )}
-                <button
-                  type="button"
-                  className="mini-action-btn"
-                  onClick={() => setShowLexicalEdits(false)}
-                  aria-label={t.modalClose}
-                >
-                  <X size={13} />
-                </button>
               </div>
             </div>
             <div className="strip-popover-body lexical-edits-bar">

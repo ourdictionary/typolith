@@ -217,8 +217,17 @@ export function TopBar({
         setOpenMenu(null);
       }
     };
+    const onKeyDown = (evt: KeyboardEvent) => {
+      if (evt.key === "Escape") {
+        setOpenMenu(null);
+      }
+    };
     window.addEventListener("mousedown", onDocClick);
-    return () => window.removeEventListener("mousedown", onDocClick);
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      window.removeEventListener("mousedown", onDocClick);
+      window.removeEventListener("keydown", onKeyDown);
+    };
   }, []);
 
   const layoutOptions = useMemo<Array<SelectOption<LayoutBackend>>>(

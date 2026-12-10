@@ -203,25 +203,37 @@ export function VirtualizedLineList({
     }
   }, [selectedLineId, visibleLines, rowVirtualizer]);
 
-  if (collapsed && onToggleCollapse) {
-    return (
-      <section className="line-list-pane collapsed">
-        <button
-          type="button"
-          className="tb-icon-btn sidebar-expand-btn"
-          onClick={onToggleCollapse}
-          data-tooltip={t.expandLineList}
-          aria-label={t.expandLineList}
-        >
-          <PanelRightOpen size={17} />
-        </button>
-        <span className="collapsed-page-tag mono-num">{lines.length}</span>
-      </section>
-    );
-  }
+  useEffect(() => {
+    if (collapsed) return;
+    rowVirtualizer.measure();
+    const timer = window.setTimeout(() => {
+      rowVirtualizer.measure();
+    }, 260);
+    return () => window.clearTimeout(timer);
+  }, [collapsed, rowVirtualizer]);
 
   return (
-    <section className="line-list-pane">
+    <section className={collapsed ? "line-list-pane collapsed" : "line-list-pane"}>
+      {onToggleCollapse && (
+        <div className="line-list-collapsed-rail" aria-hidden={!collapsed}>
+          <button
+            type="button"
+            className="tb-icon-btn sidebar-expand-btn"
+            onClick={onToggleCollapse}
+            tabIndex={collapsed ? 0 : -1}
+            data-tooltip={t.expandLineList}
+            aria-label={t.expandLineList}
+          >
+            <PanelRightOpen size={17} />
+          </button>
+          <span className="collapsed-page-tag mono-num">{lines.length}</span>
+        </div>
+      )}
+      <div
+        className="line-list-inner"
+        aria-hidden={collapsed}
+        inert={collapsed ? true : undefined}
+      >
       <div className="line-list-title-row">
         <span className="line-list-title">
           {t.linesHeader}{" "}
@@ -367,6 +379,7 @@ export function VirtualizedLineList({
             })}
           </div>
         )}
+      </div>
       </div>
     </section>
   );

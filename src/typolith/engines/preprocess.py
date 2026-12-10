@@ -686,11 +686,22 @@ def enhance_page_image(
 
     if effective_mode == "light":
         bg_map = _estimate_page_background_2d(rgb_img)
-        bg_lum = 0.299 * bg_map[:, :, 0] + 0.587 * bg_map[:, :, 1] + 0.114 * bg_map[:, :, 2]
-        gain = np.clip(236.0 / np.maximum(bg_lum, 38.0), 0.90, 2.15)
-        out_f = rgb_f * gain[:, :, np.newaxis]
-        out_u8 = np.clip(np.rint(out_f), 0, 255).astype(np.uint8)
-        out_img = Image.fromarray(out_u8, mode="RGB")
+        gain_c = np.clip(246.0 / np.maximum(bg_map, 38.0), 0.95, 2.25)
+        flat_f = np.clip(rgb_f * gain_c, 0.0, 255.0)
+        flat_u8 = np.rint(flat_f).astype(np.uint8)
+        alpha_red, _, _, _ = detect_cinnabar_strength(flat_u8)
+        lum2 = 0.299 * flat_f[:, :, 0] + 0.587 * flat_f[:, :, 1] + 0.114 * flat_f[:, :, 2]
+        bg2 = _estimate_page_background_2d(Image.fromarray(flat_u8, mode="RGB"))
+        bg2_lum = 0.299 * bg2[:, :, 0] + 0.587 * bg2[:, :, 1] + 0.114 * bg2[:, :, 2]
+        ink_depth = np.maximum(0.0, bg2_lum - lum2)
+        bg_clean_w = (1.0 - np.clip((ink_depth - 6.0) / 14.0, 0.0, 1.0)) * (1.0 - alpha_red)
+        bg_clean_w = bg_clean_w * bg_clean_w * (3.0 - 2.0 * bg_clean_w)
+        clean_f = flat_f * (1.0 - 0.65 * bg_clean_w[:, :, np.newaxis]) + 248.0 * (0.65 * bg_clean_w[:, :, np.newaxis])
+        ink_w = np.clip((ink_depth - 20.0) / 28.0, 0.0, 1.0) * (1.0 - alpha_red)
+        ink_w = ink_w * ink_w * (3.0 - 2.0 * ink_w)
+        delta = np.maximum(0.0, bg2 - clean_f)
+        out_f = np.clip(clean_f - 0.20 * delta * ink_w[:, :, np.newaxis], 0.0, 255.0)
+        out_img = Image.fromarray(np.clip(np.rint(out_f), 0, 255).astype(np.uint8), mode="RGB")
     else:
         from typolith.engines.restore_onnx import restore_image_neural
 

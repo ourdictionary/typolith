@@ -141,21 +141,14 @@ export function PageSidebar({
     rowVirtualizer.measure();
   }, [viewMode, rowVirtualizer]);
 
-  if (collapsed) {
-    return (
-      <aside className="sidebar collapsed">
-        <button
-          type="button"
-          className="tb-icon-btn sidebar-expand-btn"
-          onClick={onToggleCollapse}
-          data-tooltip={t.expandSidebar}
-        >
-          <PanelLeftOpen size={17} />
-        </button>
-        <span className="collapsed-page-tag mono-num">{activePageId ?? "—"}</span>
-      </aside>
-    );
-  }
+  useEffect(() => {
+    if (collapsed) return;
+    rowVirtualizer.measure();
+    const timer = window.setTimeout(() => {
+      rowVirtualizer.measure();
+    }, 260);
+    return () => window.clearTimeout(timer);
+  }, [collapsed, rowVirtualizer]);
 
   const totalBookLines = stats?.lines ?? 0;
   const verifiedBookPct = totalBookLines > 0 ? Math.round(((stats?.verified ?? 0) / totalBookLines) * 100) : 0;
@@ -163,7 +156,25 @@ export function PageSidebar({
   const flaggedBarPct = totalBookLines > 0 ? ((stats?.flagged ?? 0) / totalBookLines) * 100 : 0;
 
   return (
-    <aside className="sidebar">
+    <aside className={collapsed ? "sidebar collapsed" : "sidebar"}>
+      <div className="sidebar-collapsed-rail" aria-hidden={!collapsed}>
+        <button
+          type="button"
+          className="tb-icon-btn sidebar-expand-btn"
+          onClick={onToggleCollapse}
+          tabIndex={collapsed ? 0 : -1}
+          data-tooltip={t.expandSidebar}
+          aria-label={t.expandSidebar}
+        >
+          <PanelLeftOpen size={17} />
+        </button>
+        <span className="collapsed-page-tag mono-num">{activePageId ?? "—"}</span>
+      </div>
+      <div
+        className="sidebar-inner"
+        aria-hidden={collapsed}
+        inert={collapsed ? true : undefined}
+      >
       <div className="sidebar-head">
         <div className="sidebar-title-row">
           <div className="sidebar-title-left">
@@ -516,6 +527,7 @@ export function PageSidebar({
           <FilePlus2 size={16} />
           <span>{t.importMore}</span>
         </button>
+      </div>
       </div>
     </aside>
   );

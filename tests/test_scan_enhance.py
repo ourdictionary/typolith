@@ -465,3 +465,26 @@ def test_analyze_page_scan_quality_cinnabar_guard_and_api_auto(tmp_path: Path) -
     assert res_dark.status_code == 200
     assert res_dark.json()["enhanced"] is True
     assert res_dark.json()["mode"] in ("light", "deep")
+
+
+def test_enhance_light_neutralizes_yellow_paper_and_cleans_speckles() -> None:
+    """Light cleanup visibly white-balances bright yellowed scans while keeping dark ink crisp."""
+    rng = np.random.default_rng(11)
+    arr = np.full((200, 320, 3), np.array([242.0, 232.0, 206.0]), dtype=np.float32)
+    arr += rng.normal(0.0, 3.0, size=arr.shape)
+    arr[40:54, 30:280] = np.array([28.0, 24.0, 20.0])
+    arr[110:124, 30:280] = np.array([28.0, 24.0, 20.0])
+    src = Image.fromarray(np.clip(arr, 0, 255).astype(np.uint8), mode="RGB")
+
+    out, meta = enhance_page_image(src, mode="light")
+    assert meta["mode"] == "light"
+    assert out.size == src.size
+
+    src_np = np.asarray(src, dtype=np.float32)
+    out_np = np.asarray(out, dtype=np.float32)
+    src_cast = abs(float(np.median(src_np[:, :, 0]) - np.median(src_np[:, :, 2])))
+    out_cast = abs(float(np.median(out_np[:, :, 0]) - np.median(out_np[:, :, 2])))
+    assert src_cast >= 30.0
+    assert out_cast < 8.0
+    assert float(np.median(out_np[:, :, 2])) > float(np.median(src_np[:, :, 2])) + 30.0
+    assert float(np.mean(out_np[42:52, 40:270])) < 35.0

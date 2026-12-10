@@ -1148,32 +1148,37 @@ export function PageCanvas({
           </button>
         </div>
 
-        {onQuickEnhanceCurrent && (
-          <>
-            <div className="hud-sep" />
-            <div className="hud-group">
-              <button
-                type="button"
-                className={scanStatus?.enhanced ? "hud-btn hud-tool-btn active" : "hud-btn hud-tool-btn"}
-                disabled={busy}
-                aria-pressed={Boolean(scanStatus?.enhanced)}
-                onClick={() => {
-                  if (scanStatus?.enhanced) {
-                    onQuickEnhanceCurrent("off");
-                  } else {
-                    const targetMode = scanStatus?.recommended_mode === "deep" ? "deep" : "light";
-                    onQuickEnhanceCurrent(targetMode);
-                  }
-                }}
-                data-tooltip={scanStatus?.enhanced ? t.quickScanRevertTip : t.quickScanEnhanceTip}
-                aria-label={scanStatus?.enhanced ? t.quickScanRevertTip : t.quickScanEnhanceTip}
-              >
-                {enhancing ? <Loader2 size={16} className="spin" /> : <Wand2 size={16} />}
-                <span className="hud-tool-label">{t.quickScanBtn}</span>
-              </button>
-            </div>
-          </>
-        )}
+        {onQuickEnhanceCurrent && (() => {
+          const isCleanedVisible = Boolean(scanStatus?.enhanced && imageView !== "original");
+          return (
+            <>
+              <div className="hud-sep" />
+              <div className="hud-group">
+                <button
+                  type="button"
+                  className={isCleanedVisible ? "hud-btn hud-tool-btn active" : "hud-btn hud-tool-btn"}
+                  disabled={busy}
+                  aria-pressed={isCleanedVisible}
+                  onClick={() => {
+                    if (scanStatus?.enhanced && imageView === "original" && onChangeImageView) {
+                      onChangeImageView("enhanced");
+                    } else if (scanStatus?.enhanced) {
+                      onQuickEnhanceCurrent("off");
+                    } else {
+                      const targetMode = scanStatus?.recommended_mode === "deep" ? "deep" : "light";
+                      onQuickEnhanceCurrent(targetMode);
+                    }
+                  }}
+                  data-tooltip={isCleanedVisible ? t.quickScanRevertTip : t.quickScanEnhanceTip}
+                  aria-label={isCleanedVisible ? t.quickScanRevertTip : t.quickScanEnhanceTip}
+                >
+                  {enhancing ? <Loader2 size={16} className="spin" /> : <Wand2 size={16} />}
+                  <span className="hud-tool-label">{t.quickScanBtn}</span>
+                </button>
+              </div>
+            </>
+          );
+        })()}
       </div>
     </div>
   );

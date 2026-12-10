@@ -26,7 +26,6 @@ import {
   Trash2,
   UploadCloud,
   Wrench,
-  X,
 } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { extractApiError, formatUserError } from "../errors";
@@ -82,7 +81,7 @@ interface ModalFrameProps {
   wide?: boolean;
 }
 
-export function ModalFrame({ title, subtitle, closeLabel = "Close", onClose, children, wide }: ModalFrameProps) {
+export function ModalFrame({ title, subtitle, onClose, children, wide }: ModalFrameProps) {
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") onClose();
@@ -105,9 +104,6 @@ export function ModalFrame({ title, subtitle, closeLabel = "Close", onClose, chi
             <h2>{title}</h2>
             {subtitle && <p className="modal-sub">{subtitle}</p>}
           </div>
-          <button type="button" className="tb-icon-btn" onClick={onClose} aria-label={closeLabel}>
-            <X size={18} />
-          </button>
         </div>
         <div className="modal-body">{children}</div>
       </div>
@@ -1298,9 +1294,6 @@ export function SettingsDrawer({
             <h2>{t.settingsTitleFull}</h2>
             <p className="modal-sub">{t.settingsSubtitle}</p>
           </div>
-          <button type="button" className="tb-icon-btn" onClick={onClose} aria-label={t.modalClose}>
-            <X size={17} />
-          </button>
         </div>
 
         <div className="drawer-body">

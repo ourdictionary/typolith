@@ -302,6 +302,7 @@ export default function App() {
   }, [lineListCollapsed]);
 
   const [lineListWidth, setLineListWidth] = useState(288);
+  const [isResizingLineList, setIsResizingLineList] = useState(false);
   const [stripHeight, setStripHeight] = useState(158);
 
   const [query, setQuery] = useState("");
@@ -2411,11 +2412,13 @@ export default function App() {
     evt.preventDefault();
     const startX = evt.clientX;
     const startW = lineListWidth;
+    setIsResizingLineList(true);
     const onMove = (e: MouseEvent) => {
       const next = Math.max(220, Math.min(560, startW - (e.clientX - startX)));
       setLineListWidth(next);
     };
     const onUp = () => {
+      setIsResizingLineList(false);
       window.removeEventListener("mousemove", onMove);
       window.removeEventListener("mouseup", onUp);
     };
@@ -2637,16 +2640,15 @@ export default function App() {
 
             {showLineList && (
               <>
-                {!lineListCollapsed && (
-                  <div className="resizer-v" onMouseDown={startHorizontalResize} />
-                )}
                 <div
-                  style={
-                    lineListCollapsed
-                      ? undefined
-                      : ({ "--line-list-width": `${lineListWidth}px` } as React.CSSProperties)
-                  }
-                  className={lineListCollapsed ? "line-list-shell collapsed" : "line-list-shell"}
+                  className={lineListCollapsed ? "resizer-v collapsed" : "resizer-v"}
+                  onMouseDown={lineListCollapsed ? undefined : startHorizontalResize}
+                />
+                <div
+                  style={{ "--line-list-width": `${lineListWidth}px` } as React.CSSProperties}
+                  className={`line-list-shell${lineListCollapsed ? " collapsed" : ""}${
+                    isResizingLineList ? " is-resizing" : ""
+                  }`}
                 >
                   <VirtualizedLineList
                     lines={pageLines}
