@@ -210,6 +210,40 @@ def save_pass1_cache(
     return added
 
 
+def invalidate_pass1_cache_page(project: TypolithProject, page_id: str) -> int:
+    """Atomically drop every Pass-1 cache record of ``page_id`` (e.g. after its geometry changed).
+
+    Returns the number of removed records (``0`` when the cache file is absent or has none).
+    """
+    cache_path = _pass1_cache_path(project)
+    if not cache_path.is_file():
+        return 0
+    existing = load_pass1_cache(project)
+    prefix = f"{page_id}::"
+    kept = {k: v for k, v in existing.items() if not k.startswith(prefix)}
+    removed = len(existing) - len(kept)
+    if removed == 0:
+        return 0
+    payload = {
+        "version": 1,
+        "updated_at": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
+        "records": kept,
+    }
+    with tempfile.NamedTemporaryFile(
+        dir=cache_path.parent, prefix=f".{cache_path.name}.", suffix=".tmp", delete=False
+    ) as tf:
+        tmp_path = Path(tf.name)
+    try:
+        with gzip.open(tmp_path, "wt", encoding="utf-8") as gz:
+            json.dump(payload, gz, ensure_ascii=False, separators=(",", ":"))
+        os.replace(tmp_path, cache_path)
+    except BaseException:
+        if tmp_path.exists():
+            tmp_path.unlink()
+        raise
+    return removed
+
+
 def _extract_char_edits_nfd(src: str, dst: str) -> list[tuple[str, str, bool]]:
     """Extract compact character/diacritic edit operations between NFC tokens ``src`` and ``dst``."""
     s_nfd = unicodedata.normalize("NFD", src)

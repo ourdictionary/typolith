@@ -639,3 +639,367 @@ def test_storage_geometry_roundtrip_and_api_endpoints(tmp_path: Path) -> None:
     r = client.get("/api/pages/p0002/tables")
     assert r.status_code == 200
     assert r.json()["tables_count"] == 1
+
+
+# ---------------------------------------------------------------------------
+# P0 / P1 regression tests
+# ---------------------------------------------------------------------------
+
+
+def _bbox_line(
+    lid: str,
+    order: int,
+    x0: int,
+    x1: int,
+    y_base: int,
+    text: str,
+    *,
+    height: int = 28,
+) -> TextLine:
+    return TextLine(
+        id=lid,
+        reading_order=order,
+        baseline=[(x0, y_base), (x1, y_base)],
+        polygon=[(x0, y_base - height + 4), (x1, y_base - height + 4), (x1, y_base + 4), (x0, y_base + 4)],
+        text=text,
+    )
+
+
+def _max_point_err(a: list[tuple[int, int]], b: list[tuple[int, int]]) -> int:
+    assert len(a) == len(b)
+    return max(max(abs(p[0] - q[0]), abs(p[1] - q[1])) for p, q in zip(a, b))
+
+
+def _new_skewed_project(tmp_path: Path, name: str) -> tuple[TypolithProject, bytes, Page]:
+    proj = TypolithProject.create_project(tmp_path / name, name=name, script_profile="cu-synodal")
+    img, page = _draw_synthetic_text_page(curl_amp=12.0, skew_deg=3.2)
+    img_path = proj.pages_dir / "p0001.png"
+    img.save(img_path, format="PNG")
+    proj.save_page(page)
+    return proj, img_path.read_bytes(), page
+
+
+def test_p0_reapply_and_revert_keep_added_split_and_recognized_lines(tmp_path: Path) -> None:
+    proj, orig_bytes, orig_page = _new_skewed_project(tmp_path, "p0keep")
+    orig_lines = {ln.id: ln for r in orig_page.regions for ln in r.lines}
+
+    res = proj.rectify_page_geometry("p0001", mode="auto")
+    assert res["applied"] is True
+
+    # Edits made AFTER the first rectification: split a line, add a new one, recognize another.
+    live = proj.get_page("p0001")
+    reg = live.regions[0]
+    base = next(ln for ln in reg.lines if ln.id == "l_03")
+    half = len(base.baseline) // 2
+    left_bl = base.baseline[: half + 1]
+    right_bl = base.baseline[half:]
+
+    def _poly(bl: list[tuple[int, int]]) -> list[tuple[int, int]]:
+        return [(x, y - 22) for x, y in bl] + [(x, y + 5) for x, y in reversed(bl)]
+
+    left = base.model_copy(
+        update={"id": "l_03a", "baseline": left_bl, "polygon": _poly(left_bl), "text": "Слово благое"}
+    )
+    right = base.model_copy(
+        update={"id": "l_03b", "baseline": right_bl, "polygon": _poly(right_bl), "text": "строка номер 3"}
+    )
+    new_line = _bbox_line("l_new", 99, 300, 600, 1100, "Добавленная строка")
+    new_line = new_line.model_copy(update={"status": "verified"})
+    edited_lines: list[TextLine] = []
+    for ln in reg.lines:
+        if ln.id == "l_03":
+            edited_lines.extend([left, right])
+        elif ln.id == "l_05":
+            edited_lines.append(ln.model_copy(update={"text": "Распознано после выпрямления", "conf": 0.77}))
+        else:
+            edited_lines.append(ln)
+    edited_lines.append(new_line)
+    proj.save_page(live.model_copy(update={"regions": [reg.model_copy(update={"lines": edited_lines})]}))
+    before = {ln.id: ln for r in proj.get_page("p0001").regions for ln in r.lines}
+
+    # Re-apply with the shadow option: the geometry is recomputed from the archival image.
+    res2 = proj.rectify_page_geometry("p0001", mode="force", cleanup_shadows=True)
+    assert res2["applied"] is True
+    after = {ln.id: ln for r in proj.get_page("p0001").regions for ln in r.lines}
+    assert set(after) == set(before)
+    assert {"l_03a", "l_03b", "l_new"} <= set(after) and "l_03" not in after
+    assert after["l_05"].text == "Распознано после выпрямления"
+    assert after["l_new"].status == "verified"
+    for lid, ln in before.items():
+        assert _max_point_err(ln.baseline, after[lid].baseline) <= 6, lid
+
+    # Revert: every line survives and coordinates come back to the archival scan space.
+    rev = proj.revert_page_geometry("p0001")
+    assert rev["reverted"] is True
+    assert (proj.pages_dir / "p0001.png").read_bytes() == orig_bytes
+    restored = {ln.id: ln for r in proj.get_page("p0001").regions for ln in r.lines}
+    assert set(restored) == set(before)
+    assert restored["l_new"].text == "Добавленная строка"
+    assert restored["l_05"].text == "Распознано после выпрямления"
+    assert _max_point_err(restored["l_01"].baseline, orig_lines["l_01"].baseline) <= 6
+    assert _max_point_err(restored["l_03a"].baseline, orig_lines["l_03"].baseline[: half + 1]) <= 6
+    assert _max_point_err(restored["l_03b"].baseline, orig_lines["l_03"].baseline[half:]) <= 6
+    assert proj.page_geometry_info("p0001")["rectified"] is False
+
+
+def test_p0_interrupted_rectify_is_recoverable_without_double_rectification(
+    tmp_path: Path, monkeypatch
+) -> None:
+    proj, orig_bytes, _page = _new_skewed_project(tmp_path, "p0crash")
+    control, _b, _p = _new_skewed_project(tmp_path, "p0control")
+    control.rectify_page_geometry("p0001", mode="auto")
+    expected = {ln.id: ln.baseline for r in control.get_page("p0001").regions for ln in r.lines}
+
+    real_save = proj.save_page
+
+    def _boom(_page: Page) -> Page:
+        raise OSError("disk full")
+
+    monkeypatch.setattr(proj, "save_page", _boom)
+    try:
+        proj.rectify_page_geometry("p0001", mode="auto")
+    except OSError:
+        pass
+    else:  # pragma: no cover
+        raise AssertionError("expected the injected failure")
+    monkeypatch.setattr(proj, "save_page", real_save)
+
+    info = proj.page_geometry_info("p0001")
+    assert info["rectified"] is True and info["status"] == "pending"
+    assert (proj.geometry_backup_dir / "p0001.orig.png").read_bytes() == orig_bytes
+
+    res = proj.rectify_page_geometry("p0001", mode="auto")
+    assert res["applied"] is True
+    assert proj.page_geometry_info("p0001")["status"] == "applied"
+    got = {ln.id: ln.baseline for r in proj.get_page("p0001").regions for ln in r.lines}
+    assert set(got) == set(expected)
+    for lid, bl in expected.items():
+        assert _max_point_err(bl, got[lid]) <= 2, lid
+    assert (proj.geometry_backup_dir / "p0001.orig.png").read_bytes() == orig_bytes
+
+
+def test_commit_ocr_result_keeps_fresh_geometry_but_takes_recognized_text(tmp_path: Path) -> None:
+    from typolith.storage.project import _line_snapshot
+
+    proj = TypolithProject.create_project(tmp_path / "ocr", name="ocr", script_profile="cu-synodal")
+    img, page = _draw_synthetic_text_page()
+    img.save(proj.pages_dir / "p0001.png", format="PNG")
+    proj.save_page(page)
+
+    start = proj.get_page("p0001")
+    mtime_before = proj._xml_mtime("p0001")
+    snapshot = _line_snapshot(start)
+    reg = start.regions[0]
+    ocr_page = start.model_copy(
+        update={
+            "regions": [
+                reg.model_copy(
+                    update={
+                        "lines": [
+                            ln.model_copy(update={"text": f"Распознано {i}", "conf": 0.91, "status": "ok"})
+                            for i, ln in enumerate(reg.lines)
+                        ]
+                    }
+                )
+            ]
+        }
+    )
+
+    # While OCR was "running" the geometry was re-rectified (shifted) and a line was added.
+    shifted = [
+        ln.model_copy(
+            update={
+                "baseline": [(x, y + 40) for x, y in ln.baseline],
+                "polygon": [(x, y + 40) for x, y in ln.polygon],
+            }
+        )
+        for ln in reg.lines
+    ]
+    shifted.append(_bbox_line("l_extra", 50, 200, 500, 1100, "Добавлена во время OCR"))
+    proj.save_page(start.model_copy(update={"regions": [reg.model_copy(update={"lines": shifted})]}))
+
+    saved = proj._commit_ocr_result(ocr_page, mtime_before, snapshot)
+    by_id = {ln.id: ln for r in saved.regions for ln in r.lines}
+    assert "l_extra" in by_id and by_id["l_extra"].text == "Добавлена во время OCR"
+    for i, orig_ln in enumerate(reg.lines):
+        got = by_id[orig_ln.id]
+        assert got.text == f"Распознано {i}" and got.conf == 0.91
+        assert got.baseline == [(x, y + 40) for x, y in orig_ln.baseline]
+        assert got.polygon == [(x, y + 40) for x, y in orig_ln.polygon]
+
+
+def test_dictionary_hanging_indent_yields_no_false_drop_capitals() -> None:
+    w, h = 1000, 1000
+    img = Image.new("RGB", (w, h), (244, 239, 226))
+    draw = ImageDraw.Draw(img)
+    lines: list[TextLine] = []
+    order = 0
+    y = 120
+    for entry in range(4):
+        for k in range(3):
+            x0 = 100 if k == 0 else 160
+            draw.rectangle([x0, y - 24, 860, y], fill=(30, 27, 24))
+            lines.append(_bbox_line(f"d{order}", order, x0, 860, y, f"слово {entry} строка {k}"))
+            order += 1
+            y += 40
+    page = Page(
+        id="p0001",
+        index=0,
+        image_filename="p0001.png",
+        width=w,
+        height=h,
+        regions=[TextRegion(id="r1", reading_order=0, region_type="paragraph", lines=lines)],
+    )
+    # Geometry alone (no image) and geometry + image must both stay silent.
+    assert detect_and_bind_drop_capitals(page) == []
+    assert detect_and_bind_drop_capitals(page, image=img) == []
+    assert analyze_medieval_page(page, image=img)["summary"]["drop_capitals_count"] == 0
+
+
+def test_plain_two_column_cyrillic_text_is_flowing_without_hidden_tables() -> None:
+    w, h = 1000, 800
+    texts = [
+        "Говорил учитель ученикам о добродетели",
+        "и наставлял их жить по совести всегда",
+        "каждый день трудился он в поле усердно",
+        "потом возвращался домой к семье своей",
+        "вечером читал книги при свете лампады",
+        "утром снова выходил к людям с добром",
+        "так проходили годы в мире и покое",
+        "пока не настала долгая тихая зима",
+    ]
+    left_lines = [_bbox_line(f"a{i}", i, 100, 460, 120 + i * 40, t) for i, t in enumerate(texts)]
+    right_lines = [_bbox_line(f"b{i}", 100 + i, 540, 900, 120 + i * 40, t) for i, t in enumerate(texts)]
+    page = Page(
+        id="p0001",
+        index=0,
+        image_filename="p0001.png",
+        width=w,
+        height=h,
+        regions=[
+            TextRegion(id="rl", reading_order=0, region_type="paragraph", lines=left_lines),
+            TextRegion(id="rr", reading_order=1, region_type="paragraph", lines=right_lines),
+        ],
+    )
+    par = detect_and_align_parallel_columns(page)
+    assert par["columns_count"] == 2
+    assert par["mode"] == "flowing"
+    assert detect_implicit_tables(page) == []
+    summary = analyze_medieval_page(page)["summary"]
+    assert summary["column_mode"] == "flowing"
+    assert summary["implicit_tables_count"] == 0
+
+
+def test_plain_black_double_line_in_paragraph_is_not_vyaz() -> None:
+    w, h = 1000, 700
+    img = Image.new("RGB", (w, h), (244, 239, 226))
+    draw = ImageDraw.Draw(img)
+    lines: list[TextLine] = []
+    y = 100
+    for i in range(8):
+        for gx in range(120, 860, 24):
+            draw.rectangle([gx, y - 22, gx + 12, y], fill=(30, 27, 24))
+        lines.append(_bbox_line(f"n{i}", i, 120, 880, y, f"обычная строка текста номер {i}"))
+        y += 40
+    # Two merged body lines drawn in plain black ink (no cinnabar) inside the same paragraph.
+    for gx in range(120, 860, 24):
+        draw.rectangle([gx, y - 56, gx + 12, y - 30], fill=(30, 27, 24))
+        draw.rectangle([gx, y - 22, gx + 12, y], fill=(30, 27, 24))
+    lines.append(_bbox_line("dbl", 8, 120, 880, y, "слитая двойная строка", height=60))
+    page = Page(
+        id="p0001",
+        index=0,
+        image_filename="p0001.png",
+        width=w,
+        height=h,
+        regions=[TextRegion(id="r1", reading_order=0, region_type="paragraph", lines=lines)],
+    )
+    assert detect_vyaz_headings(page) == []
+    assert detect_vyaz_headings(page, image=img) == []
+    assert analyze_medieval_page(page, image=img)["summary"]["vyaz_headings_count"] == 0
+
+
+def test_promote_table_keeps_preexisting_empty_regions_and_drops_emptied_ones(tmp_path: Path) -> None:
+    proj = TypolithProject.create_project(tmp_path / "promo", name="promo", script_profile="cu-synodal")
+    img = Image.new("RGB", (900, 600), (244, 239, 226))
+    img.save(proj.pages_dir / "p0001.png", format="PNG")
+    rows: list[TextLine] = []
+    for i in range(3):
+        rows.append(_bbox_line(f"a{i}", 2 * i, 100, 300, 120 + i * 50, f"Азъ {i}"))
+        rows.append(_bbox_line(f"b{i}", 2 * i + 1, 500, 800, 120 + i * 50, f"Первая буква {i}"))
+    page = Page(
+        id="p0001",
+        index=0,
+        image_filename="p0001.png",
+        width=900,
+        height=600,
+        regions=[
+            TextRegion(id="r_blank", reading_order=0, region_type="paragraph", lines=[]),
+            TextRegion(id="r_rows", reading_order=1, region_type="paragraph", lines=rows),
+        ],
+    )
+    proj.save_page(page)
+    res = proj.promote_implicit_table("p0001", [ln.id for ln in rows])
+    assert res["table"]["rows_count"] == 3
+    ids = {r.id: r for r in proj.get_page("p0001").regions}
+    assert "r_blank" in ids and "r_rows" not in ids
+    assert any(r.region_type == "table" for r in ids.values())
+
+
+def test_pass1_cache_page_invalidation_and_batch_rectify_collects_errors(tmp_path: Path) -> None:
+    from typolith.proofread.live_book import invalidate_pass1_cache_page, load_pass1_cache, save_pass1_cache
+
+    proj, _orig, _page = _new_skewed_project(tmp_path, "batch")
+    flat_img, flat_page = _draw_synthetic_text_page()
+    flat_img.save(proj.pages_dir / "p0002.png", format="PNG")
+    proj.save_page(flat_page.model_copy(update={"id": "p0002", "index": 1, "image_filename": "p0002.png"}))
+    (proj.pages_dir / "p0002.png").unlink()
+
+    save_pass1_cache(proj, "p0001", {"l_01": {"conf": 0.9, "cascade_pred": "а"}})
+    save_pass1_cache(proj, "p0002", {"l_01": {"conf": 0.8, "cascade_pred": "б"}})
+    assert set(load_pass1_cache(proj)) == {"p0001::l_01", "p0002::l_01"}
+
+    batch = proj.rectify_book_geometry(mode="auto")
+    assert batch["rectified_pages"] == ["p0001"]
+    assert [e["page_id"] for e in batch["errors"]] == ["p0002"]
+    assert batch["processed"] == 2
+    # Rectifying p0001 dropped its stale first-pass candidates but kept the other page's.
+    assert set(load_pass1_cache(proj)) == {"p0002::l_01"}
+    assert invalidate_pass1_cache_page(proj, "p0001") == 0
+
+
+def test_footnote_start_ignores_page_and_volume_abbreviations() -> None:
+    from typolith.proofread.links import _FOOTNOTE_START_RE
+
+    for text in ("с. 15 выше", "т. е. так", "см. выше", "в. 5", "г. Москва"):
+        assert _FOOTNOTE_START_RE.match(text) is None, text
+    for text in ("а) примечание", "1) примечание", "[2] примечание", "* примечание"):
+        assert _FOOTNOTE_START_RE.match(text) is not None, text
+
+
+def test_enhance_discards_result_when_original_changed_during_compute(tmp_path: Path, monkeypatch) -> None:
+    import os
+    import typolith.engines.preprocess as preprocess
+
+    proj = TypolithProject.create_project(tmp_path / "enh", name="enh", script_profile="cu-synodal")
+    img, page = _draw_synthetic_text_page()
+    img_path = proj.pages_dir / "p0001.png"
+    img.save(img_path, format="PNG")
+    proj.save_page(page)
+
+    def _fake_enhance(rgb: Image.Image, **_kw):
+        # A concurrent geometry change rewrites the original while the enhancement is computed.
+        st = img_path.stat()
+        os.utime(img_path, (st.st_atime, st.st_mtime + 5.0))
+        return rgb.copy(), {
+            "mode": "light",
+            "used_neural": False,
+            "bg_luma_before": 200.0,
+            "bg_luma_after": 220.0,
+        }
+
+    monkeypatch.setattr(preprocess, "enhance_page_image", _fake_enhance)
+    info = proj.enhance_page("p0001", mode="light")
+    assert info["enhanced"] is False
+    enh_img, enh_meta = proj._enhanced_paths("p0001")
+    assert not enh_img.exists() and not enh_meta.exists()

@@ -1705,6 +1705,7 @@ export interface BookGeometryApplyResponse {
   rectified_pages: string[];
   skipped_pages: string[];
   elapsed_sec: number;
+  errors?: Array<{ page_id: string; error: string }>;
   pages: Array<{
     page_id: string;
     applied: boolean;

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import functools
+import hashlib
 import inspect
 import io
 import json
@@ -825,6 +826,9 @@ class TypolithProject:
         self.enhanced_dir.mkdir(parents=True, exist_ok=True)
         enh_img_path, enh_meta_path = self._enhanced_paths(page_id)
 
+        # Fingerprint of the source taken BEFORE it is read, so a concurrent geometry change
+        # (which rewrites the original) cannot be paired with a stale enhanced image.
+        src_mtime_before = orig_path.stat().st_mtime
         with Image.open(orig_path) as im:
             rgb = im.convert("RGB")
             rgb.load()
@@ -858,24 +862,28 @@ class TypolithProject:
                 },
             ),
         )
-        if actual_mode == "none":
-            return self.clear_page_enhancement(page_id)
-        tmp_img = enh_img_path.with_name(f".{enh_img_path.name}.tmp")
-        out_img.save(tmp_img, format="PNG", optimize=True)
-        os.replace(tmp_img, enh_img_path)
+        with self._lock:
+            if not (orig_path.is_file() and orig_path.stat().st_mtime == src_mtime_before):
+                # The original changed while we were computing: discard the stale result.
+                return self.page_enhance_info(page_id)
+            if actual_mode == "none":
+                return self.clear_page_enhancement(page_id)
+            tmp_img = enh_img_path.with_name(f".{enh_img_path.name}.tmp")
+            out_img.save(tmp_img, format="PNG", optimize=True)
+            os.replace(tmp_img, enh_img_path)
 
-        meta_payload = {
-            "page_id": page_id,
-            "mode": metrics["mode"],
-            "used_neural": bool(metrics["used_neural"]),
-            "bg_luma_before": metrics["bg_luma_before"],
-            "bg_luma_after": metrics["bg_luma_after"],
-            "source_mtime": orig_path.stat().st_mtime,
-            "updated_at": round(time.time(), 3),
-        }
-        tmp_meta = enh_meta_path.with_name(f".{enh_meta_path.name}.tmp")
-        tmp_meta.write_text(json.dumps(meta_payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-        os.replace(tmp_meta, enh_meta_path)
+            meta_payload = {
+                "page_id": page_id,
+                "mode": metrics["mode"],
+                "used_neural": bool(metrics["used_neural"]),
+                "bg_luma_before": metrics["bg_luma_before"],
+                "bg_luma_after": metrics["bg_luma_after"],
+                "source_mtime": src_mtime_before,
+                "updated_at": round(time.time(), 3),
+            }
+            tmp_meta = enh_meta_path.with_name(f".{enh_meta_path.name}.tmp")
+            tmp_meta.write_text(json.dumps(meta_payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            os.replace(tmp_meta, enh_meta_path)
 
         self._invalidate_page_thumbs(page_id)
         return self.page_enhance_info(page_id)
@@ -963,9 +971,12 @@ class TypolithProject:
             return empty
         if not (self.geometry_backup_dir / backup_rel).is_file():
             return empty
+        # A ``pending`` record means an earlier run died mid-way: the archival backup is the
+        # source of truth, so the page counts as rectified and is restored from the backup.
         return {
             "page_id": page_id,
             "rectified": True,
+            "status": str(meta.get("status") or "applied"),
             "applied_steps": list(meta.get("applied_steps") or []),
             "updated_at": meta.get("updated_at"),
             "transform": meta.get("transform"),
@@ -1040,6 +1051,67 @@ class TypolithProject:
             new_regions.append(reg.model_copy(update={"lines": new_lines}))
         return page.model_copy(update={"regions": new_regions})
 
+    @staticmethod
+    def _write_json_atomic(path: Path, payload: Mapping[str, Any]) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(f".{path.name}.tmp")
+        tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        os.replace(tmp, path)
+
+    def _live_xml_sha1(self, page_id: str) -> str | None:
+        xml_path = self.page_xml_dir / f"{page_id}.xml"
+        if not xml_path.is_file():
+            return None
+        return hashlib.sha1(xml_path.read_bytes()).hexdigest()
+
+    def _live_space_transform(
+        self,
+        page_id: str,
+        meta: Mapping[str, Any] | None,
+    ) -> dict[str, Any] | None:
+        """Describe the coordinate space of the live PAGE XML according to the geometry record.
+
+        Returns the stored transform dict (live XML is rectified), ``{}`` when the live XML is known
+        to be in archival space, or ``None`` when the record has no usable transform.
+        """
+        if not isinstance(meta, Mapping):
+            return None
+        tdict: Any = meta.get("transform")
+        if str(meta.get("status") or "applied") == "pending":
+            pre_sha = meta.get("pre_xml_sha1")
+            if pre_sha and self._live_xml_sha1(page_id) != pre_sha:
+                # The interrupted run already saved the XML in its target space.
+                tdict = meta.get("pending_transform")
+            if not tdict:
+                return {}
+        if isinstance(tdict, Mapping) and tdict:
+            return dict(tdict)
+        return None
+
+    def _live_page_to_archival(
+        self,
+        page_id: str,
+        live_page: Page,
+        meta: Mapping[str, Any] | None,
+    ) -> Page | None:
+        """Map the live page (every line, incl. added/split/merged/recognized ones) into archival scan space.
+
+        Returns ``None`` when ``meta`` carries no usable ``transform`` (callers then fall back to the
+        archival XML snapshot plus a replay of text edits).
+        """
+        from typolith.engines.dewarp import PageGeometryTransform, remap_page_geometry
+
+        tdict = self._live_space_transform(page_id, meta)
+        if tdict is None:
+            return None
+        if not tdict:
+            return live_page
+        try:
+            transform = PageGeometryTransform.from_dict(tdict)
+        except (KeyError, TypeError, ValueError):
+            return None
+        return remap_page_geometry(live_page, transform, inverse=True)
+
     def _rectify_page_geometry_unlocked(
         self,
         page_id: str,
@@ -1068,26 +1140,42 @@ class TypolithProject:
         backup_image_name = f"{page_id}.orig{orig_path.suffix}"
         backup_xml_name = f"{page_id}.xml"
 
+        prev_meta: dict[str, Any] | None = None
+        # Lines edited after the first rectification (added, split, merged, recognized, proofread)
+        # are carried over by mapping the live page back into archival space, not by an XML replay.
+        live_edits: dict[str, dict[str, Any]] = {}
         if previously_rectified and meta_path.is_file():
             try:
-                prev_meta = json.loads(meta_path.read_text(encoding="utf-8"))
-                b_img_rel = prev_meta.get("backup_image")
-                b_xml_rel = prev_meta.get("backup_xml")
+                loaded_meta = json.loads(meta_path.read_text(encoding="utf-8"))
+                prev_meta = loaded_meta if isinstance(loaded_meta, dict) else None
+                b_img_rel = prev_meta.get("backup_image") if prev_meta else None
                 if isinstance(b_img_rel, str) and (self.geometry_backup_dir / b_img_rel).is_file():
                     backup_image_name = b_img_rel
                     source_img_path = self.geometry_backup_dir / b_img_rel
-                if isinstance(b_xml_rel, str) and (self.geometry_backup_dir / b_xml_rel).is_file():
-                    backup_xml_name = b_xml_rel
-                    source_page = read_page_xml(
-                        self.geometry_backup_dir / b_xml_rel,
-                        page_id=page_id,
-                        index=live_page.index,
-                    )
             except Exception:
+                prev_meta = None
                 source_img_path = orig_path
-                source_page = live_page
 
-        live_edits = self._capture_live_line_edits(live_page)
+        if prev_meta is not None:
+            b_xml_rel = prev_meta.get("backup_xml")
+            if isinstance(b_xml_rel, str) and b_xml_rel:
+                backup_xml_name = b_xml_rel
+            archival_live_page = self._live_page_to_archival(page_id, live_page, prev_meta)
+            if archival_live_page is not None:
+                source_page = archival_live_page
+            else:
+                # No usable stored transform: legacy fallback via the archival XML snapshot.
+                try:
+                    if isinstance(b_xml_rel, str) and (self.geometry_backup_dir / b_xml_rel).is_file():
+                        source_page = read_page_xml(
+                            self.geometry_backup_dir / b_xml_rel,
+                            page_id=page_id,
+                            index=live_page.index,
+                        )
+                        live_edits = self._capture_live_line_edits(live_page)
+                except Exception:
+                    source_page = live_page
+                    live_edits = {}
 
         with Image.open(source_img_path) as im:
             orig_rgb = im.convert("RGB")
@@ -1116,14 +1204,46 @@ class TypolithProject:
                 **self.analyze_page_geometry(page_id),
             }
 
+        # Transactional order: (1) archival backups, (2) ``pending`` record, (3) replace the image,
+        # (4) save the remapped XML, (5) flip the record to ``applied``.
         self.geometry_backup_dir.mkdir(parents=True, exist_ok=True)
         backup_img_path = self.geometry_backup_dir / backup_image_name
         backup_xml_path = self.geometry_backup_dir / backup_xml_name
         if not backup_img_path.is_file():
-            shutil.copy2(orig_path, backup_img_path)
+            tmp_bimg = backup_img_path.with_name(f".{backup_img_path.name}.tmp")
+            shutil.copy2(orig_path, tmp_bimg)
+            os.replace(tmp_bimg, backup_img_path)
         live_xml_path = self.page_xml_dir / f"{page_id}.xml"
         if not backup_xml_path.is_file() and live_xml_path.is_file():
-            shutil.copy2(live_xml_path, backup_xml_path)
+            tmp_bxml = backup_xml_path.with_name(f".{backup_xml_path.name}.tmp")
+            shutil.copy2(live_xml_path, tmp_bxml)
+            os.replace(tmp_bxml, backup_xml_path)
+
+        transform_dict = (
+            transform.to_dict()
+            if hasattr(transform, "to_dict")
+            else asdict(transform)
+        )
+        # Transform describing the live XML as it is right now (``None`` = archival coordinates).
+        prev_transform = (self._live_space_transform(page_id, prev_meta) or None) if prev_meta else None
+        meta_base: dict[str, Any] = {
+            "page_id": page_id,
+            "backup_image": backup_image_name,
+            "backup_xml": backup_xml_name if backup_xml_path.is_file() else None,
+        }
+        self._write_json_atomic(
+            meta_path,
+            {
+                **meta_base,
+                "status": "pending",
+                "applied_steps": list((prev_meta or {}).get("applied_steps") or []),
+                "transform": prev_transform,
+                "pending_transform": transform_dict,
+                "pre_xml_sha1": self._live_xml_sha1(page_id),
+                "metrics": (prev_meta or {}).get("metrics"),
+                "updated_at": round(time.time(), 3),
+            },
+        )
 
         self._save_image_atomic_same_format(out_img, orig_path)
 
@@ -1135,24 +1255,24 @@ class TypolithProject:
 
         self.clear_page_enhancement(page_id)
         self._invalidate_page_thumbs(page_id)
+        try:
+            from typolith.proofread.live_book import invalidate_pass1_cache_page
 
-        transform_dict = (
-            transform.to_dict()
-            if hasattr(transform, "to_dict")
-            else asdict(transform)
+            invalidate_pass1_cache_page(self, page_id)
+        except OSError:
+            pass
+
+        self._write_json_atomic(
+            meta_path,
+            {
+                **meta_base,
+                "status": "applied",
+                "applied_steps": list(metrics.get("applied_ops") or []),
+                "transform": transform_dict,
+                "metrics": metrics,
+                "updated_at": round(time.time(), 3),
+            },
         )
-        meta_payload = {
-            "page_id": page_id,
-            "backup_image": backup_image_name,
-            "backup_xml": backup_xml_name if backup_xml_path.is_file() else None,
-            "applied_steps": list(metrics.get("applied_ops") or []),
-            "transform": transform_dict,
-            "metrics": metrics,
-            "updated_at": round(time.time(), 3),
-        }
-        tmp_meta = meta_path.with_name(f".{meta_path.name}.tmp")
-        tmp_meta.write_text(json.dumps(meta_payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-        os.replace(tmp_meta, meta_path)
 
         rt_info = {
             "backend": "geometry-classical",
@@ -1230,9 +1350,24 @@ class TypolithProject:
             else None
         )
 
-        live_edits = self._capture_live_line_edits(live_page)
+        # Map the live page (all lines, incl. new/split/merged/recognized ones) back to archival
+        # space via the stored transform; legacy records without a transform replay text edits
+        # onto the archival XML snapshot instead.
+        archival_page = self._live_page_to_archival(page_id, live_page, meta)
 
         t0 = time.perf_counter()
+        # Mark the revert as in-flight so an interruption can be recovered without double-mapping.
+        self._write_json_atomic(
+            meta_path,
+            {
+                **meta,
+                "status": "pending",
+                "pending_transform": None,
+                "pre_xml_sha1": self._live_xml_sha1(page_id),
+                "transform": self._live_space_transform(page_id, meta) or None,
+                "updated_at": round(time.time(), 3),
+            },
+        )
         tmp_img = orig_path.with_name(f".{orig_path.name}.tmp")
         shutil.copy2(backup_img_path, tmp_img)
         os.replace(tmp_img, orig_path)
@@ -1240,7 +1375,10 @@ class TypolithProject:
         with Image.open(orig_path) as im:
             restored_w, restored_h = im.size
 
-        if backup_xml_path is not None and backup_xml_path.is_file():
+        if archival_page is not None:
+            restored_page = archival_page
+        elif backup_xml_path is not None and backup_xml_path.is_file():
+            live_edits = self._capture_live_line_edits(live_page)
             restored_page = read_page_xml(
                 backup_xml_path,
                 page_id=page_id,
@@ -1257,6 +1395,12 @@ class TypolithProject:
         self._cleanup_geometry_backup(page_id)
         self.clear_page_enhancement(page_id)
         self._invalidate_page_thumbs(page_id)
+        try:
+            from typolith.proofread.live_book import invalidate_pass1_cache_page
+
+            invalidate_pass1_cache_page(self, page_id)
+        except OSError:
+            pass
         elapsed_sec = time.perf_counter() - t0
 
         append_processing_log(
@@ -1283,7 +1427,6 @@ class TypolithProject:
         """Restore archival image and coordinates from ``.geometry_originals/`` while preserving text edits."""
         return self._revert_page_geometry_unlocked(page_id)
 
-    @_locked
     def rectify_book_geometry(
         self,
         page_ids: list[str] | None = None,
@@ -1310,16 +1453,24 @@ class TypolithProject:
         skipped_pages: list[str] = []
         per_page: list[dict[str, Any]] = []
 
+        errors: list[dict[str, Any]] = []
+
+        # The project lock is taken page by page (inside ``rectify_page_geometry``) so that other
+        # editors are not blocked for the whole batch; one broken page never aborts the rest.
         for pid in targets:
-            res = self._rectify_page_geometry_unlocked(
-                pid,
-                mode=mode,
-                deskew=deskew,
-                dewarp=dewarp,
-                perspective=perspective,
-                cleanup_shadows=cleanup_shadows,
-                suppress_bleedthrough=suppress_bleedthrough,
-            )
+            try:
+                res = self.rectify_page_geometry(
+                    pid,
+                    mode=mode,
+                    deskew=deskew,
+                    dewarp=dewarp,
+                    perspective=perspective,
+                    cleanup_shadows=cleanup_shadows,
+                    suppress_bleedthrough=suppress_bleedthrough,
+                )
+            except (FileNotFoundError, OSError, ValueError) as exc:
+                errors.append({"page_id": pid, "error": str(exc)})
+                continue
             was_applied = bool(res.get("applied"))
             if was_applied:
                 rectified_pages.append(pid)
@@ -1346,6 +1497,7 @@ class TypolithProject:
             "skipped_pages": skipped_pages,
             "elapsed_sec": elapsed_sec,
             "pages": per_page,
+            "errors": errors,
             "stats": self.index.get_stats(),
         }
 
@@ -1389,9 +1541,8 @@ class TypolithProject:
             if remaining:
                 kept_regions.append(reg.model_copy(update={"lines": remaining}))
             elif not reg.lines:
-                # Preserve non-line decorative regions (separator, ornament, drop-capital)
-                if reg.region_type in {"separator", "ornament", "drop-capital"}:
-                    kept_regions.append(reg)
+                # Regions that were already empty before the move are never dropped.
+                kept_regions.append(reg)
 
         if len(moved_lines) < 2:
             raise ValueError(f"Only {len(moved_lines)} matching lines found on page {page_id}; need at least 2")
@@ -2237,7 +2388,26 @@ class TypolithProject:
                     for dline in region.lines:
                         new_line = fresh.get(dline.id)
                         concurrent = dline.status == "verified" or disk_snap[dline.id] != snapshot.get(dline.id)
-                        merged.append(dline if (concurrent or new_line is None) else new_line)
+                        if concurrent or new_line is None:
+                            merged.append(dline)
+                            continue
+                        # Geometry (baseline / polygon / raw_polygon, reading order) stays as it is on
+                        # disk now (it may have been re-rectified or re-cut meanwhile); only the
+                        # recognition output of the finished OCR run is carried over.
+                        merged.append(
+                            dline.model_copy(
+                                update={
+                                    "text": new_line.text,
+                                    "conf": new_line.conf,
+                                    "status": new_line.status,
+                                    "hypotheses": new_line.hypotheses,
+                                    "styles": new_line.styles,
+                                    "lexical_edits": new_line.lexical_edits,
+                                    "review_spans": new_line.review_spans,
+                                    "char_positions": new_line.char_positions,
+                                }
+                            )
+                        )
                     region.lines = merged
                 page = disk_page
             all_verified = all(ln.status == "verified" for r in page.regions for ln in r.lines)

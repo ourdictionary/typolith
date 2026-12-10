@@ -143,6 +143,8 @@ export function StructureModal({
   const [geometryBookResult, setGeometryBookResult] = useState<BookGeometryApplyResponse | null>(
     null
   );
+  const [geoBookConfirm, setGeoBookConfirm] = useState(false);
+  const [geoAutoNoChange, setGeoAutoNoChange] = useState(false);
   const [medievalData, setMedievalData] = useState<MedievalLayoutReport | null>(null);
   const [medievalSubTab, setMedievalSubTab] = useState<"dropvyaz" | "parallel" | "tables">(
     "dropvyaz"
@@ -582,15 +584,16 @@ export function StructureModal({
   );
 
   const applyPageGeometry = useCallback(
-    async (pageId: string) => {
+    async (pageId: string, mode: "auto" | "force" = "auto") => {
       setLoading(true);
       setError(null);
+      setGeoAutoNoChange(false);
       try {
         const res = await fetch(apiUrl(`/api/pages/${encodeURIComponent(pageId)}/geometry/apply`), {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
-            mode: "force",
+            mode,
             deskew: geoDeskew,
             dewarp: geoDewarp,
             perspective: geoPerspective,
@@ -601,6 +604,9 @@ export function StructureModal({
         if (!res.ok) throw await extractApiError(res, lang, "structure");
         const applied = (await res.json()) as PageGeometryApplyResponse;
         setGeometryData(applied);
+        if (mode === "auto" && applied.applied === false) {
+          setGeoAutoNoChange(true);
+        }
         if (onGeometryChanged) {
           await onGeometryChanged(applied.page);
         } else {
@@ -641,6 +647,7 @@ export function StructureModal({
   );
 
   const applyBookGeometry = useCallback(async () => {
+    setGeoBookConfirm(false);
     setLoading(true);
     setError(null);
     try {
@@ -2067,7 +2074,7 @@ export function StructureModal({
                       loading ||
                       (!geoDeskew && !geoDewarp && !geoPerspective && !geoShadows && !geoBleed)
                     }
-                    onClick={() => void applyPageGeometry(activePageId)}
+                    onClick={() => void applyPageGeometry(activePageId, "auto")}
                   >
                     <Compass size={14} />
                     <span>{t.structGeoApplyPageBtn}</span>
@@ -2075,11 +2082,24 @@ export function StructureModal({
                   <button
                     type="button"
                     className="tb-btn"
+                    title={t.structGeoForcePageTitle}
                     disabled={
                       loading ||
                       (!geoDeskew && !geoDewarp && !geoPerspective && !geoShadows && !geoBleed)
                     }
-                    onClick={() => void applyBookGeometry()}
+                    onClick={() => void applyPageGeometry(activePageId, "force")}
+                  >
+                    <span>{t.structGeoForcePageBtn}</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="tb-btn"
+                    disabled={
+                      loading ||
+                      geoBookConfirm ||
+                      (!geoDeskew && !geoDewarp && !geoPerspective && !geoShadows && !geoBleed)
+                    }
+                    onClick={() => setGeoBookConfirm(true)}
                   >
                     <RefreshCw size={14} />
                     <span>{t.structGeoApplyBookBtn}</span>
@@ -2098,6 +2118,36 @@ export function StructureModal({
                 </div>
               </div>
 
+              {geoAutoNoChange && (
+                <div className="struct-ok-box">
+                  <CheckCircle2 size={16} />
+                  <span>{t.structGeoAutoNoChange}</span>
+                </div>
+              )}
+
+              {geoBookConfirm && (
+                <div className="struct-confirm-bar" role="alertdialog">
+                  <span>{t.structGeoBookConfirmWarn}</span>
+                  <div className="struct-actions">
+                    <button
+                      type="button"
+                      className="btn-primary"
+                      disabled={loading}
+                      onClick={() => void applyBookGeometry()}
+                    >
+                      {t.structGeoBookConfirmBtn}
+                    </button>
+                    <button
+                      type="button"
+                      className="tb-btn"
+                      onClick={() => setGeoBookConfirm(false)}
+                    >
+                      {t.structGeoBookCancelBtn}
+                    </button>
+                  </div>
+                </div>
+              )}
+
               {geometryBookResult && (
                 <div className="struct-ok-box">
                   <CheckCircle2 size={16} />
@@ -2107,6 +2157,13 @@ export function StructureModal({
                     {geometryBookResult.processed} · {t.structGeoBookSkipped}{" "}
                     <strong>{geometryBookResult.skipped_count}</strong> (
                     {geometryBookResult.elapsed_sec.toFixed(1)}s)
+                    {(geometryBookResult.errors?.length ?? 0) > 0 && (
+                      <>
+                        {" "}
+                        · {t.structGeoBookErrors}{" "}
+                        <strong>{geometryBookResult.errors?.length}</strong>
+                      </>
+                    )}
                   </span>
                 </div>
               )}
@@ -2420,6 +2477,25 @@ export function StructureModal({
                             {cand.line_ids.length} lines · {cand.region_ids.join(", ")}
                           </span>
                         </div>
+                        <table className="struct-table-preview struct-cand-preview">
+                          <tbody>
+                            {cand.preview_table.rows.slice(0, 2).map((row) => (
+                              <tr key={`${cand.candidate_id}-pv-${row.row_index}`}>
+                                {row.cells
+                                  .filter((c) => !c.covered_by_rowspan)
+                                  .map((cell) => (
+                                    <td
+                                      key={`${cand.candidate_id}-pv-${row.row_index}-${cell.col}`}
+                                      colSpan={cell.colspan > 1 ? cell.colspan : undefined}
+                                      className="archival-text"
+                                    >
+                                      {cell.text}
+                                    </td>
+                                  ))}
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
                       </div>
                       <button
                         type="button"

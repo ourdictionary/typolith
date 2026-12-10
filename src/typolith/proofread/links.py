@@ -23,12 +23,12 @@ _BRACKET_PAREN_MARKER_RE = re.compile(
 )
 
 _FOOTNOTE_START_RE = re.compile(
-    r"^\s*(?:([⁰¹²³⁴⁵⁶⁷⁸⁹]+)|\[(\d{1,3})\]|(\d{1,2})[.)]|\((\d{1,2})\)|([а-яa-z])[.)]|(\*{1,3}|[†‡]))(?:\s+|$)",
+    r"^\s*(?:([⁰¹²³⁴⁵⁶⁷⁸⁹]+)|\[(\d{1,3})\]|(\d{1,2})[.)]|\((\d{1,2})\)|(?![стгвлр]\.)([а-яa-z])[.)](?!\s*(?:\d|[а-яa-z]\.))|(\*{1,3}|[†‡]))(?:\s+|$)",
     re.IGNORECASE,
 )
 
 _MARG_CALLOUT_START_RE = re.compile(
-    r"^\s*(?:(\*{1,3}|[†‡])|\[(\d{1,3})\]|(\d{1,2})[.)]|([а-яёіѣѳѵ]\u0483?[.)])|([⁰¹²³⁴⁵⁶⁷⁸⁹]+))(?:\s+|$)",
+    r"^\s*(?:(\*{1,3}|[†‡])|\[(\d{1,3})\]|(\d{1,2})[.)]|(?![стгвлр]\.)([а-яёіѣѳѵ]\u0483?[.)])(?!\s*(?:\d|[а-яёіѣѳѵ]\.))|([⁰¹²³⁴⁵⁶⁷⁸⁹]+))(?:\s+|$)",
     re.IGNORECASE,
 )
 
@@ -477,7 +477,16 @@ def link_page_notes(page: Page) -> dict[str, Any]:
     if body_line_targets:
         xs_body = sorted(item[5] for item in body_line_targets)
         body_mid_x = 0.5 * (xs_body[0] + xs_body[-1])
-        has_two_cols = (xs_body[-1] - xs_body[0]) >= 0.25 * float(page.width or 1000)
+        # Two columns need a genuinely bimodal layout: at least 3 line centers on each side of
+        # one clear gap, not a single short line or heading sitting off to the side.
+        has_two_cols = False
+        page_w_f = float(page.width or 1000)
+        if len(xs_body) >= 6 and (xs_body[-1] - xs_body[0]) >= 0.25 * page_w_f:
+            gaps = [(xs_body[i + 1] - xs_body[i], i) for i in range(len(xs_body) - 1)]
+            best_gap, best_i = max(gaps)
+            if best_gap >= 0.10 * page_w_f and (best_i + 1) >= 3 and (len(xs_body) - best_i - 1) >= 3:
+                has_two_cols = True
+                body_mid_x = 0.5 * (xs_body[best_i] + xs_body[best_i + 1])
     else:
         body_mid_x = 0.5 * float(page.width or 1000)
         has_two_cols = False

@@ -16,7 +16,8 @@ from typolith.ir.models import Page, Point, TextLine, TextRegion
 from typolith.proofread.links import link_page_notes
 from typolith.proofread.tables import detect_implicit_tables, extract_page_tables
 
-_CU_DISTINCT = frozenset("ѣѡѿꙋѹѧѩѫѭѯѱѕѻꙍѥꙗє\u0483\u0486\u0482")
+_CU_DISTINCT = frozenset("ѣѡѿꙋѹѧѩѫѭѯѱѕѻꙍѥꙗ\u0483\u0486\u0482")
+_VYAZ_MIN_STROKE_DENSITY = 1.2
 _BODY_TYPES = frozenset({"paragraph", "heading", "table", "other"})
 _ANCHOR_VERSE_RE_STR = r"^\s*(?:(\d{1,3})[.)]|([а-я]\u0483)[.)]?)(?:\s|$)"
 
@@ -86,6 +87,27 @@ def _crop_visual_features(
         "is_rubric": bool(rubric_ratio >= 0.28 and int(np.sum(rub)) >= 12),
         "stroke_density": round(stroke_density, 3),
     }
+
+
+def _foreground_row_fraction(
+    image: Image.Image | None,
+    bbox: tuple[int, int, int, int],
+) -> float:
+    """Fraction of rows inside ``bbox`` that contain ink or rubric strokes (1.0 without an image)."""
+    if image is None:
+        return 1.0
+    w, h = image.size
+    x0 = max(0, min(w - 1, bbox[0]))
+    y0 = max(0, min(h - 1, bbox[1]))
+    x1 = max(x0 + 1, min(w, bbox[2]))
+    y1 = max(y0 + 1, min(h, bbox[3]))
+    arr = np.asarray(image.crop((x0, y0, x1, y1)).convert("RGB"), dtype=np.uint8)
+    lum = 0.299 * arr[:, :, 0] + 0.587 * arr[:, :, 1] + 0.114 * arr[:, :, 2]
+    paper = float(np.percentile(lum, 86.0))
+    ink = (paper - lum) >= max(18.0, 0.22 * max(40.0, paper - float(np.percentile(lum, 5.0))))
+    fg = ink | is_rubric_mask(arr)
+    min_px = max(1, int(round(0.03 * fg.shape[1])))
+    return float(np.mean(np.sum(fg, axis=1) >= min_px))
 
 
 def detect_and_bind_drop_capitals(
@@ -211,6 +233,16 @@ def detect_and_bind_drop_capitals(
         base_x0 = int(round(float(np.percentile(all_x0, 20.0))))
         min_indent = max(int(round(1.10 * med_h)), 22)
 
+        # Dictionary-style hanging indents (many indented lines outside the paragraph-opening
+        # run) are not initial notches. The leading run itself is what a real initial produces,
+        # so it is not counted towards the 40 % limit.
+        indented_flags = [(x0 - base_x0) >= min_indent for x0 in all_x0]
+        leading_run = 0
+        while leading_run < len(indented_flags) and indented_flags[leading_run]:
+            leading_run += 1
+        if (sum(indented_flags) - leading_run) >= 0.40 * len(entries):
+            continue
+
         idx = 0
         while idx < len(entries):
             run_end = idx
@@ -221,15 +253,28 @@ def detect_and_bind_drop_capitals(
             has_unindented_below = run_end < len(entries)
             if 2 <= run_len <= 6 and has_unindented_below:
                 sub = entries[idx:run_end]
+                # A real initial opens its paragraph (or follows a clear vertical gap).
+                gap_above = float("inf") if idx == 0 else float(sub[0][1][1] - entries[idx - 1][1][3])
+                x0s = [lbb[0] for _ln, lbb in sub]
+                aligned_edge = (max(x0s) - min(x0s)) <= 0.6 * med_h
                 nx0 = max(0, base_x0 - 4)
                 nx1 = min(lbb[0] for _ln, lbb in sub) - 2
                 ny0 = min(lbb[1] for _ln, lbb in sub)
                 ny1 = max(lbb[3] for _ln, lbb in sub)
-                if nx1 > nx0 + 12 and ny1 > ny0 + 16:
+                if (
+                    (idx == 0 or gap_above >= 1.55 * med_h)
+                    and aligned_edge
+                    and nx1 > nx0 + 12
+                    and ny1 > ny0 + 16
+                ):
                     notch_box = (nx0, ny0, nx1, ny1)
                     if not _overlaps_claimed(notch_box):
                         vis = _crop_visual_features(image, notch_box)
-                        if image is None or vis["ink_ratio"] >= 0.045 or vis["is_rubric"]:
+                        visual_ok = image is None or (
+                            (vis["ink_ratio"] >= 0.08 or vis["is_rubric"])
+                            and _foreground_row_fraction(image, notch_box) >= 0.50
+                        )
+                        if visual_ok:
                             host_ln = sub[0][0]
                             host_txt = unicodedata.normalize("NFC", host_ln.text or "").strip()
                             bindings.append(
@@ -328,6 +373,10 @@ def detect_vyaz_headings(
         if not (1.5 <= aspect <= 22.0) or w_frac < 0.20:
             return
         vis = _crop_visual_features(image, bbox)
+        # An ordinary black double/merged body line is not a vyaz heading: inside body regions
+        # a vyaz band must be visibly rubricated (cinnabar).
+        if region_type in {"paragraph", "other"} and not vis["is_rubric"]:
+            return
         score = 0.0
         if region_type in {"heading", "ornament"}:
             score += 0.30
@@ -335,7 +384,9 @@ def detect_vyaz_headings(
             score += 0.25
         if vis["is_rubric"]:
             score += 0.25
-        if vis["stroke_density"] >= 0.012 or (image is None and h_ratio >= 1.75):
+        # ``stroke_density`` is horizontal ink crossings per row normalized by line aspect: about
+        # 2.5-5 for real text lines, <1 for blank or ornament-only crops.
+        if vis["stroke_density"] >= _VYAZ_MIN_STROKE_DENSITY or (image is None and h_ratio >= 1.75):
             score += 0.20
         score = min(1.0, score)
         if score < 0.45:
@@ -542,12 +593,13 @@ def detect_and_align_parallel_columns(page: Page) -> dict[str, Any]:
     all_tagged.sort(key=lambda it: (0.5 * (it[3][1] + it[3][3]), it[0]))
 
     row_bands: list[dict[str, Any]] = []
+    max_band_h = 2.2 * med_h
     for c_idx, rid, ln, bb, anchor in all_tagged:
         cy = 0.5 * float(bb[1] + bb[3])
         placed = False
         if anchor is not None:
             for band in reversed(row_bands):
-                if abs(band["y_mid"] - cy) <= 2.4 * med_h and band["anchors"].get(c_idx) is None:
+                if abs(band["y_anchor"] - cy) <= 2.4 * med_h and band["anchors"].get(c_idx) is None:
                     if anchor in band["anchors"].values():
                         band["items"][c_idx].append((rid, ln, bb))
                         band["y_top"] = min(band["y_top"], bb[1])
@@ -557,12 +609,20 @@ def detect_and_align_parallel_columns(page: Page) -> dict[str, Any]:
                         break
         if not placed and row_bands:
             prev = row_bands[-1]
-            # Merge into active parallel band if overlapping vertically or closely aligned
-            if abs(cy - prev["y_mid"]) <= 0.72 * med_h or min(bb[3], prev["y_bot"]) >= max(bb[1], prev["y_top"]):
+            # Merge into the active band only when it sits on the band's fixed anchor line (or
+            # overlaps its anchor box substantially) and the band stays at most ~2 lines tall;
+            # merely touching boxes must not chain consecutive rows into one band.
+            a_top, a_bot = prev["anchor_box"]
+            ov = max(0, min(bb[3], a_bot) - max(bb[1], a_top))
+            min_h = max(1.0, float(min(bb[3] - bb[1], a_bot - a_top)))
+            near_anchor = abs(cy - prev["y_anchor"]) <= 0.72 * med_h or ov >= 0.5 * min_h
+            new_h = max(prev["y_bot"], bb[3]) - min(prev["y_top"], bb[1])
+            col_busy = bool(prev["items"][c_idx])
+            same_line = abs(cy - prev["y_anchor"]) <= 0.45 * med_h
+            if near_anchor and new_h <= max_band_h and (not col_busy or same_line):
                 prev["items"][c_idx].append((rid, ln, bb))
                 prev["y_top"] = min(prev["y_top"], bb[1])
                 prev["y_bot"] = max(prev["y_bot"], bb[3])
-                prev["y_mid"] = 0.5 * float(prev["y_top"] + prev["y_bot"])
                 if anchor is not None:
                     prev["anchors"][c_idx] = anchor
                 placed = True
@@ -571,7 +631,8 @@ def detect_and_align_parallel_columns(page: Page) -> dict[str, Any]:
                 {
                     "y_top": bb[1],
                     "y_bot": bb[3],
-                    "y_mid": cy,
+                    "y_anchor": cy,
+                    "anchor_box": (bb[1], bb[3]),
                     "items": [[] for _ in range(len(non_empty_cols))],
                     "anchors": ({c_idx: anchor} if anchor is not None else {}),
                 }
@@ -587,11 +648,9 @@ def detect_and_align_parallel_columns(page: Page) -> dict[str, Any]:
         if len(b["anchors"]) >= 2 and len(set(b["anchors"].values())) < len(b["anchors"])
     )
 
-    is_parallel = bool(
-        script_divergent
-        or anchor_matches >= 1
-        or (len(non_empty_cols) >= 2 and sync_ratio >= 0.65 and aligned_pairs >= 3)
-    )
+    # Plain two-column running text also has well-synchronized rows, so row sync alone is not
+    # evidence of parallel (bilingual/commentary) columns.
+    is_parallel = bool(script_divergent or anchor_matches >= 2)
     mode = "parallel" if is_parallel else "flowing"
 
     aligned_rows: list[dict[str, Any]] = []

@@ -1150,15 +1150,22 @@ def _is_degenerate_poly(pts: Sequence[Point]) -> bool:
 def remap_page_geometry(
     page: Page,
     transform: PageGeometryTransform,
+    *,
+    inverse: bool = False,
 ) -> Page:
-    """Return a copy of ``page`` with all region and line coordinates remapped by ``transform``."""
+    """Return a copy of ``page`` with all region and line coordinates remapped by ``transform``.
+
+    With ``inverse=True`` the coordinates are mapped from the rectified folio back into the
+    archival scan space (page size becomes ``orig_w`` x ``orig_h``).
+    """
+    map_pts = transform.map_points_inverse if inverse else transform.map_points_forward
     new_regions: list[TextRegion] = []
     for reg in page.regions:
         new_lines: list[TextLine] = []
         for ln in reg.lines:
-            new_bl = transform.map_points_forward(ln.baseline) if ln.baseline else []
-            new_poly = transform.map_points_forward(ln.polygon) if ln.polygon else []
-            new_raw = transform.map_points_forward(ln.raw_polygon) if ln.raw_polygon else None
+            new_bl = map_pts(ln.baseline) if ln.baseline else []
+            new_poly = map_pts(ln.polygon) if ln.polygon else []
+            new_raw = map_pts(ln.raw_polygon) if ln.raw_polygon else None
             new_lines.append(
                 ln.model_copy(
                     update={
@@ -1168,7 +1175,7 @@ def remap_page_geometry(
                     }
                 )
             )
-        new_reg_poly = transform.map_points_forward(reg.polygon) if reg.polygon else []
+        new_reg_poly = map_pts(reg.polygon) if reg.polygon else []
         if not new_reg_poly or _is_degenerate_poly(new_reg_poly):
             pts = [pt for ln in new_lines for pt in (ln.polygon or ln.baseline)]
             if pts:
@@ -1191,8 +1198,8 @@ def remap_page_geometry(
 
     return page.model_copy(
         update={
-            "width": transform.out_w,
-            "height": transform.out_h,
+            "width": transform.orig_w if inverse else transform.out_w,
+            "height": transform.orig_h if inverse else transform.out_h,
             "regions": new_regions,
         }
     )

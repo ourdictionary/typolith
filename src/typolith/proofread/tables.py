@@ -513,6 +513,30 @@ def format_table_csv(table: dict[str, Any]) -> str:
     return buf.getvalue()
 
 
+def _has_grid_rules(preview: dict[str, Any]) -> bool:
+    grid = preview.get("visual_grid") or {}
+    return bool(grid.get("v_rules")) or len(grid.get("h_rules") or []) >= 3
+
+
+def _looks_like_flowing_columns(preview: dict[str, Any], page: Page) -> bool:
+    """True when reconstructed 'cells' read like prose (many words per cell / very wide columns)."""
+    counts: list[int] = []
+    for row in preview.get("rows") or []:
+        for cell in row.get("cells") or []:
+            txt = str(cell.get("text") or "").strip()
+            if txt:
+                counts.append(len(txt.split()))
+    if not counts:
+        return False
+    med_words = float(statistics.median(counts))
+    if med_words >= 3.5:
+        return True
+    page_w = float(max(1, page.width))
+    bounds = preview.get("column_bounds") or []
+    wide = bool(bounds) and all((int(b[1]) - int(b[0])) >= 0.34 * page_w for b in bounds)
+    return wide and med_words >= 2.5
+
+
 def detect_implicit_tables(
     page: Page,
     *,
@@ -584,6 +608,10 @@ def detect_implicit_tables(
         if preview["cols_count"] < 2 or preview["rows_count"] < 3:
             continue
         rids = sorted({reg_by_line[ln.id] for ln in flat_lines if ln.id in reg_by_line})
+        if len(rids) >= 2 and not _has_grid_rules(preview) and _looks_like_flowing_columns(preview, page):
+            # Two separate text regions side by side without ruling lines are ordinary
+            # two-column running text, not a table.
+            continue
         xs = [b[0] for row in block for _ln, b in row] + [b[2] for row in block for _ln, b in row]
         ys = [b[1] for row in block for _ln, b in row] + [b[3] for row in block for _ln, b in row]
         out.append(
