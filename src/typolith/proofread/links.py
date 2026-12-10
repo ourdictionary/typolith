@@ -27,6 +27,98 @@ _FOOTNOTE_START_RE = re.compile(
     re.IGNORECASE,
 )
 
+_MARG_CALLOUT_START_RE = re.compile(
+    r"^\s*(?:(\*{1,3}|[†‡])|\[(\d{1,3})\]|(\d{1,2})[.)]|([а-яёіѣѳѵ]\u0483?[.)])|([⁰¹²³⁴⁵⁶⁷⁸⁹]+))(?:\s+|$)",
+    re.IGNORECASE,
+)
+
+_BIBLICAL_REF_RE = re.compile(
+    r"(?:^|\s)(?:М[ѳф]\.?|Мк\.?|Лк\.?|І[оѡ]ан\.?|Ін\.?|Пс\.?|Быт\.?|Исх\.?|Лев\.?|Числ?\.?|Втор\.?|Іис\.?|Суд\.?|Ру[ѳф]\.?|Цар\.?|И[оѡ]в\.?|Притч\.?|Еккл\.?|Пѣсн\.?|Ис\.?|Іер\.?|Іез\.?|Дан\.?|Ос\.?|Іоил\.?|Ам\.?|Авд\.?|Іон\.?|Мих\.?|Наум\.?|Авв\.?|Соф\.?|Агг\.?|Зах\.?|Мал\.?|Дѣян\.?|Рим\.?|Кор\.?|Гал\.?|Еф\.?|Фил\.?|Кол\.?|Сол\.?|Тим\.?|Тит\.?|Филм\.?|Евр\.?|Іак\.?|Петр\.?|Іуд\.?|Апок\.?|зач\.?|гл\.?|ст\.?)(?:\s|$|[,.:;])",
+    re.IGNORECASE,
+)
+
+_FOLIO_MARK_RE = re.compile(
+    r"^\s*(?:л\.?\s*\d+|лист[ъ]?\s*\d+|тет(?:р)?\.?\s*\d+|\d+\s*(?:об\.?|ob\.?|r|v)|[а-я]\u0483\s*(?:об\.?)?)\s*$",
+    re.IGNORECASE,
+)
+
+
+def _extract_marg_start_marker(line: TextLine) -> tuple[str, str] | None:
+    text = unicodedata.normalize("NFC", line.text or "")
+    if not text.strip():
+        return None
+    m = _MARG_CALLOUT_START_RE.match(text)
+    if not m:
+        return None
+    raw = next(g for g in m.groups() if g is not None)
+    norm = _normalize_marker(raw.replace("\u0483", ""))
+    return (raw, norm) if norm else None
+
+
+def _has_rubric_span(line: TextLine) -> bool:
+    return any(sp.kind == "rubric" for sp in line.styles)
+
+
+def _classify_marginalia_kind(
+    lines: list[TextLine],
+    text: str,
+    marker: str | None,
+) -> str:
+    if _BIBLICAL_REF_RE.search(text):
+        return "biblical_ref"
+    if _FOLIO_MARK_RE.match(text.strip()):
+        return "folio_mark"
+    if lines and all(_has_rubric_span(ln) for ln in lines):
+        return "liturgical_rubric"
+    if marker:
+        return "callout_gloss"
+    if any(_has_rubric_span(ln) for ln in lines):
+        return "liturgical_rubric"
+    return "gloss"
+
+
+def _split_marginalia_clusters(sorted_lines: list[TextLine]) -> list[list[TextLine]]:
+    """Split stacked marginalia notes inside a single column region into distinct notes."""
+    if len(sorted_lines) <= 1:
+        return [sorted_lines] if sorted_lines else []
+
+    heights: list[float] = []
+    bboxes: list[tuple[int, int, int, int] | None] = []
+    for ln in sorted_lines:
+        bb = _line_bbox(ln)
+        bboxes.append(bb)
+        if bb is not None:
+            heights.append(float(max(1, bb[3] - bb[1])))
+    heights_sorted = sorted(heights)
+    med_h = heights_sorted[len(heights_sorted) // 2] if heights_sorted else 24.0
+    gap_thresh = max(18.0, 1.35 * med_h)
+
+    clusters: list[list[TextLine]] = [[sorted_lines[0]]]
+    prev_bb = bboxes[0]
+    prev_rubric = _has_rubric_span(sorted_lines[0])
+    for idx in range(1, len(sorted_lines)):
+        ln = sorted_lines[idx]
+        bb = bboxes[idx]
+        cur_rubric = _has_rubric_span(ln)
+        has_marker = _extract_marg_start_marker(ln) is not None
+        new_biblical = bool(_BIBLICAL_REF_RE.match(unicodedata.normalize("NFC", ln.text or "").strip()))
+
+        large_gap = False
+        if bb is not None and prev_bb is not None:
+            v_gap = float(bb[1] - prev_bb[3])
+            if v_gap > gap_thresh:
+                large_gap = True
+
+        rubric_transition = cur_rubric and not prev_rubric
+        if large_gap or has_marker or new_biblical or rubric_transition:
+            clusters.append([ln])
+        else:
+            clusters[-1].append(ln)
+        if bb is not None:
+            prev_bb = bb
+        prev_rubric = cur_rubric
+    return clusters
+
 
 def _normalize_marker(raw: str) -> str:
     txt = unicodedata.normalize("NFC", raw or "").strip()
@@ -356,8 +448,8 @@ def link_page_notes(page: Page) -> dict[str, Any]:
         co for idx, co in enumerate(all_callouts) if idx not in used_callout_idx
     ]
 
-    # Marginalia anchoring by vertical Y-alignment against nearest paragraph / heading line
-    body_line_targets: list[tuple[str, TextLine, float, float, float]] = []
+    # Marginalia anchoring by explicit marker + column-aware vertical Y-alignment
+    body_line_targets: list[tuple[str, TextLine, float, float, float, float]] = []
     for reg in sorted(page.regions, key=lambda r: r.reading_order):
         if reg.region_type not in _ANCHOR_REGION_TYPES:
             continue
@@ -366,7 +458,7 @@ def link_page_notes(page: Page) -> dict[str, Any]:
             if bbox is None:
                 continue
             body_line_targets.append(
-                (reg.id, ln, float(bbox[1]), float(bbox[3]), 0.5 * (bbox[1] + bbox[3]))
+                (reg.id, ln, float(bbox[1]), float(bbox[3]), 0.5 * (bbox[1] + bbox[3]), 0.5 * (bbox[0] + bbox[2]))
             )
 
     if not body_line_targets:
@@ -379,8 +471,16 @@ def link_page_notes(page: Page) -> dict[str, Any]:
                 if bbox is None:
                     continue
                 body_line_targets.append(
-                    (reg.id, ln, float(bbox[1]), float(bbox[3]), 0.5 * (bbox[1] + bbox[3]))
+                    (reg.id, ln, float(bbox[1]), float(bbox[3]), 0.5 * (bbox[1] + bbox[3]), 0.5 * (bbox[0] + bbox[2]))
                 )
+
+    if body_line_targets:
+        xs_body = sorted(item[5] for item in body_line_targets)
+        body_mid_x = 0.5 * (xs_body[0] + xs_body[-1])
+        has_two_cols = (xs_body[-1] - xs_body[0]) >= 0.25 * float(page.width or 1000)
+    else:
+        body_mid_x = 0.5 * float(page.width or 1000)
+        has_two_cols = False
 
     page_mid_x = 0.5 * float(page.width or 1000)
     marg_regions = sorted(
@@ -390,65 +490,129 @@ def link_page_notes(page: Page) -> dict[str, Any]:
     marginalia_out: list[dict[str, Any]] = []
     for reg in marg_regions:
         sorted_lines = sorted(reg.lines, key=lambda item: item.reading_order)
-        non_empty = [ln for ln in sorted_lines if (ln.text or "").strip()]
-        if not non_empty and not sorted_lines:
+        if not sorted_lines:
             continue
-        text = " ".join(ln.text.strip() for ln in non_empty if ln.text.strip())
-        first_line_id = (non_empty[0] if non_empty else sorted_lines[0]).id
-        rbbox = _region_bbox(reg)
-        if rbbox is not None:
-            mx = 0.5 * (rbbox[0] + rbbox[2])
-            side = "left" if mx < page_mid_x else "right"
-            m_y0, m_y1 = float(rbbox[1]), float(rbbox[3])
-            m_mid_y = 0.5 * (m_y0 + m_y1)
-        else:
-            side = "left"
-            m_y0 = m_y1 = m_mid_y = 0.0
+        clusters = _split_marginalia_clusters(sorted_lines)
+        for c_idx, cluster_lines in enumerate(clusters):
+            non_empty = [ln for ln in cluster_lines if (ln.text or "").strip()]
+            if not non_empty and not cluster_lines:
+                continue
+            text = " ".join(ln.text.strip() for ln in non_empty if ln.text.strip())
+            first_line = non_empty[0] if non_empty else cluster_lines[0]
+            first_line_id = first_line.id
 
-        best_target: tuple[str, TextLine, float, float, float] | None = None
-        if body_line_targets:
-            if rbbox is not None:
-                best_target = min(
-                    body_line_targets,
-                    key=lambda item: (
-                        0.0 if min(m_y1, item[3]) >= max(m_y0, item[2]) else min(abs(m_y0 - item[3]), abs(item[2] - m_y1)),
-                        abs(item[4] - m_mid_y),
-                    ),
+            c_pts = [pt for ln in cluster_lines for pt in (ln.polygon or ln.baseline or [])]
+            if c_pts:
+                c_xs = [p[0] for p in c_pts]
+                c_ys = [p[1] for p in c_pts]
+                mx = 0.5 * (min(c_xs) + max(c_xs))
+                side = "left" if mx < page_mid_x else "right"
+                m_y0, m_y1 = float(min(c_ys)), float(max(c_ys))
+                m_mid_y = 0.5 * (m_y0 + m_y1)
+                has_coords = True
+            else:
+                rbbox = _region_bbox(reg)
+                if rbbox is not None:
+                    mx = 0.5 * (rbbox[0] + rbbox[2])
+                    side = "left" if mx < page_mid_x else "right"
+                    m_y0, m_y1 = float(rbbox[1]), float(rbbox[3])
+                    m_mid_y = 0.5 * (m_y0 + m_y1)
+                    has_coords = True
+                else:
+                    side = "left"
+                    m_y0 = m_y1 = m_mid_y = 0.0
+                    has_coords = False
+
+            lead_marker_pair = _extract_marg_start_marker(first_line)
+            lead_marker = lead_marker_pair[1] if lead_marker_pair else None
+            note_kind = _classify_marginalia_kind(cluster_lines, text, lead_marker)
+
+            best_target: tuple[str, TextLine, float, float, float, float] | None = None
+            match_kind = "unmatched"
+            if body_line_targets:
+                # 1. Explicit callout symbol matching near the note's vertical zone
+                if lead_marker is not None:
+                    marker_cands = [
+                        co for co in unmatched_callouts if co["marker"] == lead_marker
+                    ]
+                    if marker_cands:
+                        # Map back to target item
+                        target_by_id = {item[1].id: item for item in body_line_targets}
+                        best_co = min(
+                            marker_cands,
+                            key=lambda co: abs(target_by_id[co["line_id"]][4] - m_mid_y)
+                            if co["line_id"] in target_by_id
+                            else 1e9,
+                        )
+                        if best_co["line_id"] in target_by_id:
+                            best_target = target_by_id[best_co["line_id"]]
+                            match_kind = "marker"
+
+                # 2. Column-aware vertical Y alignment
+                if best_target is None:
+                    if has_coords:
+                        same_col = (
+                            [
+                                item
+                                for item in body_line_targets
+                                if (item[5] <= body_mid_x if side == "left" else item[5] >= body_mid_x)
+                            ]
+                            if has_two_cols
+                            else body_line_targets
+                        )
+                        pool = same_col or body_line_targets
+                        best_target = min(
+                            pool,
+                            key=lambda item: (
+                                0.0
+                                if min(m_y1, item[3]) >= max(m_y0, item[2])
+                                else min(abs(m_y0 - item[3]), abs(item[2] - m_y1)),
+                                abs(item[4] - m_mid_y),
+                            ),
+                        )
+                    else:
+                        best_target = body_line_targets[0]
+                    match_kind = "vertical_column" if has_two_cols else "vertical"
+
+            if best_target is not None:
+                anc_reg_id, anc_ln, _, _, _, _ = best_target
+                anc_text = unicodedata.normalize("NFC", anc_ln.text or "").strip()
+                excerpt = anc_text[:58].rstrip() + ("…" if len(anc_text) > 58 else "")
+                marginalia_out.append(
+                    {
+                        "marginalia_region_id": reg.id,
+                        "cluster_index": c_idx,
+                        "marginalia_line_id": first_line_id,
+                        "marginalia_line_ids": [ln.id for ln in cluster_lines],
+                        "side": side,
+                        "text": text,
+                        "note_kind": note_kind,
+                        "marker": lead_marker,
+                        "matched": True,
+                        "match_kind": match_kind,
+                        "anchor_region_id": anc_reg_id,
+                        "anchor_line_id": anc_ln.id,
+                        "anchor_excerpt": excerpt,
+                    }
                 )
             else:
-                best_target = body_line_targets[0]
-
-        if best_target is not None:
-            anc_reg_id, anc_ln, _, _, _ = best_target
-            anc_text = unicodedata.normalize("NFC", anc_ln.text or "").strip()
-            excerpt = anc_text[:58].rstrip() + ("…" if len(anc_text) > 58 else "")
-            marginalia_out.append(
-                {
-                    "marginalia_region_id": reg.id,
-                    "marginalia_line_id": first_line_id,
-                    "marginalia_line_ids": [ln.id for ln in sorted_lines],
-                    "side": side,
-                    "text": text,
-                    "matched": True,
-                    "anchor_region_id": anc_reg_id,
-                    "anchor_line_id": anc_ln.id,
-                    "anchor_excerpt": excerpt,
-                }
-            )
-        else:
-            marginalia_out.append(
-                {
-                    "marginalia_region_id": reg.id,
-                    "marginalia_line_id": first_line_id,
-                    "marginalia_line_ids": [ln.id for ln in sorted_lines],
-                    "side": side,
-                    "text": text,
-                    "matched": False,
-                    "anchor_region_id": None,
-                    "anchor_line_id": None,
-                    "anchor_excerpt": None,
-                }
-            )
+                marginalia_out.append(
+                    {
+                        "marginalia_region_id": reg.id,
+                        "cluster_index": c_idx,
+                        "marginalia_line_id": first_line_id,
+                        "marginalia_line_ids": [ln.id for ln in cluster_lines],
+                        "side": side,
+                        "text": text,
+                        "note_kind": note_kind,
+                        "marker": lead_marker,
+                        "matched": False,
+                        "match_kind": "unmatched",
+                        "anchor_region_id": None,
+                        "anchor_line_id": None,
+                        "anchor_excerpt": None,
+                    }
+                )
 
     matched_fn_count = sum(1 for item in footnotes_out if item["matched"])
     unmatched_fn_count = sum(1 for item in footnotes_out if not item["matched"])

@@ -2,9 +2,14 @@
 
 from __future__ import annotations
 
+import csv
+import io
 import statistics
 import unicodedata
 from typing import TYPE_CHECKING, Any
+
+import numpy as np
+from PIL import Image
 
 from typolith.ir.models import Page, TextLine, TextRegion
 
@@ -138,6 +143,78 @@ def _detect_column_tracks(
     return merged
 
 
+def _detect_visual_grid_lines(
+    image: Image.Image,
+    bbox: tuple[int, int, int, int],
+) -> tuple[list[int], list[int]]:
+    """Detect continuous horizontal and vertical table ruling lines inside ``bbox``."""
+    w, h = image.size
+    x0 = max(0, min(w - 1, int(bbox[0])))
+    y0 = max(0, min(h - 1, int(bbox[1])))
+    x1 = max(x0 + 1, min(w, int(bbox[2])))
+    y1 = max(y0 + 1, min(h, int(bbox[3])))
+    cw = x1 - x0
+    ch = y1 - y0
+    if cw < 24 or ch < 24:
+        return [], []
+
+    crop = image.crop((x0, y0, x1, y1)).convert("RGB")
+    arr = np.asarray(crop, dtype=np.float32)
+    lum = 0.299 * arr[:, :, 0] + 0.587 * arr[:, :, 1] + 0.114 * arr[:, :, 2]
+    paper_l = float(np.percentile(lum, 86.0))
+    # Include cinnabar red grid lines via max channel absorption below paper
+    ink = np.maximum(0.0, paper_l - np.min(arr, axis=2))
+    ink_p98 = float(np.percentile(ink, 98.0))
+    if ink_p98 < 22.0:
+        return [], []
+    ink_mask = ink >= max(18.0, 0.30 * ink_p98)
+
+    col_frac = np.mean(ink_mask, axis=0)
+    row_frac = np.mean(ink_mask, axis=1)
+
+    def _collapse_peaks(flags: np.ndarray, origin: int, min_gap: int) -> list[int]:
+        idxs = np.flatnonzero(flags)
+        if idxs.size == 0:
+            return []
+        groups: list[list[int]] = [[int(idxs[0])]]
+        for p in idxs[1:].tolist():
+            if p - groups[-1][-1] <= 3:
+                groups[-1].append(p)
+            else:
+                groups.append([p])
+        centers: list[int] = []
+        for g in groups:
+            c = origin + int(round(0.5 * (g[0] + g[-1])))
+            if not centers or (c - centers[-1]) >= min_gap:
+                centers.append(c)
+        return centers
+
+    v_rules = _collapse_peaks(col_frac >= 0.52, x0, min_gap=12)
+    h_rules = _collapse_peaks(row_frac >= 0.52, y0, min_gap=10)
+    return v_rules, h_rules
+
+
+def _refine_tracks_with_vertical_rules(
+    tracks: list[tuple[int, int]],
+    v_rules: list[int],
+    tbl_x0: int,
+    tbl_x1: int,
+) -> list[tuple[int, int]]:
+    """Use interior vertical grid lines to split merged tracks or keep empty ruled columns."""
+    interior_rules = [vx for vx in v_rules if tbl_x0 + 10 < vx < tbl_x1 - 10]
+    if not interior_rules:
+        return tracks
+    boundaries = [tbl_x0] + interior_rules + [tbl_x1]
+    rule_tracks = [
+        (int(boundaries[i]), int(boundaries[i + 1]))
+        for i in range(len(boundaries) - 1)
+        if boundaries[i + 1] - boundaries[i] >= 12
+    ]
+    if len(rule_tracks) >= max(2, len(tracks)):
+        return rule_tracks
+    return tracks
+
+
 def _split_tab_row(
     row: list[tuple[TextLine, tuple[int, int, int, int, float, float, float]]],
     num_cols: int,
@@ -162,6 +239,7 @@ def reconstruct_table_region(
     region: TextRegion,
     *,
     page_id: str | None = None,
+    image: Image.Image | None = None,
 ) -> dict[str, Any]:
     """Cluster segmented lines inside a table TextRegion into a rectangular row/column grid."""
     entries = [
@@ -176,13 +254,23 @@ def reconstruct_table_region(
             "rows_count": 0,
             "cols_count": 0,
             "column_bounds": [],
+            "visual_grid": {"v_rules": [], "h_rules": []},
             "rows": [],
         }
 
     tbl_x0 = min(box[0] for _, box in entries)
     tbl_x1 = max(box[2] for _, box in entries)
+    tbl_y0 = min(box[1] for _, box in entries)
+    tbl_y1 = max(box[3] for _, box in entries)
+    v_rules: list[int] = []
+    h_rules: list[int] = []
+    if image is not None:
+        v_rules, h_rules = _detect_visual_grid_lines(image, (tbl_x0, tbl_y0, tbl_x1, tbl_y1))
+
     clustered_rows = _cluster_rows(entries)
     tracks = _detect_column_tracks(clustered_rows, tbl_x0, tbl_x1)
+    if v_rules:
+        tracks = _refine_tracks_with_vertical_rules(tracks, v_rules, tbl_x0, tbl_x1)
 
     rows_out: list[dict[str, Any]] = []
     # Tab-delimited fallback when visual geometry forms only one track
@@ -195,6 +283,8 @@ def reconstruct_table_region(
         num_cols = max(1, max_tab_cols)
         for r_idx, row in enumerate(clustered_rows):
             cells = _split_tab_row(row, num_cols)
+            for c in cells:
+                c["rowspan"] = 1
             rows_out.append(
                 {
                     "row_index": r_idx,
@@ -208,6 +298,7 @@ def reconstruct_table_region(
             "rows_count": len(rows_out),
             "cols_count": num_cols,
             "column_bounds": [[int(tbl_x0), int(tbl_x1)]],
+            "visual_grid": {"v_rules": v_rules, "h_rules": h_rules},
             "rows": rows_out,
         }
 
@@ -215,10 +306,16 @@ def reconstruct_table_region(
     track_widths = [max(1, tx1 - tx0) for tx0, tx1 in tracks]
     track_centers = [0.5 * (tx0 + tx1) for tx0, tx1 in tracks]
 
+    row_y_ranges = [
+        (min(item[1][1] for item in row), max(item[1][3] for item in row))
+        for row in clustered_rows
+    ]
+    cell_y1_map: dict[tuple[int, int], int] = {}
+
     for r_idx, row in enumerate(clustered_rows):
-        placed: list[tuple[int, int, str, list[str]]] = []
+        placed: list[tuple[int, int, str, list[str], int]] = []
         for ln, box in row:
-            x0, _y0, x1, _y1, cx, _cy, _h = box
+            x0, _y0, x1, ly1, cx, _cy, _h = box
             matched_tracks = [
                 t_idx
                 for t_idx, (tx0, tx1) in enumerate(tracks)
@@ -231,23 +328,25 @@ def reconstruct_table_region(
             c_end = max(matched_tracks)
             c_span = c_end - c_start + 1
             txt = unicodedata.normalize("NFC", ln.text).strip()
-            placed.append((c_start, c_span, txt, [ln.id]))
+            placed.append((c_start, c_span, txt, [ln.id], ly1))
 
         # Merge duplicate (col_start, colspan) fragments in order and prevent overlaps
-        merged_slots: dict[tuple[int, int], tuple[list[str], list[str]]] = {}
+        merged_slots: dict[tuple[int, int], tuple[list[str], list[str], int]] = {}
         order_keys: list[tuple[int, int]] = []
-        for c_start, c_span, txt, lids in placed:
+        for c_start, c_span, txt, lids, ly1 in placed:
             key = (c_start, c_span)
             if key not in merged_slots:
-                merged_slots[key] = ([txt], list(lids))
+                merged_slots[key] = ([txt], list(lids), ly1)
                 order_keys.append(key)
             else:
-                merged_slots[key][0].append(txt)
-                merged_slots[key][1].extend(lids)
+                prev_txts, prev_lids, prev_y1 = merged_slots[key]
+                prev_txts.append(txt)
+                prev_lids.extend(lids)
+                merged_slots[key] = (prev_txts, prev_lids, max(prev_y1, ly1))
 
         ordered_cells = sorted(
             [
-                (k[0], k[1], " ".join(v[0]), v[1])
+                (k[0], k[1], " ".join(v[0]), v[1], v[2])
                 for k, v in ((k, merged_slots[k]) for k in order_keys)
             ],
             key=lambda item: (item[0], -item[1]),
@@ -255,7 +354,7 @@ def reconstruct_table_region(
 
         row_cells: list[dict[str, Any]] = []
         cursor = 0
-        for idx_c, (c_start, c_span, txt, lids) in enumerate(ordered_cells):
+        for idx_c, (c_start, c_span, txt, lids, ly1) in enumerate(ordered_cells):
             eff_start = max(cursor, c_start)
             if eff_start >= num_cols:
                 # Append to previous non-empty cell if geometry overflowed
@@ -264,10 +363,10 @@ def reconstruct_table_region(
                     row_cells[-1]["line_ids"].extend(lids)
                 continue
             while cursor < eff_start:
-                row_cells.append({"col": cursor, "colspan": 1, "text": "", "line_ids": []})
+                row_cells.append({"col": cursor, "colspan": 1, "rowspan": 1, "text": "", "line_ids": []})
                 cursor += 1
             next_start = num_cols
-            for nxt_start, _ns, _nt, _nl in ordered_cells[idx_c + 1 :]:
+            for nxt_start, _ns, _nt, _nl, _ny1 in ordered_cells[idx_c + 1 :]:
                 if nxt_start > eff_start:
                     next_start = min(next_start, nxt_start)
             eff_span = max(1, min(c_span, next_start - eff_start, num_cols - eff_start))
@@ -275,14 +374,16 @@ def reconstruct_table_region(
                 {
                     "col": eff_start,
                     "colspan": eff_span,
+                    "rowspan": 1,
                     "text": txt,
                     "line_ids": lids,
                 }
             )
+            cell_y1_map[(r_idx, eff_start)] = ly1
             cursor = eff_start + eff_span
 
         while cursor < num_cols:
-            row_cells.append({"col": cursor, "colspan": 1, "text": "", "line_ids": []})
+            row_cells.append({"col": cursor, "colspan": 1, "rowspan": 1, "text": "", "line_ids": []})
             cursor += 1
 
         non_empty = [c for c in row_cells if c["text"]]
@@ -296,12 +397,37 @@ def reconstruct_table_region(
             }
         )
 
+    # Detect vertical rowspans when a non-empty cell physically reaches into subsequent empty rows
+    for r_idx, row_dict in enumerate(rows_out):
+        for cell in row_dict["cells"]:
+            if not cell["text"] or cell.get("covered_by_rowspan"):
+                continue
+            col = int(cell["col"])
+            c_y1 = cell_y1_map.get((r_idx, col))
+            if c_y1 is None:
+                continue
+            span_rows = 1
+            nxt = r_idx + 1
+            while nxt < len(rows_out):
+                ny0, ny1 = row_y_ranges[nxt]
+                n_h = max(1, ny1 - ny0)
+                if c_y1 < ny0 + int(round(0.60 * n_h)):
+                    break
+                target_cells = [c for c in rows_out[nxt]["cells"] if int(c["col"]) == col]
+                if not target_cells or target_cells[0]["text"] or target_cells[0].get("colspan", 1) != cell["colspan"]:
+                    break
+                target_cells[0]["covered_by_rowspan"] = True
+                span_rows += 1
+                nxt += 1
+            cell["rowspan"] = span_rows
+
     return {
         "page_id": page_id,
         "region_id": region.id,
         "rows_count": len(rows_out),
         "cols_count": num_cols,
         "column_bounds": [[int(x0), int(x1)] for x0, x1 in tracks],
+        "visual_grid": {"v_rules": v_rules, "h_rules": h_rules},
         "rows": rows_out,
     }
 
@@ -337,10 +463,123 @@ def format_table_markdown(table: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
-def extract_page_tables(page: Page) -> dict[str, Any]:
+def format_table_csv(table: dict[str, Any]) -> str:
+    """Format a reconstructed table dict as RFC-4180 CSV."""
+    rows = table.get("rows") or []
+    num_cols = int(table.get("cols_count") or 0)
+    if not rows or num_cols <= 0:
+        return ""
+    buf = io.StringIO()
+    writer = csv.writer(buf)
+    for row in rows:
+        cols: list[str] = []
+        for cell in row.get("cells") or []:
+            cols.append(str(cell.get("text") or "").replace("\n", " ").strip())
+            span = max(1, int(cell.get("colspan") or 1))
+            for _ in range(span - 1):
+                cols.append("")
+        while len(cols) < num_cols:
+            cols.append("")
+        writer.writerow(cols[:num_cols])
+    return buf.getvalue()
+
+
+def detect_implicit_tables(
+    page: Page,
+    *,
+    image: Image.Image | None = None,
+) -> list[dict[str, Any]]:
+    """Detect untagged multi-column tabular sequences inside paragraph or other regions."""
+    candidates: list[tuple[str, TextLine, tuple[int, int, int, int, float, float, float]]] = []
+    for reg in sorted(page.regions, key=lambda r: r.reading_order):
+        if reg.region_type not in {"paragraph", "other"}:
+            continue
+        for ln in reg.lines:
+            if not unicodedata.normalize("NFC", ln.text or "").strip():
+                continue
+            pts = ln.polygon or ln.baseline
+            if not pts:
+                continue
+            candidates.append((reg.id, ln, _line_bbox(ln)))
+
+    if len(candidates) < 4:
+        return []
+
+    rows = _cluster_rows([(ln, box) for _rid, ln, box in candidates])
+    reg_by_line = {ln.id: rid for rid, ln, _box in candidates}
+    multi_rows = [r for r in rows if len(r) >= 2]
+    if len(multi_rows) < 3:
+        return []
+
+    # Group vertically contiguous multi-cell rows into candidate blocks
+    row_blocks: list[list[list[tuple[TextLine, tuple[int, int, int, int, float, float, float]]]]] = []
+    heights = [b[6] for r in rows for _ln, b in r if b[6] > 2.0]
+    med_h = float(statistics.median(heights)) if heights else 24.0
+    max_block_gap = max(36.0, 2.8 * med_h)
+
+    cur_block: list[list[tuple[TextLine, tuple[int, int, int, int, float, float, float]]]] = []
+    prev_y1: int | None = None
+    for row in rows:
+        ry0 = min(b[1] for _ln, b in row)
+        ry1 = max(b[3] for _ln, b in row)
+        avg_words = sum(len((ln.text or "").split()) for ln, _b in row) / float(len(row))
+        is_table_row = len(row) >= 2 and avg_words <= 5.5
+        if is_table_row:
+            if cur_block and prev_y1 is not None and (ry0 - prev_y1) > max_block_gap:
+                row_blocks.append(cur_block)
+                cur_block = [row]
+            else:
+                cur_block.append(row)
+            prev_y1 = ry1
+        else:
+            if cur_block:
+                row_blocks.append(cur_block)
+                cur_block = []
+            prev_y1 = None
+    if cur_block:
+        row_blocks.append(cur_block)
+
+    out: list[dict[str, Any]] = []
+    for idx, block in enumerate(row_blocks, start=1):
+        if len(block) < 3:
+            continue
+        flat_lines = [ln for row in block for ln, _b in row]
+        # Verify aligned tracks (>=2 columns) rather than random ragged paragraphs
+        synth_reg = TextRegion(
+            id=f"implicit_tbl_{idx}",
+            reading_order=0,
+            region_type="table",
+            lines=flat_lines,
+        )
+        preview = reconstruct_table_region(synth_reg, page_id=page.id, image=image)
+        if preview["cols_count"] < 2 or preview["rows_count"] < 3:
+            continue
+        rids = sorted({reg_by_line[ln.id] for ln in flat_lines if ln.id in reg_by_line})
+        xs = [b[0] for row in block for _ln, b in row] + [b[2] for row in block for _ln, b in row]
+        ys = [b[1] for row in block for _ln, b in row] + [b[3] for row in block for _ln, b in row]
+        out.append(
+            {
+                "candidate_id": f"implicit_tbl_{idx}",
+                "page_id": page.id,
+                "region_ids": rids,
+                "line_ids": [ln.id for ln in flat_lines],
+                "bbox": [int(min(xs)), int(min(ys)), int(max(xs)), int(max(ys))],
+                "rows_count": preview["rows_count"],
+                "cols_count": preview["cols_count"],
+                "preview_table": preview,
+            }
+        )
+    return out
+
+
+def extract_page_tables(
+    page: Page,
+    *,
+    image: Image.Image | None = None,
+) -> dict[str, Any]:
     """Reconstruct all table regions on a single Page."""
     tables = [
-        reconstruct_table_region(reg, page_id=page.id)
+        reconstruct_table_region(reg, page_id=page.id, image=image)
         for reg in sorted(page.regions, key=lambda r: r.reading_order)
         if reg.region_type == "table"
     ]

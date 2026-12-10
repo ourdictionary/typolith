@@ -1367,9 +1367,10 @@ def vectorize_layout(
         )
 
     struct_regions: list[dict[str, Any]] = []
-    for cls_name in ("ornament", "separator"):
+    for cls_name in ("drop-capital", "ornament", "separator"):
         ch_idx = REGION_CLASSES.index(cls_name)
-        cmask = (region_probs[ch_idx] >= 0.48) & frame_gate
+        thresh = 0.42 if cls_name == "drop-capital" else 0.48
+        cmask = (region_probs[ch_idx] >= thresh) & frame_gate
         clabels, cn = connected_components_2d(cmask)
         for cid in range(1, cn + 1):
             cys, cxs = np.nonzero(clabels == cid)
@@ -1378,7 +1379,10 @@ def vectorize_layout(
             poly = _bbox_from_mask(cys, cxs, scale_x, scale_y, out_stride, orig_w, orig_h)
             bw = poly[1][0] - poly[0][0]
             bh = poly[2][1] - poly[0][1]
-            if max(bw, bh) < 28 or min(bw, bh) < 4:
+            if cls_name == "drop-capital":
+                if min(bw, bh) < 18 or max(bw, bh) > int(0.45 * orig_w):
+                    continue
+            elif max(bw, bh) < 28 or min(bw, bh) < 4:
                 continue
             struct_regions.append({"region_type": cls_name, "polygon": poly})
 

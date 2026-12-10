@@ -100,8 +100,10 @@ from typolith.proofread.style_grammar import (
     learn_book_style_grammar,
 )
 from typolith.proofread.tables import (
+    detect_implicit_tables,
     extract_book_tables,
     extract_page_tables,
+    format_table_csv,
     format_table_markdown,
     reconstruct_table_region,
 )
@@ -141,6 +143,7 @@ __all__ = [
     "delete_book_char_lm",
     "delete_book_optical_adapter",
     "detect_dictionary_headwords",
+    "detect_implicit_tables",
     "detect_page_styles",
     "export_canonical_apparatus",
     "export_collation_html",
@@ -154,6 +157,7 @@ __all__ = [
     "extract_witness_from_project",
     "extract_witness_from_text",
     "find_book_anomalies",
+    "format_table_csv",
     "format_table_markdown",
     "get_book_adapter_status",
     "get_book_lm_status",

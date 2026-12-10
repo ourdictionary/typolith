@@ -619,6 +619,8 @@ def _build_parsed_entry(
     # Suppress empty/broken trailing-hyphen noise right before join
     _ = _BREAK_HYPHENS
 
+    entry_pages = list(dict.fromkeys(pid for pid, _rid, _ln in line_records))
+    spans_multiple = len(entry_pages) > 1
     entry_dict: dict[str, Any] = {
         "id": f"entry_{seq:04d}",
         "seq": seq,
@@ -632,6 +634,8 @@ def _build_parsed_entry(
         "is_cross_ref_only": is_cross_ref_only,
         "page_id": first_page_id,
         "end_page_id": end_page_id,
+        "page_ids": entry_pages,
+        "spans_multiple_pages": spans_multiple,
         "region_id": first_reg_id,
         "line_id": first_line.id,
         "line_ids": [{"page_id": pid, "line_id": ln.id} for pid, _rid, ln in line_records],
@@ -640,6 +644,53 @@ def _build_parsed_entry(
     if include_styles:
         entry_dict["raw_styles"] = [sp.model_dump() for sp in raw_styles]
     return entry_dict
+
+
+def _detect_page_catchwords(ordered_pages: list[Page]) -> set[tuple[str, str, str]]:
+    """Detect bottom-of-page catchword (кустода) lines whose token opens the next page."""
+    catchwords: set[tuple[str, str, str]] = set()
+    for p_idx in range(len(ordered_pages) - 1):
+        cur_p = ordered_pages[p_idx]
+        nxt_p = ordered_pages[p_idx + 1]
+
+        nxt_first_tok = ""
+        for reg in sorted(nxt_p.regions, key=lambda r: r.reading_order):
+            if reg.region_type in _SKIP_REGION_TYPES:
+                continue
+            for ln in sorted(reg.lines, key=lambda item: item.reading_order):
+                txt = unicodedata.normalize("NFC", ln.text or "").strip()
+                if txt:
+                    nxt_first_tok = _norm_key(txt.split()[0].strip(".,;:!?()[]«»„“—–-"))
+                    break
+            if nxt_first_tok:
+                break
+        if len(nxt_first_tok) < 2:
+            continue
+
+        body_lines: list[tuple[str, TextLine]] = []
+        for reg in sorted(cur_p.regions, key=lambda r: r.reading_order):
+            if reg.region_type in _SKIP_REGION_TYPES:
+                continue
+            for ln in sorted(reg.lines, key=lambda item: item.reading_order):
+                if unicodedata.normalize("NFC", ln.text or "").strip():
+                    body_lines.append((reg.id, ln))
+        if len(body_lines) < 3:
+            continue
+
+        last_rid, last_ln = body_lines[-1]
+        last_txt = unicodedata.normalize("NFC", last_ln.text or "").strip()
+        toks = last_txt.split()
+        if 1 <= len(toks) <= 2 and len(last_txt) <= 28:
+            cand_norm = _norm_key(toks[0].strip(".,;:!?()[]«»„“—–-"))
+            if cand_norm and (cand_norm == nxt_first_tok or (len(cand_norm) >= 3 and nxt_first_tok.startswith(cand_norm))):
+                # Verify bottom placement when coordinates exist
+                pts = last_ln.polygon or last_ln.baseline
+                if pts and cur_p.height > 0:
+                    max_y = max(p[1] for p in pts)
+                    if max_y < 0.72 * float(cur_p.height):
+                        continue
+                catchwords.add((cur_p.id, last_rid, last_ln.id))
+    return catchwords
 
 
 def parse_dictionary_entries(
@@ -669,6 +720,7 @@ def parse_dictionary_entries(
     hw_by_line = {
         (str(h["page_id"]), str(h["region_id"]), str(h["line_id"])): h for h in headwords
     }
+    catchword_keys = _detect_page_catchwords(ordered_pages)
 
     parsed_entries: list[dict[str, Any]] = []
     cur_hw: dict[str, Any] | None = None
@@ -695,12 +747,16 @@ def parse_dictionary_entries(
         cur_hw = None
         cur_lines = []
 
+    catchwords_stripped = 0
     for page in ordered_pages:
         for reg in sorted(page.regions, key=lambda r: r.reading_order):
             if reg.region_type in _SKIP_REGION_TYPES:
                 continue
             for ln in sorted(reg.lines, key=lambda item: item.reading_order):
                 if not unicodedata.normalize("NFC", ln.text).strip():
+                    continue
+                if (page.id, reg.id, ln.id) in catchword_keys:
+                    catchwords_stripped += 1
                     continue
                 hw = hw_by_line.get((page.id, reg.id, ln.id))
                 if hw is not None:
@@ -715,6 +771,8 @@ def parse_dictionary_entries(
         "alphabet_profile": resolved,
         "pages_scanned": len(ordered_pages),
         "total_entries": len(parsed_entries),
+        "multi_page_entries": sum(1 for e in parsed_entries if e["spans_multiple_pages"]),
+        "catchwords_stripped": catchwords_stripped,
         "with_variants": sum(1 for e in parsed_entries if e["variants"]),
         "with_grammar_labels": sum(1 for e in parsed_entries if e["grammar_labels"]),
         "with_multiple_senses": sum(1 for e in parsed_entries if len(e["senses"]) >= 2),

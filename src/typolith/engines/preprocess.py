@@ -827,3 +827,118 @@ def enhance_page_image(
     if degradation is not None:
         out_meta["degradation"] = degradation
     return out_img, out_meta
+
+
+def clean_page_bleedthrough_and_shadows(
+    image: Image.Image,
+    *,
+    remove_spine_shadow: bool = True,
+    suppress_bleedthrough: bool = True,
+    preserve_cinnabar: bool = True,
+    bleed_strength: float = 0.78,
+) -> tuple[Image.Image, dict[str, Any]]:
+    """Suppress gutter shadows and verso bleed-through while preserving primary ink and cinnabar."""
+    rgb = image.convert("RGB") if image.mode != "RGB" else image
+    w, h = rgb.size
+    if w < 16 or h < 16 or (not remove_spine_shadow and not suppress_bleedthrough):
+        return rgb.copy(), {
+            "applied": False,
+            "shadow_removed": False,
+            "bleed_suppressed": False,
+            "shadow_drop_before": 0.0,
+            "bleed_fraction_before": 0.0,
+        }
+
+    arr_u8 = np.asarray(rgb, dtype=np.uint8)
+    arr_f = arr_u8.astype(np.float32)
+
+    # Dual-scale paper surface: ~240px max-filter removes ink strokes while tracking spine shadow ramp
+    bg_scale = min(1.0, 240.0 / float(max(w, h)))
+    sw = max(16, int(round(w * bg_scale)))
+    sh = max(16, int(round(h * bg_scale)))
+    small = rgb.resize((sw, sh), Image.Resampling.BILINEAR) if (sw, sh) != (w, h) else rgb
+    bg_small = small.filter(ImageFilter.MaxFilter(size=7)).filter(ImageFilter.GaussianBlur(radius=3))
+    bg_map = np.asarray(
+        bg_small.resize((w, h), Image.Resampling.BILINEAR) if bg_small.size != (w, h) else bg_small,
+        dtype=np.float32,
+    )
+    bg_lum = 0.299 * bg_map[:, :, 0] + 0.587 * bg_map[:, :, 1] + 0.114 * bg_map[:, :, 2]
+
+    lum = 0.299 * arr_f[:, :, 0] + 0.587 * arr_f[:, :, 1] + 0.114 * arr_f[:, :, 2]
+    center_bg = float(np.percentile(bg_lum[int(0.1 * h) : max(int(0.1 * h) + 1, int(0.9 * h)), int(0.25 * w) : max(int(0.25 * w) + 1, int(0.75 * w))], 85.0))
+    bg_p05 = float(np.percentile(bg_lum, 5.0))
+    shadow_drop_before = max(0.0, center_bg - bg_p05)
+
+    # Protect cinnabar pixels so red initials and rubrication keep full chromaticity
+    if preserve_cinnabar:
+        alpha_red, _, rubric_px, _ = detect_cinnabar_strength(arr_u8)
+        if rubric_px > 0:
+            prot_pil = Image.fromarray(np.clip(np.rint(alpha_red * 255.0), 0, 255).astype(np.uint8), mode="L")
+            prot_red = np.asarray(prot_pil.filter(ImageFilter.MaxFilter(size=3)), dtype=np.float32) / 255.0
+        else:
+            prot_red = np.zeros((h, w), dtype=np.float32)
+    else:
+        prot_red = np.zeros((h, w), dtype=np.float32)
+
+    work_f = arr_f.copy()
+    shadow_removed = False
+    if remove_spine_shadow and shadow_drop_before >= 18.0:
+        target_bg = max(228.0, min(246.0, center_bg + 4.0))
+        # Preserve RGB ratios using scalar luminance gain so red cinnabar never washes out to pink
+        gain = np.clip(target_bg / np.maximum(bg_lum, 36.0), 0.94, 2.35)
+        work_f = np.clip(work_f * gain[:, :, np.newaxis], 0.0, 255.0)
+        bg_map = np.clip(bg_map * gain[:, :, np.newaxis], 0.0, 255.0)
+        bg_lum = 0.299 * bg_map[:, :, 0] + 0.587 * bg_map[:, :, 1] + 0.114 * bg_map[:, :, 2]
+        shadow_removed = True
+
+    work_lum = 0.299 * work_f[:, :, 0] + 0.587 * work_f[:, :, 1] + 0.114 * work_f[:, :, 2]
+    ink_depth = np.maximum(0.0, bg_lum - work_lum)
+    ink_p98 = float(np.percentile(ink_depth, 98.0))
+
+    bleed_fraction_before = 0.0
+    bleed_suppressed = False
+    if suppress_bleedthrough and ink_p98 >= 65.0:
+        high_thr = float(np.clip(0.36 * ink_p98, 28.0, 68.0))
+        low_thr = float(np.clip(0.13 * ink_p98, 10.0, 28.0))
+
+        # Protect pixels adjacent to strong primary strokes (thin serifs, diacritics, titlos)
+        strong_pil = Image.fromarray(
+            np.where(ink_depth >= high_thr, 255, 0).astype(np.uint8),
+            mode="L",
+        )
+        near_strong = np.asarray(strong_pil.filter(ImageFilter.MaxFilter(size=3)), dtype=np.float32) / 255.0
+
+        gx = np.abs(np.diff(work_lum, axis=1, prepend=work_lum[:, :1]))
+        gy = np.abs(np.diff(work_lum, axis=0, prepend=work_lum[:1, :]))
+        grad_mag = np.maximum(gx, gy)
+        sharp_stroke = np.clip((grad_mag - 0.14 * ink_p98) / max(8.0, 0.16 * ink_p98), 0.0, 1.0)
+
+        faint_ghost = (ink_depth > 10.0) & (ink_depth < high_thr) & (near_strong < 0.5) & (prot_red < 0.2)
+        bleed_fraction_before = float(np.mean(faint_ghost))
+
+        if bleed_fraction_before >= 0.025:
+            t = np.clip((ink_depth - low_thr) / max(1.0, high_thr - low_thr), 0.0, 1.0)
+            smooth = t * t * (3.0 - 2.0 * t)
+            keep = np.maximum(smooth, np.maximum(prot_red, np.maximum(0.85 * near_strong, 0.75 * sharp_stroke)))
+            blend = np.where(ink_depth > 7.0, float(np.clip(bleed_strength, 0.0, 0.95)) * (1.0 - keep), 0.0)
+            work_f = work_f * (1.0 - blend[:, :, np.newaxis]) + bg_map * blend[:, :, np.newaxis]
+            bleed_suppressed = True
+
+    applied = bool(shadow_removed or bleed_suppressed)
+    if not applied:
+        return rgb.copy(), {
+            "applied": False,
+            "shadow_removed": False,
+            "bleed_suppressed": False,
+            "shadow_drop_before": round(shadow_drop_before, 1),
+            "bleed_fraction_before": round(bleed_fraction_before, 4),
+        }
+
+    out_u8 = np.clip(np.rint(work_f), 0, 255).astype(np.uint8)
+    return Image.fromarray(out_u8, mode="RGB"), {
+        "applied": True,
+        "shadow_removed": shadow_removed,
+        "bleed_suppressed": bleed_suppressed,
+        "shadow_drop_before": round(shadow_drop_before, 1),
+        "bleed_fraction_before": round(bleed_fraction_before, 4),
+    }
