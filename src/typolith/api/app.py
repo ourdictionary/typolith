@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Literal
 
 import httpx
-from fastapi import FastAPI, File, Form, HTTPException, Query, Request, UploadFile
+from fastapi import Body, FastAPI, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.concurrency import run_in_threadpool
@@ -93,6 +93,9 @@ from typolith.proofread.factory import (
 from typolith.proofread.flywheel import export_hard_corrections_dataset
 from typolith.proofread.live_book import (
     apply_live_book_recalc,
+    attach_typography_profile,
+    clear_typography_profile,
+    export_typography_profile,
     find_book_anomalies,
     get_live_intelligence_status,
     preview_live_book_recalc,
@@ -1724,6 +1727,26 @@ def create_app(
     ) -> dict:
         proj = _project()
         return find_book_anomalies(proj, limit=limit)
+
+    @app.get("/api/project/live-intelligence/profile/export")
+    def live_intelligence_profile_export_endpoint(
+        name: str | None = Query(default=None),
+    ) -> dict:
+        proj = _project()
+        return export_typography_profile(proj, name=name)
+
+    @app.post("/api/project/live-intelligence/profile/attach")
+    def live_intelligence_profile_attach_endpoint(body: dict[str, Any] = Body(...)) -> dict:
+        proj = _project()
+        try:
+            return attach_typography_profile(proj, body)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=_exc_message(exc)) from exc
+
+    @app.delete("/api/project/live-intelligence/profile")
+    def live_intelligence_profile_clear_endpoint() -> dict:
+        proj = _project()
+        return clear_typography_profile(proj)
 
     @app.post("/api/project/canonical-check")
     def canonical_check_endpoint(body: CanonicalCheckRequest) -> dict:

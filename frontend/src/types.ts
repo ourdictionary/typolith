@@ -1487,6 +1487,16 @@ export interface LiveRecalcProposal {
   line_crop_url: string;
 }
 
+export interface AttachedTypographyProfile {
+  name: string;
+  source_book: string;
+  script_profile: string;
+  word_rules_count: number;
+  char_confusions_count: number;
+  confirmed_words_count: number;
+  attached_at: string;
+}
+
 export interface LiveRecalcSummary {
   verified_lines: number;
   edited_lines: number;
@@ -1497,7 +1507,26 @@ export interface LiveRecalcSummary {
   affected_pages: number;
   affected_lines: number;
   undo_available: boolean;
+  attached_profile?: AttachedTypographyProfile | null;
   by_tier: Record<LiveRecalcTier, number>;
+}
+
+export interface BookAdapterStatusResponse {
+  exists: boolean;
+  enabled: boolean;
+  compatible: boolean | null;
+  ready_to_train: boolean;
+  min_verified_lines: number;
+  verified_pages: number;
+  verified_lines: number;
+  corrected_lines: number;
+  stale_new_verified_lines: number;
+  trained_at: string | null;
+  trained_lines: number;
+  base_cer_pct: number | null;
+  adapted_cer_pct: number | null;
+  cer_delta_pct: number | null;
+  model_name: string | null;
 }
 
 export interface LiveIntelligenceStatus extends LiveRecalcSummary {

@@ -19,6 +19,7 @@ import { extractApiError, formatUserError } from "../errors";
 import type { Messages } from "../i18n";
 import { apiUrl } from "../platform";
 import type {
+  BookAdapterStatusResponse,
   BookAnomaliesResponse,
   BookAnomalyItem,
   CanonicalApplyResponse,
@@ -69,6 +70,10 @@ export function BookIntelligenceModal({
   const [tierFilter, setTierFilter] = useState<TierFilter>("all");
   const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set());
   const [undoAvailable, setUndoAvailable] = useState(false);
+  const [profileBusy, setProfileBusy] = useState(false);
+  const [adapterStatus, setAdapterStatus] = useState<BookAdapterStatusResponse | null>(null);
+  const [adaptRunning, setAdaptRunning] = useState(false);
+  const profileInputRef = useRef<HTMLInputElement | null>(null);
 
   // Tab 2: Book Anomalies
   const [anomaliesLoading, setAnomaliesLoading] = useState(false);
@@ -93,6 +98,18 @@ export function BookIntelligenceModal({
     .filter(Boolean)
     .join(" ");
 
+  const loadAdapterStatus = useCallback(async () => {
+    try {
+      const res = await fetch(apiUrl("/api/project/book-adapter"));
+      if (res.ok) {
+        const data = (await res.json()) as BookAdapterStatusResponse;
+        setAdapterStatus(data);
+      }
+    } catch {
+      // Optional indicator: leave silent if endpoint or model is unavailable
+    }
+  }, []);
+
   const loadPreview = useCallback(async () => {
     setRecalcLoading(true);
     setError(null);
@@ -116,7 +133,113 @@ export function BookIntelligenceModal({
 
   useEffect(() => {
     void loadPreview();
-  }, [loadPreview]);
+    void loadAdapterStatus();
+  }, [loadPreview, loadAdapterStatus]);
+
+  const handleSaveProfile = useCallback(async () => {
+    if (profileBusy) return;
+    setProfileBusy(true);
+    setError(null);
+    try {
+      const res = await fetch(apiUrl("/api/project/live-intelligence/profile/export"));
+      if (!res.ok) throw await extractApiError(res, lang, "clusters");
+      const data = (await res.json()) as { name?: string };
+      const slug = (data.name || "book").replace(/[^A-Za-z0-9._-]+/g, "_");
+      const blob = new Blob([JSON.stringify(data, null, 2)], {
+        type: "application/json;charset=utf-8",
+      });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `${slug}-font-profile.json`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+    } catch (err) {
+      setError(formatUserError(err, lang, "clusters"));
+    } finally {
+      setProfileBusy(false);
+    }
+  }, [profileBusy, lang]);
+
+  const handleAttachProfileFile = useCallback(
+    async (e: React.ChangeEvent<HTMLInputElement>) => {
+      const f = e.target.files?.[0];
+      e.target.value = "";
+      if (!f || profileBusy) return;
+      setProfileBusy(true);
+      setError(null);
+      try {
+        const parsed = JSON.parse(await f.text()) as Record<string, unknown>;
+        const res = await fetch(apiUrl("/api/project/live-intelligence/profile/attach"), {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(parsed),
+        });
+        if (!res.ok) throw await extractApiError(res, lang, "clusters");
+        const attachedRes = (await res.json()) as {
+          attached_profile?: { name?: string; word_rules_count?: number; char_confusions_count?: number } | null;
+        };
+        await loadPreview();
+        const pname = attachedRes.attached_profile?.name ?? f.name;
+        const msg =
+          lang === "ru"
+            ? `Профиль «${pname}» подключён`
+            : `Profile “${pname}” attached`;
+        await onAfterMutate(msg);
+      } catch (err) {
+        setError(formatUserError(err, lang, "clusters"));
+      } finally {
+        setProfileBusy(false);
+      }
+    },
+    [profileBusy, lang, loadPreview, onAfterMutate]
+  );
+
+  const handleClearProfile = useCallback(async () => {
+    if (profileBusy) return;
+    setProfileBusy(true);
+    setError(null);
+    try {
+      const res = await fetch(apiUrl("/api/project/live-intelligence/profile"), {
+        method: "DELETE",
+      });
+      if (!res.ok) throw await extractApiError(res, lang, "clusters");
+      await loadPreview();
+      const msg = lang === "ru" ? "Профиль типографии отключён" : "Typography profile detached";
+      await onAfterMutate(msg);
+    } catch (err) {
+      setError(formatUserError(err, lang, "clusters"));
+    } finally {
+      setProfileBusy(false);
+    }
+  }, [profileBusy, lang, loadPreview, onAfterMutate]);
+
+  const handleRunStage2Adapt = useCallback(async () => {
+    if (adaptRunning) return;
+    setAdaptRunning(true);
+    setError(null);
+    try {
+      const res = await fetch(apiUrl("/api/project/self-adapt"), {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ train_optical: true, train_lm: true, refine_flagged: true }),
+      });
+      if (!res.ok) throw await extractApiError(res, lang, "clusters");
+      await loadAdapterStatus();
+      await loadPreview();
+      const msg =
+        lang === "ru"
+          ? "Адаптация шрифта и доуточнение книги завершены"
+          : "Font adaptation and book refinement complete";
+      await onAfterMutate(msg);
+    } catch (err) {
+      setError(formatUserError(err, lang, "clusters"));
+    } finally {
+      setAdaptRunning(false);
+    }
+  }, [adaptRunning, lang, loadAdapterStatus, loadPreview, onAfterMutate]);
 
   const loadAnomalies = useCallback(async () => {
     setAnomaliesLoading(true);
@@ -489,6 +612,101 @@ export function BookIntelligenceModal({
                         <em className="mono-num">({c.count}×)</em>
                       </span>
                     ))}
+                  </div>
+                )}
+
+                <div className="intel-profile-bar">
+                  <div className="intel-bar-info">
+                    <span className="hyp-tag">{t.intelProfileLabel}:</span>
+                    {recalcData.summary.attached_profile ? (
+                      <span className="bi-confusion-pill">
+                        {t.intelProfileAttachedHint}:{" "}
+                        <strong>{recalcData.summary.attached_profile.name}</strong>
+                        <em className="mono-num">
+                          ({recalcData.summary.attached_profile.word_rules_count}/
+                          {recalcData.summary.attached_profile.char_confusions_count})
+                        </em>
+                      </span>
+                    ) : (
+                      <span className="muted intel-bar-sub">—</span>
+                    )}
+                  </div>
+                  <div className="bi-inline-actions">
+                    <input
+                      ref={profileInputRef}
+                      type="file"
+                      accept=".json"
+                      className="sr-only"
+                      onChange={(e) => void handleAttachProfileFile(e)}
+                    />
+                    <button
+                      type="button"
+                      className="btn-secondary btn-xs"
+                      disabled={profileBusy}
+                      onClick={() => void handleSaveProfile()}
+                    >
+                      <Download size={12} />
+                      <span>{t.intelProfileSaveBtn}</span>
+                    </button>
+                    <button
+                      type="button"
+                      className="btn-secondary btn-xs"
+                      disabled={profileBusy}
+                      onClick={() => profileInputRef.current?.click()}
+                    >
+                      <FileUp size={12} />
+                      <span>{t.intelProfileLoadBtn}</span>
+                    </button>
+                    {recalcData.summary.attached_profile && (
+                      <button
+                        type="button"
+                        className="btn-ghost btn-xs"
+                        disabled={profileBusy}
+                        onClick={() => void handleClearProfile()}
+                      >
+                        <span>{t.intelProfileDetachBtn}</span>
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                {adapterStatus && (
+                  <div className="intel-stage2-bar">
+                    <div className="intel-bar-info">
+                      <span className="hyp-tag">{t.intelStage2Title}</span>
+                      <span className="mono-num intel-stage2-meter">
+                        {adapterStatus.verified_lines} / {adapterStatus.min_verified_lines}
+                      </span>
+                      {adapterStatus.exists && adapterStatus.enabled ? (
+                        <span className="bi-conf-badge">
+                          {t.intelStage2ActiveBadge}
+                          {adapterStatus.cer_delta_pct !== null
+                            ? ` (${adapterStatus.cer_delta_pct >= 0 ? "-" : "+"}${Math.abs(adapterStatus.cer_delta_pct).toFixed(2)}%)`
+                            : ""}
+                        </span>
+                      ) : (
+                        <span className="muted intel-bar-sub">
+                          {adapterStatus.ready_to_train
+                            ? t.intelStage2ReadyHint
+                            : t.intelStage2NeedMoreHint}
+                        </span>
+                      )}
+                    </div>
+                    <button
+                      type="button"
+                      className="btn-secondary btn-xs"
+                      disabled={!adapterStatus.ready_to_train || adaptRunning}
+                      onClick={() => void handleRunStage2Adapt()}
+                    >
+                      {adaptRunning ? (
+                        <Loader2 size={12} className="spin" />
+                      ) : (
+                        <Sparkles size={12} />
+                      )}
+                      <span>
+                        {adaptRunning ? t.intelStage2Running : t.intelStage2TrainBtn}
+                      </span>
+                    </button>
                   </div>
                 )}
 

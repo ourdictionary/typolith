@@ -332,6 +332,47 @@ def check_book_against_canonical(
                             distance=round(dist, 2),
                         )
                     )
+            elif n_b == 1 and n_c == 2 and _canon_key(book_refs[i1].token) == _canon_key(canon_slice[j1] + canon_slice[j1 + 1]):
+                matched_tokens += 1
+                ref = book_refs[i1]
+                canon_phrase = " ".join(canon_slice[j1:j2])
+                counts["ortho_variant"] += 1
+                items.append(
+                    _format_diff_item(
+                        idx=len(items),
+                        category="ortho_variant",
+                        op="replace_phrase",
+                        ref=ref,
+                        canon_word=canon_phrase,
+                        canon_index=win_start + j1,
+                        reason="Разрыв слова пробелом или переносом в эталонном тексте",
+                        confidence=0.90,
+                        in_ocr_candidates=False,
+                        distance=0.0,
+                        book_phrase_override=ref.token,
+                    )
+                )
+            elif n_b == 2 and n_c == 1 and _canon_key(book_refs[i1].token + book_refs[i1 + 1].token) == _canon_key(canon_slice[j1]):
+                matched_tokens += 2
+                ref = book_refs[i1]
+                book_phrase = " ".join(r.token for r in book_refs[i1:i2])
+                canon_tok = canon_slice[j1]
+                counts["ortho_variant"] += 1
+                items.append(
+                    _format_diff_item(
+                        idx=len(items),
+                        category="ortho_variant",
+                        op="replace_phrase",
+                        ref=ref,
+                        canon_word=canon_tok,
+                        canon_index=win_start + j1,
+                        reason="Разрыв слова на две части по сравнению с эталоном",
+                        confidence=0.90,
+                        in_ocr_candidates=False,
+                        distance=0.0,
+                        book_phrase_override=book_phrase,
+                    )
+                )
             else:
                 # Unequal-length block: genuine textual variant / phrase omission or addition
                 anchor_ref = book_refs[i1]
@@ -373,6 +414,8 @@ def check_book_against_canonical(
                 )
             )
         elif tag == "insert":
+            if (i1 == 0 and win_start > 0) or (i1 == len(book_refs) and win_end < len(canon_tokens)):
+                continue
             anchor_idx = min(len(book_refs) - 1, max(0, i1))
             anchor_ref = book_refs[anchor_idx]
             canon_phrase = " ".join(canon_slice[j1:j2])

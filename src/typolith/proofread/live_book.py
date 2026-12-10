@@ -28,6 +28,7 @@ from typolith.ir.utn41 import normalize_utn41
 from typolith.proofread.book_adapt import _adjust_styles_for_replacement, _atomic_write_json
 from typolith.proofread.clusters import (
     _OCR_CONFUSION_SET,
+    _weighted_ocr_distance,
     analyze_word_clusters,
     estimate_word_crop_box,
     tokenize_words,
@@ -39,6 +40,7 @@ if TYPE_CHECKING:
 
 PASS1_CACHE_FILENAME = "book.pass1_cache.json.gz"
 LIVE_RECALC_UNDO_FILENAME = "book.live_recalc_undo.json"
+FONT_PROFILE_FILENAME = "book.font_profile.json"
 VALID_RECALC_TIERS = ("user_word_rule", "lattice_rescore", "font_confusion_lexicon")
 
 _CACHE_FIELDS = (
@@ -59,6 +61,81 @@ def _pass1_cache_path(project: TypolithProject) -> Path:
 
 def _undo_path(project: TypolithProject) -> Path:
     return project.root / "models" / LIVE_RECALC_UNDO_FILENAME
+
+
+def _font_profile_path(project: TypolithProject) -> Path:
+    return project.root / "models" / FONT_PROFILE_FILENAME
+
+
+_CYR_VOWELS = frozenset("аеиоуыэюяѣіѵѡѧѫѩѭѥ")
+
+
+def _base_letters(text: str) -> str:
+    return "".join(ch for ch in unicodedata.normalize("NFD", text) if unicodedata.combining(ch) == 0)
+
+
+def _drops_titlo(src: str, dst: str) -> bool:
+    return ("\u0483" in unicodedata.normalize("NFD", src)) and ("\u0483" not in unicodedata.normalize("NFD", dst))
+
+
+def _is_final_base_vowel_swap(word_nfd: str, pos: int, src_s: str, dst_s: str) -> bool:
+    if len(src_s) != 1 or len(dst_s) != 1:
+        return False
+    if src_s.casefold() not in _CYR_VOWELS or dst_s.casefold() not in _CYR_VOWELS:
+        return False
+    tail = word_nfd[pos + len(src_s) :]
+    return all(unicodedata.combining(ch) != 0 for ch in tail)
+
+
+def _preserves_case(src: str, dst: str) -> bool:
+    b_src = _base_letters(src)
+    b_dst = _base_letters(dst)
+    c_src = next((ch for ch in b_src if ch.isalpha()), "")
+    c_dst = next((ch for ch in b_dst if ch.isalpha()), "")
+    if c_src and c_dst and (c_src.isupper() != c_dst.isupper()):
+        return False
+    return True
+
+
+def _is_pure_acute_grave_swap(src: str, dst: str) -> bool:
+    nfc_src = unicodedata.normalize("NFC", src)
+    nfc_dst = unicodedata.normalize("NFC", dst)
+    if nfc_src == nfc_dst:
+        return False
+    s_stripped = "".join(ch for ch in unicodedata.normalize("NFD", src) if ch not in ("\u0301", "\u0300"))
+    d_stripped = "".join(ch for ch in unicodedata.normalize("NFD", dst) if ch not in ("\u0301", "\u0300"))
+    return s_stripped == d_stripped
+
+
+def _is_visually_plausible_alt(cur_word: str, alt_word: str) -> bool:
+    c_sk = word_skeleton(cur_word)
+    a_sk = word_skeleton(alt_word)
+    if c_sk and c_sk == a_sk:
+        return True
+    b_cur = _base_letters(cur_word).casefold()
+    b_alt = _base_letters(alt_word).casefold()
+    if not b_cur or not b_alt:
+        return False
+    min_len = min(len(b_cur), len(b_alt))
+    max_len = max(len(b_cur), len(b_alt))
+    if max_len / float(max(1, min_len)) > 1.55:
+        return False
+    if abs(len(b_cur) - len(b_alt)) > 2:
+        return False
+    dist = _weighted_ocr_distance(c_sk or b_cur, a_sk or b_alt, max_cost=2.0)
+    if dist > min(1.5, 0.42 * float(max(max_len, 1))):
+        return False
+    if min_len <= 3:
+        if set(b_cur) & set(b_alt):
+            return True
+        if len(b_cur) == 1 and len(b_alt) == 1 and (b_cur, b_alt) in _OCR_CONFUSION_SET:
+            return True
+        for c1 in b_cur:
+            for c2 in b_alt:
+                if (c1, c2) in _OCR_CONFUSION_SET:
+                    return True
+        return False
+    return True
 
 
 def _compact_pass1_record(rec: Mapping[str, Any]) -> dict[str, Any]:
@@ -160,17 +237,19 @@ def _find_optical_baseline_text(line: Any) -> str | None:
     return None
 
 
-def _collect_line_ocr_candidates(
+def _collect_line_ocr_candidates_detailed(
     line: Any,
     page_id: str,
     pass1_cache: Mapping[str, Mapping[str, Any]],
-) -> tuple[dict[str, set[str]], list[str]]:
-    """Collect known OCR alternative whole-word candidates per current word in ``line``."""
+) -> tuple[dict[str, set[str]], list[str], dict[tuple[str, str], set[str]], bool]:
+    """Collect visually plausible OCR word candidates with candidate sources and teacher-agreement flag."""
     norm_text = unicodedata.normalize("NFC", str(getattr(line, "text", "") or ""))
     line_toks = tokenize_words(norm_text)
     tok_set = {tok for tok, _s, _e in line_toks}
     by_word: dict[str, set[str]] = defaultdict(set)
+    cand_sources: dict[tuple[str, str], set[str]] = defaultdict(set)
     line_alts: list[str] = []
+    line_alt_sources: dict[str, set[str]] = defaultdict(set)
 
     for sp in getattr(line, "review_spans", ()) or ():
         s_off = max(0, int(sp.offset))
@@ -180,50 +259,76 @@ def _collect_line_ocr_candidates(
             continue
         for cand in getattr(sp, "candidates", ()) or ():
             nc = unicodedata.normalize("NFC", str(cand or "")).strip()
-            if nc and nc != slice_w:
+            if nc and nc != slice_w and _is_visually_plausible_alt(slice_w, nc):
                 by_word[slice_w].add(nc)
+                cand_sources[(slice_w, nc)].add("review_span")
 
     for hyp in getattr(line, "hypotheses", ()) or ():
         src = getattr(hyp, "source", None)
         if src in ("optical_alt", "vlm", "optical") and getattr(hyp, "text", ""):
             ht = unicodedata.normalize("NFC", str(hyp.text))
-            if ht and ht != norm_text and ht not in line_alts:
-                line_alts.append(ht)
+            if ht and ht != norm_text:
+                if ht not in line_alts:
+                    line_alts.append(ht)
+                tag = "vlm" if src == "vlm" else ("optical" if src == "optical" else "alt")
+                line_alt_sources[ht].add(tag)
 
     rec = pass1_cache.get(f"{page_id}::{getattr(line, 'id', '')}")
+    teacher_agrees_with_current = False
     if rec:
-        for k in ("tea_pred", "stu_pred", "skep_pred", "cascade_pred"):
+        tea_raw = str(rec.get("tea_pred") or "").strip()
+        if tea_raw and unicodedata.normalize("NFC", tea_raw) == norm_text:
+            teacher_agrees_with_current = True
+        for k, tag in (
+            ("tea_pred", "teacher"),
+            ("stu_pred", "student"),
+            ("skep_pred", "skeptic"),
+            ("cascade_pred", "cascade"),
+        ):
             raw_alt = str(rec.get(k) or "").strip()
             if raw_alt:
                 alt = unicodedata.normalize("NFC", raw_alt)
-                if alt != norm_text and alt not in line_alts:
-                    line_alts.append(alt)
+                if alt != norm_text:
+                    if alt not in line_alts:
+                        line_alts.append(alt)
+                    line_alt_sources[alt].add(tag)
 
     for alt_line in line_alts:
         alt_toks = [tok for tok, _s, _e in tokenize_words(alt_line)]
         cur_tok_strs = [tok for tok, _s, _e in line_toks]
         if not cur_tok_strs or not alt_toks:
             continue
+        srcs = line_alt_sources.get(alt_line, {"alt"})
         sm = difflib.SequenceMatcher(a=cur_tok_strs, b=alt_toks, autojunk=False)
         for tag, i1, i2, j1, j2 in sm.get_opcodes():
             if tag != "replace":
                 continue
             if (i2 - i1) == 1 and (j2 - j1) == 1:
                 cw, aw = cur_tok_strs[i1], alt_toks[j1]
-                if cw != aw:
+                if cw != aw and _is_visually_plausible_alt(cw, aw):
                     by_word[cw].add(aw)
+                    cand_sources[(cw, aw)].update(srcs)
             else:
                 for cw in cur_tok_strs[i1:i2]:
-                    c_sk = word_skeleton(cw)
                     for aw in alt_toks[j1:j2]:
-                        if cw != aw and (
-                            (c_sk and word_skeleton(aw) == c_sk)
-                            or abs(len(cw) - len(aw)) <= 2
-                        ):
+                        if cw != aw and _is_visually_plausible_alt(cw, aw):
                             by_word[cw].add(aw)
+                            cand_sources[(cw, aw)].update(srcs)
 
-    # Also keep exact token map for tokens present in this line
     filtered = {w: alts for w, alts in by_word.items() if w in tok_set and alts}
+    filtered_sources = {
+        (w, a): srcs for (w, a), srcs in cand_sources.items() if w in filtered and a in filtered[w]
+    }
+    return filtered, line_alts, filtered_sources, teacher_agrees_with_current
+
+
+def _collect_line_ocr_candidates(
+    line: Any,
+    page_id: str,
+    pass1_cache: Mapping[str, Mapping[str, Any]],
+) -> tuple[dict[str, set[str]], list[str]]:
+    """Collect known OCR alternative whole-word candidates per current word in ``line``."""
+    filtered, line_alts, _srcs, _tea_ok = _collect_line_ocr_candidates_detailed(line, page_id, pass1_cache)
     return filtered, line_alts
 
 
@@ -264,13 +369,43 @@ def _local_window_score(
     return sb, sa
 
 
-def extract_book_correction_signals(
+def _summarize_attached_profile(raw: Mapping[str, Any] | None) -> dict[str, Any] | None:
+    if not raw or not isinstance(raw, Mapping):
+        return None
+    return {
+        "name": str(raw.get("name") or raw.get("source_book") or "Профиль"),
+        "source_book": str(raw.get("source_book") or ""),
+        "script_profile": str(raw.get("script_profile") or ""),
+        "word_rules_count": len(raw.get("word_rules") or []),
+        "char_confusions_count": len(raw.get("char_confusions") or []),
+        "confirmed_words_count": len(raw.get("confirmed_words") or {}),
+        "attached_at": str(raw.get("attached_at") or ""),
+    }
+
+
+def load_attached_typography_profile(project: TypolithProject) -> dict[str, Any] | None:
+    """Load validated cross-book typography profile attached to ``project``, or None."""
+    ppath = _font_profile_path(project)
+    if not ppath.is_file():
+        return None
+    try:
+        raw = json.loads(ppath.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+    if not isinstance(raw, dict):
+        return None
+    if raw.get("format") not in (None, "typolith_font_profile"):
+        return None
+    return raw
+
+
+def _extract_local_book_signals(
     project: TypolithProject,
     *,
     pages: list[Any] | None = None,
     pass1_cache: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Extract whole-book word rules, font character confusions, vocabulary, and live LM."""
+    """Extract raw whole-book correction signals purely from local project edits."""
     loaded_pages = list(pages) if pages is not None else [project.get_page(pid) for pid in project.manifest.pages]
     cache = dict(pass1_cache) if pass1_cache is not None else load_pass1_cache(project)
 
@@ -357,7 +492,35 @@ def extract_book_correction_signals(
                         if conf_val >= 0.90 and len(norm_cur.strip()) >= 6:
                             lm_texts.append(norm_cur.strip())
 
-    # Build filtered word rules
+    return {
+        "pages": loaded_pages,
+        "pass1_cache": cache,
+        "verified_lines": verified_lines,
+        "edited_lines": edited_lines,
+        "unchanged_counts": unchanged_counts,
+        "repl_counts": repl_counts,
+        "examples_by_pair": examples_by_pair,
+        "user_confirmed_words": user_confirmed_words,
+        "book_vocab": book_vocab,
+        "lm_texts": lm_texts,
+        "char_confusion_counts": char_confusion_counts,
+        "char_confusion_examples": char_confusion_examples,
+        "nfd_kept_substrings": nfd_kept_substrings,
+        "lines_meta_for_script": lines_meta_for_script,
+    }
+
+
+def _finalize_signals_from_raw(raw: dict[str, Any]) -> dict[str, Any]:
+    unchanged_counts: Counter[str] = raw["unchanged_counts"]
+    repl_counts: Counter[tuple[str, str]] = raw["repl_counts"]
+    examples_by_pair: dict[tuple[str, str], list[dict[str, str]]] = raw["examples_by_pair"]
+    user_confirmed_words: Counter[str] = raw["user_confirmed_words"]
+    book_vocab: Counter[str] = raw["book_vocab"]
+    lm_texts: list[str] = raw["lm_texts"]
+    char_confusion_counts: Counter[tuple[str, str, bool]] = raw["char_confusion_counts"]
+    char_confusion_examples: dict[tuple[str, str, bool], list[dict[str, str]]] = raw["char_confusion_examples"]
+    nfd_kept_substrings: Counter[str] = raw["nfd_kept_substrings"]
+
     repl_by_src: dict[str, list[tuple[str, int]]] = defaultdict(list)
     for (src, dst), cnt in repl_counts.items():
         repl_by_src[src].append((dst, cnt))
@@ -390,20 +553,18 @@ def extract_book_correction_signals(
         if r["unchanged_count"] == 0 and (r["count"] >= 2 or user_confirmed_words.get(r["dst"], 0) >= 2)
     }
 
-    # Build filtered font character confusions
     char_confusions: list[dict[str, Any]] = []
     for (s_sub, d_sub, is_comb), cnt in char_confusion_counts.most_common():
+        if not is_comb and (not s_sub or not d_sub):
+            continue
+        if cnt < 2:
+            continue
         kept_ch = int(nfd_kept_substrings.get(s_sub, 0)) if len(s_sub) == 1 else 0
-        # For known OCR pairs or combining marks, precision against full token character pool can be small
-        # even for genuine systematic errors, so gate cleanly by count and consistency.
         is_known_pair = (
             len(s_sub) == 1
             and len(d_sub) == 1
             and (s_sub.lower(), d_sub.lower()) in _OCR_CONFUSION_SET
         )
-        if cnt < 2 and not (is_comb and cnt >= 1 and len(s_sub) + len(d_sub) == 1):
-            if not is_known_pair:
-                continue
         rel_conf = min(0.96, 0.65 + 0.08 * min(4, cnt) + (0.06 if is_known_pair else 0.0))
         char_confusions.append(
             {
@@ -430,12 +591,12 @@ def extract_book_correction_signals(
             normalize_unicode="NFC",
         )
 
-    book_cyr = detect_book_cyrillic_dominant(lines_meta_for_script)
+    book_cyr = detect_book_cyrillic_dominant(raw["lines_meta_for_script"])
     return {
-        "pages": loaded_pages,
-        "pass1_cache": cache,
-        "verified_lines": verified_lines,
-        "edited_lines": edited_lines,
+        "pages": raw["pages"],
+        "pass1_cache": raw["pass1_cache"],
+        "verified_lines": raw["verified_lines"],
+        "edited_lines": raw["edited_lines"],
         "word_rules": word_rules,
         "char_confusions": char_confusions,
         "user_confirmed_words": user_confirmed_words,
@@ -443,7 +604,236 @@ def extract_book_correction_signals(
         "user_rejected_words": user_rejected_words,
         "live_lm": live_lm,
         "book_cyrillic_dominant": book_cyr,
+        "attached_profile": raw.get("attached_profile"),
     }
+
+
+def extract_book_correction_signals(
+    project: TypolithProject,
+    *,
+    pages: list[Any] | None = None,
+    pass1_cache: Mapping[str, Mapping[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Extract whole-book word rules, font character confusions, vocabulary, live LM, and attached profile."""
+    raw = _extract_local_book_signals(project, pages=pages, pass1_cache=pass1_cache)
+    attached = load_attached_typography_profile(project)
+    raw["attached_profile"] = _summarize_attached_profile(attached)
+
+    imported_rejected: list[str] = []
+    if attached is not None:
+        unchanged_counts: Counter[str] = raw["unchanged_counts"]
+        repl_counts: Counter[tuple[str, str]] = raw["repl_counts"]
+        user_confirmed_words: Counter[str] = raw["user_confirmed_words"]
+        book_vocab: Counter[str] = raw["book_vocab"]
+        char_confusion_counts: Counter[tuple[str, str, bool]] = raw["char_confusion_counts"]
+        char_confusion_examples = raw["char_confusion_examples"]
+        examples_by_pair = raw["examples_by_pair"]
+
+        for r in attached.get("word_rules") or []:
+            if not isinstance(r, Mapping):
+                continue
+            src = unicodedata.normalize("NFC", str(r.get("src") or "").strip())
+            dst = unicodedata.normalize("NFC", str(r.get("dst") or "").strip())
+            cnt = int(r.get("count") or 0)
+            prec = float(r.get("precision") or 0.0)
+            if not src or not dst or src == dst or prec < 0.90 or cnt < 2:
+                continue
+            # Local unchanged evidence in current book vetoes cross-book word rules
+            if unchanged_counts.get(src, 0) > 0:
+                continue
+            repl_counts[(src, dst)] += min(2, cnt)
+            if not examples_by_pair[(src, dst)]:
+                examples_by_pair[(src, dst)].append({"page_id": "profile", "line_id": str(attached.get("name") or "imported")})
+
+        for c in attached.get("char_confusions") or []:
+            if not isinstance(c, Mapping):
+                continue
+            s_sub = str(c.get("src") or "")
+            d_sub = str(c.get("dst") or "")
+            is_comb = bool(c.get("is_combining"))
+            cnt = int(c.get("count") or 0)
+            if not is_comb and (not s_sub or not d_sub):
+                continue
+            if (not s_sub and not d_sub) or cnt < 3:
+                continue
+            ckey = (s_sub, d_sub, is_comb)
+            char_confusion_counts[ckey] += min(3, cnt)
+            if not char_confusion_examples[ckey] and isinstance(c.get("examples"), list):
+                char_confusion_examples[ckey].extend(
+                    {"src": str(ex.get("src") or ""), "dst": str(ex.get("dst") or "")}
+                    for ex in c["examples"][:2]
+                    if isinstance(ex, Mapping)
+                )
+
+        confirmed_map = attached.get("confirmed_words")
+        if isinstance(confirmed_map, Mapping):
+            for word, w_cnt in confirmed_map.items():
+                nw = unicodedata.normalize("NFC", str(word or "").strip())
+                if not nw:
+                    continue
+                book_vocab[nw] += 1
+
+        for rw in attached.get("rejected_words") or []:
+            nrw = unicodedata.normalize("NFC", str(rw or "").strip())
+            if nrw and unchanged_counts.get(nrw, 0) == 0:
+                imported_rejected.append(nrw)
+
+    sig = _finalize_signals_from_raw(raw)
+    if imported_rejected:
+        sig["user_rejected_words"].update(imported_rejected)
+    return sig
+
+
+def export_typography_profile(
+    project: TypolithProject,
+    *,
+    name: str | None = None,
+) -> dict[str, Any]:
+    """Export transferable book font confusions, word rules, and confirmed vocabulary."""
+    raw = _extract_local_book_signals(project)
+    sig = _finalize_signals_from_raw(raw)
+    word_rules = [
+        {
+            "src": r["src"],
+            "dst": r["dst"],
+            "count": int(r["count"]),
+            "precision": float(r["precision"]),
+        }
+        for r in sig["word_rules"]
+        if r["precision"] >= 0.85 and r["count"] >= 1
+    ][:500]
+    char_confusions = [
+        {
+            "src": c["src"],
+            "dst": c["dst"],
+            "is_combining": bool(c["is_combining"]),
+            "count": int(c["count"]),
+            "confidence": float(c["confidence"]),
+            "examples": list(c.get("examples") or [])[:2],
+        }
+        for c in sig["char_confusions"][:48]
+    ]
+    confirmed_words = {
+        word: int(cnt)
+        for word, cnt in sig["user_confirmed_words"].most_common(1500)
+        if word and cnt >= 1
+    }
+    rejected_words = sorted(sig["user_rejected_words"])[:500]
+    profile_name = (name or "").strip() or project.manifest.name
+    return {
+        "version": 1,
+        "format": "typolith_font_profile",
+        "name": profile_name,
+        "source_book": project.manifest.name,
+        "script_profile": project.manifest.script_profile,
+        "created_at": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
+        "verified_lines": int(sig["verified_lines"]),
+        "edited_lines": int(sig["edited_lines"]),
+        "word_rules": word_rules,
+        "char_confusions": char_confusions,
+        "confirmed_words": confirmed_words,
+        "rejected_words": rejected_words,
+    }
+
+
+def attach_typography_profile(
+    project: TypolithProject,
+    profile_data: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Validate and attach a transferable typography profile to ``project``."""
+    if not isinstance(profile_data, Mapping):
+        raise ValueError("Typography profile must be a JSON object")
+    if profile_data.get("format") not in (None, "typolith_font_profile"):
+        raise ValueError("Unsupported typography profile format")
+
+    word_rules: list[dict[str, Any]] = []
+    for item in profile_data.get("word_rules") or []:
+        if not isinstance(item, Mapping):
+            continue
+        src = unicodedata.normalize("NFC", str(item.get("src") or "").strip())
+        dst = unicodedata.normalize("NFC", str(item.get("dst") or "").strip())
+        if not src or not dst or src == dst:
+            continue
+        word_rules.append(
+            {
+                "src": src,
+                "dst": dst,
+                "count": max(1, int(item.get("count") or 1)),
+                "precision": float(item.get("precision") or 1.0),
+            }
+        )
+        if len(word_rules) >= 500:
+            break
+
+    char_confusions: list[dict[str, Any]] = []
+    for item in profile_data.get("char_confusions") or []:
+        if not isinstance(item, Mapping):
+            continue
+        src_s = str(item.get("src") or "")
+        dst_s = str(item.get("dst") or "")
+        is_comb = bool(item.get("is_combining"))
+        if not src_s and not dst_s:
+            continue
+        if not is_comb and (not src_s or not dst_s):
+            continue
+        char_confusions.append(
+            {
+                "src": src_s,
+                "dst": dst_s,
+                "is_combining": is_comb,
+                "count": max(1, int(item.get("count") or 1)),
+                "confidence": float(item.get("confidence") or 0.8),
+                "examples": list(item.get("examples") or [])[:2],
+            }
+        )
+        if len(char_confusions) >= 48:
+            break
+
+    raw_confirmed = profile_data.get("confirmed_words") or {}
+    if not isinstance(raw_confirmed, Mapping):
+        raise ValueError("confirmed_words must be a mapping")
+    confirmed_words: dict[str, int] = {}
+    for w, c in raw_confirmed.items():
+        nw = unicodedata.normalize("NFC", str(w or "").strip())
+        if nw:
+            confirmed_words[nw] = max(1, int(c or 1))
+        if len(confirmed_words) >= 1500:
+            break
+
+    rejected_words = [
+        unicodedata.normalize("NFC", str(w or "").strip())
+        for w in (profile_data.get("rejected_words") or [])
+        if str(w or "").strip()
+    ][:500]
+
+    if not word_rules and not char_confusions and not confirmed_words:
+        raise ValueError("Typography profile contains no usable rules or vocabulary")
+
+    payload = {
+        "version": 1,
+        "format": "typolith_font_profile",
+        "name": str(profile_data.get("name") or profile_data.get("source_book") or "Профиль").strip(),
+        "source_book": str(profile_data.get("source_book") or "").strip(),
+        "script_profile": str(profile_data.get("script_profile") or "").strip(),
+        "created_at": str(profile_data.get("created_at") or ""),
+        "attached_at": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
+        "word_rules": word_rules,
+        "char_confusions": char_confusions,
+        "confirmed_words": confirmed_words,
+        "rejected_words": rejected_words,
+    }
+    _atomic_write_json(_font_profile_path(project), payload)
+    return {
+        "attached_profile": _summarize_attached_profile(payload),
+    }
+
+
+def clear_typography_profile(project: TypolithProject) -> dict[str, Any]:
+    """Detach any persisted cross-book typography profile from ``project``."""
+    ppath = _font_profile_path(project)
+    if ppath.is_file():
+        ppath.unlink()
+    return {"attached_profile": None}
 
 
 def _generate_confusion_candidates(
@@ -453,29 +843,63 @@ def _generate_confusion_candidates(
     book_vocab: Counter[str],
 ) -> list[tuple[str, dict[str, Any]]]:
     """Apply 1 learned font character confusion in NFD and check against book vocabulary."""
-    w_nfd = unicodedata.normalize("NFD", word)
-    seen: set[str] = {unicodedata.normalize("NFC", word)}
+    nfc_word = unicodedata.normalize("NFC", word)
+    cur_voc = book_vocab.get(nfc_word, 0)
+    base_len = len(_base_letters(nfc_word))
+    w_nfd = unicodedata.normalize("NFD", nfc_word)
+    seen: set[str] = {nfc_word}
     out: list[tuple[str, dict[str, Any]]] = []
+
+    def _vocab_ok(cand: str, is_comb: bool) -> bool:
+        c_conf = confirmed.get(cand, 0)
+        c_voc = book_vocab.get(cand, 0)
+        if is_comb:
+            return c_conf >= 2 or (c_voc >= 8 and cur_voc <= 1)
+        return c_conf >= 1 or (c_voc >= 5 and c_voc >= 3 * max(1, cur_voc))
+
     for conf in char_confusions:
         if int(conf.get("count", 0)) < 2:
             continue
         src_s = str(conf["src"])
         dst_s = str(conf["dst"])
+        is_comb = bool(conf.get("is_combining"))
+        if not is_comb and (not src_s or not dst_s):
+            continue
+        if {src_s, dst_s} == {"\u0301", "\u0300"}:
+            continue
+        if not is_comb and base_len < 3:
+            continue
+
         if not src_s:
-            # Combining mark insertion at vowels/letters (only try if confirmed/frequent word exists)
             for idx in range(1, len(w_nfd) + 1):
                 cand = unicodedata.normalize("NFC", w_nfd[:idx] + dst_s + w_nfd[idx:])
-                if cand not in seen and (confirmed.get(cand, 0) >= 1 or book_vocab.get(cand, 0) >= 3):
+                if (
+                    cand not in seen
+                    and _preserves_case(nfc_word, cand)
+                    and not _drops_titlo(nfc_word, cand)
+                    and not _is_pure_acute_grave_swap(nfc_word, cand)
+                    and _vocab_ok(cand, is_comb)
+                ):
                     seen.add(cand)
                     out.append((cand, conf))
             continue
+
         start_pos = 0
         while True:
             pos = w_nfd.find(src_s, start_pos)
             if pos < 0:
                 break
+            if not is_comb and _is_final_base_vowel_swap(w_nfd, pos, src_s, dst_s):
+                start_pos = pos + 1
+                continue
             cand = unicodedata.normalize("NFC", w_nfd[:pos] + dst_s + w_nfd[pos + len(src_s) :])
-            if cand not in seen and (confirmed.get(cand, 0) >= 1 or book_vocab.get(cand, 0) >= 3):
+            if (
+                cand not in seen
+                and _preserves_case(nfc_word, cand)
+                and not _drops_titlo(nfc_word, cand)
+                and not _is_pure_acute_grave_swap(nfc_word, cand)
+                and _vocab_ok(cand, is_comb)
+            ):
                 seen.add(cand)
                 out.append((cand, conf))
             start_pos = pos + 1
@@ -542,7 +966,9 @@ def preview_live_book_recalc(
                 toks = tokenize_words(norm_text)
                 if not toks:
                     continue
-                word_alts, _line_alts = _collect_line_ocr_candidates(ln, page.id, cache)
+                word_alts, _line_alts, cand_sources, teacher_agrees_with_current = (
+                    _collect_line_ocr_candidates_detailed(ln, page.id, cache)
+                )
                 line_flagged = ln.status in ("disagree", "low_conf")
 
                 for tok, start, end in toks:
@@ -589,8 +1015,18 @@ def preview_live_book_recalc(
                         for cand in sorted(tok_alts):
                             if not _is_clean_candidate(cand, tok, book_cyr):
                                 continue
+                            if (
+                                not _preserves_case(tok, cand)
+                                or _drops_titlo(tok, cand)
+                                or _is_pure_acute_grave_swap(tok, cand)
+                            ):
+                                continue
+                            srcs = cand_sources.get((tok, cand), set())
+                            strong_source = bool(srcs & {"review_span", "teacher", "vlm"})
                             cand_conf = confirmed.get(cand, 0)
                             cand_voc = book_vocab.get(cand, 0)
+                            if cand_conf == 0 and cand_voc < 2:
+                                continue
                             sb, sa = _local_window_score(live_lm, norm_text, start, end, cand, lm_cache)
                             lm_delta = max(-1.5, min(2.0, 0.25 * (sa - sb)))
                             vocab_delta = 0.38 * (math.log1p(cand_voc) - math.log1p(cur_voc))
@@ -602,6 +1038,13 @@ def preview_live_book_recalc(
                                 for s_s, d_s, _ in char_ops
                                 if (s_s, d_s) in confusion_pair_map
                             ]
+                            if (
+                                teacher_agrees_with_current
+                                and not strong_source
+                                and tok not in rejected
+                                and not (cand_conf >= 1 and cur_conf == 0 and cand_voc >= 3 and cur_voc == 0)
+                            ):
+                                continue
                             conf_char_bonus = 0.45 * min(2, len(matched_confs))
                             defect_fix = 0.85 * max(
                                 0.0,
@@ -764,6 +1207,7 @@ def preview_live_book_recalc(
             "affected_pages": affected_pages,
             "affected_lines": affected_lines,
             "undo_available": _undo_path(project).is_file(),
+            "attached_profile": sig.get("attached_profile"),
             "by_tier": by_tier,
         },
         "word_rules": word_rules[:30],
@@ -1035,7 +1479,7 @@ def find_book_anomalies(
     typo_res = analyze_word_clusters(
         project,
         filter_mode="typos",
-        limit=max(1, int(limit)),
+        limit=max(250, int(limit) * 3),
         offset=0,
         max_occurrences=12,
     )
@@ -1045,12 +1489,18 @@ def find_book_anomalies(
         fix = str(cl.get("suggested_fix") or "")
         if not fix:
             continue
+        if word.casefold() == fix.casefold() or _is_pure_acute_grave_swap(word, fix):
+            continue
         edits = _extract_char_edits_nfd(word, fix)
         matched_learned = [
             c
             for c in char_confusions
             if any(s_s == c["src"] and d_s == c["dst"] for s_s, d_s, _ in edits)
         ]
+        cl_count = int(cl.get("count") or 0)
+        sug_count = int(cl.get("suggested_count") or 0)
+        if cl_count >= 5 and not matched_learned and sug_count < 15 * cl_count:
+            continue
         boost = 0.06 * min(2, len(matched_learned)) + (0.04 if confirmed.get(fix, 0) > 0 else 0.0)
         priority = min(0.99, float(cl.get("suggestion_confidence") or 0.70) + boost)
 
@@ -1099,9 +1549,10 @@ def find_book_anomalies(
             x["word"],
         )
     )
+    max_res = max(1, int(limit))
     return {
         "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
         "total_tokens": typo_res.get("total_tokens", 0),
         "total_matched": len(enriched),
-        "anomalies": enriched,
+        "anomalies": enriched[:max_res],
     }

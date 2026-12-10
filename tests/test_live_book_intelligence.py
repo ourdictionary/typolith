@@ -20,6 +20,9 @@ from typolith.proofread.canonical_check import (
 )
 from typolith.proofread.live_book import (
     apply_live_book_recalc,
+    attach_typography_profile,
+    clear_typography_profile,
+    export_typography_profile,
     extract_book_correction_signals,
     find_book_anomalies,
     get_live_intelligence_status,
@@ -281,8 +284,8 @@ def test_find_book_anomalies_prioritizes_learned_confusions(tmp_path: Path) -> N
         proj,
         "p0001",
         [
-            _line("l1", "благодать святая великая", optical="благодапъ свяпая великая", status="verified", conf=0.96, order=0),
-            _line("l2", "молитва древняя и чистая", optical="молитва древняя и чистая", status="ok", conf=0.91, order=1),
+            _line("l1", "благодать святая великая власть", optical="благодапъ свяпая великая власпь", status="verified", conf=0.96, order=0),
+            _line("l2", "молитва древняя и чистая святая", optical="молитва древняя и чистая свяпая", status="verified", conf=0.96, order=1),
             _line("l3", "молитва святая въ храмѣ", optical="молитва святая въ храмѣ", status="ok", conf=0.92, order=2),
             _line("l4", "молитва въ часъ нощный", optical="молитва въ часъ нощный", status="ok", conf=0.92, order=3),
             _line("l5", "молитва отцевъ святыхъ", optical="молитва отцевъ святыхъ", status="ok", conf=0.92, order=4),
@@ -513,3 +516,126 @@ def test_live_intelligence_and_canonical_fastapi_endpoints(tmp_path: Path) -> No
         json={"canonical_text": "благодать", "page_ids": ["p9999"]},
     )
     assert bad_chk.status_code == 404
+
+
+def test_hardened_guards_anomalies_and_canonical_edge_trim(tmp_path: Path) -> None:
+    proj = _make_project(tmp_path / "guards", n_pages=2)
+    _set_page_lines(
+        proj,
+        "p0001",
+        [
+            _line("l1", "благодать святая", optical="благодапъ святая", status="verified", conf=0.95, order=0),
+            _line("l2", "отче но", optical="отче шно", status="verified", conf=0.95, order=1),
+            _line("l3", "обрете радость", optical="обретше радость", status="verified", conf=0.95, order=2),
+            _line("l4", "богоносе великий", optical="богоносне великий", status="verified", conf=0.95, order=3),
+            _line("l5", "бо образъ въ миръ по", optical="бо образъ въ миръ по", status="verified", conf=0.96, order=4),
+            _line("l6", "въ на образъ бѣ", optical="въ на образъ бѣ", status="verified", conf=0.96, order=5),
+            _line("l7", "тебе благодать тебѣ", optical="тебе благодать тебѣ", status="verified", conf=0.96, order=6),
+        ],
+    )
+    _set_page_lines(
+        proj,
+        "p0002",
+        [
+            _line("l1", "светлые днѝ мирные", optical="светлые днѝ мирные", status="low_conf", conf=0.80, order=0),
+            _line("l2", "Образъ вѣ вѣкъ бѣ", optical="Образъ вѣ вѣкъ бѣ", status="ok", conf=0.92, order=1),
+            _line("l3", "пану немощи богоносне", optical="пану немощи богоносне", status="low_conf", conf=0.80, order=2),
+            _line("l4", "Въ На тѧ́ тѧ̀ бл҃гословенъ", optical="Въ На тѧ́ тѧ̀ бл҃гословенъ", status="ok", conf=0.92, order=3),
+        ],
+    )
+    save_pass1_cache(
+        proj,
+        "p0002",
+        {
+            "l1": {"tea_pred": "светлые днѝ мирные", "stu_pred": "светлые бо тихие"},
+            "l2": {"tea_pred": "Образъ вѣ вѣкъ бѣ", "stu_pred": "образъ вѣ вѣкъ бѣ"},
+            "l3": {"tea_pred": "пану немощи богоносне", "skep_pred": "па немощи богоносне"},
+        },
+    )
+
+    prev = preview_live_book_recalc(proj, min_confidence=0.60, max_proposals=200)
+    bad_pairs = {(p["original"], p["replacement"]) for p in prev["proposals"]}
+    assert ("днѝ", "бо") not in bad_pairs
+    assert ("пану", "па") not in bad_pairs
+    assert ("Образъ", "образъ") not in bad_pairs
+    assert ("богоносне", "богоносе") not in bad_pairs
+    assert ("бѣ", "вѣ") not in bad_pairs
+
+    anom = find_book_anomalies(proj, limit=50)
+    anom_words = {(a["word"], a["suggested_fix"]) for a in anom["anomalies"]}
+    assert ("Въ", "въ") not in anom_words
+    assert ("На", "на") not in anom_words
+    assert ("тѧ́", "тѧ̀") not in anom_words
+
+    canon_long = (
+        "пролог " + " ".join(f"слово{i}" for i in range(60))
+        + " въ началѣ были светлые днѝ мирные прегрѣ ше́нїй и эпилог "
+        + " ".join(f"конец{i}" for i in range(60))
+    )
+    p_split = _make_project(tmp_path / "split_canon", n_pages=1)
+    _set_page_lines(
+        p_split,
+        "p0001",
+        [_line("l1", "въ началѣ были светлые днѝ мирные прегрѣше́нїй и эпилог", status="ok", conf=0.94, order=0)],
+    )
+    rep = check_book_against_canonical(p_split, canonical_text=canon_long)
+    assert rep["window_start"] > 0
+    assert all(len(it["canonical_word"].split()) <= 3 for it in rep["items"] if it["op"] == "canon_only")
+    assert any(it["category"] == "ortho_variant" and it["book_word"] == "прегрѣше́нїй" for it in rep["items"])
+
+
+def test_cross_book_typography_profile_transfer_and_veto(tmp_path: Path) -> None:
+    vol1 = _make_project(tmp_path / "vol1", n_pages=1)
+    _set_page_lines(
+        vol1,
+        "p0001",
+        [
+            _line("l1", "благодать святая миръ", optical="благодапъ святая миръ", status="verified", conf=0.95, order=0),
+            _line("l2", "чистая власть и благодать", optical="чистая власпь и благодапъ", status="verified", conf=0.95, order=1),
+        ],
+    )
+    prof = export_typography_profile(vol1, name="Типография I")
+    assert prof["format"] == "typolith_font_profile"
+    assert any(r["src"] == "благодапъ" and r["dst"] == "благодать" for r in prof["word_rules"])
+
+    vol2 = _make_project(tmp_path / "vol2", n_pages=2)
+    _set_page_lines(
+        vol2,
+        "p0001",
+        [
+            _line("l1", "благодапъ и радость", optical="благодапъ и радость", status="ok", conf=0.90, order=0),
+        ],
+    )
+    _set_page_lines(
+        vol2,
+        "p0002",
+        [
+            _line("l1", "власпь святая пребываетъ", optical="власпь святая пребываетъ", status="verified", conf=0.95, order=0),
+        ],
+    )
+    att = attach_typography_profile(vol2, prof)
+    assert att["attached_profile"]["name"] == "Типография I"
+
+    prev = preview_live_book_recalc(vol2, min_confidence=0.70)
+    assert prev["summary"]["attached_profile"]["name"] == "Типография I"
+    pairs = {(p["original"], p["replacement"]) for p in prev["proposals"]}
+    assert ("благодапъ", "благодать") in pairs
+    assert all(src != "власпь" for src, _dst in pairs)
+
+    client = TestClient(create_app(project_dir=vol1.root))
+    exp = client.get("/api/project/live-intelligence/profile/export?name=Vol1Prof")
+    assert exp.status_code == 200
+    assert exp.json()["name"] == "Vol1Prof"
+
+    client2 = TestClient(create_app(project_dir=vol2.root))
+    res_del = client2.delete("/api/project/live-intelligence/profile")
+    assert res_del.status_code == 200
+    assert res_del.json()["attached_profile"] is None
+
+    res_att = client2.post("/api/project/live-intelligence/profile/attach", json=exp.json())
+    assert res_att.status_code == 200
+    assert res_att.json()["attached_profile"]["name"] == "Vol1Prof"
+
+    bad_att = client2.post("/api/project/live-intelligence/profile/attach", json={"word_rules": []})
+    assert bad_att.status_code == 400
+
