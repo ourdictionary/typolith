@@ -35,12 +35,20 @@ from typolith.engines.decoder import (
     _to_probs_only,
     compute_structural_penalty,
 )
-from typolith.engines.quantize import (
-    build_ort_provider_specs,
-    configure_ort_session_options,
-    resolve_requested_device,
-)
-from typolith.ir.models import Page, TextLine
+
+try:
+    from typolith.engines.quantize import (
+        build_ort_provider_specs,
+        configure_ort_session_options,
+        resolve_requested_device,
+    )
+    from typolith.ir.models import Page, TextLine
+except ImportError:
+    build_ort_provider_specs = None  # type: ignore[assignment]
+    configure_ort_session_options = None  # type: ignore[assignment]
+    resolve_requested_device = None  # type: ignore[assignment]
+    Page = Any  # type: ignore[misc,assignment]
+    TextLine = Any  # type: ignore[misc,assignment]
 
 STRATUM_A_NAMES: list[str] = [
     "low_stu_conf",
@@ -1060,6 +1068,59 @@ def select_best_dual_view(
     return raw_dec, "raw"
 
 
+def build_stratum_a_features(sp: dict[str, Any]) -> list[float]:
+    """Build the 6-element Stratum-A conformal risk feature vector for an agreed Tier-1 word."""
+    word = str(sp.get("stu_text") or "")
+    return [
+        max(0.0, 1.0 - float(sp.get("stu_cc", 0.0))),
+        max(0.0, 1.0 - float(sp.get("skep_cc", 0.0))),
+        min(1.0, float(sp.get("b_amb", 0.0))),
+        max(0.0, 1.0 - min(float(sp.get("m12", 0.0)), 4.0) / 4.0),
+        word_structural_penalty(word),
+        1.0 if len(_norm_nfc(word)) <= 2 else 0.0,
+    ]
+
+
+def build_stratum_b_features(
+    *,
+    tea_win_cc: float,
+    tea_win_m12: float,
+    aed_margin: float,
+    l2r_disagree: float,
+    tea_differs_winner: bool,
+    stu_cc: float,
+    skep_cc: float,
+) -> list[float]:
+    """Build the 6-element Stratum-B conformal risk feature vector for an arbitrated word."""
+    return [
+        max(0.0, 1.0 - float(tea_win_cc)),
+        max(0.0, 1.0 - min(float(tea_win_m12), 4.0) / 4.0),
+        max(0.0, 1.0 - min(float(aed_margin), 2.5) / 2.5),
+        float(l2r_disagree),
+        1.0 if tea_differs_winner else 0.0,
+        max(0.0, 1.0 - min(float(stu_cc), float(skep_cc))),
+    ]
+
+
+def should_use_full_line_teacher(
+    *,
+    num_spans: int,
+    n_stratum_b: int,
+    line_low_contrast: bool,
+    book_m7_active: bool = False,
+) -> bool:
+    """Decide when a disputed line should bypass word windows and run Teacher once on the full line."""
+    if int(n_stratum_b) <= 0:
+        return False
+    return bool(
+        int(n_stratum_b) >= 2
+        or int(num_spans) <= 3
+        or (float(n_stratum_b) / float(max(1, int(num_spans)))) >= 0.35
+        or bool(line_low_contrast)
+        or bool(book_m7_active)
+    )
+
+
 def score_arbiter_candidates(
     unique_wins: list[str],
     mean_lps: list[float],
@@ -1077,23 +1138,29 @@ def score_arbiter_candidates(
     char_lm: Any = None,
     lexicon: Any = None,
     doc_prior: Any = None,
+    use_aed: bool = True,
 ) -> tuple[str, float, list[tuple[float, str]]]:
-    """Rank Stratum-B window candidates with length-normalized AED, Skeptic boost, anti-deletion, and LM/lexicon tie-break."""
+    """Rank Stratum-B candidates with optional AED, Multi-CTC votes, anti-deletion, and LM/lexicon."""
     if not unique_wins:
         return "", 2.0, []
-    if len(unique_wins) == 1 or len(mean_lps) != len(unique_wins):
+    if len(unique_wins) == 1:
         top = unique_wins[0]
         return top, 2.0, [(1.0, top)]
 
+    has_aed = bool(use_aed and len(mean_lps) == len(unique_wins))
     norm_lps: list[float] = []
-    for idx, (cand_txt, a_lp) in enumerate(zip(unique_wins, mean_lps)):
-        if token_lens is not None and idx < len(token_lens) and token_lens[idx] > 0:
-            tl = int(token_lens[idx])
-        else:
-            tl = max(1, len(unicodedata.normalize("NFD", cand_txt)) + 1)
-        norm_lps.append(float(a_lp) / (float(tl) ** float(aed_len_alpha)))
+    max_norm_lp = 0.0
+    if has_aed:
+        for idx, (cand_txt, a_lp) in enumerate(zip(unique_wins, mean_lps)):
+            if token_lens is not None and idx < len(token_lens) and token_lens[idx] > 0:
+                tl = int(token_lens[idx])
+            else:
+                tl = max(1, len(unicodedata.normalize("NFD", cand_txt)) + 1)
+            norm_lps.append(float(a_lp) / (float(tl) ** float(aed_len_alpha)))
+        max_norm_lp = max(norm_lps)
+    else:
+        norm_lps = [0.0] * len(unique_wins)
 
-    max_norm_lp = max(norm_lps)
     max_ctc_lp = max(ctc_lp_map.values(), default=0.0)
 
     w_tea = 0.38 if low_contrast else 0.34
@@ -1109,11 +1176,12 @@ def score_arbiter_candidates(
     len_agreed = len_tea >= 4 and (len_tea == len_skep or len_tea == len_stu)
 
     tea_norm_lp: float | None = None
-    tea_nfc = _norm_nfc(tea_win_greedy)
-    for cand_txt, n_lp in zip(unique_wins, norm_lps):
-        if _norm_nfc(cand_txt) == tea_nfc:
-            tea_norm_lp = n_lp
-            break
+    if has_aed:
+        tea_nfc = _norm_nfc(tea_win_greedy)
+        for cand_txt, n_lp in zip(unique_wins, norm_lps):
+            if _norm_nfc(cand_txt) == tea_nfc:
+                tea_norm_lp = n_lp
+                break
 
     lm_per_char: list[float] | None = None
     if char_lm is not None:
@@ -1126,7 +1194,7 @@ def score_arbiter_candidates(
 
     scored: list[tuple[float, str]] = []
     for idx, (cand_txt, n_lp) in enumerate(zip(unique_wins, norm_lps)):
-        d_aed = math.exp(max(-6.0, float(aed_scale) * (n_lp - max_norm_lp)))
+        d_aed = math.exp(max(-6.0, float(aed_scale) * (n_lp - max_norm_lp))) if has_aed else 0.0
         ctc_bonus = 0.0
         if cand_txt in ctc_lp_map:
             ctc_bonus = w_tea * math.exp(max(-5.0, float(ctc_lp_map[cand_txt]) - max_ctc_lp))
@@ -1139,7 +1207,7 @@ def score_arbiter_candidates(
         if len_agreed:
             len_c = len(_norm_nfc(cand_txt).strip())
             if len_tea - 2 <= len_c < len_tea:
-                if tea_norm_lp is None or (n_lp - tea_norm_lp) <= 0.25:
+                if not has_aed or tea_norm_lp is None or (n_lp - tea_norm_lp) <= 0.25:
                     anti_del_pen = -0.12
 
         lm_bonus = 0.0
@@ -1162,7 +1230,7 @@ def score_arbiter_candidates(
                 lex_bonus = 0.0
                 doc_bonus = 0.0
 
-        total_score = 0.48 * d_aed + ctc_bonus + lm_bonus + lex_bonus + doc_bonus + anti_del_pen
+        total_score = (0.48 * d_aed if has_aed else 0.0) + ctc_bonus + lm_bonus + lex_bonus + doc_bonus + anti_del_pen
         scored.append((float(total_score), cand_txt))
 
     scored.sort(key=lambda item: item[0], reverse=True)
@@ -1250,6 +1318,123 @@ def generate_micro_tta_views(
     return [rgb, v2, v3]
 
 
+_BOOK_TAIL_RE = re.compile(r"(?:_p\d+.*|_page\d+.*|_l\d+.*)$")
+
+
+def extract_book_group(sample_id: str, book_id: str | None = None) -> str:
+    """Extract canonical book group key from explicit ``book_id`` or sample ID prefix."""
+    raw_book = str(book_id or "").strip()
+    if raw_book:
+        return raw_book
+    sid = str(sample_id or "").strip()
+    stem = sid.split("__", 1)[0]
+    for pref in ("bad_", "l1_", "l2_", "l3_", "l4_", "l5_"):
+        if stem.startswith(pref):
+            stem = stem[len(pref) :]
+            break
+    cleaned = _BOOK_TAIL_RE.sub("", stem).strip("_")
+    return cleaned or stem or sid
+
+
+def assign_book_grouped_folds(words: list[dict[str, Any]], n_folds: int = 5) -> list[int]:
+    """Assign word items to greedy word-count-balanced folds grouped by book (fallback: sample ID)."""
+    if not words:
+        return []
+    by_book: dict[str, int] = {}
+    word_books: list[str] = []
+    for w in words:
+        bk = extract_book_group(str(w.get("sid") or ""), w.get("book_id"))
+        word_books.append(bk)
+        by_book[bk] = by_book.get(bk, 0) + 1
+
+    if len(by_book) >= 2:
+        eff_folds = min(max(2, int(n_folds)), len(by_book))
+        fold_loads = [0] * eff_folds
+        book_to_fold: dict[str, int] = {}
+        for bk, cnt in sorted(by_book.items(), key=lambda item: (-item[1], item[0])):
+            tgt_fold = min(range(eff_folds), key=lambda f: (fold_loads[f], f))
+            book_to_fold[bk] = tgt_fold
+            fold_loads[tgt_fold] += cnt
+        return [book_to_fold[bk] for bk in word_books]
+
+    eff_folds = max(2, int(n_folds))
+    sids = sorted({str(w.get("sid") or "") for w in words})
+    sid_to_fold = {sid: idx % eff_folds for idx, sid in enumerate(sids)}
+    return [sid_to_fold[str(w.get("sid") or "")] for w in words]
+
+
+def _is_valid_gate_entry(cand: object) -> bool:
+    if not isinstance(cand, dict):
+        return False
+    ta = float(cand.get("tau_a", 0.0))
+    tb = float(cand.get("tau_b", 0.0))
+    disp = cand.get("dispute_words_pct")
+    if not (math.isfinite(ta) and math.isfinite(tb)):
+        return False
+    if ta < 0.01 or tb < 0.02:
+        return False
+    if disp is not None and float(disp) > 50.0:
+        return False
+    return True
+
+
+def validate_gate_dict(raw: dict[str, Any], target_cer: float) -> tuple[bool, list[str]]:
+    """Validate a `.gate.json` structure and ensure ``target_cer`` resolves without silent fallback."""
+    errors: list[str] = []
+    if not isinstance(raw, dict):
+        return False, ["gate payload is not a dict"]
+
+    for stratum_key in ("stratum_a", "stratum_b"):
+        st = raw.get(stratum_key)
+        weights = st.get("weights") if isinstance(st, dict) else None
+        if not isinstance(weights, list) or len(weights) != 6:
+            errors.append(f"{stratum_key}.weights must be a 6-element list")
+        else:
+            for idx, val in enumerate(weights):
+                try:
+                    fval = float(val)
+                except (TypeError, ValueError):
+                    errors.append(f"{stratum_key}.weights[{idx}] is not numeric")
+                    break
+                if not math.isfinite(fval) or fval < 0.0:
+                    errors.append(f"{stratum_key}.weights[{idx}]={fval} must be finite >= 0")
+                    break
+
+    by_target = raw.get("by_target")
+    if not isinstance(by_target, dict) or not by_target:
+        errors.append("by_target is missing or empty")
+        return False, errors
+
+    matched_key: str | None = None
+    for k in by_target:
+        try:
+            if abs(float(k) - float(target_cer)) <= 1e-4:
+                matched_key = str(k)
+                break
+        except (TypeError, ValueError):
+            continue
+
+    if matched_key is None:
+        errors.append(f"target key {float(target_cer):.2f} missing from by_target keys={sorted(by_target.keys())}")
+        return False, errors
+
+    entry = by_target.get(matched_key)
+    if not isinstance(entry, dict):
+        errors.append(f"by_target[{matched_key}] is not a dict")
+        return False, errors
+
+    valid_cand = any(
+        _is_valid_gate_entry(entry.get(fld))
+        for fld in ("chosen_robust", "chosen_ucb95", "chosen_emp")
+    )
+    if not valid_cand:
+        errors.append(
+            f"by_target[{matched_key}] has no valid chosen_robust/chosen_ucb95/chosen_emp "
+            "(requires tau_a >= 0.01, tau_b >= 0.02, dispute_words_pct <= 50.0)"
+        )
+    return len(errors) == 0, errors
+
+
 class MondrianConformalGate:
     """Two-stratum risk calibration gate loaded from a `.gate.json` artifact."""
 
@@ -1262,6 +1447,7 @@ class MondrianConformalGate:
         tau_b: float,
         target_cer_pct: float = 0.10,
         used_ucb95: bool = False,
+        used_fallback: bool = False,
         tier0_min_char_conf: float = TIER0_MIN_CHAR_CONF,
         tier0_max_blank_amb: float = TIER0_MAX_BLANK_AMB,
         tier0_min_margin: float = TIER0_MIN_MARGIN,
@@ -1273,6 +1459,7 @@ class MondrianConformalGate:
         self.tau_b = float(tau_b)
         self.target_cer_pct = float(target_cer_pct)
         self.used_ucb95 = bool(used_ucb95)
+        self.used_fallback = bool(used_fallback)
         self.tier0_min_char_conf = float(tier0_min_char_conf)
         self.tier0_max_blank_amb = float(tier0_max_blank_amb)
         self.tier0_min_margin = float(tier0_min_margin)
@@ -1281,6 +1468,7 @@ class MondrianConformalGate:
     @classmethod
     def _from_dict(cls, raw: dict[str, Any], target_cer: float = 0.10) -> "MondrianConformalGate":
         """Construct gate from parsed JSON dict for a given target CER%."""
+        used_fallback = False
         w_a = np.array(
             (raw.get("stratum_a") or {}).get("weights") or PRIOR_WEIGHTS_A.tolist(),
             dtype=np.float64,
@@ -1291,8 +1479,10 @@ class MondrianConformalGate:
         )
         if w_a.shape != PRIOR_WEIGHTS_A.shape:
             w_a = PRIOR_WEIGHTS_A.copy()
+            used_fallback = True
         if w_b.shape != PRIOR_WEIGHTS_B.shape:
             w_b = PRIOR_WEIGHTS_B.copy()
+            used_fallback = True
 
         by_target = raw.get("by_target") or {}
         key = f"{float(target_cer):.2f}"
@@ -1305,23 +1495,20 @@ class MondrianConformalGate:
                     continue
             if avail:
                 key = min(avail, key=lambda x: x[0])[1]
+                try:
+                    if abs(float(key) - float(target_cer)) > 1e-4:
+                        used_fallback = True
+                except ValueError:
+                    used_fallback = True
+            else:
+                used_fallback = True
+        elif key not in by_target:
+            used_fallback = True
 
         entry = by_target.get(key) or {}
         chosen_rob = entry.get("chosen_robust")
         chosen_ucb = entry.get("chosen_ucb95")
         chosen_emp = entry.get("chosen_emp")
-
-        def _is_valid_gate(cand: object) -> bool:
-            if not isinstance(cand, dict):
-                return False
-            ta = float(cand.get("tau_a", 0.0))
-            tb = float(cand.get("tau_b", 0.0))
-            disp = cand.get("dispute_words_pct")
-            if ta < 0.01 or tb < 0.02:
-                return False
-            if disp is not None and float(disp) > 50.0:
-                return False
-            return True
 
         chosen = None
         used_ucb = False
@@ -1330,7 +1517,7 @@ class MondrianConformalGate:
             (chosen_ucb, True),
             (chosen_emp, False),
         ):
-            if _is_valid_gate(cand):
+            if _is_valid_gate_entry(cand):
                 chosen = cand
                 used_ucb = is_ucb
                 break
@@ -1349,6 +1536,7 @@ class MondrianConformalGate:
                 "tau_b": max(0.20, float(fallback.get("tau_b", 0.25))),
             }
             used_ucb = False
+            used_fallback = True
 
         tier0_cfg = raw.get("tier0")
         tier0_map = tier0_cfg if isinstance(tier0_cfg, dict) else {}
@@ -1359,6 +1547,7 @@ class MondrianConformalGate:
             tau_b=max(0.02, float(chosen.get("tau_b", 0.25))),
             target_cer_pct=float(entry.get("target_cer_pct", target_cer)),
             used_ucb95=used_ucb,
+            used_fallback=used_fallback,
             tier0_min_char_conf=float(tier0_map.get("min_char_conf", TIER0_MIN_CHAR_CONF)),
             tier0_max_blank_amb=float(tier0_map.get("max_blank_amb", TIER0_MAX_BLANK_AMB)),
             tier0_min_margin=float(tier0_map.get("min_margin", TIER0_MIN_MARGIN)),

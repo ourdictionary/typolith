@@ -1431,4 +1431,99 @@ def test_12in1_tier0_skips_skeptic_and_respects_env_disable(
         assert eng_tea.last_cascade_stats["tier0_skipped_skeptic"] == expected_skips
 
 
+def test_stage_b1_shared_helpers_and_gate_validation() -> None:
+    from typolith.engines.cascade_12in1 import (
+        MondrianConformalGate,
+        assign_book_grouped_folds,
+        build_stratum_a_features,
+        build_stratum_b_features,
+        score_arbiter_candidates,
+        should_use_full_line_teacher,
+        validate_gate_dict,
+    )
+
+    # Critical guard: zero disputed spans NEVER triggers full-line Teacher
+    assert not should_use_full_line_teacher(num_spans=2, n_stratum_b=0, line_low_contrast=True, book_m7_active=True)
+    assert should_use_full_line_teacher(num_spans=6, n_stratum_b=2, line_low_contrast=False)
+    assert should_use_full_line_teacher(num_spans=3, n_stratum_b=1, line_low_contrast=False)
+    assert should_use_full_line_teacher(num_spans=6, n_stratum_b=1, line_low_contrast=True)
+    assert should_use_full_line_teacher(num_spans=6, n_stratum_b=1, line_low_contrast=False, book_m7_active=True)
+    assert not should_use_full_line_teacher(num_spans=6, n_stratum_b=1, line_low_contrast=False, book_m7_active=False)
+
+    # Feature builders return 6 floats cleanly
+    ua = build_stratum_a_features({"stu_text": "онъ", "stu_cc": 0.95, "skep_cc": 0.90, "b_amb": 0.1, "m12": 2.0})
+    ub = build_stratum_b_features(
+        tea_win_cc=0.9,
+        tea_win_m12=1.5,
+        aed_margin=0.4,
+        l2r_disagree=0.0,
+        tea_differs_winner=True,
+        stu_cc=0.8,
+        skep_cc=0.85,
+    )
+    assert len(ua) == 6 and len(ub) == 6
+
+    # score_arbiter_candidates without AED uses Multi-CTC votes instead of short-circuiting
+    win, margin, scored = score_arbiter_candidates(
+        ["плохое", "верное"],
+        [],
+        ctc_lp_map={"плохое": -4.0, "верное": -0.2},
+        tea_win_greedy="верное",
+        stu_win="верное",
+        skep_win="верное",
+        stu_cc=0.92,
+        skep_cc=0.93,
+        use_aed=False,
+    )
+    assert win == "верное"
+    assert margin > 0.0
+    assert scored[0][1] == "верное"
+
+    # Book-grouped fold assignment keeps lines of one book together
+    words = [
+        {"sid": f"bookA_p{i}", "gt": "а", "pred": "а"} for i in range(6)
+    ] + [
+        {"sid": f"bookB_p{i}", "gt": "б", "pred": "б"} for i in range(6)
+    ]
+    folds = assign_book_grouped_folds(words, n_folds=4)
+    assert len(set(folds[:6])) == 1
+    assert len(set(folds[6:])) == 1
+    assert folds[0] != folds[6]
+
+    # Gate validation + used_fallback flag
+    bad_gate = {
+        "stratum_a": {"weights": [0.24, 0.24, 0.20, 0.16, 0.10, 0.06]},
+        "stratum_b": {"weights": [0.22, 0.16, 0.24, 0.14, 0.12, 0.12]},
+        "by_target": {
+            "0.25": {
+                "target_cer_pct": 0.25,
+                "chosen_robust": None,
+                "chosen_ucb95": None,
+                "chosen_emp": {"tau_a": 0.0096, "tau_b": 0.05, "dispute_words_pct": 12.0},
+            }
+        },
+    }
+    ok_bad, errs_bad = validate_gate_dict(bad_gate, 0.25)
+    assert not ok_bad and errs_bad
+    assert MondrianConformalGate._from_dict(bad_gate, target_cer=0.25).used_fallback is True
+
+    good_gate = {
+        "stratum_a": {"weights": [0.24, 0.24, 0.20, 0.16, 0.10, 0.06]},
+        "stratum_b": {"weights": [0.22, 0.16, 0.24, 0.14, 0.12, 0.12]},
+        "by_target": {
+            "0.25": {
+                "target_cer_pct": 0.25,
+                "chosen_robust": {"tau_a": 0.08, "tau_b": 0.15, "dispute_words_pct": 10.0},
+                "chosen_ucb95": None,
+                "chosen_emp": None,
+            }
+        },
+    }
+    ok_good, errs_good = validate_gate_dict(good_gate, 0.25)
+    assert ok_good and not errs_good
+    assert MondrianConformalGate._from_dict(good_gate, target_cer=0.25).used_fallback is False
+    # Missing target key triggers fallback flag
+    assert MondrianConformalGate._from_dict(good_gate, target_cer=0.50).used_fallback is True
+
+
 
