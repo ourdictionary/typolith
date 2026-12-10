@@ -5,6 +5,7 @@ import {
   CheckCircle2,
   Contrast,
   ExternalLink,
+  Keyboard,
   ListChecks,
   Loader2,
   MoonStar,
@@ -24,8 +25,10 @@ import type {
 import {
   getSlavonicCompletions,
   hasUtn41OrderIssue,
+  normalizeClusterAtCursor,
   normalizeUtn41,
 } from "../utils/slavonicInput";
+import { GraphemePalette } from "./GraphemePalette";
 import { ModalFrame } from "./Modals";
 
 interface QuickReviewModalProps {
@@ -61,14 +64,27 @@ export function QuickReviewModal({
   const [error, setError] = useState<string | null>(null);
 
   const [editMode, setEditMode] = useState(false);
+  const [paletteOpen, setPaletteOpen] = useState(false);
   const [customText, setCustomText] = useState("");
   const [compIdx, setCompIdx] = useState(0);
   const [bookWide, setBookWide] = useState(false);
   const [cropContrast, setCropContrast] = useState(false);
   const [cropInvert, setCropInvert] = useState(false);
   const editInputRef = useRef<HTMLInputElement | null>(null);
+  const abortRef = useRef<AbortController | null>(null);
+  const reqSeqRef = useRef(0);
+  const activeItemIdRef = useRef<string | null>(null);
+
+  const activeItem = items[cursor] ?? null;
+  activeItemIdRef.current = activeItem?.item_id ?? null;
 
   const loadQueue = useCallback(async () => {
+    reqSeqRef.current += 1;
+    const seq = reqSeqRef.current;
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
+
     setLoading(true);
     setError(null);
     try {
@@ -78,28 +94,43 @@ export function QuickReviewModal({
         group_identical: groupIdentical ? "true" : "false",
         limit: "300",
       });
-      const res = await fetch(apiUrl(`/api/project/quick-review?${params.toString()}`));
+      const res = await fetch(apiUrl(`/api/project/quick-review?${params.toString()}`), {
+        signal: controller.signal,
+      });
       if (!res.ok) {
         throw await extractApiError(res, lang, "clusters");
       }
       const data = (await res.json()) as QuickReviewQueueResponse;
+      if (seq !== reqSeqRef.current) return;
+
+      const prevId = activeItemIdRef.current;
+      const keepIdx = prevId ? data.items.findIndex((it) => it.item_id === prevId) : -1;
       setQueue(data);
       setItems(data.items);
-      setCursor(0);
-      setOccPreviewIdx(0);
-      setEditMode(false);
+      if (keepIdx >= 0) {
+        setCursor(keepIdx);
+      } else {
+        setCursor(0);
+        setOccPreviewIdx(0);
+        setEditMode(false);
+        setPaletteOpen(false);
+      }
     } catch (err) {
+      if ((err as { name?: string })?.name === "AbortError") return;
+      if (seq !== reqSeqRef.current) return;
       setError(formatUserError(err, lang, "clusters"));
     } finally {
-      setLoading(false);
+      if (seq === reqSeqRef.current) {
+        setLoading(false);
+      }
     }
   }, [targetCer, includeMinor, groupIdentical, lang]);
 
   useEffect(() => {
     void loadQueue();
+    return () => abortRef.current?.abort();
   }, [loadQueue]);
 
-  const activeItem = items[cursor] ?? null;
   const primaryOcc =
     activeItem?.occurrences[Math.min(occPreviewIdx, Math.max(0, (activeItem?.occurrences.length ?? 1) - 1))] ??
     activeItem?.occurrences[0] ??
@@ -108,6 +139,7 @@ export function QuickReviewModal({
   useEffect(() => {
     setOccPreviewIdx(0);
     setEditMode(false);
+    setPaletteOpen(false);
     setBookWide(false);
     if (activeItem) {
       setCustomText(activeItem.candidates[0] ?? activeItem.word);
@@ -115,6 +147,25 @@ export function QuickReviewModal({
       setCustomText("");
     }
   }, [activeItem?.item_id]);
+
+  const insertGlyphAtCaret = useCallback(
+    (snippet: string) => {
+      const inp = editInputRef.current;
+      const start = inp?.selectionStart ?? customText.length;
+      const end = inp?.selectionEnd ?? start;
+      const rawNext = customText.slice(0, start) + snippet + customText.slice(end);
+      const rawAnchor = start + snippet.length;
+      const res = normalizeClusterAtCursor(rawNext, rawAnchor);
+      setCustomText(res.text);
+      window.requestAnimationFrame(() => {
+        const el = editInputRef.current;
+        if (!el) return;
+        el.focus();
+        el.setSelectionRange(res.cursorPos, res.cursorPos);
+      });
+    },
+    [customText]
+  );
 
   useEffect(() => {
     if (editMode) {
@@ -324,6 +375,7 @@ export function QuickReviewModal({
                 ≤ {cer.toFixed(2)}%
               </button>
             ))}
+            {loading && queue !== null && <Loader2 size={13} className="spin qr-refresh-spin" />}
           </div>
 
           <div className="qr-toggles">
@@ -372,7 +424,7 @@ export function QuickReviewModal({
 
         {error && <div className="clusters-error-banner">{error}</div>}
 
-        {loading ? (
+        {loading && queue === null ? (
           <div className="qr-done-state">
             <Loader2 size={24} className="spin" />
           </div>
@@ -427,7 +479,7 @@ export function QuickReviewModal({
                   type="button"
                   className={cropContrast ? "mini-action-btn active" : "mini-action-btn"}
                   onClick={() => setCropContrast((v) => !v)}
-                  title={t.cropContrast}
+                  data-tooltip={t.cropContrast}
                 >
                   <Contrast size={14} />
                 </button>
@@ -435,7 +487,7 @@ export function QuickReviewModal({
                   type="button"
                   className={cropInvert ? "mini-action-btn active" : "mini-action-btn"}
                   onClick={() => setCropInvert((v) => !v)}
-                  title={t.cropInvert}
+                  data-tooltip={t.cropInvert}
                 >
                   <MoonStar size={14} />
                 </button>
@@ -509,7 +561,7 @@ export function QuickReviewModal({
                         : "cluster-gallery-tile"
                     }
                     onClick={() => setOccPreviewIdx(idx)}
-                    title={`${occ.page_id} · ${occ.line_id}`}
+                    data-tooltip={`${occ.page_id} · ${occ.line_id}`}
                   >
                     <img
                       src={wordCropUrl(occ.page_id, occ.line_id, occ.start, occ.end, 12, 8)}
@@ -579,11 +631,22 @@ export function QuickReviewModal({
                       type="button"
                       className="utn41-fix-pill"
                       onClick={() => setCustomText(normalizeUtn41(customText))}
-                      title={t.loupeFixUtn41Title}
+                      data-tooltip={t.loupeFixUtn41Title}
                     >
                       {t.clustersNormalizeUtn41}
                     </button>
                   )}
+                  <button
+                    type="button"
+                    className={paletteOpen ? "mini-action-btn active" : "mini-action-btn"}
+                    aria-expanded={paletteOpen}
+                    data-tooltip={t.paletteToggleTitle}
+                    onMouseDown={(e) => e.preventDefault()}
+                    onClick={() => setPaletteOpen((v) => !v)}
+                  >
+                    <Keyboard size={14} />
+                    <span>{t.paletteToggle}</span>
+                  </button>
                   <button
                     type="button"
                     className="btn-primary"
@@ -596,11 +659,22 @@ export function QuickReviewModal({
                   <button
                     type="button"
                     className="tb-btn"
-                    onClick={() => setEditMode(false)}
+                    onClick={() => {
+                      setEditMode(false);
+                      setPaletteOpen(false);
+                    }}
                   >
                     {t.quickReviewCancelEditBtn}
                   </button>
                 </div>
+                {paletteOpen && (
+                  <GraphemePalette
+                    compact
+                    scriptProfile={scriptProfile}
+                    lang={lang}
+                    onInsert={insertGlyphAtCaret}
+                  />
+                )}
                 {completions.length > 0 && (
                   <div className="predictive-bar">
                     {completions.map((item, idx) => (

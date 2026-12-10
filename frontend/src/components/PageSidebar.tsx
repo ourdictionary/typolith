@@ -143,7 +143,7 @@ export function PageSidebar({
           type="button"
           className="tb-icon-btn sidebar-expand-btn"
           onClick={onToggleCollapse}
-          title={t.expandSidebar}
+          data-tooltip={t.expandSidebar}
         >
           <PanelLeftOpen size={17} />
         </button>
@@ -165,7 +165,7 @@ export function PageSidebar({
               type="button"
               className="mini-icon"
               onClick={onToggleCollapse}
-              title={t.collapseSidebar}
+              data-tooltip={t.collapseSidebar}
               aria-label={t.collapseSidebar}
             >
               <PanelLeftClose size={15} />
@@ -237,7 +237,7 @@ export function PageSidebar({
               type="button"
               className={viewMode === "thumbs" ? "mini-icon active" : "mini-icon"}
               onClick={() => setViewMode("thumbs")}
-              title={t.viewThumbs}
+              data-tooltip={t.viewThumbs}
             >
               <LayoutGrid size={15} />
             </button>
@@ -245,7 +245,7 @@ export function PageSidebar({
               type="button"
               className={viewMode === "list" ? "mini-icon active" : "mini-icon"}
               onClick={() => setViewMode("list")}
-              title={t.viewList}
+              data-tooltip={t.viewList}
             >
               <List size={15} />
             </button>
@@ -280,7 +280,6 @@ export function PageSidebar({
               className="selection-danger-btn"
               disabled={busy}
               onClick={() => onRequestDeletePages(selectedPageIds)}
-              title={t.deleteSelectedPagesBtn}
             >
               <Trash2 size={12} />
               <span>{t.deleteSelectedPagesBtn}</span>
@@ -345,7 +344,7 @@ export function PageSidebar({
                   <label
                     className="page-check-wrap"
                     onClick={(e) => e.stopPropagation()}
-                    title={t.selectPageCheckbox}
+                    data-tooltip={t.selectPageCheckbox}
                   >
                     <input
                       type="checkbox"
@@ -371,7 +370,7 @@ export function PageSidebar({
                         {p.enhanced_mode && (
                           <span
                             className="nav-enhanced-dot"
-                            title={p.enhanced_mode === "deep" ? t.scanEnhanceDeep : t.scanEnhanceLight}
+                            data-tooltip={p.enhanced_mode === "deep" ? t.scanEnhanceDeep : t.scanEnhanceLight}
                           />
                         )}
                       </span>
@@ -385,7 +384,7 @@ export function PageSidebar({
                             e.stopPropagation();
                             onRequestDeletePages([p.id]);
                           }}
-                          title={t.deletePageBtn}
+                          data-tooltip={t.deletePageBtn}
                           aria-label={`${t.deletePageBtn}: ${p.id}`}
                         >
                           <Trash2 size={13} />
@@ -429,7 +428,7 @@ export function PageSidebar({
               type="button"
               className="sidebar-tool-btn"
               onClick={onOpenReplace}
-              title={t.replaceTitle}
+              data-tooltip={t.replaceTitle}
             >
               <ReplaceAll size={14} />
               <span>{t.sidebarToolReplace}</span>
@@ -438,7 +437,7 @@ export function PageSidebar({
               type="button"
               className="sidebar-tool-btn"
               onClick={onOpenQa}
-              title={t.qaBtnTitle}
+              data-tooltip={t.qaBtnTitle}
             >
               <ShieldCheck size={14} />
               <span>{t.sidebarToolQa}</span>
@@ -447,7 +446,7 @@ export function PageSidebar({
               type="button"
               className="sidebar-tool-btn"
               onClick={onOpenQuickReview}
-              title={t.quickReviewBtnTitle}
+              data-tooltip={t.quickReviewBtnTitle}
             >
               <ListChecks size={14} />
               <span>{t.sidebarToolQuickReview}</span>
@@ -456,7 +455,7 @@ export function PageSidebar({
               type="button"
               className="sidebar-tool-btn"
               onClick={onOpenClusters}
-              title={t.clustersBtnTitle}
+              data-tooltip={t.clustersBtnTitle}
             >
               <SpellCheck2 size={14} />
               <span>{t.sidebarToolClusters}</span>
@@ -465,7 +464,7 @@ export function PageSidebar({
               type="button"
               className="sidebar-tool-btn"
               onClick={onOpenStructure}
-              title={t.structureBtnTitle}
+              data-tooltip={t.structureBtnTitle}
             >
               <BookA size={14} />
               <span>{t.sidebarToolStructure}</span>

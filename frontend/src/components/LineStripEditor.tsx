@@ -10,7 +10,6 @@ import {
   RotateCcw,
   ScanSearch,
   Sparkles,
-  Type,
   X,
   ZoomIn,
 } from "lucide-react";
@@ -18,7 +17,7 @@ import { type MutableRefObject, useCallback, useEffect, useMemo, useRef, useStat
 import { computeSideDiff } from "../diff";
 import type { Messages } from "../i18n";
 import { lineCropUrl } from "../platform";
-import type { ColorSpan, FontPreset, LangCode, LineStatus, ReviewSpan, TextLine } from "../types";
+import type { ColorSpan, LangCode, LineStatus, ReviewSpan, TextLine } from "../types";
 import {
   describeGraphemeCluster,
   getSlavonicCompletions,
@@ -45,16 +44,11 @@ interface LineStripEditorProps {
   scriptProfile?: string;
   lang?: LangCode;
   heightPx: number;
-  fontPreset: FontPreset;
-  autoResolvedFont?: "academic" | "slavonic";
-  editorFontSize: number;
   imageVersion?: number;
   modalOpen?: boolean;
   showMinorReviews?: boolean;
   bookLexicon?: string[];
   t: Messages;
-  onChangeFontPreset: (preset: FontPreset) => void;
-  onChangeFontSize: (delta: number) => void;
   onToggleShowMinorReviews?: () => void;
   onSave: (
     lineId: string,
@@ -91,16 +85,11 @@ export function LineStripEditor({
   scriptProfile,
   lang = "en",
   heightPx,
-  fontPreset,
-  autoResolvedFont,
-  editorFontSize,
   imageVersion = 0,
   modalOpen = false,
   showMinorReviews = true,
   bookLexicon = [],
   t,
-  onChangeFontPreset,
-  onChangeFontSize,
   onToggleShowMinorReviews,
   onSave,
   onRevertLexicalEdit,
@@ -475,23 +464,6 @@ export function LineStripEditor({
     [t]
   );
 
-  const autoFontDesc = autoResolvedFont
-    ? `${t.fontDescAuto}: ${
-        autoResolvedFont === "slavonic" ? t.fontShortSlavonic : t.fontShortAcademic
-      }`
-    : t.fontDescAuto;
-
-  const fontOptions = useMemo<Array<SelectOption<FontPreset>>>(
-    () => [
-      { value: "auto", label: t.fontShortAuto, description: autoFontDesc },
-      { value: "academic", label: t.fontShortAcademic, description: t.fontDescAcademic },
-      { value: "slavonic", label: t.fontShortSlavonic, description: t.fontDescSlavonic },
-      { value: "sans", label: t.fontShortSans, description: t.fontDescSans },
-      { value: "mono", label: t.fontShortMono, description: t.fontDescMono },
-    ],
-    [t, autoFontDesc]
-  );
-
   const cropVersion = useMemo(
     () => (line ? `${line.polygon.map((p) => `${p[0]},${p[1]}`).join(";")}|v${imageVersion}` : `v${imageVersion}`),
     [line?.polygon, imageVersion]
@@ -809,10 +781,10 @@ export function LineStripEditor({
     activeSpan && activeSpan.offset >= 0 && activeSpan.offset + activeSpan.length <= draft.length
       ? draft.slice(activeSpan.offset, activeSpan.offset + activeSpan.length)
       : "";
-  const lensW = 156;
-  const lensH = 74;
+  const lensW = 132;
+  const lensH = 52;
   const naturalAspect = cropNatural && cropNatural.h > 0 ? cropNatural.w / cropNatural.h : 10;
-  const zoomedH = 210;
+  const zoomedH = 148;
   const zoomedW = Math.max(lensW, Math.round(zoomedH * naturalAspect));
   const lensLeft = Math.round(lensW / 2 - caretFrac * zoomedW);
   const lensTop = Math.round((lensH - zoomedH) / 2);
@@ -827,10 +799,10 @@ export function LineStripEditor({
               className="mini-action-btn"
               disabled={lineIndex <= 0}
               onClick={onPrevLine}
-              title={t.prevLine}
+              data-tooltip={t.prevLine}
               aria-label={t.prevLine}
             >
-              <ChevronLeft size={16} />
+              <ChevronLeft size={15} />
             </button>
             <span className="pager-counter mono-num">
               {lineIndex >= 0 ? lineIndex + 1 : 1}/{Math.max(1, totalLines)}
@@ -840,10 +812,10 @@ export function LineStripEditor({
               className="mini-action-btn"
               disabled={lineIndex < 0 || lineIndex >= totalLines - 1}
               onClick={onNextLine}
-              title={t.nextLine}
+              data-tooltip={t.nextLine}
               aria-label={t.nextLine}
             >
-              <ChevronRight size={16} />
+              <ChevronRight size={15} />
             </button>
           </div>
           <span className="mono-num strip-line-id">{line.id}</span>
@@ -861,8 +833,8 @@ export function LineStripEditor({
           />
 
           {line.conf !== null && (
-            <span className="conf-pill mono-num">
-              {t.confLabel} {(line.conf * 100).toFixed(1)}%
+            <span className="conf-pill mono-num" data-tooltip={`${t.confLabel} ${(line.conf * 100).toFixed(1)}%`}>
+              {(line.conf * 100).toFixed(0)}%
             </span>
           )}
           {(letterReviewCount > 0 || minorReviewCount > 0) && (
@@ -874,7 +846,7 @@ export function LineStripEditor({
                   : "review-badge review-badge-minor mono-num"
               }
               onClick={() => minorReviewCount > 0 && onToggleShowMinorReviews?.()}
-              title={t.reviewSpansBadgeTitle}
+              data-tooltip={t.reviewSpansBadgeTitle}
             >
               {letterReviewCount > 0 && (
                 <span>
@@ -896,7 +868,7 @@ export function LineStripEditor({
                 {t.rubricCount}: {rubricCount}
               </span>
             ) : (
-              <span className="style-pill mono-num" title={styleKindsSummary}>
+              <span className="style-pill mono-num" data-tooltip={styleKindsSummary}>
                 {t.stylesCount}: {draftStyles.length}
               </span>
             ))}
@@ -905,9 +877,9 @@ export function LineStripEditor({
               type="button"
               className={showLexicalEdits ? "mini-action-btn active" : "mini-action-btn"}
               onClick={() => setShowLexicalEdits((v) => !v)}
-              title={t.lexicalEditsTitle}
+              data-tooltip={t.lexicalEditsTitle}
             >
-              <RotateCcw size={13} />
+              <RotateCcw size={12} />
               <span>
                 {t.lexicalEditsToggle}: {line.lexical_edits.length}
               </span>
@@ -916,145 +888,136 @@ export function LineStripEditor({
         </div>
 
         <div className="strip-tools">
-          <div className="strip-font-picker" aria-label={t.fontMenuTitle}>
-            <Type size={14} className="font-picker-icon" aria-hidden="true" />
-            <CustomSelect<FontPreset>
-              value={fontPreset}
-              options={fontOptions}
-              onChange={onChangeFontPreset}
-              size="sm"
-              className="font-preset-select"
-              ariaLabel={t.fontMenuTitle}
-            />
+          <div className="strip-tool-group">
+            <button
+              type="button"
+              className={cropScale !== 1 ? "mini-action-btn active" : "mini-action-btn"}
+              onClick={() =>
+                setCropScale((s) => (s === 1 ? 1.5 : s === 1.5 ? 2 : 1))
+              }
+              data-tooltip={t.cropZoom}
+            >
+              <ZoomIn size={14} />
+              <span className="mono-num">{cropScale}×</span>
+            </button>
+            <button
+              type="button"
+              className={cropContrast ? "mini-action-btn active" : "mini-action-btn"}
+              onClick={() => setCropContrast((v) => !v)}
+              data-tooltip={t.cropContrast}
+              aria-label={t.cropContrast}
+            >
+              <Contrast size={14} />
+            </button>
+            <button
+              type="button"
+              className={cropInvert ? "mini-action-btn active" : "mini-action-btn"}
+              onClick={() => setCropInvert((v) => !v)}
+              data-tooltip={t.cropInvert}
+              aria-label={t.cropInvert}
+            >
+              <MoonStar size={14} />
+            </button>
+            <button
+              type="button"
+              className={loupeEnabled ? "mini-action-btn active" : "mini-action-btn"}
+              onClick={() => setLoupeEnabled((v) => !v)}
+              data-tooltip={t.loupeToggleTitle}
+              aria-label={t.loupeToggleTitle}
+            >
+              <ScanSearch size={14} />
+            </button>
           </div>
-          <button
-            type="button"
-            className="mini-action-btn"
-            onClick={() => onChangeFontSize(-2)}
-            disabled={editorFontSize <= 17}
-            title={t.fontSmaller}
-          >
-            <span>A−</span>
-          </button>
-          <button
-            type="button"
-            className="mini-action-btn"
-            onClick={() => onChangeFontSize(2)}
-            disabled={editorFontSize >= 30}
-            title={t.fontLarger}
-          >
-            <span>A+</span>
-          </button>
-          <button
-            type="button"
-            className={cropScale !== 1 ? "mini-action-btn active" : "mini-action-btn"}
-            onClick={() =>
-              setCropScale((s) => (s === 1 ? 1.5 : s === 1.5 ? 2 : 1))
-            }
-            title={t.cropZoom}
-          >
-            <ZoomIn size={16} />
-            <span className="mono-num">{cropScale}×</span>
-          </button>
-          <button
-            type="button"
-            className={cropContrast ? "mini-action-btn active" : "mini-action-btn"}
-            onClick={() => setCropContrast((v) => !v)}
-            title={t.cropContrast}
-          >
-            <Contrast size={16} />
-          </button>
-          <button
-            type="button"
-            className={cropInvert ? "mini-action-btn active" : "mini-action-btn"}
-            onClick={() => setCropInvert((v) => !v)}
-            title={t.cropInvert}
-          >
-            <MoonStar size={16} />
-          </button>
-          <button
-            type="button"
-            className={hasBold ? "mini-action-btn active" : "mini-action-btn"}
-            onMouseDown={(e) => e.preventDefault()}
-            onClick={() => handleToggleStyle("bold")}
-            title={t.styleBoldToggle}
-          >
-            <strong>B</strong>
-          </button>
-          <button
-            type="button"
-            className={hasItalic ? "mini-action-btn active" : "mini-action-btn"}
-            onMouseDown={(e) => e.preventDefault()}
-            onClick={() => handleToggleStyle("italic")}
-            title={t.styleItalicToggle}
-          >
-            <em>I</em>
-          </button>
-          <button
-            type="button"
-            className={hasSpaced ? "mini-action-btn active" : "mini-action-btn"}
-            onMouseDown={(e) => e.preventDefault()}
-            onClick={() => handleToggleStyle("spaced")}
-            title={t.styleSpacedToggle}
-          >
-            <span>S↔</span>
-          </button>
-          <button
-            type="button"
-            className={hasCs ? "mini-action-btn active" : "mini-action-btn"}
-            onMouseDown={(e) => e.preventDefault()}
-            onClick={() => handleToggleStyle("cs")}
-            title={t.styleCsToggle}
-          >
-            <span>{t.styleCsShort}</span>
-          </button>
-          <button
-            type="button"
-            className={hasRubric ? "mini-action-btn rubric-active" : "mini-action-btn"}
-            onMouseDown={(e) => e.preventDefault()}
-            onClick={() => handleToggleStyle("rubric")}
-            title={t.rubricToggle}
-          >
-            <Highlighter size={16} />
-            <span>{t.rubricToggle}</span>
-          </button>
-          <button
-            type="button"
-            className={loupeEnabled ? "mini-action-btn active" : "mini-action-btn"}
-            onClick={() => setLoupeEnabled((v) => !v)}
-            title={t.loupeToggleTitle}
-          >
-            <ScanSearch size={15} />
-            <span>{t.loupeToggle}</span>
-          </button>
-          <button
-            type="button"
-            className={autoUtn41 ? "mini-action-btn active" : "mini-action-btn"}
-            onClick={() =>
-              setAutoUtn41((v) => {
-                const next = !v;
-                localStorage.setItem("typolith_auto_utn41", next ? "1" : "0");
-                return next;
-              })
-            }
-            title={t.utn41ToggleTitle}
-          >
-            <Sparkles size={14} />
-            <span>{t.utn41Toggle}</span>
-          </button>
-          <button
-            type="button"
-            className={paletteOpen ? "mini-action-btn active" : "mini-action-btn"}
-            onClick={() => setPaletteOpen((v) => !v)}
-            title={t.paletteToggleTitle}
-          >
-            <Keyboard size={16} />
-            <span>{t.paletteToggle}</span>
-          </button>
-          <button type="button" onClick={onNextFlagged} className="mini-action-btn" title={t.jumpFlaggedTitle}>
-            <ChevronRight size={16} />
-            <span>{t.jumpFlaggedShort}</span>
-          </button>
+
+          <div className="strip-tool-group">
+            <button
+              type="button"
+              className={hasBold ? "mini-action-btn active" : "mini-action-btn"}
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={() => handleToggleStyle("bold")}
+              data-tooltip={t.styleBoldToggle}
+              aria-label={t.styleBoldToggle}
+            >
+              <strong>B</strong>
+            </button>
+            <button
+              type="button"
+              className={hasItalic ? "mini-action-btn active" : "mini-action-btn"}
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={() => handleToggleStyle("italic")}
+              data-tooltip={t.styleItalicToggle}
+              aria-label={t.styleItalicToggle}
+            >
+              <em>I</em>
+            </button>
+            <button
+              type="button"
+              className={hasSpaced ? "mini-action-btn active" : "mini-action-btn"}
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={() => handleToggleStyle("spaced")}
+              data-tooltip={t.styleSpacedToggle}
+              aria-label={t.styleSpacedToggle}
+            >
+              <span>S↔</span>
+            </button>
+            <button
+              type="button"
+              className={hasCs ? "mini-action-btn active" : "mini-action-btn"}
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={() => handleToggleStyle("cs")}
+              data-tooltip={t.styleCsToggle}
+              aria-label={t.styleCsToggle}
+            >
+              <span>{t.styleCsShort}</span>
+            </button>
+            <button
+              type="button"
+              className={hasRubric ? "mini-action-btn rubric-active" : "mini-action-btn"}
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={() => handleToggleStyle("rubric")}
+              data-tooltip={t.rubricToggleTip}
+              aria-label={t.rubricToggleTip}
+            >
+              <Highlighter size={14} />
+            </button>
+          </div>
+
+          <div className="strip-tool-group">
+            <button
+              type="button"
+              className={autoUtn41 ? "mini-action-btn active" : "mini-action-btn"}
+              onClick={() =>
+                setAutoUtn41((v) => {
+                  const next = !v;
+                  localStorage.setItem("typolith_auto_utn41", next ? "1" : "0");
+                  return next;
+                })
+              }
+              data-tooltip={t.utn41ToggleTitle}
+            >
+              <Sparkles size={13} />
+              <span>UTN</span>
+            </button>
+            <button
+              type="button"
+              className={paletteOpen ? "mini-action-btn active" : "mini-action-btn"}
+              aria-expanded={paletteOpen}
+              onClick={() => setPaletteOpen((v) => !v)}
+              data-tooltip={t.paletteToggleTitle}
+            >
+              <Keyboard size={14} />
+              <span>{t.paletteToggle}</span>
+            </button>
+            <button
+              type="button"
+              onClick={onNextFlagged}
+              className="mini-action-btn"
+              data-tooltip={t.jumpFlaggedTitle}
+            >
+              <ChevronRight size={14} />
+              <span>{t.jumpFlaggedShort}</span>
+            </button>
+          </div>
         </div>
       </div>
 
@@ -1063,7 +1026,7 @@ export function LineStripEditor({
           <div
             className="strip-image-stage"
             onClick={handleCropClick}
-            title={loupeEnabled ? t.loupeClickHint : undefined}
+            data-tooltip={loupeEnabled ? t.loupeClickHint : undefined}
           >
             <img
               ref={cropImgRef}
@@ -1077,8 +1040,8 @@ export function LineStripEditor({
               }}
               style={{
                 maxWidth: cropScale === 1 ? "100%" : "none",
-                maxHeight: cropScale === 1 ? "74px" : undefined,
-                height: cropScale === 1 ? "auto" : `${Math.round(74 * cropScale)}px`,
+                maxHeight: cropScale === 1 ? "52px" : undefined,
+                height: cropScale === 1 ? "auto" : `${Math.round(52 * cropScale)}px`,
                 filter: filterCss || undefined,
               }}
             />
@@ -1120,7 +1083,7 @@ export function LineStripEditor({
                         type="button"
                         className="utn41-fix-pill"
                         onClick={() => setDraft(normalizeUtn41(draft))}
-                        title={t.loupeFixUtn41Title}
+                        data-tooltip={t.loupeFixUtn41Title}
                       >
                         {t.loupeFixUtn41}
                       </button>
@@ -1142,35 +1105,58 @@ export function LineStripEditor({
         )}
       </div>
 
-      <CodeMirrorLineEditor
-        ref={editorRef}
-        value={draft}
-        styles={draftStyles}
-        reviewSpans={draftReviewSpans}
-        showMinorReviews={showMinorReviews}
-        autoUtn41={autoUtn41}
-        onChange={setDraft}
-        onCursorChange={setCursorPos}
-        onSave={() => void commit(draftStatus, false)}
-        onConfirmAndNext={() => void commit("verified", true)}
-        onPickOptical={() => {
-          if (optical) setDraft(optical.text);
-        }}
-        onPickVlm={() => {
-          if (comparedSecondary) setDraft(comparedSecondary.text);
-        }}
-        onNextFlagged={onNextFlagged}
-        onPrevLine={onPrevLine}
-        onNextLine={onNextLine}
-        onToggleStyle={handleToggleStyle}
-        onQuickAlternative={handleQuickAlternative}
-        onQuickDismissReview={handleQuickDismissReview}
-        onCycleReviewSpan={handleCycleReviewSpan}
-        onAutocompleteKey={handleAutocompleteKey}
-        onClickReviewSpan={(idx, rect) => {
-          setActiveReview((prev) => (prev?.idx === idx ? null : { idx, ...rect }));
-        }}
-      />
+      <div className="strip-editor-row">
+        <CodeMirrorLineEditor
+          ref={editorRef}
+          value={draft}
+          styles={draftStyles}
+          reviewSpans={draftReviewSpans}
+          showMinorReviews={showMinorReviews}
+          autoUtn41={autoUtn41}
+          onChange={setDraft}
+          onCursorChange={setCursorPos}
+          onSave={() => void commit(draftStatus, false)}
+          onConfirmAndNext={() => void commit("verified", true)}
+          onPickOptical={() => {
+            if (optical) setDraft(optical.text);
+          }}
+          onPickVlm={() => {
+            if (comparedSecondary) setDraft(comparedSecondary.text);
+          }}
+          onNextFlagged={onNextFlagged}
+          onPrevLine={onPrevLine}
+          onNextLine={onNextLine}
+          onToggleStyle={handleToggleStyle}
+          onQuickAlternative={handleQuickAlternative}
+          onQuickDismissReview={handleQuickDismissReview}
+          onCycleReviewSpan={handleCycleReviewSpan}
+          onAutocompleteKey={handleAutocompleteKey}
+          onClickReviewSpan={(idx, rect) => {
+            setActiveReview((prev) => (prev?.idx === idx ? null : { idx, ...rect }));
+          }}
+        />
+        <div className="strip-actions-inline">
+          <button
+            type="button"
+            disabled={saving}
+            onClick={() => void commit(draftStatus, false)}
+            className="tb-btn"
+            data-tooltip={t.saveLineTip}
+          >
+            <span>{t.saveBtn}</span>
+          </button>
+          <button
+            type="button"
+            disabled={saving}
+            onClick={() => void commit("verified", true)}
+            className="btn-confirm"
+            data-tooltip={t.confirmLineTip}
+          >
+            <CheckCircle2 size={15} />
+            <span>{t.confirmBtnShort}</span>
+          </button>
+        </div>
+      </div>
 
       {completions.length > 0 && (
         <div className="predictive-bar" role="listbox" aria-label="Slavonic completions">
@@ -1229,7 +1215,7 @@ export function LineStripEditor({
                     type="button"
                     disabled={saving}
                     className="review-cand-btn"
-                    title={t.reviewApplyCandidateTitle}
+                    data-tooltip={t.reviewApplyCandidateTitle}
                     onClick={() => void applyReviewCandidate(activeReview.idx, cand)}
                   >
                     {cIdx < 3 && <kbd className="review-kbd">{cIdx + 1}</kbd>}
@@ -1240,7 +1226,7 @@ export function LineStripEditor({
                       type="button"
                       disabled={saving}
                       className="review-book-btn"
-                      title={t.reviewApplyAllBookTitle}
+                      data-tooltip={t.reviewApplyAllBookTitle}
                       onClick={() => void applyReviewAcrossBook(activeWord, cand)}
                     >
                       {t.reviewApplyAllBookShort}
@@ -1257,7 +1243,7 @@ export function LineStripEditor({
               type="button"
               disabled={saving}
               className="review-dismiss-btn"
-              title={t.reviewDismissTitle}
+              data-tooltip={t.reviewDismissTitle}
               onClick={() => void applyReviewCandidate(activeReview.idx, null)}
             >
               <kbd className="review-kbd">0</kbd>
@@ -1269,7 +1255,7 @@ export function LineStripEditor({
                 type="button"
                 disabled={saving}
                 className="review-dismiss-btn"
-                title={t.reviewKeepAllBookTitle}
+                data-tooltip={t.reviewKeepAllBookTitle}
                 onClick={() => void applyReviewAcrossBook(activeWord, null)}
               >
                 <CheckCircle2 size={12} />
@@ -1305,7 +1291,7 @@ export function LineStripEditor({
                         type="button"
                         disabled={saving}
                         className="review-cand-btn"
-                        title={t.reviewApplyCandidateTitle}
+                        data-tooltip={t.reviewApplyCandidateTitle}
                         onClick={() => void applyReviewCandidate(idx, cand)}
                       >
                         {isTarget && cIdx < 3 && <kbd className="review-kbd">{cIdx + 1}</kbd>}
@@ -1318,7 +1304,7 @@ export function LineStripEditor({
                   type="button"
                   disabled={saving}
                   className="review-dismiss-btn"
-                  title={t.reviewDismissTitle}
+                  data-tooltip={t.reviewDismissTitle}
                   onClick={() => void applyReviewCandidate(idx, null)}
                 >
                   {isTarget && <kbd className="review-kbd">0</kbd>}
@@ -1331,7 +1317,7 @@ export function LineStripEditor({
             type="button"
             className="mini-action-btn"
             onClick={() => handleCycleReviewSpan(1)}
-            title={t.reviewShortcutHint}
+            data-tooltip={t.reviewShortcutHint}
           >
             <span>{t.reviewNextSpanBtn}</span>
           </button>
@@ -1372,7 +1358,6 @@ export function LineStripEditor({
                     className="lex-edit-revert-btn"
                     disabled={saving}
                     onClick={() => void onRevertLexicalEdit(line.id, idx)}
-                    title={t.lexicalEditRevert}
                   >
                     <RotateCcw size={12} />
                     <span>{t.lexicalEditRevert}</span>
@@ -1407,7 +1392,7 @@ export function LineStripEditor({
               type="button"
               className="hyp-pill"
               onClick={() => setDraft(optical.text)}
-              title={optical.model_id ? `Alt+1 · ${optical.model_id}` : "Alt+1"}
+              data-tooltip={optical.model_id ? `Alt+1 · ${optical.model_id}` : "Alt+1"}
             >
               <span className="hyp-tag">
                 {t.opticalLabel}
@@ -1429,7 +1414,7 @@ export function LineStripEditor({
               type="button"
               className="hyp-pill hyp-pill-alt"
               onClick={() => setDraft(opticalAlt.text)}
-              title={`${vlm ? "" : "Alt+2 · "}${opticalAlt.model_id ?? t.opticalAltLabel}${
+              data-tooltip={`${vlm ? "" : "Alt+2 · "}${opticalAlt.model_id ?? t.opticalAltLabel}${
                 opticalAlt.conf !== null ? ` · ${(opticalAlt.conf * 100).toFixed(1)}%` : ""
               }`}
             >
@@ -1453,7 +1438,7 @@ export function LineStripEditor({
               type="button"
               className="hyp-pill hyp-pill-vlm"
               onClick={() => setDraft(vlm.text)}
-              title={vlm.model_id ? `Alt+2 · ${vlm.model_id}` : "Alt+2"}
+              data-tooltip={vlm.model_id ? `Alt+2 · ${vlm.model_id}` : "Alt+2"}
             >
               <span className="hyp-tag">
                 {t.vlmLabel}
@@ -1473,25 +1458,6 @@ export function LineStripEditor({
         </div>
       )}
 
-      <div className="strip-actions">
-        <button
-          type="button"
-          disabled={saving}
-          onClick={() => void commit(draftStatus, false)}
-          className="tb-btn"
-        >
-          <span>{t.saveBtn}</span>
-        </button>
-        <button
-          type="button"
-          disabled={saving}
-          onClick={() => void commit("verified", true)}
-          className="btn-confirm"
-        >
-          <CheckCircle2 size={16} />
-          <span>{t.confirmBtn}</span>
-        </button>
-      </div>
     </div>
   );
 }

@@ -18,7 +18,6 @@ import {
   Layers,
   ListChecks,
   Loader2,
-  Maximize2,
   Moon,
   Redo2,
   RotateCcw,
@@ -426,28 +425,11 @@ export function TopBar({
         )}
 
       <div className="topbar-pipeline">
-        {project && stats && stats.lines > 0 && (
-          <button
-            type="button"
-            className="tb-btn tb-quick-review-btn"
-            disabled={busyAction !== null}
-            onClick={onOpenQuickReview}
-            data-tooltip={t.quickReviewBtnTitle}
-            aria-label={t.quickReviewBtnTitle}
-          >
-            <ListChecks size={16} />
-            <span>{t.quickReviewBtn}</span>
-            {stats.flagged > 0 && (
-              <span className="qr-top-badge mono-num">{stats.flagged}</span>
-            )}
-          </button>
-        )}
         <button
           type="button"
           className={busyAction === "import" ? "tb-btn is-busy" : "tb-btn"}
           disabled={busyAction !== null}
           onClick={onOpenImport}
-          data-tooltip={t.importBtn}
           aria-label={t.importBtn}
         >
           {busyAction === "import" ? <Loader2 size={17} className="spin" /> : <FilePlus2 size={17} />}
@@ -459,6 +441,7 @@ export function TopBar({
             type="button"
             className={`tb-btn ${scanBusy ? "is-busy" : ""}`}
             disabled={busyAction !== null || (project?.stats.pages ?? 0) === 0}
+            aria-expanded={openMenu === "scan"}
             onClick={() => setOpenMenu((m) => (m === "scan" ? null : "scan"))}
             data-tooltip={t.scanToolsTitle}
             aria-label={t.scanToolsTitle}
@@ -597,8 +580,8 @@ export function TopBar({
             type="button"
             className={`tb-btn tb-btn-accent ${busyAction === "segment" ? "is-busy" : ""}`}
             disabled={busyAction !== null}
+            aria-expanded={openMenu === "segment"}
             onClick={() => setOpenMenu((m) => (m === "segment" ? null : "segment"))}
-            data-tooltip={t.segmentBtn}
             aria-label={t.segmentBtn}
           >
             {busyAction === "segment" ? <Loader2 size={17} className="spin" /> : <ScanText size={17} />}
@@ -736,8 +719,8 @@ export function TopBar({
             type="button"
             className={busyAction === "ocr" || busyAction === "verify" ? "tb-btn is-busy" : "tb-btn"}
             disabled={busyAction !== null}
+            aria-expanded={openMenu === "recognize"}
             onClick={() => setOpenMenu((m) => (m === "recognize" ? null : "recognize"))}
-            data-tooltip={t.recognizeBtn}
             aria-label={t.recognizeBtn}
           >
             {busyAction === "ocr" || busyAction === "verify" ? (
@@ -1068,6 +1051,23 @@ export function TopBar({
           )}
         </div>
 
+        {project && stats && stats.lines > 0 && (
+          <button
+            type="button"
+            className="tb-btn tb-quick-review-btn"
+            disabled={busyAction !== null}
+            onClick={onOpenQuickReview}
+            data-tooltip={t.quickReviewBtnTitle}
+            aria-label={t.quickReviewBtnTitle}
+          >
+            <ListChecks size={16} />
+            <span>{t.quickReviewTopBtn}</span>
+            {stats.flagged > 0 && (
+              <span className="qr-top-badge mono-num">{stats.flagged}</span>
+            )}
+          </button>
+        )}
+
         <button
           type="button"
           className="tb-btn"
@@ -1085,7 +1085,6 @@ export function TopBar({
           className={busyAction === "export" ? "tb-btn is-busy" : "tb-btn"}
           disabled={(project?.stats.pages ?? 0) === 0 || busyAction !== null}
           onClick={onOpenExport}
-          data-tooltip={t.exportBtn}
           aria-label={t.exportBtn}
         >
           {busyAction === "export" ? <Loader2 size={17} className="spin" /> : <Download size={17} />}
@@ -1099,28 +1098,18 @@ export function TopBar({
             type="button"
             className={workspaceMode === "studio" ? "seg-btn active" : "seg-btn"}
             onClick={() => onChangeWorkspaceMode("studio")}
-            data-tooltip={t.modeStudio}
-            aria-label={t.modeStudio}
+            data-tooltip={t.modeStudioTip}
+            aria-label={t.modeStudioTip}
           >
             <Columns2 size={16} />
             <span>{t.modeStudio}</span>
           </button>
           <button
             type="button"
-            className={workspaceMode === "focus" ? "seg-btn active" : "seg-btn"}
-            onClick={() => onChangeWorkspaceMode("focus")}
-            data-tooltip={t.modeFocus}
-            aria-label={t.modeFocus}
-          >
-            <Maximize2 size={16} />
-            <span>{t.modeFocus}</span>
-          </button>
-          <button
-            type="button"
             className={workspaceMode === "reading" ? "seg-btn active" : "seg-btn"}
             onClick={() => onChangeWorkspaceMode("reading")}
-            data-tooltip={t.modeReading}
-            aria-label={t.modeReading}
+            data-tooltip={t.modeReadingTip}
+            aria-label={t.modeReadingTip}
           >
             <AlignLeft size={16} />
             <span>{t.modeReading}</span>

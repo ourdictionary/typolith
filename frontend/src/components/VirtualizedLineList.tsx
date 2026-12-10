@@ -1,5 +1,5 @@
 import { useVirtualizer } from "@tanstack/react-virtual";
-import { ArrowDown, ArrowUp, ArrowUpDown, CheckCheck, ScanText } from "lucide-react";
+import { ArrowDown, ArrowUp, ArrowUpDown, CheckCheck, PanelRightClose, PanelRightOpen, ScanText } from "lucide-react";
 import { type CSSProperties, type ReactNode, useEffect, useMemo, useRef } from "react";
 import type { Messages } from "../i18n";
 import type { ColorSpan, FlaggedSortMode, ReviewSpan, ReviewSpanSeverity, TextLine } from "../types";
@@ -13,10 +13,12 @@ interface VirtualizedLineListProps {
   showMinorReviews?: boolean;
   verifiableCount?: number;
   busy?: boolean;
+  collapsed?: boolean;
   t: Messages;
   onToggleOnlyFlagged: (onlyFlagged: boolean) => void;
   onToggleFlaggedSort: () => void;
   onToggleShowMinorReviews?: () => void;
+  onToggleCollapse?: () => void;
   onSelectLine: (lineId: string) => void;
   onReorderLine: (lineId: string, direction: "up" | "down") => Promise<void>;
   onVerifyPage: () => Promise<void>;
@@ -156,10 +158,12 @@ export function VirtualizedLineList({
   showMinorReviews = true,
   verifiableCount = 0,
   busy = false,
+  collapsed = false,
   t,
   onToggleOnlyFlagged,
   onToggleFlaggedSort,
   onToggleShowMinorReviews,
+  onToggleCollapse,
   onSelectLine,
   onReorderLine,
   onVerifyPage,
@@ -201,6 +205,23 @@ export function VirtualizedLineList({
     }
   }, [selectedLineId, visibleLines, rowVirtualizer]);
 
+  if (collapsed && onToggleCollapse) {
+    return (
+      <section className="line-list-pane collapsed">
+        <button
+          type="button"
+          className="tb-icon-btn sidebar-expand-btn"
+          onClick={onToggleCollapse}
+          data-tooltip={t.expandLineList}
+          aria-label={t.expandLineList}
+        >
+          <PanelRightOpen size={17} />
+        </button>
+        <span className="collapsed-page-tag mono-num">{lines.length}</span>
+      </section>
+    );
+  }
+
   return (
     <section className="line-list-pane">
       <div className="line-list-title-row">
@@ -210,18 +231,31 @@ export function VirtualizedLineList({
             {visibleLines.length}/{lines.length}
           </span>
         </span>
-        {verifiableCount > 0 && (
-          <button
-            type="button"
-            className="mini-action-btn verify-batch-btn"
-            disabled={busy}
-            onClick={() => void onVerifyPage()}
-            title={t.verifyPageConfirmTitle}
-          >
-            <CheckCheck size={14} />
-            <span>{t.verifyPageBtn}</span>
-          </button>
-        )}
+        <div className="line-list-header-right">
+          {verifiableCount > 0 && (
+            <button
+              type="button"
+              className="mini-action-btn verify-batch-btn"
+              disabled={busy}
+              onClick={() => void onVerifyPage()}
+              data-tooltip={t.verifyPageConfirmTitle}
+            >
+              <CheckCheck size={14} />
+              <span>{t.verifyPageBtn}</span>
+            </button>
+          )}
+          {onToggleCollapse && (
+            <button
+              type="button"
+              className="mini-icon"
+              onClick={onToggleCollapse}
+              data-tooltip={t.collapseLineList}
+              aria-label={t.collapseLineList}
+            >
+              <PanelRightClose size={15} />
+            </button>
+          )}
+        </div>
       </div>
 
       <div className="line-list-controls">
@@ -248,7 +282,7 @@ export function VirtualizedLineList({
               flaggedSort === "worst" ? "mini-action-btn sort-toggle-btn active" : "mini-action-btn sort-toggle-btn"
             }
             onClick={onToggleFlaggedSort}
-            title={flaggedSort === "worst" ? t.sortWorst : t.sortOrder}
+            data-tooltip={t.sortToggleTip}
           >
             <ArrowUpDown size={13} />
             <span>{flaggedSort === "worst" ? t.sortWorst : t.sortOrder}</span>
@@ -259,7 +293,7 @@ export function VirtualizedLineList({
             type="button"
             className={showMinorReviews ? "mini-action-btn active" : "mini-action-btn"}
             onClick={onToggleShowMinorReviews}
-            title={t.showMinorReviewsTitle}
+            data-tooltip={t.showMinorReviewsTitle}
           >
             <span>{t.showMinorReviewsBtn}</span>
           </button>
@@ -315,8 +349,8 @@ export function VirtualizedLineList({
                     <span className={`status-dot status-${item.status}`} />
                     <span className="line-num mono-num">#{item.reading_order + 1}</span>
                     <span className="line-id mono-num">{shortId}</span>
-                    {hasRubric && <span className="rubric-dot" title={t.rubricCount} />}
-                    {hasOtherStyle && <span className="style-dot" title={t.stylesCount} />}
+                    {hasRubric && <span className="rubric-dot" data-tooltip={t.rubricCount} />}
+                    {hasOtherStyle && <span className="style-dot" data-tooltip={t.stylesCount} />}
                     {isSelected && !onlyFlagged && (
                       <div className="line-reorder-group">
                         <button
@@ -327,7 +361,7 @@ export function VirtualizedLineList({
                             e.stopPropagation();
                             void onReorderLine(item.id, "up");
                           }}
-                          title={t.moveLineUp}
+                          data-tooltip={t.moveLineUp}
                           aria-label={t.moveLineUp}
                         >
                           <ArrowUp size={12} />
@@ -340,7 +374,7 @@ export function VirtualizedLineList({
                             e.stopPropagation();
                             void onReorderLine(item.id, "down");
                           }}
-                          title={t.moveLineDown}
+                          data-tooltip={t.moveLineDown}
                           aria-label={t.moveLineDown}
                         >
                           <ArrowDown size={12} />

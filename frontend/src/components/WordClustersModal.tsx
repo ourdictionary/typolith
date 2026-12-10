@@ -761,7 +761,7 @@ export function WordClustersModal({
                           type="button"
                           className="utn41-fix-pill"
                           onClick={() => setReplacement(normalizeUtn41(replacement))}
-                          title={t.loupeFixUtn41Title}
+                          data-tooltip={t.loupeFixUtn41Title}
                         >
                           {t.clustersNormalizeUtn41}
                         </button>
@@ -791,7 +791,7 @@ export function WordClustersModal({
                           className="btn-soft-accent"
                           disabled={applying || selectedOccKeys.size === 0}
                           onClick={() => void handleApplyDisputed(activeDisputedCard.suggested ?? undefined)}
-                          title={`${t.clustersReplaceAllOneClick}: ${activeDisputedCard.suggested}`}
+                          data-tooltip={`${t.clustersReplaceAllOneClick}: ${activeDisputedCard.suggested}`}
                         >
                           <Zap size={13} />
                           <span>{t.clustersReplaceAllOneClick}</span>
@@ -872,7 +872,7 @@ export function WordClustersModal({
                             type="button"
                             className={checked ? "cluster-gallery-tile selected" : "cluster-gallery-tile"}
                             onClick={() => toggleOcc(occ)}
-                            title={`${occ.page_id} · ${occ.line_id}`}
+                            data-tooltip={`${occ.page_id} · ${occ.line_id}`}
                           >
                             <img
                               src={wordCropUrl(occ.page_id, occ.line_id, occ.start, occ.end, 14, 8)}
@@ -1004,7 +1004,7 @@ export function WordClustersModal({
                         type="button"
                         className="utn41-fix-pill"
                         onClick={() => setReplacement(normalizeUtn41(replacement))}
-                        title={t.loupeFixUtn41Title}
+                        data-tooltip={t.loupeFixUtn41Title}
                       >
                         {t.clustersNormalizeUtn41}
                       </button>
@@ -1030,7 +1030,7 @@ export function WordClustersModal({
                         className="btn-soft-accent"
                         disabled={applying || selectedOccKeys.size === 0}
                         onClick={() => void handleApply(activeCluster.suggested_fix ?? undefined)}
-                        title={`${t.clustersReplaceAllOneClick}: ${activeCluster.suggested_fix}`}
+                        data-tooltip={`${t.clustersReplaceAllOneClick}: ${activeCluster.suggested_fix}`}
                       >
                         <Zap size={13} />
                         <span>{t.clustersReplaceAllOneClick}</span>
@@ -1103,7 +1103,7 @@ export function WordClustersModal({
                           type="button"
                           className={checked ? "cluster-gallery-tile selected" : "cluster-gallery-tile"}
                           onClick={() => toggleOcc(occ)}
-                          title={`${occ.page_id} · ${occ.line_id}`}
+                          data-tooltip={`${occ.page_id} · ${occ.line_id}`}
                         >
                           <img
                             src={wordCropUrl(occ.page_id, occ.line_id, occ.start, occ.end, 14, 8)}

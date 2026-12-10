@@ -11,7 +11,7 @@ export type ScriptProfile =
   | "belarusian-hist"
   | "polytonic";
 export type FlaggedSortMode = "order" | "worst";
-export type WorkspaceMode = "studio" | "focus" | "reading";
+export type WorkspaceMode = "studio" | "reading";
 export type CanvasTool = "select" | "edit" | "draw";
 export type ThemeMode = "light" | "dark" | "slovesitsa";
 export type LangCode = "ru" | "en";

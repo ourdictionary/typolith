@@ -812,7 +812,7 @@ export function PageCanvas({
               className="mini-action-btn"
               disabled={pageIndex <= 0}
               onClick={onPrevPage}
-              title={t.prevPage}
+              data-tooltip={t.prevPage}
               aria-label={t.prevPage}
             >
               <ChevronLeft size={17} />
@@ -825,13 +825,13 @@ export function PageCanvas({
               className="mini-action-btn"
               disabled={pageIndex < 0 || pageIndex >= totalPages - 1}
               onClick={onNextPage}
-              title={t.nextPage}
+              data-tooltip={t.nextPage}
               aria-label={t.nextPage}
             >
               <ChevronRight size={17} />
             </button>
           </div>
-          <strong className="mono-num" title={`${page.width}×${page.height} px`}>
+          <strong className="mono-num" data-tooltip={`${page.width}×${page.height} px`}>
             {page.id}
           </strong>
           <span className="muted mono-num canvas-page-dims">
@@ -853,7 +853,6 @@ export function PageCanvas({
                 type="button"
                 className={imageView === "original" ? "canvas-view-btn active" : "canvas-view-btn"}
                 onClick={() => onChangeImageView("original")}
-                title={t.scanViewOriginal}
               >
                 {t.scanViewOriginal}
               </button>
@@ -872,7 +871,7 @@ export function PageCanvas({
                     onQuickEnhanceCurrent?.("light");
                   }
                 }}
-                title={t.scanEnhanceLightTip}
+                data-tooltip={t.scanEnhanceLightTip}
               >
                 {t.scanModeLightBtn}
               </button>
@@ -891,7 +890,7 @@ export function PageCanvas({
                     onQuickEnhanceCurrent?.("deep");
                   }
                 }}
-                title={t.scanEnhanceDeepTip}
+                data-tooltip={t.scanEnhanceDeepTip}
               >
                 {t.scanModeDeepBtn}
               </button>
@@ -906,7 +905,7 @@ export function PageCanvas({
                 className="scan-hint-chip"
                 disabled={busy}
                 onClick={() => onQuickEnhanceCurrent(scanStatus.recommended_mode === "deep" ? "deep" : "light")}
-                title={scanStatus.recommended_mode === "deep" ? t.scanEnhanceDeepTip : t.scanEnhanceLightTip}
+                data-tooltip={scanStatus.recommended_mode === "deep" ? t.scanEnhanceDeepTip : t.scanEnhanceLightTip}
               >
                 <Wand2 size={12} />
                 <span>
@@ -943,7 +942,7 @@ export function PageCanvas({
               className="mini-action-btn"
               disabled={allLines[0]?.id === selectedLine.id}
               onClick={() => void onReorderLine(selectedLine.id, "up")}
-              title={t.moveLineUp}
+              data-tooltip={t.moveLineUp}
               aria-label={t.moveLineUp}
             >
               <ArrowUp size={15} />
@@ -953,7 +952,7 @@ export function PageCanvas({
               className="mini-action-btn"
               disabled={allLines[allLines.length - 1]?.id === selectedLine.id}
               onClick={() => void onReorderLine(selectedLine.id, "down")}
-              title={t.moveLineDown}
+              data-tooltip={t.moveLineDown}
               aria-label={t.moveLineDown}
             >
               <ArrowDown size={15} />
@@ -962,7 +961,7 @@ export function PageCanvas({
               type="button"
               className="mini-action-btn"
               onClick={() => void onUpdateGeometry(selectedLine.id, { raise_top_delta: 8 })}
-              title={t.raiseTopTip}
+              data-tooltip={t.raiseTopTip}
             >
               <ArrowUpFromLine size={16} />
               <span>{t.raiseTopBtn}</span>
@@ -971,7 +970,7 @@ export function PageCanvas({
               type="button"
               className="mini-action-btn"
               onClick={() => void onUpdateGeometry(selectedLine.id, { raise_top_delta: -8 })}
-              title={t.lowerTopTip}
+              data-tooltip={t.lowerTopTip}
             >
               <ArrowDownFromLine size={16} />
               <span>{t.lowerTopBtn}</span>
@@ -980,7 +979,7 @@ export function PageCanvas({
               type="button"
               className="mini-action-btn"
               onClick={() => void onSplitLine(selectedLine.id, "horizontal")}
-              title={t.splitHorizBtn}
+              data-tooltip={t.splitHorizBtn}
               aria-label={t.splitHorizBtn}
             >
               <Rows2 size={16} />
@@ -989,7 +988,7 @@ export function PageCanvas({
               type="button"
               className="mini-action-btn"
               onClick={() => void onSplitLine(selectedLine.id, "vertical")}
-              title={t.splitVertBtn}
+              data-tooltip={t.splitVertBtn}
               aria-label={t.splitVertBtn}
             >
               <Columns2 size={16} />
@@ -999,7 +998,7 @@ export function PageCanvas({
               className="mini-action-btn"
               disabled={allLines[allLines.length - 1]?.id === selectedLine.id}
               onClick={() => void onMergeLine(selectedLine.id)}
-              title={t.mergeNextBtn}
+              data-tooltip={t.mergeNextBtn}
               aria-label={t.mergeNextBtn}
             >
               <Combine size={16} />
@@ -1008,7 +1007,7 @@ export function PageCanvas({
               type="button"
               className="mini-action-btn danger"
               onClick={() => void onDeleteLine(selectedLine.id)}
-              title={t.deleteLineBtn}
+              data-tooltip={t.deleteLineBtn}
             >
               <Trash2 size={16} />
             </button>
@@ -1037,7 +1036,7 @@ export function PageCanvas({
               type="button"
               className="btn-primary canvas-empty-cta-btn"
               disabled={busy}
-              title={t.processPageFullTip}
+              data-tooltip={t.processPageFullTip}
               onClick={onFullProcessCurrent}
             >
               <Sparkles size={16} />
@@ -1074,7 +1073,7 @@ export function PageCanvas({
             type="button"
             className={tool === "select" ? "hud-btn hud-tool-btn active" : "hud-btn hud-tool-btn"}
             onClick={() => onChangeTool("select")}
-            title={t.toolSelect}
+            data-tooltip={t.toolSelect}
           >
             <MousePointer2 size={17} />
             <span className="hud-tool-label">{t.toolSelectShort}</span>
@@ -1083,7 +1082,7 @@ export function PageCanvas({
             type="button"
             className={tool === "edit" ? "hud-btn hud-tool-btn active" : "hud-btn hud-tool-btn"}
             onClick={() => onChangeTool("edit")}
-            title={t.toolEdit}
+            data-tooltip={t.toolEdit}
           >
             <PenTool size={17} />
             <span className="hud-tool-label">{t.toolEditShort}</span>
@@ -1092,7 +1091,7 @@ export function PageCanvas({
             type="button"
             className={tool === "draw" ? "hud-btn hud-tool-btn active" : "hud-btn hud-tool-btn"}
             onClick={() => onChangeTool("draw")}
-            title={t.toolDraw}
+            data-tooltip={t.toolDraw}
           >
             <PlusSquare size={17} />
             <span className="hud-tool-label">{t.toolDrawShort}</span>
@@ -1106,6 +1105,8 @@ export function PageCanvas({
             type="button"
             className="hud-btn"
             onClick={() => setZoom((z) => clamp(+(z - 0.15).toFixed(2), 0.15, 3.0))}
+            data-tooltip={t.zoomOutTip}
+            aria-label={t.zoomOutTip}
           >
             <ZoomOut size={17} />
           </button>
@@ -1113,7 +1114,7 @@ export function PageCanvas({
             type="button"
             className="hud-zoom mono-num"
             onClick={fitWidth}
-            title={t.zoomResetFit}
+            data-tooltip={t.zoomResetFit}
           >
             {Math.round(zoom * 100)}%
           </button>
@@ -1121,13 +1122,15 @@ export function PageCanvas({
             type="button"
             className="hud-btn"
             onClick={() => setZoom((z) => clamp(+(z + 0.15).toFixed(2), 0.15, 3.0))}
+            data-tooltip={t.zoomInTip}
+            aria-label={t.zoomInTip}
           >
             <ZoomIn size={17} />
           </button>
-          <button type="button" className="hud-btn" onClick={fitWidth} title={t.zoomFitWidth}>
+          <button type="button" className="hud-btn" onClick={fitWidth} data-tooltip={t.zoomFitWidth}>
             <MoveHorizontal size={16} />
           </button>
-          <button type="button" className="hud-btn" onClick={fitPage} title={t.zoomFitPage}>
+          <button type="button" className="hud-btn" onClick={fitPage} data-tooltip={t.zoomFitPage}>
             <Maximize size={16} />
           </button>
         </div>
@@ -1139,7 +1142,7 @@ export function PageCanvas({
             type="button"
             className={showPolygons ? "hud-btn active" : "hud-btn"}
             onClick={() => setShowPolygons((v) => !v)}
-            title={t.layerPolygons}
+            data-tooltip={t.layerPolygons}
           >
             <Eye size={17} />
           </button>
@@ -1147,7 +1150,7 @@ export function PageCanvas({
             type="button"
             className={showBaselines ? "hud-btn active" : "hud-btn"}
             onClick={() => setShowBaselines((v) => !v)}
-            title={t.layerBaselines}
+            data-tooltip={t.layerBaselines}
           >
             <Spline size={17} />
           </button>
@@ -1155,7 +1158,7 @@ export function PageCanvas({
             type="button"
             className={showOrder ? "hud-btn active" : "hud-btn"}
             onClick={() => setShowOrder((v) => !v)}
-            title={t.layerOrder}
+            data-tooltip={t.layerOrder}
           >
             <Hash size={17} />
           </button>
@@ -1163,7 +1166,7 @@ export function PageCanvas({
             type="button"
             className={dimScan ? "hud-btn active" : "hud-btn"}
             onClick={() => setDimScan((v) => !v)}
-            title={t.layerDim}
+            data-tooltip={t.layerDim}
           >
             <Contrast size={17} />
           </button>
@@ -1186,7 +1189,7 @@ export function PageCanvas({
                     onQuickEnhanceCurrent(targetMode);
                   }
                 }}
-                title={scanStatus?.enhanced ? t.quickScanRevertTip : t.quickScanEnhanceTip}
+                data-tooltip={scanStatus?.enhanced ? t.quickScanRevertTip : t.quickScanEnhanceTip}
                 aria-label={scanStatus?.enhanced ? t.quickScanRevertTip : t.quickScanEnhanceTip}
               >
                 {enhancing ? <Loader2 size={16} className="spin" /> : <Wand2 size={16} />}

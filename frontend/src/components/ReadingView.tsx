@@ -1694,7 +1694,7 @@ export function ReadingView({
               className="mini-action-btn"
               disabled={pageIndex <= 0}
               onClick={onPrevPage}
-              title={t.prevPage}
+              data-tooltip={t.prevPage}
               aria-label={t.prevPage}
             >
               <ChevronLeft size={16} />
@@ -1707,7 +1707,7 @@ export function ReadingView({
               className="mini-action-btn"
               disabled={pageIndex < 0 || pageIndex >= totalPages - 1}
               onClick={onNextPage}
-              title={t.nextPage}
+              data-tooltip={t.nextPage}
               aria-label={t.nextPage}
             >
               <ChevronRight size={16} />
@@ -1729,7 +1729,7 @@ export function ReadingView({
           </div>
 
           {showFontFamilyPicker && (
-            <div className="reading-font-picker" title={t.fontMenuTitle}>
+            <div className="reading-font-picker" data-tooltip={t.fontMenuTitle}>
               <Type size={14} className="font-picker-icon" aria-hidden="true" />
               <CustomSelect<FontPreset>
                 value={fontPreset}
@@ -1746,7 +1746,6 @@ export function ReadingView({
             type="button"
             className={compareScan ? "mini-action-btn active" : "mini-action-btn"}
             onClick={() => setCompareScan((prev) => !prev)}
-            title={t.reprintCompareScan}
           >
             <Columns2 size={14} />
             <span>{t.reprintCompareScan}</span>
@@ -1757,7 +1756,7 @@ export function ReadingView({
               type="button"
               className={syncScroll ? "mini-action-btn active" : "mini-action-btn"}
               onClick={() => setSyncScroll((prev) => !prev)}
-              title={t.previewSyncScrollTip}
+              data-tooltip={t.previewSyncScrollTip}
             >
               <Link2 size={14} />
               <span>{t.previewSyncScroll}</span>
@@ -1769,7 +1768,6 @@ export function ReadingView({
               type="button"
               className="mini-action-btn"
               onClick={() => setPaper((prev) => (prev === "warm" ? "white" : "warm"))}
-              title={paper === "warm" ? t.reprintPaperWarm : t.reprintPaperWhite}
             >
               <span>{paper === "warm" ? t.reprintPaperWarm : t.reprintPaperWhite}</span>
             </button>
@@ -1821,7 +1819,7 @@ export function ReadingView({
               type="button"
               className={dehyphenate ? "mini-action-btn active" : "mini-action-btn"}
               onClick={() => setDehyphenate((prev) => !prev)}
-              title={t.readingDehyphenTip}
+              data-tooltip={t.readingDehyphenTip}
             >
               <WrapText size={14} />
               <span>{t.readingDehyphenBtn}</span>
@@ -1835,7 +1833,7 @@ export function ReadingView({
                 className="mini-action-btn"
                 onClick={() => onChangeFontSize(-2)}
                 disabled={editorFontSize <= 17}
-                title={t.fontSmaller}
+                data-tooltip={t.fontSmaller}
               >
                 <span>A−</span>
               </button>
@@ -1844,7 +1842,7 @@ export function ReadingView({
                 className="mini-action-btn"
                 onClick={() => onChangeFontSize(2)}
                 disabled={editorFontSize >= 30}
-                title={t.fontLarger}
+                data-tooltip={t.fontLarger}
               >
                 <span>A+</span>
               </button>
@@ -1873,7 +1871,6 @@ export function ReadingView({
             type="button"
             className="tb-btn"
             disabled={!copyPayload}
-            title={isSourceActive ? t.previewCopyCode : t.copyPageText}
             onClick={() => void handleCopy()}
           >
             {copied ? <Check size={15} /> : <Copy size={15} />}

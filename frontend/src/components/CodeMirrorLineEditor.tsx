@@ -422,12 +422,12 @@ export const CodeMirrorLineEditor = forwardRef<
       },
       ".cm-content": {
         fontFamily: "var(--font-archival)",
-        padding: "11px 14px",
-        minHeight: "56px",
+        padding: "6px 11px",
+        minHeight: "38px",
         caretColor: "var(--accent)",
       },
       ".cm-line": {
-        lineHeight: "1.6",
+        lineHeight: "1.42",
       },
       ".cm-placeholder": {
         color: "var(--ink-muted)",

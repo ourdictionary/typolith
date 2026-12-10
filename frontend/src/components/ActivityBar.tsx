@@ -101,7 +101,6 @@ export function ActivityBar({
             className="mini-action-btn activity-stop-btn"
             disabled={stopping}
             onClick={onCancel}
-            title={t.stopBtn}
           >
             <Square size={11} />
             <span>{stopping ? t.stoppingBtn : t.stopBtn}</span>

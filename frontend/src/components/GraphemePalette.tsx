@@ -11,6 +11,7 @@ type GlyphIconKind =
   | "acute"
   | "grave"
   | "kamora"
+  | "kendema"
   | "erok"
   | "thousands"
   | "asterisk_cu"
@@ -75,6 +76,12 @@ function GlyphMarkSvg({ kind }: { kind: GlyphIconKind }) {
           <path d="M6 18 C9 9, 19 9, 22 18" stroke="currentColor" strokeWidth="2.6" strokeLinecap="round" strokeLinejoin="round" />
         </svg>
       );
+    case "kendema":
+      return (
+        <svg viewBox="0 0 28 28" width="22" height="22" className="glyph-svg" aria-hidden="true" fill="none">
+          <path d="M8 8 L13 20 M16 8 L21 20" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" />
+        </svg>
+      );
     case "erok":
       return (
         <svg viewBox="0 0 28 28" width="22" height="22" className="glyph-svg" aria-hidden="true" fill="none">
@@ -128,25 +135,9 @@ function GlyphMarkSvg({ kind }: { kind: GlyphIconKind }) {
 }
 
 const PALETTE_GROUPS: Record<string, GraphemeItem[]> = {
-  Титла: [
-    { icon: "titlo", insert: "\u0483", title: "Титло (U+0483)", titleEn: "Titlo (U+0483)" },
-    { icon: "pokrytie", insert: "\u0484", title: "Покрытие / мягкость (U+0484)", titleEn: "Palatalization / Pokrytie (U+0484)" },
-    { icon: "psili_cu", insert: "\u0486", title: "Псилия / звательце (U+0486)", titleEn: "Psili / Zvatel'tse (U+0486)" },
-    { icon: "pokrytie_psili", insert: "\u0487", title: "Покрытие титла с придыханием (U+0487)", titleEn: "Pokrytie + Psili (U+0487)" },
-    { label: "с", isSuperscript: true, insert: "\u2ded", title: "Выносная С / Слово-титло (U+2DED)", titleEn: "Superscript S / Slovo-titlo (U+2DED)" },
-    { label: "г", isSuperscript: true, insert: "\u2de2", title: "Выносная Г (U+2DE2)", titleEn: "Superscript G (U+2DE2)" },
-    { label: "д", isSuperscript: true, insert: "\u2de3", title: "Выносная Д / Добро-титло (U+2DE3)", titleEn: "Superscript D / Dobro-titlo (U+2DE3)" },
-    { label: "о", isSuperscript: true, insert: "\u2dea", title: "Выносная О / Он-титло (U+2DEA)", titleEn: "Superscript O / On-titlo (U+2DEA)" },
-    { label: "р", isSuperscript: true, insert: "\u2dec", title: "Выносная Р / Рцы-титло (U+2DEC)", titleEn: "Superscript R / Rtsy-titlo (U+2DEC)" },
-    { label: "х", isSuperscript: true, insert: "\u2def", title: "Выносная Х (U+2DEF)", titleEn: "Superscript Kh (U+2DEF)" },
-    { icon: "acute", insert: "\u0301", title: "Оксия / острое ударение (U+0301)", titleEn: "Acute accent / Oksiya (U+0301)" },
-    { icon: "grave", insert: "\u0300", title: "Вария / тяжкое ударение (U+0300)", titleEn: "Grave accent / Variya (U+0300)" },
-    { icon: "kamora", insert: "\u0311", title: "Камора / облечённое (U+0311)", titleEn: "Kamora / Inverted breve (U+0311)" },
-    { icon: "erok", insert: "\u033e", title: "Ерок / паерок (U+033E)", titleEn: "Erok / Paerok (U+033E)" },
-    { icon: "thousands", insert: "\u0482", title: "Знак тысячи (U+0482)", titleEn: "Cyrillic thousands sign (U+0482)" },
-    { icon: "asterisk_cu", insert: "\ua673", title: "Звёздочка славянская (U+A673)", titleEn: "Slavonic asterisk (U+A673)" },
-  ],
-  "ЦС буквы": [
+  "ЦС / СК": [
+    { label: "ѣ", insert: "ѣ", title: "Ять строчная (U+0463)", titleEn: "Yat small (U+0463)" },
+    { label: "Ѣ", insert: "Ѣ", title: "Ять заглавная (U+0462)", titleEn: "Yat capital (U+0462)" },
     { label: "ѿ", insert: "ѿ", title: "От малая (U+047F)", titleEn: "Ot small (U+047F)" },
     { label: "Ѿ", insert: "Ѿ", title: "От заглавная (U+047E)", titleEn: "Ot capital (U+047E)" },
     { label: "ꙋ", insert: "ꙋ", title: "Ук малый (U+A64B)", titleEn: "Uk small (U+A64B)" },
@@ -155,14 +146,56 @@ const PALETTE_GROUPS: Record<string, GraphemeItem[]> = {
     { label: "Ѡ", insert: "Ѡ", title: "Омега заглавная (U+0460)", titleEn: "Omega capital (U+0460)" },
     { label: "ѻ", insert: "ѻ", title: "О широкое малая (U+047B)", titleEn: "Broad O small (U+047B)" },
     { label: "Ѻ", insert: "Ѻ", title: "О широкое заглавная (U+047A)", titleEn: "Broad O capital (U+047A)" },
-    { label: "є", insert: "є", title: "Е широкое (U+0454)", titleEn: "Wide E / Ukrainian Ye (U+0454)" },
+    { label: "є", insert: "є", title: "Е широкое малая (U+0454)", titleEn: "Wide E small (U+0454)" },
+    { label: "Є", insert: "Є", title: "Е широкое заглавная (U+0404)", titleEn: "Wide E capital (U+0404)" },
+    { label: "і", insert: "і", title: "И десятеричное малая (U+0456)", titleEn: "Dotted I small (U+0456)" },
+    { label: "І", insert: "І", title: "И десятеричное заглавная (U+0406)", titleEn: "Dotted I capital (U+0406)" },
+    { label: "ї", insert: "ї", title: "Ижеи с точками (U+0457)", titleEn: "Yi small (U+0457)" },
     { label: "ѧ", insert: "ѧ", title: "Юс малый малая (U+0467)", titleEn: "Little Yus small (U+0467)" },
     { label: "Ѧ", insert: "Ѧ", title: "Юс малый заглавная (U+0466)", titleEn: "Little Yus capital (U+0466)" },
+    { label: "ѫ", insert: "ѫ", title: "Юс большой (U+046B)", titleEn: "Big Yus small (U+046B)" },
     { label: "ѯ", insert: "ѯ", title: "Кси малая (U+046F)", titleEn: "Ksi small (U+046F)" },
     { label: "ѱ", insert: "ѱ", title: "Пси малая (U+0471)", titleEn: "Psi small (U+0471)" },
+    { label: "ѳ", insert: "ѳ", title: "Фита малая (U+0473)", titleEn: "Fita small (U+0473)" },
+    { label: "Ѳ", insert: "Ѳ", title: "Фита заглавная (U+0472)", titleEn: "Fita capital (U+0472)" },
+    { label: "ѵ", insert: "ѵ", title: "Ижица малая (U+0475)", titleEn: "Izhitsa small (U+0475)" },
+    { label: "Ѵ", insert: "Ѵ", title: "Ижица заглавная (U+0474)", titleEn: "Izhitsa capital (U+0474)" },
+    { label: "ѷ", insert: "ѷ", title: "Ижица с кендемой (U+0477)", titleEn: "Izhitsa with kendema (U+0477)" },
     { label: "ѕ", insert: "ѕ", title: "Зело малая (U+0455)", titleEn: "Dze / Zelo small (U+0455)" },
     { label: "ꙁ", insert: "ꙁ", title: "Земля (U+A641)", titleEn: "Zemlya small (U+A641)" },
     { label: "ꙗ", insert: "ꙗ", title: "Аз йотированный (U+A657)", titleEn: "Iotified A (U+A657)" },
+    { label: "ѥ", insert: "ѥ", title: "Е йотированное (U+0465)", titleEn: "Iotified E (U+0465)" },
+    { label: "ѽ", insert: "ѽ", title: "Омега с великим апострофом (U+047D)", titleEn: "Omega with titlo (U+047D)" },
+    { label: "ꙍ", insert: "ꙍ", title: "Омега широкая (U+A64D)", titleEn: "Broad Omega (U+A64D)" },
+  ],
+  "Титла и знаки": [
+    { icon: "titlo", insert: "\u0483", title: "Титло (U+0483)", titleEn: "Titlo (U+0483)" },
+    { icon: "pokrytie", insert: "\u0484", title: "Покрытие / мягкость (U+0484)", titleEn: "Palatalization / Pokrytie (U+0484)" },
+    { icon: "psili_cu", insert: "\u0486", title: "Псилия / звательце (U+0486)", titleEn: "Psili / Zvatel'tse (U+0486)" },
+    { icon: "pokrytie_psili", insert: "\u0487", title: "Покрытие с придыханием (U+0487)", titleEn: "Pokrytie + Psili (U+0487)" },
+    { icon: "acute", insert: "\u0301", title: "Оксия / острое ударение (U+0301)", titleEn: "Acute accent / Oksiya (U+0301)" },
+    { icon: "grave", insert: "\u0300", title: "Вария / тяжкое ударение (U+0300)", titleEn: "Grave accent / Variya (U+0300)" },
+    { icon: "kamora", insert: "\u0311", title: "Камора / облечённое (U+0311)", titleEn: "Kamora / Inverted breve (U+0311)" },
+    { icon: "kendema", insert: "\u030f", title: "Кендема / двойной гравис (U+030F)", titleEn: "Double grave / Kendema (U+030F)" },
+    { icon: "erok", insert: "\u033e", title: "Ерок / паерок (U+033E)", titleEn: "Erok / Paerok (U+033E)" },
+    { icon: "thousands", insert: "\u0482", title: "Знак тысячи (U+0482)", titleEn: "Cyrillic thousands sign (U+0482)" },
+    { icon: "asterisk_cu", insert: "\ua673", title: "Звёздочка славянская (U+A673)", titleEn: "Slavonic asterisk (U+A673)" },
+  ],
+  "Выносные": [
+    { label: "в", isSuperscript: true, insert: "\u2de1", title: "Выносная В (U+2DE1)", titleEn: "Superscript V (U+2DE1)" },
+    { label: "г", isSuperscript: true, insert: "\u2de2", title: "Выносная Г (U+2DE2)", titleEn: "Superscript G (U+2DE2)" },
+    { label: "д", isSuperscript: true, insert: "\u2de3", title: "Выносная Д / Добро-титло (U+2DE3)", titleEn: "Superscript D / Dobro-titlo (U+2DE3)" },
+    { label: "ж", isSuperscript: true, insert: "\u2de4", title: "Выносная Ж (U+2DE4)", titleEn: "Superscript Zh (U+2DE4)" },
+    { label: "з", isSuperscript: true, insert: "\u2de5", title: "Выносная З (U+2DE5)", titleEn: "Superscript Z (U+2DE5)" },
+    { label: "л", isSuperscript: true, insert: "\u2de7", title: "Выносная Л (U+2DE7)", titleEn: "Superscript L (U+2DE7)" },
+    { label: "м", isSuperscript: true, insert: "\u2de8", title: "Выносная М (U+2DE8)", titleEn: "Superscript M (U+2DE8)" },
+    { label: "н", isSuperscript: true, insert: "\u2de9", title: "Выносная Н (U+2DE9)", titleEn: "Superscript N (U+2DE9)" },
+    { label: "о", isSuperscript: true, insert: "\u2dea", title: "Выносная О / Он-титло (U+2DEA)", titleEn: "Superscript O / On-titlo (U+2DEA)" },
+    { label: "р", isSuperscript: true, insert: "\u2dec", title: "Выносная Р / Рцы-титло (U+2DEC)", titleEn: "Superscript R / Rtsy-titlo (U+2DEC)" },
+    { label: "с", isSuperscript: true, insert: "\u2ded", title: "Выносная С / Слово-титло (U+2DED)", titleEn: "Superscript S / Slovo-titlo (U+2DED)" },
+    { label: "т", isSuperscript: true, insert: "\u2dee", title: "Выносная Т (U+2DEE)", titleEn: "Superscript T (U+2DEE)" },
+    { label: "х", isSuperscript: true, insert: "\u2def", title: "Выносная Х (U+2DEF)", titleEn: "Superscript Kh (U+2DEF)" },
+    { label: "ч", isSuperscript: true, insert: "\u2df1", title: "Выносная Ч (U+2DF1)", titleEn: "Superscript Ch (U+2DF1)" },
   ],
   "Дорев.": [
     { label: "ѣ", insert: "ѣ", title: "Ять строчная (U+0463)", titleEn: "Yat small (U+0463)" },
@@ -224,8 +257,9 @@ const PALETTE_GROUPS: Record<string, GraphemeItem[]> = {
 const TABS = Object.keys(PALETTE_GROUPS);
 
 const TAB_LABELS_EN: Record<string, string> = {
-  Титла: "Titlos",
-  "ЦС буквы": "Slavonic",
+  "ЦС / СК": "CS / Early",
+  "Титла и знаки": "Titlos & Marks",
+  Выносные: "Superscripts",
   "Дорев.": "Pre-1918",
   "Бел./Ист.": "Bel./Hist.",
   "Греч.": "Greek",
@@ -235,16 +269,17 @@ function defaultTabForProfile(profile?: string): string {
   if (profile === "polytonic") return "Греч.";
   if (profile === "pre-1918") return "Дорев.";
   if (profile === "belarusian-hist") return "Бел./Ист.";
-  return "Титла";
+  return "ЦС / СК";
 }
 
 interface GraphemePaletteProps {
   scriptProfile?: string;
   lang?: LangCode;
+  compact?: boolean;
   onInsert: (snippet: string) => void;
 }
 
-export function GraphemePalette({ scriptProfile, lang = "en", onInsert }: GraphemePaletteProps) {
+export function GraphemePalette({ scriptProfile, lang = "en", compact = false, onInsert }: GraphemePaletteProps) {
   const [activeTab, setActiveTab] = useState<string>(() => defaultTabForProfile(scriptProfile));
   const [profileItems, setProfileItems] = useState<GraphemeItem[]>([]);
   const t = useMemo(() => getMessages(lang), [lang]);
@@ -295,7 +330,7 @@ export function GraphemePalette({ scriptProfile, lang = "en", onInsert }: Graphe
   const items = activeTab === "__profile__" ? profileItems : (PALETTE_GROUPS[activeTab] ?? []);
 
   return (
-    <div className="grapheme-palette">
+    <div className={compact ? "grapheme-palette grapheme-palette-compact" : "grapheme-palette"}>
       <div className="palette-tabs">
         {tabs.map((tab) => (
           <button
@@ -323,7 +358,7 @@ export function GraphemePalette({ scriptProfile, lang = "en", onInsert }: Graphe
                 ? "glyph-btn glyph-btn-sup archival-text"
                 : "glyph-btn archival-text"
             }
-            title={lang === "en" ? item.titleEn : item.title}
+            data-tooltip={lang === "en" ? item.titleEn : item.title}
             onMouseDown={(e) => e.preventDefault()}
             onClick={() => onInsert(item.insert)}
           >

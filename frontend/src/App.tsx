@@ -3,6 +3,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ActivityBar, type ActivityState } from "./components/ActivityBar";
 import { AccuracyModal } from "./components/AccuracyModal";
 import { BatchModal } from "./components/BatchModal";
+import { GlobalTooltip } from "./components/GlobalTooltip";
 import { LineStripEditor, type UnsavedDraftSnapshot } from "./components/LineStripEditor";
 import {
   ConfirmDeletePagesModal,
@@ -291,10 +292,17 @@ export default function App() {
 
   const [workspaceMode, setWorkspaceMode] = useState<WorkspaceMode>("studio");
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+  const [lineListCollapsed, setLineListCollapsed] = useState<boolean>(
+    () => localStorage.getItem("typolith_line_list_collapsed") === "1"
+  );
   const [canvasTool, setCanvasTool] = useState<CanvasTool>("select");
 
+  useEffect(() => {
+    localStorage.setItem("typolith_line_list_collapsed", lineListCollapsed ? "1" : "0");
+  }, [lineListCollapsed]);
+
   const [lineListWidth, setLineListWidth] = useState(288);
-  const [stripHeight, setStripHeight] = useState(238);
+  const [stripHeight, setStripHeight] = useState(158);
 
   const [query, setQuery] = useState("");
   const [searchMode, setSearchMode] = useState<SearchMode>("both");
@@ -2337,8 +2345,7 @@ export default function App() {
           evt.preventDefault();
           void handleNextFlagged();
         } else if (evt.key === "1" && noMod) setWorkspaceMode("studio");
-        else if (evt.key === "2" && noMod) setWorkspaceMode("focus");
-        else if (evt.key === "3" && noMod) setWorkspaceMode("reading");
+        else if (evt.key === "2" && noMod) setWorkspaceMode("reading");
         else if (evt.key === "Delete" && selectedLineId) {
           evt.preventDefault();
           void handleDeleteLine(selectedLineId);
@@ -2451,7 +2458,7 @@ export default function App() {
     const startY = evt.clientY;
     const startH = stripHeight;
     const onMove = (e: MouseEvent) => {
-      const next = Math.max(200, Math.min(500, startH - (e.clientY - startY)));
+      const next = Math.max(124, Math.min(460, startH - (e.clientY - startY)));
       setStripHeight(next);
     };
     const onUp = () => {
@@ -2462,7 +2469,6 @@ export default function App() {
     window.addEventListener("mouseup", onUp);
   }
 
-  const showSidebar = workspaceMode !== "focus";
   const showLineList = workspaceMode === "studio";
 
   return (
@@ -2557,8 +2563,7 @@ export default function App() {
       />
 
       <div className="studio-body">
-        {showSidebar && (
-          <PageSidebar
+        <PageSidebar
             pages={pages}
             activePageId={activePageId}
             selectedPageIds={selectedPageIds}
@@ -2589,7 +2594,6 @@ export default function App() {
             onOpenStructure={() => setActiveModal("structure")}
             searchInputRef={searchInputRef}
           />
-        )}
 
         <main className="workspace">
           <div className="top-split">
@@ -2663,8 +2667,17 @@ export default function App() {
 
             {showLineList && (
               <>
-                <div className="resizer-v" onMouseDown={startHorizontalResize} />
-                <div style={{ "--line-list-width": `${lineListWidth}px` } as React.CSSProperties} className="line-list-shell">
+                {!lineListCollapsed && (
+                  <div className="resizer-v" onMouseDown={startHorizontalResize} />
+                )}
+                <div
+                  style={
+                    lineListCollapsed
+                      ? undefined
+                      : ({ "--line-list-width": `${lineListWidth}px` } as React.CSSProperties)
+                  }
+                  className={lineListCollapsed ? "line-list-shell collapsed" : "line-list-shell"}
+                >
                   <VirtualizedLineList
                     lines={pageLines}
                     selectedLineId={selectedLineId}
@@ -2673,12 +2686,14 @@ export default function App() {
                     showMinorReviews={showMinorReviews}
                     verifiableCount={verifiablePageCount}
                     busy={busyAction !== null}
+                    collapsed={lineListCollapsed}
                     t={t}
                     onToggleOnlyFlagged={setOnlyFlagged}
                     onToggleFlaggedSort={() =>
                       setFlaggedSort((prev) => (prev === "order" ? "worst" : "order"))
                     }
                     onToggleShowMinorReviews={() => setShowMinorReviews((v) => !v)}
+                    onToggleCollapse={() => setLineListCollapsed((c) => !c)}
                     onSelectLine={setSelectedLineId}
                     onReorderLine={handleReorderLine}
                     onVerifyPage={handleVerifyPageLines}
@@ -2699,16 +2714,11 @@ export default function App() {
             scriptProfile={project?.manifest.script_profile}
             lang={lang}
             heightPx={stripHeight}
-            fontPreset={fontPreset}
-            autoResolvedFont={autoResolvedFont}
-            editorFontSize={editorFontSize}
             imageVersion={imageVersion}
             modalOpen={activeModal !== null || Boolean(pendingDeletePageIds?.length)}
             showMinorReviews={showMinorReviews}
             bookLexicon={combinedBookLexicon}
             t={t}
-            onChangeFontPreset={setFontPreset}
-            onChangeFontSize={handleChangeFontSize}
             onToggleShowMinorReviews={() => setShowMinorReviews((v) => !v)}
             onSave={handleSaveLine}
             onRevertLexicalEdit={handleRevertLexicalEdit}
@@ -3044,6 +3054,8 @@ export default function App() {
           }}
         />
       )}
+
+      <GlobalTooltip />
     </div>
   );
 }
