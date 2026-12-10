@@ -55,6 +55,7 @@ import type {
   Point,
   PowerMode,
   ProjectInfo,
+  RecognitionMode,
   RecognizeResponse,
   RegionType,
   ReplaceResponse,
@@ -127,6 +128,11 @@ export default function App() {
     if (saved === "quiet" || saved === "normal" || saved === "max") return saved;
     return "normal";
   });
+  const [recognitionMode, setRecognitionMode] = useState<RecognitionMode>(() => {
+    const saved = localStorage.getItem("typolith_recognition_mode");
+    if (saved === "fast" || saved === "quality") return saved;
+    return "fast";
+  });
   const [restoreScan, setRestoreScan] = useState<RestoreScanMode>(() => {
     const saved = localStorage.getItem("typolith_restore_scan");
     if (saved === "off" || saved === "auto" || saved === "restore" || saved === "neural") return saved;
@@ -170,6 +176,10 @@ export default function App() {
   useEffect(() => {
     localStorage.setItem("typolith_power_mode", powerMode);
   }, [powerMode]);
+
+  useEffect(() => {
+    localStorage.setItem("typolith_recognition_mode", recognitionMode);
+  }, [recognitionMode]);
 
   useEffect(() => {
     localStorage.setItem("typolith_restore_scan", restoreScan);
@@ -1083,6 +1093,7 @@ export default function App() {
             backend: "auto",
             device: computeDevice,
             power_mode: powerMode,
+            recognition_mode: recognitionMode,
             restore_scan: restoreScan,
             review_strictness: reviewStrictness,
             rubric_preprocess: rubricPreprocess,
@@ -1178,6 +1189,7 @@ export default function App() {
       secondaryModel,
       autoVerifyAgree,
       powerMode,
+      recognitionMode,
       restoreScan,
       reviewStrictness,
       rubricPreprocess,
@@ -1494,6 +1506,7 @@ export default function App() {
         backend: "auto",
         device: computeDevice,
         power_mode: powerMode,
+        recognition_mode: recognitionMode,
         restore_scan: restoreScan,
         review_strictness: reviewStrictness,
         rubric_preprocess: rubricPreprocess,
@@ -1549,6 +1562,7 @@ export default function App() {
     secondaryModel,
     autoVerifyAgree,
     powerMode,
+    recognitionMode,
     restoreScan,
     reviewStrictness,
     rubricPreprocess,
@@ -2543,6 +2557,7 @@ export default function App() {
         autoVerifyAgree={autoVerifyAgree}
         autoRouteScripts={autoRouteScripts}
         powerMode={powerMode}
+        recognitionMode={recognitionMode}
         restoreScan={restoreScan}
         reviewStrictness={reviewStrictness}
         activeScanStatus={activeScanStatus}
@@ -2572,6 +2587,7 @@ export default function App() {
         onChangeAutoVerifyAgree={setAutoVerifyAgree}
         onChangeAutoRouteScripts={handleChangeAutoRouteScripts}
         onChangePowerMode={setPowerMode}
+        onChangeRecognitionMode={setRecognitionMode}
         onChangeRestoreScan={setRestoreScan}
         onChangeReviewStrictness={setReviewStrictness}
         onEnhancePages={(scope, mode) => void handleEnhancePages(scope, mode)}
@@ -2863,6 +2879,7 @@ export default function App() {
           defaultDevice={computeDevice}
           defaultModel={selectedModel}
           defaultPowerMode={powerMode}
+          defaultRecognitionMode={recognitionMode}
           defaultRestoreScan={restoreScan}
           defaultReviewStrictness={reviewStrictness}
           defaultAutoRouteScripts={autoRouteScripts}

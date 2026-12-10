@@ -17,6 +17,7 @@ export type ThemeMode = "light" | "dark" | "slovesitsa";
 export type LangCode = "ru" | "en";
 export type FontPreset = "auto" | "academic" | "slavonic" | "sans" | "mono";
 export type PowerMode = "quiet" | "normal" | "max";
+export type RecognitionMode = "fast" | "quality";
 export type RestoreScanMode = "off" | "auto" | "restore" | "neural";
 export type RubricPreprocessMode = "auto" | "off" | "cinnabar";
 export type ScanEnhanceMode = "auto" | "light" | "deep" | "off";

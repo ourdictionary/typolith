@@ -47,6 +47,7 @@ import type {
   PageSummary,
   PowerMode,
   ProjectInfo,
+  RecognitionMode,
   RestoreScanMode,
   ReviewStrictness,
   RuntimeInfo,
@@ -76,6 +77,7 @@ interface TopBarProps {
   autoVerifyAgree: boolean;
   autoRouteScripts: boolean;
   powerMode: PowerMode;
+  recognitionMode: RecognitionMode;
   restoreScan: RestoreScanMode;
   reviewStrictness: ReviewStrictness;
   activeScanStatus: PageScanStatus | null;
@@ -98,6 +100,7 @@ interface TopBarProps {
   onChangeAutoVerifyAgree: (enabled: boolean) => void;
   onChangeAutoRouteScripts: (enabled: boolean) => void;
   onChangePowerMode: (mode: PowerMode) => void;
+  onChangeRecognitionMode: (mode: RecognitionMode) => void;
   onChangeRestoreScan: (mode: RestoreScanMode) => void;
   onChangeReviewStrictness: (mode: ReviewStrictness) => void;
   onEnhancePages: (scope: ScanScope, mode: ScanEnhanceMode) => void;
@@ -146,6 +149,7 @@ export function TopBar({
   autoVerifyAgree,
   autoRouteScripts,
   powerMode,
+  recognitionMode,
   restoreScan,
   reviewStrictness,
   activeScanStatus,
@@ -168,6 +172,7 @@ export function TopBar({
   onChangeAutoVerifyAgree,
   onChangeAutoRouteScripts,
   onChangePowerMode,
+  onChangeRecognitionMode,
   onChangeRestoreScan,
   onChangeReviewStrictness,
   onEnhancePages,
@@ -718,6 +723,33 @@ export function TopBar({
                     onChange={onChangeSelectedModel}
                     ariaLabel={t.recognizeOpticalSection}
                   />
+                  <div className="popover-power-row" style={{ marginTop: 6 }}>
+                    <span className="popover-power-label">{t.recognitionModeLabel}</span>
+                    <div
+                      className="segmented-control power-mode-seg power-mode-seg-sm"
+                      role="radiogroup"
+                      aria-label={t.recognitionModeLabel}
+                    >
+                      {(
+                        [
+                          { value: "fast", label: t.recognitionModeFast, tip: t.recognitionModeFastTip },
+                          { value: "quality", label: t.recognitionModeQuality, tip: t.recognitionModeQualityTip },
+                        ] as const
+                      ).map((opt) => (
+                        <button
+                          key={opt.value}
+                          type="button"
+                          role="radio"
+                          aria-checked={recognitionMode === opt.value}
+                          className={`seg-btn ${recognitionMode === opt.value ? "active" : ""}`}
+                          data-tooltip={opt.tip}
+                          onClick={() => onChangeRecognitionMode(opt.value)}
+                        >
+                          {opt.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
                   <div className="popover-sep" />
                   <button
                     type="button"

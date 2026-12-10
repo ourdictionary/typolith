@@ -371,14 +371,20 @@ export function QuickReviewModal({
         <div className="qr-toolbar">
           <div className="qr-cer-pills">
             <span className="hyp-tag">{t.quickReviewTargetCer}:</span>
-            {[0.05, 0.1, 0.25].map((cer) => (
+            {(
+              [
+                { value: 0.05, label: t.quickReviewPillDeep },
+                { value: 0.1, label: t.quickReviewPillBalanced },
+                { value: 0.25, label: t.quickReviewPillHighRisk },
+              ] as const
+            ).map((opt) => (
               <button
-                key={cer}
+                key={opt.value}
                 type="button"
-                className={targetCer === cer ? "filter-pill active" : "filter-pill"}
-                onClick={() => setTargetCer(cer)}
+                className={targetCer === opt.value ? "filter-pill active" : "filter-pill"}
+                onClick={() => setTargetCer(opt.value)}
               >
-                ≤ {cer.toFixed(2)}%
+                {opt.label}
               </button>
             ))}
             {loading && queue !== null && <Loader2 size={13} className="spin qr-refresh-spin" />}
@@ -412,8 +418,7 @@ export function QuickReviewModal({
                 ({queue.budget_share_pct}% {t.quickReviewOccurrencesLabel.toLowerCase()})
               </span>
               <span>
-                {t.quickReviewEstCer}: {queue.estimated_cer_before_pct}% →{" "}
-                <strong>{queue.estimated_cer_after_pct}%</strong>
+                {t.quickReviewEstCer}: <strong>{queue.risky_share_pct}%</strong>
               </span>
               <span>
                 {t.quickReviewResolvedSession}: <strong>{resolvedSession}</strong>

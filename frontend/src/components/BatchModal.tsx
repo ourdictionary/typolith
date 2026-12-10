@@ -12,6 +12,7 @@ import type {
   LangCode,
   LayoutBackend,
   PowerMode,
+  RecognitionMode,
   RestoreScanMode,
   ReviewStrictness,
 } from "../types";
@@ -29,6 +30,7 @@ interface BatchModalProps {
   defaultDevice: ComputeDevice;
   defaultModel: string;
   defaultPowerMode: PowerMode;
+  defaultRecognitionMode: RecognitionMode;
   defaultRestoreScan: RestoreScanMode;
   defaultReviewStrictness: ReviewStrictness;
   defaultAutoRouteScripts?: boolean;
@@ -47,6 +49,7 @@ export function BatchModal({
   defaultDevice,
   defaultModel,
   defaultPowerMode,
+  defaultRecognitionMode,
   defaultRestoreScan,
   defaultReviewStrictness,
   defaultAutoRouteScripts = false,
@@ -65,6 +68,7 @@ export function BatchModal({
   const [device, setDevice] = useState<ComputeDevice>(defaultDevice);
   const [modelPath, setModelPath] = useState<string>(defaultModel);
   const [powerMode, setPowerMode] = useState<PowerMode>(defaultPowerMode);
+  const [recognitionMode, setRecognitionMode] = useState<RecognitionMode>(defaultRecognitionMode);
   const [restoreScan, setRestoreScan] = useState<RestoreScanMode>(defaultRestoreScan);
   const [reviewStrictness, setReviewStrictness] =
     useState<ReviewStrictness>(defaultReviewStrictness);
@@ -229,6 +233,7 @@ export function BatchModal({
           restore_scan: restoreScan,
           review_strictness: needsOcr ? reviewStrictness : undefined,
           power_mode: powerMode,
+          recognition_mode: needsOcr ? recognitionMode : undefined,
           detect_styles: true,
           two_pass: needsOcr ? twoPass : false,
           auto_route_scripts: needsOcr ? autoRouteScripts : false,
@@ -292,20 +297,50 @@ export function BatchModal({
       )}
 
       {needsOcr && (
-        <label className="field">
-          <span>{t.batchModelLabel}</span>
-          {modelOptions.length > 0 ? (
-            <CustomSelect
-              size="md"
-              value={modelPath}
-              options={modelOptions}
-              onChange={setModelPath}
-              ariaLabel={t.batchModelLabel}
-            />
-          ) : (
-            <div className="selected-files-note">{t.noLocalModels}</div>
-          )}
-        </label>
+        <>
+          <label className="field">
+            <span>{t.batchModelLabel}</span>
+            {modelOptions.length > 0 ? (
+              <CustomSelect
+                size="md"
+                value={modelPath}
+                options={modelOptions}
+                onChange={setModelPath}
+                ariaLabel={t.batchModelLabel}
+              />
+            ) : (
+              <div className="selected-files-note">{t.noLocalModels}</div>
+            )}
+          </label>
+
+          <div className="field">
+            <span>{t.recognitionModeLabel}</span>
+            <div
+              className="segmented-control power-mode-seg"
+              role="radiogroup"
+              aria-label={t.recognitionModeLabel}
+            >
+              {(
+                [
+                  { value: "fast", label: t.recognitionModeFast, tip: t.recognitionModeFastTip },
+                  { value: "quality", label: t.recognitionModeQuality, tip: t.recognitionModeQualityTip },
+                ] as const
+              ).map((opt) => (
+                <button
+                  key={opt.value}
+                  type="button"
+                  role="radio"
+                  aria-checked={recognitionMode === opt.value}
+                  className={`seg-btn ${recognitionMode === opt.value ? "active" : ""}`}
+                  data-tooltip={opt.tip}
+                  onClick={() => setRecognitionMode(opt.value)}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
+          </div>
+        </>
       )}
 
       <button
