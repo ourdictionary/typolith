@@ -1327,6 +1327,50 @@ class TypolithProject:
             crop.save(buf, format="PNG")
             return buf.getvalue()
 
+    def crop_word_png(
+        self,
+        page_id: str,
+        line_id: str,
+        *,
+        start: int,
+        end: int,
+        pad_x: int = 14,
+        pad_y: int = 8,
+        view: Literal["auto", "original", "enhanced"] = "auto",
+    ) -> bytes:
+        """Crop a padded word box from `page_id` / `line_id` using `char_positions` or proportional bounds."""
+        from typolith.proofread.clusters import estimate_word_crop_box
+
+        page = self.get_page(page_id)
+        target = None
+        for region in page.regions:
+            for line in region.lines:
+                if line.id == line_id:
+                    target = line
+                    break
+            if target is not None:
+                break
+        if target is None:
+            raise KeyError(f"Line {line_id} not found on page {page_id}")
+
+        img_path = self.effective_page_image_path(page_id, prefer_enhanced=(view != "original"))
+        with Image.open(img_path) as im:
+            rgb = im.convert("RGB")
+            w, h = rgb.size
+            box = estimate_word_crop_box(
+                target,
+                int(start),
+                int(end),
+                page_width=w,
+                page_height=h,
+                pad_x=pad_x,
+                pad_y=pad_y,
+            )
+            crop = rgb.crop(box) if box is not None else rgb
+            buf = io.BytesIO()
+            crop.save(buf, format="PNG")
+            return buf.getvalue()
+
     def reindex(self) -> dict[str, int]:
         return self.index.rebuild_from_xml(
             self.page_xml_dir,

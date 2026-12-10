@@ -28,6 +28,7 @@ from typolith.proofread.clusters import (
     analyze_word_clusters,
     apply_word_cluster_batch,
     apply_word_cluster_fix,
+    confirm_word_cluster,
     tokenize_words,
     word_skeleton,
 )
@@ -58,6 +59,10 @@ from typolith.proofread.factory import (
 from typolith.proofread.links import (
     link_book_notes,
     link_page_notes,
+)
+from typolith.proofread.sniper import (
+    build_sniper_queue,
+    resolve_sniper_item,
 )
 from typolith.proofread.structure import (
     VALID_ALPHABET_PROFILES,
@@ -106,7 +111,9 @@ __all__ = [
     "build_book_vocabulary",
     "build_dehyphenated_book",
     "build_dehyphenated_page",
+    "build_sniper_queue",
     "collate_witnesses",
+    "confirm_word_cluster",
     "delete_book_char_lm",
     "delete_book_optical_adapter",
     "detect_dictionary_headwords",
@@ -135,6 +142,7 @@ __all__ = [
     "reconstruct_table_region",
     "render_quality_audit_html",
     "resolve_alphabet_profile",
+    "resolve_sniper_item",
     "run_book_self_adaptation",
     "run_factory_batch",
     "set_book_adapter_enabled",

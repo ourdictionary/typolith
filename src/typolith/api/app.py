@@ -52,7 +52,9 @@ from typolith.proofread import (
     audit_dictionary_order,
     build_book_vocabulary,
     build_dehyphenated_page,
+    build_sniper_queue,
     collate_witnesses,
+    confirm_word_cluster,
     delete_book_char_lm,
     delete_book_optical_adapter,
     detect_page_styles,
@@ -68,6 +70,7 @@ from typolith.proofread import (
     link_book_notes,
     link_page_notes,
     parse_project_dictionary,
+    resolve_sniper_item,
     run_book_self_adaptation,
     set_book_adapter_enabled,
     set_book_lm_enabled,
@@ -410,6 +413,22 @@ class WordClusterBatchFixItem(BaseModel):
 class WordClusterBatchApplyRequest(BaseModel):
     fixes: list[WordClusterBatchFixItem]
     include_verified: bool = False
+    mark_verified: bool = False
+
+
+class WordClusterConfirmRequest(BaseModel):
+    word: str
+    targets: list[WordClusterTarget] | None = None
+    mark_verified: bool = True
+    dismiss_review_spans: bool = True
+
+
+class SniperResolveRequest(BaseModel):
+    action: Literal["replace", "keep"]
+    word: str
+    replacement: str | None = None
+    targets: list[WordClusterTarget] | None = None
+    apply_book_wide: bool = False
     mark_verified: bool = False
 
 
@@ -1564,6 +1583,46 @@ def create_app(
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=_exc_message(exc)) from exc
 
+    @app.get("/api/project/sniper-queue")
+    def project_sniper_queue_endpoint(
+        target_cer: float = Query(default=0.05, ge=0.01, le=2.0),
+        include_minor: bool = Query(default=False),
+        include_verified: bool = Query(default=False),
+        group_identical: bool = Query(default=True),
+        limit: int = Query(default=300, ge=1, le=1000),
+    ) -> dict:
+        proj = _project()
+        return build_sniper_queue(
+            proj,
+            target_cer_pct=target_cer,
+            include_minor=include_minor,
+            include_verified=include_verified,
+            group_identical=group_identical,
+            max_items=limit,
+        )
+
+    @app.post("/api/project/sniper-queue/resolve")
+    def resolve_sniper_item_endpoint(body: SniperResolveRequest) -> dict:
+        proj = _project()
+        try:
+            return resolve_sniper_item(
+                proj,
+                action=body.action,
+                word=body.word,
+                replacement=body.replacement,
+                targets=(
+                    [{"page_id": t.page_id, "line_id": t.line_id} for t in body.targets]
+                    if body.targets is not None
+                    else None
+                ),
+                apply_book_wide=body.apply_book_wide,
+                mark_verified=body.mark_verified,
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=_exc_message(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=_exc_message(exc)) from exc
+
     @app.post("/api/project/review-spans/resolve-book")
     def resolve_review_word_book_endpoint(body: ResolveReviewWordBookRequest) -> dict:
         proj = _project()
@@ -1729,6 +1788,27 @@ def create_app(
                 fixes=fixes,
                 include_verified=body.include_verified,
                 mark_verified=body.mark_verified,
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=_exc_message(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=_exc_message(exc)) from exc
+
+    @app.post("/api/project/word-clusters/confirm")
+    def confirm_word_clusters_endpoint(body: WordClusterConfirmRequest) -> dict:
+        proj = _project()
+        targets = (
+            [(t.page_id, t.line_id) for t in body.targets]
+            if body.targets is not None
+            else None
+        )
+        try:
+            return confirm_word_cluster(
+                proj,
+                word=body.word,
+                targets=targets,
+                mark_verified=body.mark_verified,
+                dismiss_review_spans=body.dismiss_review_spans,
             )
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=_exc_message(exc)) from exc
@@ -2512,6 +2592,33 @@ def create_app(
         proj = _project()
         try:
             png_bytes = proj.crop_line_png(page_id=page_id, line_id=line_id, pad=pad, view=view)
+        except (KeyError, FileNotFoundError) as exc:
+            raise HTTPException(status_code=404, detail=_exc_message(exc)) from exc
+        return Response(content=png_bytes, media_type="image/png")
+
+    @app.get("/api/pages/{page_id}/lines/{line_id}/word-crop")
+    def get_word_crop(
+        page_id: str,
+        line_id: str,
+        start: int = Query(ge=0),
+        end: int = Query(gt=0),
+        pad_x: int = Query(default=14, ge=0, le=64),
+        pad_y: int = Query(default=8, ge=0, le=64),
+        view: Literal["auto", "original", "enhanced"] = Query(default="auto"),
+    ) -> Response:
+        proj = _project()
+        if end <= start:
+            raise HTTPException(status_code=400, detail="end must be greater than start")
+        try:
+            png_bytes = proj.crop_word_png(
+                page_id=page_id,
+                line_id=line_id,
+                start=start,
+                end=end,
+                pad_x=pad_x,
+                pad_y=pad_y,
+                view=view,
+            )
         except (KeyError, FileNotFoundError) as exc:
             raise HTTPException(status_code=404, detail=_exc_message(exc)) from exc
         return Response(content=png_bytes, media_type="image/png")

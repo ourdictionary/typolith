@@ -825,6 +825,8 @@ def estimate_word_crop_box(
     page_height: int,
     pad_x: int = 8,
     pad_y: int = 4,
+    min_height: int = 28,
+    raise_top_px: int = 36,
 ) -> tuple[int, int, int, int] | None:
     """Estimate exact page-coordinate crop box `[x0, y0, x1, y1]` for a token span on `line`."""
     pts = list(getattr(line, "polygon", None) or getattr(line, "baseline", None) or [])
@@ -836,8 +838,11 @@ def estimate_word_crop_box(
     ly0, ly1 = min(ys), max(ys)
     if lx1 <= lx0:
         lx1 = min(page_width, lx0 + 16)
+    if (ly1 - ly0) < 12:
+        ly0 = max(0, ly0 - max(12, int(raise_top_px)))
+        ly1 = min(page_height, max(ly1 + 10, ly0 + max(16, int(min_height))))
     if ly1 <= ly0:
-        ly1 = min(page_height, ly0 + 16)
+        ly1 = min(page_height, ly0 + max(16, int(min_height)))
 
     text = str(getattr(line, "text", "") or "")
     n_ch = max(1, len(text))
@@ -860,8 +865,112 @@ def estimate_word_crop_box(
     x0 = max(0, wx0 - max(0, int(pad_x)))
     x1 = min(int(page_width), max(x0 + 8, wx1 + max(0, int(pad_x))))
     y0 = max(0, ly0 - max(0, int(pad_y)))
-    y1 = min(int(page_height), max(y0 + 8, ly1 + max(0, int(pad_y))))
+    y1 = min(int(page_height), max(y0 + max(8, int(min_height)), ly1 + max(0, int(pad_y))))
     return (x0, y0, x1, y1)
+
+
+def confirm_word_cluster(
+    project: TypolithProject,
+    *,
+    word: str,
+    targets: list[tuple[str, str]] | None = None,
+    mark_verified: bool = True,
+    dismiss_review_spans: bool = True,
+) -> dict[str, Any]:
+    """Confirm all or selected occurrences of `word` as valid without text replacement."""
+    norm_word = unicodedata.normalize("NFC", str(word or ""))
+    if not norm_word:
+        raise ValueError("Source word cannot be empty")
+
+    page_line_filter: dict[str, set[str]] = {}
+    if targets is not None:
+        if not targets:
+            return {
+                "word": norm_word,
+                "pages_changed": 0,
+                "lines_changed": 0,
+                "spans_cleared": 0,
+                "stats": project.index.get_stats(),
+            }
+        known_pages = set(project.manifest.pages)
+        for pid, lid in targets:
+            if pid not in known_pages:
+                raise KeyError(f"Unknown page_id: {pid}")
+            page_line_filter.setdefault(pid, set()).add(lid)
+    else:
+        with project.index._connect() as conn:
+            rows = conn.execute(
+                "SELECT page_id, line_id, text FROM lines WHERE text != '' ORDER BY page_index, reading_order"
+            ).fetchall()
+        for row in rows:
+            txt = unicodedata.normalize("NFC", str(row["text"] or ""))
+            if any(unicodedata.normalize("NFC", tok) == norm_word for tok, _s, _e in tokenize_words(txt)):
+                page_line_filter.setdefault(str(row["page_id"]), set()).add(str(row["line_id"]))
+
+    pages_changed = 0
+    lines_changed = 0
+    spans_cleared = 0
+
+    for pid, line_ids in page_line_filter.items():
+        page = project.get_page(pid)
+        page_dirty = False
+        for reg in page.regions:
+            for ln in reg.lines:
+                if ln.id not in line_ids or not ln.text:
+                    continue
+                norm_text = unicodedata.normalize("NFC", ln.text)
+                has_word = any(
+                    unicodedata.normalize("NFC", tok) == norm_word
+                    for tok, _s, _e in tokenize_words(norm_text)
+                )
+                if not has_word:
+                    continue
+
+                line_dirty = False
+                if dismiss_review_spans and ln.review_spans:
+                    kept_spans = []
+                    for sp in ln.review_spans:
+                        s_slice = (
+                            norm_text[sp.offset : sp.offset + sp.length]
+                            if 0 <= sp.offset and sp.offset + sp.length <= len(norm_text)
+                            else ""
+                        )
+                        if s_slice == norm_word:
+                            spans_cleared += 1
+                            line_dirty = True
+                        else:
+                            kept_spans.append(sp)
+                    if line_dirty:
+                        ln.review_spans = kept_spans
+
+                if mark_verified and ln.status != "verified":
+                    ln.status = "verified"
+                    if ln.review_spans:
+                        spans_cleared += len(ln.review_spans)
+                        ln.review_spans = []
+                    line_dirty = True
+                elif (
+                    dismiss_review_spans
+                    and ln.status in ("low_conf", "disagree")
+                    and not ln.review_spans
+                ):
+                    ln.status = "ok"
+                    line_dirty = True
+
+                if line_dirty:
+                    lines_changed += 1
+                    page_dirty = True
+        if page_dirty:
+            project.save_page(page)
+            pages_changed += 1
+
+    return {
+        "word": norm_word,
+        "pages_changed": pages_changed,
+        "lines_changed": lines_changed,
+        "spans_cleared": spans_cleared,
+        "stats": project.index.get_stats(),
+    }
 
 
 def build_disputed_proofread_cards(
