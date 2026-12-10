@@ -19,6 +19,7 @@ import {
 import { PageCanvas } from "./components/PageCanvas";
 import { PageSidebar } from "./components/PageSidebar";
 import { ProcessingLogModal } from "./components/ProcessingLogModal";
+import { QuickReviewModal } from "./components/QuickReviewModal";
 import { ReadingView } from "./components/ReadingView";
 import { StructureModal } from "./components/StructureModal";
 import { TopBar } from "./components/TopBar";
@@ -83,7 +84,7 @@ function isEditableFocus(target: EventTarget | null): boolean {
   return target.isContentEditable;
 }
 
-type ModalKind = "import" | "batch" | "export" | "vlm" | "train" | "replace" | "qa" | "clusters" | "structure" | "settings" | "shortcuts" | "models" | "accuracy" | "log" | null;
+type ModalKind = "import" | "batch" | "export" | "vlm" | "train" | "replace" | "qa" | "clusters" | "quick-review" | "structure" | "settings" | "shortcuts" | "models" | "accuracy" | "log" | null;
 
 export default function App() {
   const [theme, setTheme] = useState<ThemeMode>(() => {
@@ -316,6 +317,7 @@ export default function App() {
   const [error, setError] = useState<string | null>(null);
 
   const [activeModal, setActiveModal] = useState<ModalKind>(null);
+  const [bookLexicon, setBookLexicon] = useState<string[]>([]);
   const [pendingDeletePageIds, setPendingDeletePageIds] = useState<string[] | null>(null);
   const [vlmBaseUrl, setVlmBaseUrl] = useState("http://127.0.0.1:8000/v1");
   const [vlmModel, setVlmModel] = useState("Qwen/Qwen3-VL-8B-Instruct");
@@ -357,6 +359,16 @@ export default function App() {
         const engData = (await engRes.json()) as EnginesInfo;
         setEngines(engData);
         setSelectedModel((prev) => prev || engData.local_models[0] || "");
+      }
+      if (projData.stats.lines > 0) {
+        fetch(apiUrl("/api/project/word-clusters?filter=all&limit=350&max_occurrences=1"))
+          .then((r) => (r.ok ? r.json() : null))
+          .then((payload: { clusters?: Array<{ word: string }> } | null) => {
+            if (payload?.clusters) {
+              setBookLexicon(payload.clusters.map((c) => c.word).filter(Boolean));
+            }
+          })
+          .catch(() => {});
       }
       if (healthRes.ok) {
         const healthData = (await healthRes.json()) as { version?: string };
@@ -425,6 +437,28 @@ export default function App() {
     () => (activePage ? activePage.regions.flatMap((r) => r.lines) : []),
     [activePage]
   );
+
+  const combinedBookLexicon = useMemo<string[]>(() => {
+    const out: string[] = [];
+    const seen = new Set<string>();
+    for (const ln of pageLines) {
+      if (!ln.text) continue;
+      for (const tok of ln.text.split(/[\s.,;:!?«»„“()\[\]—–]+/)) {
+        const clean = tok.trim();
+        if (clean.length >= 2 && !seen.has(clean)) {
+          seen.add(clean);
+          out.push(clean);
+        }
+      }
+    }
+    for (const w of bookLexicon) {
+      if (!seen.has(w)) {
+        seen.add(w);
+        out.push(w);
+      }
+    }
+    return out;
+  }, [pageLines, bookLexicon]);
 
   const selectedLine = useMemo(
     () => pageLines.find((l) => l.id === selectedLineId) ?? null,
@@ -2251,6 +2285,14 @@ export default function App() {
         setActiveModal("clusters");
         return;
       }
+      if (
+        ((evt.metaKey || evt.ctrlKey) && evt.shiftKey && (evt.key.toLowerCase() === "s" || evt.code === "KeyS")) ||
+        evt.key === "F9"
+      ) {
+        evt.preventDefault();
+        setActiveModal("quick-review");
+        return;
+      }
       if (evt.key === "F8") {
         evt.preventDefault();
         void handleNextFlagged();
@@ -2495,6 +2537,7 @@ export default function App() {
         onOpenProcessingLog={() => setActiveModal("log")}
         onOpenAccuracy={() => setActiveModal("accuracy")}
         onOpenShortcuts={() => setActiveModal("shortcuts")}
+        onOpenQuickReview={() => setActiveModal("quick-review")}
         onJumpFlagged={() => void handleNextFlagged()}
         onChangeWorkspaceMode={setWorkspaceMode}
         onUndo={() => void handleUndo()}
@@ -2542,6 +2585,7 @@ export default function App() {
             onOpenReplace={() => setActiveModal("replace")}
             onOpenQa={() => setActiveModal("qa")}
             onOpenClusters={() => setActiveModal("clusters")}
+            onOpenQuickReview={() => setActiveModal("quick-review")}
             onOpenStructure={() => setActiveModal("structure")}
             searchInputRef={searchInputRef}
           />
@@ -2661,6 +2705,7 @@ export default function App() {
             imageVersion={imageVersion}
             modalOpen={activeModal !== null || Boolean(pendingDeletePageIds?.length)}
             showMinorReviews={showMinorReviews}
+            bookLexicon={combinedBookLexicon}
             t={t}
             onChangeFontPreset={setFontPreset}
             onChangeFontSize={handleChangeFontSize}
@@ -2840,6 +2885,30 @@ export default function App() {
             }
             const prefix = "fixes_applied" in res ? t.clustersBatchAppliedMsg : t.clustersAppliedMsg;
             showNotice(`${prefix}: ${res.occurrences_replaced} (${res.lines_changed})`);
+          }}
+          onClose={() => setActiveModal(null)}
+        />
+      )}
+
+      {activeModal === "quick-review" && (
+        <QuickReviewModal
+          t={t}
+          lang={lang}
+          scriptProfile={project?.manifest.script_profile}
+          bookLexicon={combinedBookLexicon}
+          onJumpLine={(pid, lid) => {
+            setActivePageId(pid);
+            setSelectedLineId(lid);
+            setWorkspaceMode("studio");
+          }}
+          onAfterResolve={async () => {
+            await loadOverview();
+            if (activePageId) {
+              const refreshed = (await fetch(
+                apiUrl(`/api/pages/${encodeURIComponent(activePageId)}`)
+              ).then((r) => r.json())) as Page;
+              setActivePage(refreshed);
+            }
           }}
           onClose={() => setActiveModal(null)}
         />

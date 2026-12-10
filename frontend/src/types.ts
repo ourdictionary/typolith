@@ -3,7 +3,13 @@ export type LineStatus = "ok" | "low_conf" | "disagree" | "verified";
 export type PageStatus = "new" | "segmented" | "ocr" | "verified";
 export type LayoutBackend = "auto" | "onnx-layout" | "eynollah" | "projection" | "blla";
 export type ComputeDevice = "auto" | "cuda" | "mps" | "cpu";
-export type ScriptProfile = "cu-synodal" | "cu-prenikon" | "pre-1918" | "belarusian-hist" | "polytonic";
+export type ScriptProfile =
+  | "cu-synodal"
+  | "cu-prenikon"
+  | "cu-early-print"
+  | "pre-1918"
+  | "belarusian-hist"
+  | "polytonic";
 export type FlaggedSortMode = "order" | "worst";
 export type WorkspaceMode = "studio" | "focus" | "reading";
 export type CanvasTool = "select" | "edit" | "draw";
@@ -99,6 +105,7 @@ export interface TextLine {
   styles: ColorSpan[];
   lexical_edits?: LexicalEdit[];
   review_spans?: ReviewSpan[];
+  char_positions?: number[] | null;
 }
 
 export interface TextRegion {
@@ -552,7 +559,9 @@ export interface DisputedCardApplyResponse {
   replacement: string;
   updated_lines: number;
   verified_lines: number;
-  skipped_verified: number;
+  pages_touched?: number;
+  skipped_lines?: number;
+  skipped_verified?: number;
   stats: ProjectStats;
 }
 
@@ -722,6 +731,75 @@ export interface WordClusterBatchApplyResponse {
   lines_changed: number;
   occurrences_replaced: number;
   skipped_verified: number;
+  stats: ProjectStats;
+}
+
+export interface WordClusterConfirmResponse {
+  word: string;
+  pages_changed: number;
+  lines_changed: number;
+  spans_cleared: number;
+  stats: ProjectStats;
+}
+
+export interface QuickReviewOccurrence {
+  word: string;
+  candidates: string[];
+  page_id: string;
+  page_index: number;
+  line_id: string;
+  text: string;
+  start: number;
+  end: number;
+  conf: number | null;
+  status: LineStatus;
+  severity: ReviewSpanSeverity;
+  risk: number;
+  est_err_chars: number;
+  span_index: number | null;
+  crop_box: number[] | null;
+  word_crop_url: string;
+}
+
+export interface QuickReviewItem {
+  item_id: string;
+  word: string;
+  candidates: string[];
+  severity: ReviewSpanSeverity;
+  max_risk: number;
+  total_risk: number;
+  est_err_chars: number;
+  occurrences_count: number;
+  book_count: number;
+  in_target_budget: boolean;
+  occurrences: QuickReviewOccurrence[];
+}
+
+export interface QuickReviewQueueResponse {
+  target_cer_pct: number;
+  total_words: number;
+  total_chars: number;
+  total_risky_occurrences: number;
+  risky_share_pct: number;
+  budget_items: number;
+  budget_occurrences: number;
+  budget_share_pct: number;
+  estimated_cer_before_pct: number;
+  estimated_cer_after_pct: number;
+  target_achievable: boolean;
+  total_items: number;
+  shown_items: number;
+  omitted_items: number;
+  items: QuickReviewItem[];
+}
+
+export interface QuickReviewResolveResponse {
+  action: "replace" | "keep";
+  word: string;
+  replacement: string | null;
+  pages_changed: number;
+  lines_changed: number;
+  spans_resolved: number;
   stats: ProjectStats;
 }
 

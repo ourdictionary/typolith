@@ -16,6 +16,7 @@ import {
   HelpCircle,
   History,
   Layers,
+  ListChecks,
   Loader2,
   Maximize2,
   Moon,
@@ -118,6 +119,7 @@ interface TopBarProps {
   onOpenProcessingLog: () => void;
   onOpenAccuracy: () => void;
   onOpenShortcuts: () => void;
+  onOpenQuickReview: () => void;
   onJumpFlagged: () => void;
   onChangeWorkspaceMode: (m: WorkspaceMode) => void;
   onUndo: () => void;
@@ -188,6 +190,7 @@ export function TopBar({
   onOpenProcessingLog,
   onOpenAccuracy,
   onOpenShortcuts,
+  onOpenQuickReview,
   onJumpFlagged,
   onChangeWorkspaceMode,
   onUndo,
@@ -423,6 +426,22 @@ export function TopBar({
         )}
 
       <div className="topbar-pipeline">
+        {project && stats && stats.lines > 0 && (
+          <button
+            type="button"
+            className="tb-btn tb-quick-review-btn"
+            disabled={busyAction !== null}
+            onClick={onOpenQuickReview}
+            data-tooltip={t.quickReviewBtnTitle}
+            aria-label={t.quickReviewBtnTitle}
+          >
+            <ListChecks size={16} />
+            <span>{t.quickReviewBtn}</span>
+            {stats.flagged > 0 && (
+              <span className="qr-top-badge mono-num">{stats.flagged}</span>
+            )}
+          </button>
+        )}
         <button
           type="button"
           className={busyAction === "import" ? "tb-btn is-busy" : "tb-btn"}

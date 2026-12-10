@@ -5,6 +5,7 @@ import {
   FilePlus2,
   LayoutGrid,
   List,
+  ListChecks,
   PanelLeftClose,
   PanelLeftOpen,
   ReplaceAll,
@@ -69,6 +70,7 @@ interface PageSidebarProps {
   onOpenReplace: () => void;
   onOpenQa: () => void;
   onOpenClusters: () => void;
+  onOpenQuickReview: () => void;
   onOpenStructure: () => void;
   searchInputRef: React.RefObject<HTMLInputElement | null>;
 }
@@ -97,6 +99,7 @@ export function PageSidebar({
   onOpenReplace,
   onOpenQa,
   onOpenClusters,
+  onOpenQuickReview,
   onOpenStructure,
   searchInputRef,
 }: PageSidebarProps) {
@@ -439,6 +442,15 @@ export function PageSidebar({
             >
               <ShieldCheck size={14} />
               <span>{t.sidebarToolQa}</span>
+            </button>
+            <button
+              type="button"
+              className="sidebar-tool-btn"
+              onClick={onOpenQuickReview}
+              title={t.quickReviewBtnTitle}
+            >
+              <ListChecks size={14} />
+              <span>{t.sidebarToolQuickReview}</span>
             </button>
             <button
               type="button"

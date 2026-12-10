@@ -60,9 +60,9 @@ from typolith.proofread.links import (
     link_book_notes,
     link_page_notes,
 )
-from typolith.proofread.sniper import (
-    build_sniper_queue,
-    resolve_sniper_item,
+from typolith.proofread.quick_review import (
+    build_quick_review_queue,
+    resolve_quick_review_item,
 )
 from typolith.proofread.structure import (
     VALID_ALPHABET_PROFILES,
@@ -111,7 +111,7 @@ __all__ = [
     "build_book_vocabulary",
     "build_dehyphenated_book",
     "build_dehyphenated_page",
-    "build_sniper_queue",
+    "build_quick_review_queue",
     "collate_witnesses",
     "confirm_word_cluster",
     "delete_book_char_lm",
@@ -142,7 +142,7 @@ __all__ = [
     "reconstruct_table_region",
     "render_quality_audit_html",
     "resolve_alphabet_profile",
-    "resolve_sniper_item",
+    "resolve_quick_review_item",
     "run_book_self_adaptation",
     "run_factory_batch",
     "set_book_adapter_enabled",

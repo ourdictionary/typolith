@@ -7,9 +7,13 @@ import { EditorState, RangeSetBuilder, StateEffect, StateField } from "@codemirr
 import { Decoration, type DecorationSet, EditorView, keymap, placeholder as cmPlaceholder } from "@codemirror/view";
 import { forwardRef, useEffect, useImperativeHandle, useRef } from "react";
 import type { ColorSpan, ReviewSpan } from "../types";
+import { normalizeClusterAtCursor } from "../utils/slavonicInput";
 
 export interface CodeMirrorLineEditorHandle {
   insertText: (snippet: string) => void;
+  insertWithUtn41: (snippet: string) => void;
+  replaceRange: (from: number, to: number, insert: string) => void;
+  setCursor: (pos: number) => void;
   focus: () => void;
   getSelectionRange: () => { from: number; to: number };
 }
@@ -19,8 +23,10 @@ interface CodeMirrorLineEditorProps {
   styles?: ColorSpan[];
   reviewSpans?: ReviewSpan[];
   showMinorReviews?: boolean;
+  autoUtn41?: boolean;
   placeholder?: string;
   onChange: (nextValue: string) => void;
+  onCursorChange?: (pos: number) => void;
   onSave: () => void;
   onConfirmAndNext: () => void;
   onPickOptical: () => void;
@@ -29,6 +35,10 @@ interface CodeMirrorLineEditorProps {
   onPrevLine?: () => void;
   onNextLine?: () => void;
   onToggleStyle?: (kind: ColorSpan["kind"]) => void;
+  onQuickAlternative?: (index: number, bookWide: boolean) => boolean;
+  onQuickDismissReview?: () => boolean;
+  onCycleReviewSpan?: (dir: 1 | -1) => void;
+  onAutocompleteKey?: (key: "Tab" | "ArrowDown" | "ArrowUp" | "Escape") => boolean;
   onClickReviewSpan?: (
     spanIndex: number,
     anchorRect: { left: number; top: number; bottom: number }
@@ -132,8 +142,10 @@ export const CodeMirrorLineEditor = forwardRef<
     styles,
     reviewSpans,
     showMinorReviews = true,
+    autoUtn41 = false,
     placeholder = "Unicode transcription...",
     onChange,
+    onCursorChange,
     onSave,
     onConfirmAndNext,
     onPickOptical,
@@ -142,6 +154,10 @@ export const CodeMirrorLineEditor = forwardRef<
     onPrevLine,
     onNextLine,
     onToggleStyle,
+    onQuickAlternative,
+    onQuickDismissReview,
+    onCycleReviewSpan,
+    onAutocompleteKey,
     onClickReviewSpan,
   },
   ref
@@ -151,7 +167,9 @@ export const CodeMirrorLineEditor = forwardRef<
   const suppressingExternalRef = useRef(false);
 
   const callbacksRef = useRef({
+    autoUtn41,
     onChange,
+    onCursorChange,
     onSave,
     onConfirmAndNext,
     onPickOptical,
@@ -160,10 +178,16 @@ export const CodeMirrorLineEditor = forwardRef<
     onPrevLine,
     onNextLine,
     onToggleStyle,
+    onQuickAlternative,
+    onQuickDismissReview,
+    onCycleReviewSpan,
+    onAutocompleteKey,
     onClickReviewSpan,
   });
   callbacksRef.current = {
+    autoUtn41,
     onChange,
+    onCursorChange,
     onSave,
     onConfirmAndNext,
     onPickOptical,
@@ -172,7 +196,34 @@ export const CodeMirrorLineEditor = forwardRef<
     onPrevLine,
     onNextLine,
     onToggleStyle,
+    onQuickAlternative,
+    onQuickDismissReview,
+    onCycleReviewSpan,
+    onAutocompleteKey,
     onClickReviewSpan,
+  };
+
+  const applySnippetToView = (view: EditorView, snippet: string, useUtn41: boolean) => {
+    const { from, to } = view.state.selection.main;
+    const curDoc = view.state.doc.toString();
+    const nextRaw = curDoc.slice(0, from) + snippet + curDoc.slice(to);
+    const nextAnchor = from + snippet.length;
+    if (useUtn41) {
+      const res = normalizeClusterAtCursor(nextRaw, nextAnchor);
+      if (res.text !== nextRaw) {
+        view.dispatch({
+          changes: { from: 0, to: curDoc.length, insert: res.text },
+          selection: { anchor: res.cursorPos },
+        });
+        view.focus();
+        return;
+      }
+    }
+    view.dispatch({
+      changes: { from, to, insert: snippet },
+      selection: { anchor: nextAnchor },
+    });
+    view.focus();
   };
 
   useEffect(() => {
@@ -238,6 +289,7 @@ export const CodeMirrorLineEditor = forwardRef<
         key: "Alt-1",
         preventDefault: true,
         run: () => {
+          if (callbacksRef.current.onQuickAlternative?.(0, false)) return true;
           callbacksRef.current.onPickOptical();
           return true;
         },
@@ -246,9 +298,63 @@ export const CodeMirrorLineEditor = forwardRef<
         key: "Alt-2",
         preventDefault: true,
         run: () => {
+          if (callbacksRef.current.onQuickAlternative?.(1, false)) return true;
           callbacksRef.current.onPickVlm();
           return true;
         },
+      },
+      {
+        key: "Alt-3",
+        preventDefault: true,
+        run: () => Boolean(callbacksRef.current.onQuickAlternative?.(2, false)),
+      },
+      {
+        key: "Shift-Alt-1",
+        preventDefault: true,
+        run: () => Boolean(callbacksRef.current.onQuickAlternative?.(0, true)),
+      },
+      {
+        key: "Shift-Alt-2",
+        preventDefault: true,
+        run: () => Boolean(callbacksRef.current.onQuickAlternative?.(1, true)),
+      },
+      {
+        key: "Shift-Alt-3",
+        preventDefault: true,
+        run: () => Boolean(callbacksRef.current.onQuickAlternative?.(2, true)),
+      },
+      {
+        key: "Alt-0",
+        preventDefault: true,
+        run: () => Boolean(callbacksRef.current.onQuickDismissReview?.()),
+      },
+      {
+        key: "F7",
+        preventDefault: true,
+        run: () => {
+          callbacksRef.current.onCycleReviewSpan?.(1);
+          return true;
+        },
+      },
+      {
+        key: "Shift-F7",
+        preventDefault: true,
+        run: () => {
+          callbacksRef.current.onCycleReviewSpan?.(-1);
+          return true;
+        },
+      },
+      {
+        key: "Tab",
+        run: () => Boolean(callbacksRef.current.onAutocompleteKey?.("Tab")),
+      },
+      {
+        key: "ArrowDown",
+        run: () => Boolean(callbacksRef.current.onAutocompleteKey?.("ArrowDown")),
+      },
+      {
+        key: "ArrowUp",
+        run: () => Boolean(callbacksRef.current.onAutocompleteKey?.("ArrowUp")),
       },
       {
         key: "F8",
@@ -293,6 +399,7 @@ export const CodeMirrorLineEditor = forwardRef<
       {
         key: "Escape",
         run: (view) => {
+          if (callbacksRef.current.onAutocompleteKey?.("Escape")) return true;
           view.contentDOM.blur();
           return true;
         },
@@ -342,6 +449,50 @@ export const CodeMirrorLineEditor = forwardRef<
         cmPlaceholder(placeholder),
         theme,
         EditorView.domEventHandlers({
+          keydown(event, view) {
+            if (event.altKey && !event.ctrlKey && !event.metaKey) {
+              const code = event.code;
+              if (code === "Digit1") {
+                event.preventDefault();
+                if (!callbacksRef.current.onQuickAlternative?.(0, event.shiftKey)) {
+                  if (!event.shiftKey) callbacksRef.current.onPickOptical();
+                }
+                return true;
+              }
+              if (code === "Digit2") {
+                event.preventDefault();
+                if (!callbacksRef.current.onQuickAlternative?.(1, event.shiftKey)) {
+                  if (!event.shiftKey) callbacksRef.current.onPickVlm();
+                }
+                return true;
+              }
+              if (code === "Digit3") {
+                event.preventDefault();
+                return Boolean(callbacksRef.current.onQuickAlternative?.(2, event.shiftKey));
+              }
+              if (code === "Digit0" && !event.shiftKey) {
+                event.preventDefault();
+                return Boolean(callbacksRef.current.onQuickDismissReview?.());
+              }
+              if (callbacksRef.current.autoUtn41 && !event.shiftKey) {
+                const diacriticByCode: Record<string, string> = {
+                  Quote: "\u0301",
+                  Backquote: "\u0300",
+                  Comma: "\u0486",
+                  KeyT: "\u0483",
+                  KeyP: "\u0487",
+                  Digit6: "\u0311",
+                };
+                const mark = diacriticByCode[code];
+                if (mark) {
+                  event.preventDefault();
+                  applySnippetToView(view, mark, true);
+                  return true;
+                }
+              }
+            }
+            return false;
+          },
           click(event) {
             const target = (event.target as HTMLElement | null)?.closest?.(
               "[data-review-idx]"
@@ -362,6 +513,9 @@ export const CodeMirrorLineEditor = forwardRef<
         EditorView.updateListener.of((update) => {
           if (update.docChanged && !suppressingExternalRef.current) {
             callbacksRef.current.onChange(update.state.doc.toString());
+          }
+          if ((update.selectionSet || update.docChanged) && !suppressingExternalRef.current) {
+            callbacksRef.current.onCursorChange?.(update.state.selection.main.head);
           }
         }),
       ],
@@ -410,10 +564,33 @@ export const CodeMirrorLineEditor = forwardRef<
       insertText(snippet: string) {
         const view = viewRef.current;
         if (!view) return;
-        const { from, to } = view.state.selection.main;
+        applySnippetToView(view, snippet, false);
+      },
+      insertWithUtn41(snippet: string) {
+        const view = viewRef.current;
+        if (!view) return;
+        applySnippetToView(view, snippet, true);
+      },
+      replaceRange(from: number, to: number, insert: string) {
+        const view = viewRef.current;
+        if (!view) return;
+        const len = view.state.doc.length;
+        const safeFrom = Math.max(0, Math.min(len, from));
+        const safeTo = Math.max(safeFrom, Math.min(len, to));
         view.dispatch({
-          changes: { from, to, insert: snippet },
-          selection: { anchor: from + snippet.length },
+          changes: { from: safeFrom, to: safeTo, insert },
+          selection: { anchor: safeFrom + insert.length },
+        });
+        view.focus();
+      },
+      setCursor(pos: number) {
+        const view = viewRef.current;
+        if (!view) return;
+        const len = view.state.doc.length;
+        const safePos = Math.max(0, Math.min(len, pos));
+        view.dispatch({
+          selection: { anchor: safePos },
+          scrollIntoView: true,
         });
         view.focus();
       },

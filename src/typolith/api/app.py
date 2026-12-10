@@ -52,7 +52,7 @@ from typolith.proofread import (
     audit_dictionary_order,
     build_book_vocabulary,
     build_dehyphenated_page,
-    build_sniper_queue,
+    build_quick_review_queue,
     collate_witnesses,
     confirm_word_cluster,
     delete_book_char_lm,
@@ -70,7 +70,7 @@ from typolith.proofread import (
     link_book_notes,
     link_page_notes,
     parse_project_dictionary,
-    resolve_sniper_item,
+    resolve_quick_review_item,
     run_book_self_adaptation,
     set_book_adapter_enabled,
     set_book_lm_enabled,
@@ -423,7 +423,7 @@ class WordClusterConfirmRequest(BaseModel):
     dismiss_review_spans: bool = True
 
 
-class SniperResolveRequest(BaseModel):
+class QuickReviewResolveRequest(BaseModel):
     action: Literal["replace", "keep"]
     word: str
     replacement: str | None = None
@@ -1583,8 +1583,8 @@ def create_app(
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=_exc_message(exc)) from exc
 
-    @app.get("/api/project/sniper-queue")
-    def project_sniper_queue_endpoint(
+    @app.get("/api/project/quick-review")
+    def project_quick_review_endpoint(
         target_cer: float = Query(default=0.05, ge=0.01, le=2.0),
         include_minor: bool = Query(default=False),
         include_verified: bool = Query(default=False),
@@ -1592,7 +1592,7 @@ def create_app(
         limit: int = Query(default=300, ge=1, le=1000),
     ) -> dict:
         proj = _project()
-        return build_sniper_queue(
+        return build_quick_review_queue(
             proj,
             target_cer_pct=target_cer,
             include_minor=include_minor,
@@ -1601,11 +1601,11 @@ def create_app(
             max_items=limit,
         )
 
-    @app.post("/api/project/sniper-queue/resolve")
-    def resolve_sniper_item_endpoint(body: SniperResolveRequest) -> dict:
+    @app.post("/api/project/quick-review/resolve")
+    def resolve_quick_review_item_endpoint(body: QuickReviewResolveRequest) -> dict:
         proj = _project()
         try:
-            return resolve_sniper_item(
+            return resolve_quick_review_item(
                 proj,
                 action=body.action,
                 word=body.word,

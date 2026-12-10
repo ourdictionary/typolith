@@ -1,4 +1,4 @@
-"""Tests for Direction 2 rapid proofreading: UTN #41, word crops, cluster confirm, and Sniper Mode."""
+"""Tests for Direction 2 rapid proofreading: UTN #41, word crops, cluster confirm, and Quick Review."""
 
 from __future__ import annotations
 
@@ -199,12 +199,12 @@ def test_word_cluster_confirm_endpoint(tmp_path: Path) -> None:
     assert proj.get_page("p0002").regions[0].lines[0].status == "ok"
 
 
-def test_sniper_queue_budget_grouping_and_fallback(tmp_path: Path) -> None:
+def test_quick_review_queue_budget_grouping_and_fallback(tmp_path: Path) -> None:
     proj = _make_project(tmp_path)
     app = create_app(proj.root)
     client = TestClient(app)
 
-    r_grp = client.get("/api/project/sniper-queue?target_cer=0.05&group_identical=true&include_minor=false")
+    r_grp = client.get("/api/project/quick-review?target_cer=0.05&group_identical=true&include_minor=false")
     assert r_grp.status_code == 200
     q = r_grp.json()
     assert q["total_words"] > 0
@@ -217,21 +217,23 @@ def test_sniper_queue_budget_grouping_and_fallback(tmp_path: Path) -> None:
     # Both page_0001/l1 (review_span) and page_0002/l1 (low_conf fallback + VLM diff cand "бѣ́") group together!
     assert "бѣ̀" in by_word
     assert by_word["бѣ̀"]["occurrences_count"] >= 2
+    assert "item_id" in by_word["бѣ̀"]
+    assert "in_target_budget" in by_word["бѣ̀"]
     assert "бѣ́" in by_word["бѣ̀"]["candidates"]
 
-    r_ungrp = client.get("/api/project/sniper-queue?target_cer=0.05&group_identical=false&include_minor=true")
+    r_ungrp = client.get("/api/project/quick-review?target_cer=0.05&group_identical=false&include_minor=true")
     assert r_ungrp.status_code == 200
     assert r_ungrp.json()["total_items"] >= q["total_items"]
 
 
-def test_sniper_resolve_replace_keep_and_book_wide(tmp_path: Path) -> None:
+def test_quick_review_resolve_replace_keep_and_book_wide(tmp_path: Path) -> None:
     proj = _make_project(tmp_path)
     app = create_app(proj.root)
     client = TestClient(app)
 
     # Replace "бѣ̀" with non-canonical acute+breve or accent test -> should normalize UTN #41 & shift styles
     r_repl = client.post(
-        "/api/project/sniper-queue/resolve",
+        "/api/project/quick-review/resolve",
         json={
             "action": "replace",
             "word": "бѣ̀",
@@ -260,7 +262,7 @@ def test_sniper_resolve_replace_keep_and_book_wide(tmp_path: Path) -> None:
 
     # Keep remaining minor span on p0001/l1
     r_keep = client.post(
-        "/api/project/sniper-queue/resolve",
+        "/api/project/quick-review/resolve",
         json={
             "action": "keep",
             "word": "бг҃ъ",
@@ -277,11 +279,14 @@ def test_zero_ai_mentions_in_new_direction2_files() -> None:
     root = Path(__file__).resolve().parents[1]
     targets = [
         root / "src" / "typolith" / "ir" / "utn41.py",
-        root / "src" / "typolith" / "proofread" / "sniper.py",
+        root / "src" / "typolith" / "proofread" / "quick_review.py",
+        root / "frontend" / "src" / "utils" / "slavonicInput.ts",
+        root / "frontend" / "src" / "components" / "QuickReviewModal.tsx",
         root / "tests" / "test_direction2_proofread.py",
     ]
-    forbidden_re = re.compile(r"(claude|gemini|antigravity|co-authored-by|нейросет|вручную)", re.I)
+    forbidden_re = re.compile(r"(claude|gemini|antigravity|co-authored-by|нейросет|вручную|sniper)", re.I)
     for p in targets:
+        assert p.exists(), f"Missing Direction 2 target file: {p}"
         content = p.read_text(encoding="utf-8")
         # Allow the test file itself to hold the regex string literals without false positives by checking lines outside test_zero_ai
         if p.name == "test_direction2_proofread.py":

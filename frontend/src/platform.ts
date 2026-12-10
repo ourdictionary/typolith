@@ -50,3 +50,20 @@ export function lineCropUrl(
   const base = `/api/pages/${encodeURIComponent(pageId)}/lines/${encodeURIComponent(lineId)}/crop?pad=${pad}`;
   return apiUrl(version ? `${base}&v=${encodeURIComponent(version)}` : base);
 }
+
+export function wordCropUrl(
+  pageId: string,
+  lineId: string,
+  start: number,
+  end: number,
+  padX = 14,
+  padY = 8,
+  version?: string | number
+): string {
+  const base = `/api/pages/${encodeURIComponent(pageId)}/lines/${encodeURIComponent(lineId)}/word-crop?start=${start}&end=${end}&pad_x=${padX}&pad_y=${padY}`;
+  return apiUrl(
+    version !== undefined && version !== ""
+      ? `${base}&v=${encodeURIComponent(String(version))}`
+      : base
+  );
+}

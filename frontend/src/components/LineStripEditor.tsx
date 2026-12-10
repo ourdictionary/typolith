@@ -8,6 +8,8 @@ import {
   Keyboard,
   MoonStar,
   RotateCcw,
+  ScanSearch,
+  Sparkles,
   Type,
   X,
   ZoomIn,
@@ -17,6 +19,14 @@ import { computeSideDiff } from "../diff";
 import type { Messages } from "../i18n";
 import { lineCropUrl } from "../platform";
 import type { ColorSpan, FontPreset, LangCode, LineStatus, ReviewSpan, TextLine } from "../types";
+import {
+  describeGraphemeCluster,
+  getSlavonicCompletions,
+  hasUtn41OrderIssue,
+  isSlavonicProfile,
+  normalizeUtn41,
+  type SlavonicCompletionItem,
+} from "../utils/slavonicInput";
 import { CodeMirrorLineEditor, type CodeMirrorLineEditorHandle } from "./CodeMirrorLineEditor";
 import { CustomSelect, type SelectOption } from "./CustomSelect";
 import { GraphemePalette } from "./GraphemePalette";
@@ -41,6 +51,7 @@ interface LineStripEditorProps {
   imageVersion?: number;
   modalOpen?: boolean;
   showMinorReviews?: boolean;
+  bookLexicon?: string[];
   t: Messages;
   onChangeFontPreset: (preset: FontPreset) => void;
   onChangeFontSize: (delta: number) => void;
@@ -86,6 +97,7 @@ export function LineStripEditor({
   imageVersion = 0,
   modalOpen = false,
   showMinorReviews = true,
+  bookLexicon = [],
   t,
   onChangeFontPreset,
   onChangeFontSize,
@@ -129,6 +141,31 @@ export function LineStripEditor({
   const [showLexicalEdits, setShowLexicalEdits] = useState<boolean>(
     () => localStorage.getItem("typolith_show_lexical_edits") !== "0"
   );
+  const [cursorPos, setCursorPos] = useState(0);
+  const [loupeEnabled, setLoupeEnabled] = useState<boolean>(
+    () => localStorage.getItem("typolith_char_loupe") !== "0"
+  );
+  const [autoUtn41, setAutoUtn41] = useState<boolean>(() => {
+    const saved = localStorage.getItem("typolith_auto_utn41");
+    if (saved === "1") return true;
+    if (saved === "0") return false;
+    return isSlavonicProfile(scriptProfile);
+  });
+  const [predictiveIdx, setPredictiveIdx] = useState(0);
+  const [predictiveDismissedAt, setPredictiveDismissedAt] = useState<string | null>(null);
+  const [cropNatural, setCropNatural] = useState<{ w: number; h: number } | null>(null);
+  const cropImgRef = useRef<HTMLImageElement | null>(null);
+
+  useEffect(() => {
+    localStorage.setItem("typolith_char_loupe", loupeEnabled ? "1" : "0");
+  }, [loupeEnabled]);
+
+  useEffect(() => {
+    const saved = localStorage.getItem("typolith_auto_utn41");
+    if (saved === null) {
+      setAutoUtn41(isSlavonicProfile(scriptProfile));
+    }
+  }, [scriptProfile]);
 
   useEffect(() => {
     localStorage.setItem("typolith_show_lexical_edits", showLexicalEdits ? "1" : "0");
@@ -185,6 +222,8 @@ export function LineStripEditor({
     setDraftReviewSpans(nextReviewSpans);
     setDraftStatus(nextStatus);
     setActiveReview(null);
+    setCursorPos(0);
+    setPredictiveDismissedAt(null);
     snapshotRef.current = line
       ? {
           pageId,
@@ -458,6 +497,241 @@ export function LineStripEditor({
     [line?.polygon, imageVersion]
   );
 
+  useEffect(() => {
+    const img = cropImgRef.current;
+    if (img && img.complete && img.naturalWidth > 0 && img.naturalHeight > 0) {
+      setCropNatural({ w: img.naturalWidth, h: img.naturalHeight });
+    } else {
+      setCropNatural(null);
+    }
+  }, [pageId, line?.id, cropVersion]);
+
+  const visibleReviewEntries = useMemo(
+    () =>
+      draftReviewSpans
+        .map((sp, idx) => ({ sp, idx }))
+        .filter(({ sp }) => showMinorReviews || sp.severity === "letter"),
+    [draftReviewSpans, showMinorReviews]
+  );
+
+  const targetReviewEntry = useMemo(() => {
+    if (activeReview) {
+      const hit = visibleReviewEntries.find((e) => e.idx === activeReview.idx);
+      if (hit) return hit;
+    }
+    const atCaret = visibleReviewEntries.find(
+      ({ sp }) => cursorPos >= sp.offset && cursorPos <= sp.offset + sp.length
+    );
+    if (atCaret) return atCaret;
+    return (
+      visibleReviewEntries.find(({ sp }) => sp.candidates && sp.candidates.length > 0) ??
+      visibleReviewEntries[0] ??
+      null
+    );
+  }, [activeReview, visibleReviewEntries, cursorPos]);
+
+  const handleQuickAlternative = useCallback(
+    (candIdx: number, bookWide: boolean): boolean => {
+      const entry = targetReviewEntry;
+      if (!entry) return false;
+      const cand = entry.sp.candidates?.[candIdx];
+      if (!cand) return false;
+      if (bookWide && onResolveReviewWordAcrossBook) {
+        const w = draft.slice(entry.sp.offset, entry.sp.offset + entry.sp.length);
+        if (!w.trim()) return false;
+        void applyReviewAcrossBook(w, cand);
+        return true;
+      }
+      void applyReviewCandidate(entry.idx, cand);
+      return true;
+    },
+    [targetReviewEntry, draft, onResolveReviewWordAcrossBook, applyReviewAcrossBook, applyReviewCandidate]
+  );
+
+  const handleQuickDismissReview = useCallback((): boolean => {
+    const entry = targetReviewEntry;
+    if (!entry) return false;
+    void applyReviewCandidate(entry.idx, null);
+    return true;
+  }, [targetReviewEntry, applyReviewCandidate]);
+
+  const handleCycleReviewSpan = useCallback(
+    (dir: 1 | -1) => {
+      if (visibleReviewEntries.length === 0) return;
+      const curPosIdx = activeReview
+        ? visibleReviewEntries.findIndex((e) => e.idx === activeReview.idx)
+        : -1;
+      const nextListIdx =
+        curPosIdx === -1
+          ? dir > 0
+            ? 0
+            : visibleReviewEntries.length - 1
+          : (curPosIdx + dir + visibleReviewEntries.length) % visibleReviewEntries.length;
+      const chosen = visibleReviewEntries[nextListIdx];
+      if (!chosen) return;
+      setCursorPos(chosen.sp.offset);
+      editorRef.current?.setCursor(chosen.sp.offset);
+      window.setTimeout(() => {
+        const el = document.querySelector(`[data-review-idx="${chosen.idx}"]`) as HTMLElement | null;
+        if (el) {
+          const rect = el.getBoundingClientRect();
+          setActiveReview({ idx: chosen.idx, left: rect.left, top: rect.top, bottom: rect.bottom });
+        } else {
+          setActiveReview({
+            idx: chosen.idx,
+            left: Math.round((window.innerWidth || 900) / 2 - 140),
+            top: 200,
+            bottom: 240,
+          });
+        }
+      }, 15);
+    },
+    [visibleReviewEntries, activeReview]
+  );
+
+  // Capture-phase bare 1/2/3/0 ONLY when a review popover is actively open & focus is outside editable inputs
+  useEffect(() => {
+    if (modalOpen || !activeReview) return;
+    const onCaptureKey = (e: KeyboardEvent) => {
+      if (e.ctrlKey || e.metaKey || e.altKey || e.shiftKey) return;
+      const el = document.activeElement;
+      const isEditable =
+        el instanceof HTMLElement &&
+        (el.tagName === "INPUT" ||
+          el.tagName === "TEXTAREA" ||
+          el.tagName === "SELECT" ||
+          el.isContentEditable ||
+          Boolean(el.closest(".cm-editor")));
+      if (isEditable) return;
+      if (e.key === "1" || e.key === "2" || e.key === "3") {
+        const idx = Number.parseInt(e.key, 10) - 1;
+        if (handleQuickAlternative(idx, false)) {
+          e.preventDefault();
+          e.stopPropagation();
+        }
+      } else if (e.key === "0") {
+        if (handleQuickDismissReview()) {
+          e.preventDefault();
+          e.stopPropagation();
+        }
+      }
+    };
+    window.addEventListener("keydown", onCaptureKey, true);
+    return () => window.removeEventListener("keydown", onCaptureKey, true);
+  }, [modalOpen, activeReview, handleQuickAlternative, handleQuickDismissReview]);
+
+  const wordPrefixState = useMemo(() => {
+    if (!draft || cursorPos <= 0 || cursorPos > draft.length) {
+      return { start: cursorPos, prefix: "" };
+    }
+    const nextChar = draft[cursorPos] ?? "";
+    if (nextChar && !/[\s.,;:!?«»„“()\[\]—–]/.test(nextChar)) {
+      return { start: cursorPos, prefix: "" };
+    }
+    let start = cursorPos;
+    while (start > 0 && !/[\s.,;:!?«»„“()\[\]—–]/.test(draft[start - 1])) {
+      start -= 1;
+    }
+    const prefix = draft.slice(start, cursorPos);
+    return { start, prefix };
+  }, [draft, cursorPos]);
+
+  useEffect(() => {
+    if (wordPrefixState.prefix !== predictiveDismissedAt) {
+      setPredictiveDismissedAt(null);
+    }
+    setPredictiveIdx(0);
+  }, [wordPrefixState.prefix]);
+
+  const completions = useMemo<SlavonicCompletionItem[]>(() => {
+    if (!autoUtn41) return [];
+    const pref = wordPrefixState.prefix;
+    if (!pref || pref === predictiveDismissedAt) return [];
+    return getSlavonicCompletions(pref, scriptProfile, bookLexicon, 5);
+  }, [autoUtn41, wordPrefixState.prefix, predictiveDismissedAt, scriptProfile, bookLexicon]);
+
+  const acceptCompletion = useCallback(
+    (item: SlavonicCompletionItem) => {
+      if (!item) return;
+      editorRef.current?.replaceRange(wordPrefixState.start, cursorPos, item.text);
+      setPredictiveIdx(0);
+    },
+    [wordPrefixState.start, cursorPos]
+  );
+
+  const handleAutocompleteKey = useCallback(
+    (key: "Tab" | "ArrowDown" | "ArrowUp" | "Escape"): boolean => {
+      if (completions.length === 0) return false;
+      if (key === "Tab") {
+        const chosen = completions[Math.max(0, Math.min(completions.length - 1, predictiveIdx))];
+        if (chosen) {
+          acceptCompletion(chosen);
+          return true;
+        }
+        return false;
+      }
+      if (key === "ArrowDown") {
+        setPredictiveIdx((prev) => (prev + 1) % completions.length);
+        return true;
+      }
+      if (key === "ArrowUp") {
+        setPredictiveIdx((prev) => (prev - 1 + completions.length) % completions.length);
+        return true;
+      }
+      if (key === "Escape") {
+        setPredictiveDismissedAt(wordPrefixState.prefix);
+        return true;
+      }
+      return false;
+    },
+    [completions, predictiveIdx, acceptCompletion, wordPrefixState.prefix]
+  );
+
+  const caretFrac = useMemo(() => {
+    if (!draft) return 0.5;
+    const clampIdx = Math.max(0, Math.min(draft.length - 1, cursorPos > 0 && cursorPos === draft.length ? cursorPos - 1 : cursorPos));
+    const cp = line?.char_positions;
+    if (cp && cp.length === draft.length) {
+      const raw = cp[clampIdx];
+      if (Number.isFinite(raw)) {
+        return Math.max(0.01, Math.min(0.99, raw));
+      }
+    }
+    return Math.max(0.01, Math.min(0.99, (clampIdx + 0.5) / Math.max(1, draft.length)));
+  }, [draft, cursorPos, line?.char_positions]);
+
+  const activeClusterInfo = useMemo(
+    () => (draft ? describeGraphemeCluster(draft, cursorPos, lang) : null),
+    [draft, cursorPos, lang]
+  );
+
+  const utn41Dirty = useMemo(() => hasUtn41OrderIssue(draft), [draft]);
+
+  const handleCropClick = useCallback(
+    (e: React.MouseEvent<HTMLDivElement>) => {
+      if (!draft) return;
+      const img = cropImgRef.current;
+      const rect = (img ?? e.currentTarget).getBoundingClientRect();
+      if (rect.width <= 4) return;
+      const frac = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+      let targetIdx = Math.min(draft.length - 1, Math.max(0, Math.round(frac * Math.max(1, draft.length - 1))));
+      const cp = line?.char_positions;
+      if (cp && cp.length === draft.length) {
+        let bestDist = Infinity;
+        for (let i = 0; i < cp.length; i += 1) {
+          const d = Math.abs(cp[i] - frac);
+          if (d < bestDist) {
+            bestDist = d;
+            targetIdx = i;
+          }
+        }
+      }
+      setCursorPos(targetIdx);
+      editorRef.current?.setCursor(targetIdx);
+    },
+    [draft, line?.char_positions]
+  );
+
   const isDirty = Boolean(line && draft !== line.text);
 
   useEffect(() => {
@@ -528,9 +802,6 @@ export function LineStripEditor({
   const hasRubric = rubricCount > 0;
   const onlyRubric = hasRubric && rubricCount === draftStyles.length;
   const styleKindsSummary = Array.from(new Set(draftStyles.map((s) => s.kind))).join(", ");
-  const visibleReviewEntries = draftReviewSpans
-    .map((sp, idx) => ({ sp, idx }))
-    .filter(({ sp }) => showMinorReviews || sp.severity === "letter");
   const letterReviewCount = draftReviewSpans.filter((s) => s.severity === "letter").length;
   const minorReviewCount = draftReviewSpans.filter((s) => s.severity === "minor").length;
   const activeSpan = activeReview ? draftReviewSpans[activeReview.idx] : undefined;
@@ -538,6 +809,13 @@ export function LineStripEditor({
     activeSpan && activeSpan.offset >= 0 && activeSpan.offset + activeSpan.length <= draft.length
       ? draft.slice(activeSpan.offset, activeSpan.offset + activeSpan.length)
       : "";
+  const lensW = 156;
+  const lensH = 74;
+  const naturalAspect = cropNatural && cropNatural.h > 0 ? cropNatural.w / cropNatural.h : 10;
+  const zoomedH = 210;
+  const zoomedW = Math.max(lensW, Math.round(zoomedH * naturalAspect));
+  const lensLeft = Math.round(lensW / 2 - caretFrac * zoomedW);
+  const lensTop = Math.round((lensH - zoomedH) / 2);
 
   return (
     <div className="strip-pane" style={{ minHeight: `${heightPx}px` }}>
@@ -742,6 +1020,30 @@ export function LineStripEditor({
           </button>
           <button
             type="button"
+            className={loupeEnabled ? "mini-action-btn active" : "mini-action-btn"}
+            onClick={() => setLoupeEnabled((v) => !v)}
+            title={t.loupeToggleTitle}
+          >
+            <ScanSearch size={15} />
+            <span>{t.loupeToggle}</span>
+          </button>
+          <button
+            type="button"
+            className={autoUtn41 ? "mini-action-btn active" : "mini-action-btn"}
+            onClick={() =>
+              setAutoUtn41((v) => {
+                const next = !v;
+                localStorage.setItem("typolith_auto_utn41", next ? "1" : "0");
+                return next;
+              })
+            }
+            title={t.utn41ToggleTitle}
+          >
+            <Sparkles size={14} />
+            <span>{t.utn41Toggle}</span>
+          </button>
+          <button
+            type="button"
             className={paletteOpen ? "mini-action-btn active" : "mini-action-btn"}
             onClick={() => setPaletteOpen((v) => !v)}
             title={t.paletteToggleTitle}
@@ -756,17 +1058,88 @@ export function LineStripEditor({
         </div>
       </div>
 
-      <div className="strip-image-box">
-        <img
-          src={lineCropUrl(pageId, line.id, 8, cropVersion)}
-          alt={line.id}
-          style={{
-            maxWidth: cropScale === 1 ? "100%" : "none",
-            maxHeight: cropScale === 1 ? "74px" : undefined,
-            height: cropScale === 1 ? "auto" : `${Math.round(74 * cropScale)}px`,
-            filter: filterCss || undefined,
-          }}
-        />
+      <div className={loupeEnabled ? "strip-image-row with-loupe" : "strip-image-row"}>
+        <div className="strip-image-box">
+          <div
+            className="strip-image-stage"
+            onClick={handleCropClick}
+            title={loupeEnabled ? t.loupeClickHint : undefined}
+          >
+            <img
+              ref={cropImgRef}
+              src={lineCropUrl(pageId, line.id, 8, cropVersion)}
+              alt={line.id}
+              onLoad={(e) => {
+                const img = e.currentTarget;
+                if (img.naturalWidth > 0 && img.naturalHeight > 0) {
+                  setCropNatural({ w: img.naturalWidth, h: img.naturalHeight });
+                }
+              }}
+              style={{
+                maxWidth: cropScale === 1 ? "100%" : "none",
+                maxHeight: cropScale === 1 ? "74px" : undefined,
+                height: cropScale === 1 ? "auto" : `${Math.round(74 * cropScale)}px`,
+                filter: filterCss || undefined,
+              }}
+            />
+            {loupeEnabled && draft.length > 0 && (
+              <span
+                className="strip-caret-guide"
+                style={{ left: `${(caretFrac * 100).toFixed(2)}%` }}
+                aria-hidden="true"
+              />
+            )}
+          </div>
+        </div>
+
+        {loupeEnabled && (
+          <div className="char-loupe-dock">
+            <div className="char-loupe-lens" aria-hidden="true">
+              <img
+                src={lineCropUrl(pageId, line.id, 8, cropVersion)}
+                alt=""
+                style={{
+                  position: "absolute",
+                  width: `${zoomedW}px`,
+                  height: `${zoomedH}px`,
+                  left: `${lensLeft}px`,
+                  top: `${lensTop}px`,
+                  maxWidth: "none",
+                  filter: filterCss || undefined,
+                }}
+              />
+              <span className="char-loupe-crosshair" />
+            </div>
+            <div className="char-loupe-meta">
+              {activeClusterInfo ? (
+                <>
+                  <div className="char-loupe-top">
+                    <span className="char-loupe-glyph archival-text">{activeClusterInfo.cluster}</span>
+                    {utn41Dirty && (
+                      <button
+                        type="button"
+                        className="utn41-fix-pill"
+                        onClick={() => setDraft(normalizeUtn41(draft))}
+                        title={t.loupeFixUtn41Title}
+                      >
+                        {t.loupeFixUtn41}
+                      </button>
+                    )}
+                  </div>
+                  <div className="char-loupe-codes">
+                    {activeClusterInfo.parts.map((part, idx) => (
+                      <span key={`${part.codepoint}-${idx}`} className="char-loupe-code-chip">
+                        <span className="mono-num">{part.codepoint}</span> {part.name}
+                      </span>
+                    ))}
+                  </div>
+                </>
+              ) : (
+                <span className="muted char-loupe-empty">{t.loupeEmptyChar}</span>
+              )}
+            </div>
+          </div>
+        )}
       </div>
 
       <CodeMirrorLineEditor
@@ -775,7 +1148,9 @@ export function LineStripEditor({
         styles={draftStyles}
         reviewSpans={draftReviewSpans}
         showMinorReviews={showMinorReviews}
+        autoUtn41={autoUtn41}
         onChange={setDraft}
+        onCursorChange={setCursorPos}
         onSave={() => void commit(draftStatus, false)}
         onConfirmAndNext={() => void commit("verified", true)}
         onPickOptical={() => {
@@ -788,10 +1163,44 @@ export function LineStripEditor({
         onPrevLine={onPrevLine}
         onNextLine={onNextLine}
         onToggleStyle={handleToggleStyle}
+        onQuickAlternative={handleQuickAlternative}
+        onQuickDismissReview={handleQuickDismissReview}
+        onCycleReviewSpan={handleCycleReviewSpan}
+        onAutocompleteKey={handleAutocompleteKey}
         onClickReviewSpan={(idx, rect) => {
           setActiveReview((prev) => (prev?.idx === idx ? null : { idx, ...rect }));
         }}
       />
+
+      {completions.length > 0 && (
+        <div className="predictive-bar" role="listbox" aria-label="Slavonic completions">
+          {completions.map((item, idx) => {
+            const tag =
+              item.source === "nomina"
+                ? t.predictiveNominaTag
+                : item.source === "book"
+                ? t.predictiveBookTag
+                : t.predictiveLetterTag;
+            return (
+              <button
+                key={`${item.text}-${item.source}`}
+                type="button"
+                role="option"
+                aria-selected={idx === predictiveIdx}
+                className={idx === predictiveIdx ? "predictive-item active" : "predictive-item"}
+                onMouseDown={(e) => {
+                  e.preventDefault();
+                  acceptCompletion(item);
+                }}
+              >
+                <span className="archival-text">{item.text}</span>
+                <span className="predictive-tag">{tag}</span>
+              </button>
+            );
+          })}
+          <span className="predictive-hint">{t.predictiveHint}</span>
+        </div>
+      )}
 
       {activeReview && activeSpan && (
         <div
@@ -814,7 +1223,7 @@ export function LineStripEditor({
           </div>
           {activeSpan.candidates && activeSpan.candidates.length > 0 ? (
             <div className="review-popover-cands">
-              {activeSpan.candidates.map((cand) => (
+              {activeSpan.candidates.map((cand, cIdx) => (
                 <span key={cand} className="review-cand-group">
                   <button
                     type="button"
@@ -823,7 +1232,8 @@ export function LineStripEditor({
                     title={t.reviewApplyCandidateTitle}
                     onClick={() => void applyReviewCandidate(activeReview.idx, cand)}
                   >
-                    {cand}
+                    {cIdx < 3 && <kbd className="review-kbd">{cIdx + 1}</kbd>}
+                    <span>{cand}</span>
                   </button>
                   {onResolveReviewWordAcrossBook && activeWord && (
                     <button
@@ -850,6 +1260,7 @@ export function LineStripEditor({
               title={t.reviewDismissTitle}
               onClick={() => void applyReviewCandidate(activeReview.idx, null)}
             >
+              <kbd className="review-kbd">0</kbd>
               <Check size={12} />
               <span>{t.reviewKeepAsIs}</span>
             </button>
@@ -878,16 +1289,17 @@ export function LineStripEditor({
                 ? draft.slice(sp.offset, sp.offset + sp.length)
                 : "";
             if (!wordSlice) return null;
+            const isTarget = targetReviewEntry?.idx === idx;
             return (
               <span
                 key={`${sp.offset}-${idx}`}
-                className={sp.severity === "minor" ? "review-span-chip minor" : "review-span-chip"}
+                className={`${sp.severity === "minor" ? "review-span-chip minor" : "review-span-chip"}${isTarget ? " is-active" : ""}`}
               >
                 <span className="archival-text review-span-word">{wordSlice}</span>
                 {sp.candidates && sp.candidates.length > 0 && (
                   <>
                     <span aria-hidden="true">→</span>
-                    {sp.candidates.map((cand) => (
+                    {sp.candidates.map((cand, cIdx) => (
                       <button
                         key={cand}
                         type="button"
@@ -896,7 +1308,8 @@ export function LineStripEditor({
                         title={t.reviewApplyCandidateTitle}
                         onClick={() => void applyReviewCandidate(idx, cand)}
                       >
-                        {cand}
+                        {isTarget && cIdx < 3 && <kbd className="review-kbd">{cIdx + 1}</kbd>}
+                        <span>{cand}</span>
                       </button>
                     ))}
                   </>
@@ -908,11 +1321,20 @@ export function LineStripEditor({
                   title={t.reviewDismissTitle}
                   onClick={() => void applyReviewCandidate(idx, null)}
                 >
+                  {isTarget && <kbd className="review-kbd">0</kbd>}
                   <Check size={12} />
                 </button>
               </span>
             );
           })}
+          <button
+            type="button"
+            className="mini-action-btn"
+            onClick={() => handleCycleReviewSpan(1)}
+            title={t.reviewShortcutHint}
+          >
+            <span>{t.reviewNextSpanBtn}</span>
+          </button>
         </div>
       )}
 
@@ -920,7 +1342,11 @@ export function LineStripEditor({
         <GraphemePalette
           scriptProfile={scriptProfile}
           lang={lang}
-          onInsert={(snippet) => editorRef.current?.insertText(snippet)}
+          onInsert={(snippet) =>
+            autoUtn41
+              ? editorRef.current?.insertWithUtn41(snippet)
+              : editorRef.current?.insertText(snippet)
+          }
         />
       )}
 

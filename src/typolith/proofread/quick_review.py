@@ -1,4 +1,4 @@
-"""Risk-ranked 'Sniper Mode' proofreading queue and rapid resolution."""
+"""Risk-ranked Quick Review proofreading queue and rapid resolution."""
 
 from __future__ import annotations
 
@@ -50,7 +50,7 @@ def _estimate_err_chars(word: str, risk: float) -> float:
     return max(0.05, float(risk) * min(3.0, max(1.0, float(len(word)) * 0.35)))
 
 
-def build_sniper_queue(
+def build_quick_review_queue(
     project: TypolithProject,
     *,
     target_cer_pct: float = 0.05,
@@ -288,7 +288,7 @@ def build_sniper_queue(
             sev = "letter" if any(o["severity"] == "letter" for o in occs_sorted) else "minor"
             items.append(
                 {
-                    "sniper_id": f"grp:{idx_g}:{word}",
+                    "item_id": f"grp:{idx_g}:{word}",
                     "word": word,
                     "candidates": merged_cands,
                     "severity": sev,
@@ -304,7 +304,7 @@ def build_sniper_queue(
         for idx_u, occ in enumerate(raw_occs):
             items.append(
                 {
-                    "sniper_id": f"occ:{idx_u}:{occ['page_id']}:{occ['line_id']}:{occ['start']}",
+                    "item_id": f"occ:{idx_u}:{occ['page_id']}:{occ['line_id']}:{occ['start']}",
                     "word": occ["word"],
                     "candidates": list(occ["candidates"]),
                     "severity": occ["severity"],
@@ -338,7 +338,7 @@ def build_sniper_queue(
     for it in items:
         cur_pct = 100.0 * max(0.0, residual_err) / float(denom_chars)
         is_req = in_budget and cur_pct > target_cer
-        it["in_sniper_budget"] = is_req
+        it["in_target_budget"] = is_req
         if is_req:
             budget_items += 1
             budget_occurrences += int(it["occurrences_count"])
@@ -369,7 +369,7 @@ def build_sniper_queue(
     }
 
 
-def resolve_sniper_item(
+def resolve_quick_review_item(
     project: TypolithProject,
     *,
     action: Literal["replace", "keep"],
@@ -380,7 +380,7 @@ def resolve_sniper_item(
     mark_verified: bool = False,
     normalize_utn41_flag: bool = True,
 ) -> dict[str, Any]:
-    """Resolve one Sniper Mode word item (`replace` or `keep`) across targeted or book-wide lines."""
+    """Resolve one Quick Review word item (`replace` or `keep`) across targeted or book-wide lines."""
     from typolith.proofread.clusters import confirm_word_cluster
     from typolith.storage.project import _shift_spans_after_replace
 
@@ -388,7 +388,7 @@ def resolve_sniper_item(
     if not norm_word:
         raise ValueError("word cannot be empty")
     if action not in ("replace", "keep"):
-        raise ValueError(f"Unsupported sniper action: {action}")
+        raise ValueError(f"Unsupported quick_review action: {action}")
 
     norm_repl: str | None = None
     if action == "replace":

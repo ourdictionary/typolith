@@ -1,8 +1,8 @@
-import { Check, CheckSquare, Loader2, Search, Sparkles, Square } from "lucide-react";
+import { Check, CheckCircle2, CheckSquare, Loader2, Search, Sparkles, Square, Zap } from "lucide-react";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { extractApiError, formatUserError } from "../errors";
 import type { Messages } from "../i18n";
-import { apiUrl } from "../platform";
+import { apiUrl, lineCropUrl, wordCropUrl } from "../platform";
 import type {
   DisputedCardApplyResponse,
   DisputedCardItem,
@@ -11,12 +11,14 @@ import type {
   LangCode,
   WordClusterApplyResponse,
   WordClusterBatchApplyResponse,
+  WordClusterConfirmResponse,
   WordClusterFilter,
   WordClusterItem,
   WordClusterOccurrence,
   WordClusterReason,
   WordClustersResponse,
 } from "../types";
+import { hasUtn41OrderIssue, normalizeUtn41 } from "../utils/slavonicInput";
 import { ModalFrame } from "./Modals";
 
 interface WordClustersModalProps {
@@ -65,9 +67,11 @@ export function WordClustersModal({
   const [includeVerified, setIncludeVerified] = useState(false);
   const [markVerifiedDisputed, setMarkVerifiedDisputed] = useState(true);
   const [selectedOccKeys, setSelectedOccKeys] = useState<Set<string>>(() => new Set());
+  const [cropMode, setCropMode] = useState<"word" | "line">("word");
   const [lastResult, setLastResult] = useState<
     WordClusterApplyResponse | WordClusterBatchApplyResponse | null
   >(null);
+  const [confirmedMsg, setConfirmedMsg] = useState<string | null>(null);
 
   const loadDisputedCards = useCallback(
     async (keepWord?: string | null) => {
@@ -252,8 +256,11 @@ export function WordClustersModal({
     }
   };
 
-  const handleApplyDisputed = async () => {
+  const handleApplyDisputed = async (overrideRepl?: string) => {
     if (!activeDisputedCard || applying) return;
+    const rawRepl = overrideRepl ?? replacement;
+    const finalRepl = normalizeUtn41(rawRepl);
+    if (!finalRepl.trim()) return;
     const targetsMap = new Map<string, { page_id: string; line_id: string }>();
     for (const occ of activeDisputedCard.occurrences) {
       if (selectedOccKeys.has(occKey(occ))) {
@@ -264,13 +271,19 @@ export function WordClustersModal({
 
     setApplying(true);
     setError(null);
+    setConfirmedMsg(null);
     try {
+      const curIdx = filteredDisputedCards.findIndex((c) => c.word === activeDisputedCard.word);
+      const nextWordHint =
+        curIdx >= 0 && curIdx + 1 < filteredDisputedCards.length
+          ? filteredDisputedCards[curIdx + 1]?.word
+          : null;
       const res = await fetch(apiUrl("/api/project/disputed-cards/apply"), {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           target_word: activeDisputedCard.word,
-          replacement,
+          replacement: finalRepl,
           occurrences: Array.from(targetsMap.values()),
           include_verified: includeVerified,
           mark_verified: markVerifiedDisputed,
@@ -282,16 +295,16 @@ export function WordClustersModal({
       const applied = (await res.json()) as DisputedCardApplyResponse;
       const synthetic: WordClusterApplyResponse = {
         word: activeDisputedCard.word,
-        replacement,
-        pages_changed: applied.updated_lines > 0 ? 1 : 0,
+        replacement: finalRepl,
+        pages_changed: applied.pages_touched ?? (applied.updated_lines > 0 ? 1 : 0),
         lines_changed: applied.updated_lines,
         occurrences_replaced: applied.updated_lines,
-        skipped_verified: applied.skipped_verified,
+        skipped_verified: applied.skipped_lines ?? applied.skipped_verified ?? 0,
         stats: applied.stats,
       };
       setLastResult(synthetic);
       await onAfterApply(synthetic);
-      await loadDisputedCards(null);
+      await loadDisputedCards(nextWordHint);
     } catch (err) {
       setError(formatUserError(err, lang, "clusters"));
     } finally {
@@ -299,8 +312,11 @@ export function WordClustersModal({
     }
   };
 
-  const handleApply = async () => {
+  const handleApply = async (overrideRepl?: string) => {
     if (!activeCluster || applying) return;
+    const rawRepl = overrideRepl ?? replacement;
+    const finalRepl = normalizeUtn41(rawRepl);
+    if (!finalRepl.trim() || finalRepl === activeCluster.word) return;
     const targetsMap = new Map<string, { page_id: string; line_id: string }>();
     for (const occ of activeCluster.occurrences) {
       if (selectedOccKeys.has(occKey(occ))) {
@@ -311,13 +327,18 @@ export function WordClustersModal({
 
     setApplying(true);
     setError(null);
+    setConfirmedMsg(null);
     try {
+      const curList = data?.clusters ?? [];
+      const curIdx = curList.findIndex((c) => c.word === activeCluster.word);
+      const nextWordHint =
+        curIdx >= 0 && curIdx + 1 < curList.length ? curList[curIdx + 1]?.word : null;
       const res = await fetch(apiUrl("/api/project/word-clusters/apply"), {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           word: activeCluster.word,
-          replacement,
+          replacement: finalRepl,
           targets: Array.from(targetsMap.values()),
           include_verified: includeVerified,
           mark_verified: false,
@@ -329,13 +350,150 @@ export function WordClustersModal({
       const applied = (await res.json()) as WordClusterApplyResponse;
       setLastResult(applied);
       await onAfterApply(applied);
-      await loadClusters(filterMode, query, null);
+      await loadClusters(filterMode, query, nextWordHint);
     } catch (err) {
       setError(formatUserError(err, lang, "clusters"));
     } finally {
       setApplying(false);
     }
   };
+
+  const handleConfirmAll = useCallback(async () => {
+    const word = filterMode === "disputed" ? activeDisputedCard?.word : activeCluster?.word;
+    const occList =
+      filterMode === "disputed" ? activeDisputedCard?.occurrences : activeCluster?.occurrences;
+    if (!word || !occList || applying) return;
+
+    const targetsMap = new Map<string, { page_id: string; line_id: string }>();
+    for (const occ of occList) {
+      if (selectedOccKeys.has(occKey(occ))) {
+        targetsMap.set(occKey(occ), { page_id: occ.page_id, line_id: occ.line_id });
+      }
+    }
+    setApplying(true);
+    setError(null);
+    setLastResult(null);
+    setConfirmedMsg(null);
+    try {
+      const list = filterMode === "disputed" ? filteredDisputedCards : data?.clusters ?? [];
+      const curIdx = list.findIndex((c) => c.word === word);
+      const nextWordHint = curIdx >= 0 && curIdx + 1 < list.length ? list[curIdx + 1]?.word : null;
+      const res = await fetch(apiUrl("/api/project/word-clusters/confirm"), {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          word,
+          targets: targetsMap.size > 0 ? Array.from(targetsMap.values()) : null,
+          mark_verified: true,
+          dismiss_review_spans: true,
+        }),
+      });
+      if (!res.ok) {
+        throw await extractApiError(res, lang, "clusters");
+      }
+      const conf = (await res.json()) as WordClusterConfirmResponse;
+      setConfirmedMsg(`${t.clustersConfirmedMsg}: ${conf.lines_changed} (${conf.pages_changed} ${t.pagesCount})`);
+      await onAfterApply({
+        word: conf.word,
+        replacement: conf.word,
+        pages_changed: conf.pages_changed,
+        lines_changed: conf.lines_changed,
+        occurrences_replaced: 0,
+        skipped_verified: 0,
+        stats: conf.stats,
+      });
+      if (filterMode === "disputed") {
+        await loadDisputedCards(nextWordHint);
+      } else {
+        await loadClusters(filterMode, query, nextWordHint);
+      }
+    } catch (err) {
+      setError(formatUserError(err, lang, "clusters"));
+    } finally {
+      setApplying(false);
+    }
+  }, [
+    filterMode,
+    activeDisputedCard,
+    activeCluster,
+    applying,
+    selectedOccKeys,
+    filteredDisputedCards,
+    data,
+    lang,
+    t.clustersConfirmedMsg,
+    t.pagesCount,
+    onAfterApply,
+    loadDisputedCards,
+    loadClusters,
+    query,
+  ]);
+
+  // Modal keyboard triage: Up/Down/j/k navigate, 1 quick replace suggestion, 0 confirm all, Enter apply
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
+      const el = document.activeElement;
+      const inInput =
+        el instanceof HTMLElement &&
+        (el.tagName === "INPUT" || el.tagName === "TEXTAREA" || el.tagName === "SELECT");
+      if (inInput) return;
+
+      const list: Array<{ word: string }> =
+        filterMode === "disputed" ? filteredDisputedCards : data?.clusters ?? [];
+      if (list.length === 0) return;
+
+      if (e.key === "ArrowDown" || e.key === "j") {
+        e.preventDefault();
+        const idx = list.findIndex((c) => c.word === selectedWord);
+        const nextIdx = Math.min(list.length - 1, idx < 0 ? 0 : idx + 1);
+        const item = list[nextIdx];
+        if (item) {
+          if (filterMode === "disputed") selectDisputedCard(item as DisputedCardItem);
+          else selectCluster(item as WordClusterItem);
+        }
+        return;
+      }
+      if (e.key === "ArrowUp" || e.key === "k") {
+        e.preventDefault();
+        const idx = list.findIndex((c) => c.word === selectedWord);
+        const prevIdx = Math.max(0, idx <= 0 ? 0 : idx - 1);
+        const item = list[prevIdx];
+        if (item) {
+          if (filterMode === "disputed") selectDisputedCard(item as DisputedCardItem);
+          else selectCluster(item as WordClusterItem);
+        }
+        return;
+      }
+      if (e.key === "1") {
+        const sug =
+          filterMode === "disputed"
+            ? activeDisputedCard?.suggested
+            : activeCluster?.suggested_fix;
+        const curW = filterMode === "disputed" ? activeDisputedCard?.word : activeCluster?.word;
+        if (sug && sug !== curW) {
+          e.preventDefault();
+          e.stopPropagation();
+          if (filterMode === "disputed") void handleApplyDisputed(sug);
+          else void handleApply(sug);
+        }
+        return;
+      }
+      if (e.key === "0") {
+        e.preventDefault();
+        e.stopPropagation();
+        void handleConfirmAll();
+        return;
+      }
+      if (e.key === "Enter") {
+        e.preventDefault();
+        if (filterMode === "disputed") void handleApplyDisputed();
+        else void handleApply();
+      }
+    };
+    window.addEventListener("keydown", onKey, true);
+    return () => window.removeEventListener("keydown", onKey, true);
+  });
 
   const confidentFixes = useMemo(() => {
     if (!data) return [];
@@ -476,6 +634,12 @@ export function WordClustersModal({
             </span>
           </div>
         )}
+        {confirmedMsg && (
+          <div className="clusters-success-banner">
+            <CheckCircle2 size={15} />
+            <span>{confirmedMsg}</span>
+          </div>
+        )}
 
         <div className="clusters-layout">
           <div className="clusters-list">
@@ -592,6 +756,16 @@ export function WordClustersModal({
                           onChange={(e) => setReplacement(e.target.value)}
                         />
                       </label>
+                      {hasUtn41OrderIssue(replacement) && (
+                        <button
+                          type="button"
+                          className="utn41-fix-pill"
+                          onClick={() => setReplacement(normalizeUtn41(replacement))}
+                          title={t.loupeFixUtn41Title}
+                        >
+                          {t.clustersNormalizeUtn41}
+                        </button>
+                      )}
                       <button
                         type="button"
                         className="btn-primary"
@@ -610,6 +784,27 @@ export function WordClustersModal({
                         <span>
                           {t.clustersApplySelected} ({selectedOccKeys.size})
                         </span>
+                      </button>
+                      {activeDisputedCard.suggested && activeDisputedCard.suggested !== activeDisputedCard.word && (
+                        <button
+                          type="button"
+                          className="btn-soft-accent"
+                          disabled={applying || selectedOccKeys.size === 0}
+                          onClick={() => void handleApplyDisputed(activeDisputedCard.suggested ?? undefined)}
+                          title={`${t.clustersReplaceAllOneClick}: ${activeDisputedCard.suggested}`}
+                        >
+                          <Zap size={13} />
+                          <span>{t.clustersReplaceAllOneClick}</span>
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        className="tb-btn"
+                        disabled={applying}
+                        onClick={() => void handleConfirmAll()}
+                      >
+                        <CheckCircle2 size={14} />
+                        <span>{t.clustersConfirmAllOneClick}</span>
                       </button>
                     </div>
 
@@ -647,8 +842,49 @@ export function WordClustersModal({
                           </>
                         )}
                       </button>
+                      <div className="cluster-crop-toggle">
+                        <button
+                          type="button"
+                          className={cropMode === "word" ? "filter-pill active" : "filter-pill"}
+                          onClick={() => setCropMode("word")}
+                        >
+                          {t.clustersCropWord}
+                        </button>
+                        <button
+                          type="button"
+                          className={cropMode === "line" ? "filter-pill active" : "filter-pill"}
+                          onClick={() => setCropMode("line")}
+                        >
+                          {t.clustersCropLine}
+                        </button>
+                      </div>
                     </div>
                   </div>
+
+                  {activeDisputedCard.occurrences.length > 0 && (
+                    <div className="cluster-word-gallery">
+                      {activeDisputedCard.occurrences.slice(0, 12).map((occ) => {
+                        const key = occKey(occ);
+                        const checked = selectedOccKeys.has(key);
+                        return (
+                          <button
+                            key={`gal-${key}-${occ.start}`}
+                            type="button"
+                            className={checked ? "cluster-gallery-tile selected" : "cluster-gallery-tile"}
+                            onClick={() => toggleOcc(occ)}
+                            title={`${occ.page_id} · ${occ.line_id}`}
+                          >
+                            <img
+                              src={wordCropUrl(occ.page_id, occ.line_id, occ.start, occ.end, 14, 8)}
+                              alt={activeDisputedCard.word}
+                              loading="lazy"
+                            />
+                            <span className="mono-num">{occ.page_id}</span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
 
                   <div className="cluster-occ-list">
                     {activeDisputedCard.occurrences.map((occ) => {
@@ -699,9 +935,11 @@ export function WordClustersModal({
 
                           <img
                             className="cluster-occ-crop"
-                            src={apiUrl(
-                              `/api/pages/${encodeURIComponent(occ.page_id)}/lines/${encodeURIComponent(occ.line_id)}/crop?pad=6`
-                            )}
+                            src={
+                              cropMode === "word"
+                                ? wordCropUrl(occ.page_id, occ.line_id, occ.start, occ.end, 14, 8)
+                                : lineCropUrl(occ.page_id, occ.line_id, 6)
+                            }
                             alt={occ.line_id}
                             loading="lazy"
                           />
@@ -761,6 +999,16 @@ export function WordClustersModal({
                         onChange={(e) => setReplacement(e.target.value)}
                       />
                     </label>
+                    {hasUtn41OrderIssue(replacement) && (
+                      <button
+                        type="button"
+                        className="utn41-fix-pill"
+                        onClick={() => setReplacement(normalizeUtn41(replacement))}
+                        title={t.loupeFixUtn41Title}
+                      >
+                        {t.clustersNormalizeUtn41}
+                      </button>
+                    )}
                     <button
                       type="button"
                       className="btn-primary"
@@ -775,6 +1023,27 @@ export function WordClustersModal({
                       <span>
                         {t.clustersApplySelected} ({selectedOccKeys.size})
                       </span>
+                    </button>
+                    {activeCluster.suggested_fix && activeCluster.suggested_fix !== activeCluster.word && (
+                      <button
+                        type="button"
+                        className="btn-soft-accent"
+                        disabled={applying || selectedOccKeys.size === 0}
+                        onClick={() => void handleApply(activeCluster.suggested_fix ?? undefined)}
+                        title={`${t.clustersReplaceAllOneClick}: ${activeCluster.suggested_fix}`}
+                      >
+                        <Zap size={13} />
+                        <span>{t.clustersReplaceAllOneClick}</span>
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      className="tb-btn"
+                      disabled={applying}
+                      onClick={() => void handleConfirmAll()}
+                    >
+                      <CheckCircle2 size={14} />
+                      <span>{t.clustersConfirmAllOneClick}</span>
                     </button>
                   </div>
 
@@ -804,8 +1073,49 @@ export function WordClustersModal({
                         </>
                       )}
                     </button>
+                    <div className="cluster-crop-toggle">
+                      <button
+                        type="button"
+                        className={cropMode === "word" ? "filter-pill active" : "filter-pill"}
+                        onClick={() => setCropMode("word")}
+                      >
+                        {t.clustersCropWord}
+                      </button>
+                      <button
+                        type="button"
+                        className={cropMode === "line" ? "filter-pill active" : "filter-pill"}
+                        onClick={() => setCropMode("line")}
+                      >
+                        {t.clustersCropLine}
+                      </button>
+                    </div>
                   </div>
                 </div>
+
+                {activeCluster.occurrences.length > 0 && (
+                  <div className="cluster-word-gallery">
+                    {activeCluster.occurrences.slice(0, 12).map((occ) => {
+                      const key = occKey(occ);
+                      const checked = selectedOccKeys.has(key);
+                      return (
+                        <button
+                          key={`gal-${key}-${occ.start}`}
+                          type="button"
+                          className={checked ? "cluster-gallery-tile selected" : "cluster-gallery-tile"}
+                          onClick={() => toggleOcc(occ)}
+                          title={`${occ.page_id} · ${occ.line_id}`}
+                        >
+                          <img
+                            src={wordCropUrl(occ.page_id, occ.line_id, occ.start, occ.end, 14, 8)}
+                            alt={activeCluster.word}
+                            loading="lazy"
+                          />
+                          <span className="mono-num">{occ.page_id}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
 
                 <div className="cluster-occ-list">
                   {activeCluster.occurrences.map((occ) => {
@@ -856,9 +1166,11 @@ export function WordClustersModal({
 
                         <img
                           className="cluster-occ-crop"
-                          src={apiUrl(
-                            `/api/pages/${encodeURIComponent(occ.page_id)}/lines/${encodeURIComponent(occ.line_id)}/crop?pad=6`
-                          )}
+                          src={
+                            cropMode === "word"
+                              ? wordCropUrl(occ.page_id, occ.line_id, occ.start, occ.end, 14, 8)
+                              : lineCropUrl(occ.page_id, occ.line_id, 6)
+                          }
                           alt={occ.line_id}
                           loading="lazy"
                         />
@@ -875,6 +1187,7 @@ export function WordClustersModal({
               </>
             )}
           </div>
+          <div className="clusters-keyboard-hint">{t.clustersKeyboardHint}</div>
         </div>
       </div>
     </ModalFrame>
