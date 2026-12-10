@@ -1648,6 +1648,14 @@ class TypolithProject:
             return len(getattr(adapter, "_observed_line_ids", set()) or set())
         return used_lines
 
+    def _persist_pass1_cache(self, page_id: str, records: Any) -> None:
+        if not isinstance(records, dict) or not records:
+            return
+        from typolith.proofread.live_book import save_pass1_cache
+
+        with self._lock:
+            save_pass1_cache(self, page_id, records)
+
     def _commit_ocr_result(
         self,
         page: Page,
@@ -1813,6 +1821,7 @@ class TypolithProject:
                 normalize_dark=normalize_dark,
                 **extra_kw,
             )
+            self._persist_pass1_cache(page_id, getattr(engine, "last_pass1_line_records", None))
             self.last_aux_styled_line_ids = set(getattr(engine, "last_aux_styled_line_ids", set()))
             engine_label = engine.name
             rt_fn = getattr(engine, "runtime_info", None)
@@ -2036,8 +2045,9 @@ class TypolithProject:
                 **kw,
             )
             eng_p1_recs = getattr(engine, "last_pass1_line_records", None)
-            if isinstance(eng_p1_recs, dict):
+            if isinstance(eng_p1_recs, dict) and eng_p1_recs:
                 pass1_records.update(eng_p1_recs)
+                self._persist_pass1_cache(pid, eng_p1_recs)
             by_id = {ln.id: ln for ln in recognized}
             for reg in pg.regions:
                 reg.lines = [by_id.get(ln.id, ln) for ln in reg.lines]
@@ -2693,6 +2703,9 @@ class TypolithProject:
                     rubric_preprocess=rubric_preprocess,
                     normalize_dark=normalize_dark,
                     **extra_kw,
+                )
+                self._persist_pass1_cache(
+                    page.id, getattr(optical_engine, "last_pass1_line_records", None)
                 )
                 opt_label = optical_engine.name
 
