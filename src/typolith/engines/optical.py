@@ -90,6 +90,7 @@ from typolith.engines.preprocess import (
     enhance_cinnabar_crop,
     flatten_illumination_crop,
     normalize_dark_crop,
+    normalize_pale_crop,
     restore_line_crop,
 )
 from typolith.ir.models import ColorSpan, Hypothesis, LexicalEdit, Page, ReviewSpan, SpanKind, TextLine, TextRegion
@@ -224,6 +225,12 @@ def _resolve_cascade_aed_enabled() -> bool:
 def _resolve_dual_view_restore_enabled() -> bool:
     """Return True when low-contrast dual-view illumination restore second pass is enabled."""
     raw = os.environ.get("TYPOLITH_DUAL_VIEW_RESTORE", "0").strip().lower()
+    return raw in {"1", "true", "on", "yes"}
+
+
+def _resolve_pale_contrast_norm_enabled() -> bool:
+    """Return True when single-pass local contrast stretching is enabled for pale line crops."""
+    raw = os.environ.get("TYPOLITH_PALE_CONTRAST_NORM", "0").strip().lower()
     return raw in {"1", "true", "on", "yes"}
 
 
@@ -497,6 +504,8 @@ def prepare_onnx_line_tensor(
 ) -> np.ndarray:
     """Preprocess a cropped text line PIL image into a 4D float32 ONNX input tensor."""
     work_crop, _ = restore_line_crop(crop, mode=restore_scan)
+    if restore_scan == "off" and _resolve_pale_contrast_norm_enabled():
+        work_crop, _ = normalize_pale_crop(work_crop)
     if rubric_preprocess == "cinnabar" or (rubric_preprocess == "auto" and meta.channels == 1):
         work_crop, _ = enhance_cinnabar_crop(work_crop, mode=rubric_preprocess)
     if normalize_dark:
@@ -837,7 +846,7 @@ def resolve_model_meta_path(model_path: Path, meta_path: Path | None = None) -> 
     return stem_candidate
 
 
-def _crop_masked_line(rgb_image: Image.Image, line: TextLine, pad_x: int = 4) -> Image.Image:
+def _crop_masked_line(rgb_image: Image.Image, line: TextLine, pad_x: int | None = None) -> Image.Image:
     return crop_masked_line(rgb_image, line, pad_x=pad_x)
 
 
@@ -4177,6 +4186,8 @@ class OnnxCtcOpticalEngine:
         recognition_mode: RecognitionMode = "auto",
     ) -> list[TextLine]:
         rgb_img, rgb_np = _load_page_rgb(image_path, page_image)
+        if book_m7_context is not None and not bool(getattr(book_m7_context, "active", True)):
+            book_m7_context = None
         eff_recognition_mode = _resolve_recognition_mode(recognition_mode)
         min_char_confs: dict[str, float] = {}
         max_blank_ambs: dict[str, float] = {}

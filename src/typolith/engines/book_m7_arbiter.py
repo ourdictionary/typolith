@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import os
 import re
 import unicodedata
 from collections import Counter, defaultdict
@@ -33,6 +34,21 @@ _NEG_INF = -1e30
 _PUNCT_CORE_RE = re.compile(r"[\s.,;:!?()\[\]«»\"'’—–\-·•]+")
 _PUNCT_SEQ_RE = re.compile(r"[\(\)\[\]«»:]")
 _PUNCT_SEQ2_RE = re.compile(r"[\(\)\[\]«»:\.]")
+
+DEFAULT_M7_MIN_LINES = 80
+DEFAULT_M7_MIN_CONF_LINES = 50
+
+
+def _resolve_m7_min_lines(explicit: int | None = None) -> int:
+    if explicit is not None:
+        return max(0, int(explicit))
+    raw = os.environ.get("TYPOLITH_M7_MIN_LINES", "").strip()
+    if raw:
+        try:
+            return max(0, int(raw))
+        except ValueError:
+            pass
+    return DEFAULT_M7_MIN_LINES
 
 
 def _is_cyrillic_code(code: int) -> bool:
@@ -495,23 +511,64 @@ class BookM7Context:
     book_lm: CharNgramLM | None
     rel_info: dict[str, Any]
     normalize_unicode: str = "NFC"
+    active: bool = True
+    skip_reason: str = ""
 
 
 def build_book_m7_context(
     lines_meta: Sequence[Mapping[str, Any]],
     *,
     normalize_unicode: str = "NFC",
+    min_lines: int = 0,
+    min_conf_lines: int = 0,
 ) -> BookM7Context:
     """Build all M7 book calibration resources from Pass-1 line metadata."""
+    rows = list(lines_meta)
+    rel_info = estimate_book_model_reliability(rows)
+    total_lines = len(rows)
+    n_conf = int(rel_info.get("n_conf_lines", 0) or 0)
+    eff_min_lines = max(0, int(min_lines))
+    eff_min_conf = max(0, int(min_conf_lines))
+    rel_info["total_lines"] = total_lines
+    rel_info["min_lines"] = eff_min_lines
+    rel_info["min_conf_lines"] = eff_min_conf
+
+    if eff_min_lines > 0 and total_lines < eff_min_lines:
+        rel_info["book_lm_weight"] = 0.0
+        rel_info["m7_active"] = False
+        empty_clusters = BookWordClusters(Counter(), DocumentLexiconPrior())
+        return BookM7Context(
+            clusters=empty_clusters,
+            book_lm=None,
+            rel_info=rel_info,
+            normalize_unicode=normalize_unicode,
+            active=False,
+            skip_reason="too_few_lines",
+        )
+    if eff_min_conf > 0 and n_conf < eff_min_conf:
+        rel_info["book_lm_weight"] = 0.0
+        rel_info["m7_active"] = False
+        empty_clusters = BookWordClusters(Counter(), DocumentLexiconPrior())
+        return BookM7Context(
+            clusters=empty_clusters,
+            book_lm=None,
+            rel_info=rel_info,
+            normalize_unicode=normalize_unicode,
+            active=False,
+            skip_reason="too_few_confident_lines",
+        )
+
     clusters, book_lm = build_book_lexicon_and_clusters(
-        lines_meta, normalize_unicode=normalize_unicode
+        rows, normalize_unicode=normalize_unicode
     )
-    rel_info = estimate_book_model_reliability(lines_meta)
+    rel_info["m7_active"] = True
     return BookM7Context(
         clusters=clusters,
         book_lm=book_lm,
         rel_info=rel_info,
         normalize_unicode=normalize_unicode,
+        active=True,
+        skip_reason="",
     )
 
 
@@ -522,6 +579,8 @@ def build_book_m7_context_from_pages(
     normalize_unicode: str = "NFC",
     override_book_lm: CharNgramLM | None = None,
     override_book_weight: float | None = None,
+    min_lines: int | None = None,
+    min_conf_lines: int | None = None,
 ) -> BookM7Context:
     """Build ``BookM7Context`` directly from project ``Page`` objects and optional Pass-1 records."""
     lines_meta: list[dict[str, Any]] = []
@@ -545,9 +604,23 @@ def build_book_m7_context_from_pages(
                     row.setdefault("cascade_pred", txt)
                 lines_meta.append(row)
 
-    ctx = build_book_m7_context(lines_meta, normalize_unicode=normalize_unicode)
+    eff_min_lines = 0 if override_book_lm is not None else _resolve_m7_min_lines(min_lines)
+    eff_min_conf = 0 if override_book_lm is not None else (
+        max(0, int(min_conf_lines))
+        if min_conf_lines is not None
+        else (0 if eff_min_lines == 0 else min(DEFAULT_M7_MIN_CONF_LINES, eff_min_lines))
+    )
+    ctx = build_book_m7_context(
+        lines_meta,
+        normalize_unicode=normalize_unicode,
+        min_lines=eff_min_lines,
+        min_conf_lines=eff_min_conf,
+    )
     if override_book_lm is not None:
         ctx.book_lm = override_book_lm
+        ctx.active = True
+        ctx.skip_reason = ""
+        ctx.rel_info["m7_active"] = True
         if override_book_weight is not None:
             ctx.rel_info["book_lm_weight"] = round(max(0.0, min(0.50, float(override_book_weight))), 4)
     return ctx

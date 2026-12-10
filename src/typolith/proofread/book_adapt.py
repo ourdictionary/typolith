@@ -999,6 +999,8 @@ def run_book_self_adaptation(
                 override_book_lm=active_book_lm[0] if active_book_lm is not None else None,
                 override_book_weight=active_book_lm[1] if active_book_lm is not None else None,
             )
+            if not bool(getattr(book_m7_context, "active", True)):
+                book_m7_context = None
         eff_restore = DEFAULT_RESTORE_MODE if restore_scan is None else restore_scan
         target_ids = list(page_ids) if page_ids is not None else list(project.manifest.pages)
 

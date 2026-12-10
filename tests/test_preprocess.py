@@ -17,11 +17,14 @@ from typolith.engines.geometry import is_rubric_mask
 from typolith.engines.optical import OnnxCtcOpticalEngine
 from typolith.engines.preprocess import (
     _estimate_mask_bg_rgb,
+    compute_adaptive_pad_x,
+    crop_masked_line,
     detect_cinnabar_strength,
     dewarp_baseline_crop,
     enhance_cinnabar_crop,
     flatten_illumination_crop,
     normalize_dark_crop,
+    normalize_pale_crop,
     restore_line_crop,
     suppress_bleedthrough_crop,
 )
@@ -401,3 +404,49 @@ def test_estimate_mask_bg_rgb_subsamples_and_cinnabar_early_exit(monkeypatch) ->
     out_img, applied = enhance_cinnabar_crop(Image.fromarray(tiny_red, mode="RGB"), mode="auto")
     assert applied is False
     assert np.array_equal(np.asarray(out_img), tiny_red)
+
+
+def test_adaptive_pad_x_and_normalize_pale_crop_v5() -> None:
+    from typolith.engines.cascade_12in1 import recrop_word_window
+
+    pts_small = [(20, 40), (200, 40), (200, 60), (20, 60)]  # h=21 -> round(0.18*21)=4 -> clamped to 6
+    pts_tall = [(20, 10), (200, 10), (200, 80), (20, 80)]  # h=71 -> round(0.18*71)=13
+    assert compute_adaptive_pad_x(pts_small) == 6
+    assert compute_adaptive_pad_x(pts_tall) == 13
+    assert compute_adaptive_pad_x([]) == 6
+
+    page = Image.new("RGB", (320, 100), (242, 236, 224))
+    dr = ImageDraw.Draw(page)
+    dr.rectangle((45, 28, 48, 56), fill=(25, 25, 25))  # 5px outside x0=52, caught by pad>=6, missed by pad=4
+    line = TextLine(id="l_pad", reading_order=0, baseline=[(52, 56), (260, 56)], polygon=[(52, 24), (260, 24), (260, 62), (52, 62)])
+    crop_4 = crop_masked_line(page, line, pad_x=4)
+    crop_auto = crop_masked_line(page, line)
+    assert crop_auto.size[0] > crop_4.size[0]
+    assert int((np.asarray(crop_auto.convert("L"))[:, :8] < 60).sum()) > 0
+
+    win = recrop_word_window(page, line, crop_auto, f_lo=0, f_hi=10, total_frames=20, content_x_span=(0.0, 1.0), num_spans=2)
+    assert win.size[0] > crop_4.size[0] // 2
+
+    # normalize_pale_crop stretches pale crops while keeping clean/blank crops untouched and preserving cinnabar
+    clean = np.full((48, 160, 3), 238, dtype=np.uint8)
+    clean[12:34, 20:130] = 20
+    clean_out, clean_app = normalize_pale_crop(Image.fromarray(clean, mode="RGB"))
+    assert clean_app is False
+    assert np.array_equal(np.asarray(clean_out), clean)
+
+    blank = np.full((48, 120, 3), 230, dtype=np.uint8)
+    blank_out, blank_app = normalize_pale_crop(Image.fromarray(blank, mode="RGB"))
+    assert blank_app is False
+    assert np.array_equal(np.asarray(blank_out), blank)
+
+    pale = np.full((48, 180, 3), (225, 220, 210), dtype=np.uint8)
+    pale[12:34, 20:70] = (172, 168, 162)  # faded dark ink (contrast ~ 52 < 90)
+    pale[12:34, 90:150] = (205, 165, 160)  # faded cinnabar ink
+    pale_out, pale_app = normalize_pale_crop(Image.fromarray(pale, mode="RGB"))
+    assert pale_app is True
+    pale_arr = np.asarray(pale_out, dtype=np.uint8)
+    pale_l = _to_luma(pale_arr)
+    assert float(np.percentile(pale_l, 95) - np.percentile(pale_l, 5)) > float(np.percentile(_to_luma(pale), 95) - np.percentile(_to_luma(pale), 5)) + 20.0
+    # Red dominance in faded cinnabar region is preserved (R > G and R > B)
+    assert int(pale_arr[22, 120, 0]) > int(pale_arr[22, 120, 1]) + 15
+    assert int(pale_arr[22, 120, 0]) > int(pale_arr[22, 120, 2]) + 15

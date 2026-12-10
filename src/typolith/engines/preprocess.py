@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Sequence
 from typing import Any, Literal
 
 import numpy as np
@@ -34,13 +35,28 @@ def _estimate_mask_bg_rgb(crop_np: np.ndarray, mask_np: np.ndarray | None = None
     return (int(round(float(vals[0]))), int(round(float(vals[1]))), int(round(float(vals[2]))))
 
 
-def crop_masked_line(rgb_image: Image.Image, line: TextLine, pad_x: int = 4) -> Image.Image:
+def compute_adaptive_pad_x(
+    pts: Sequence[tuple[int, int]] | None,
+    *,
+    min_pad_x: int = 6,
+    height_ratio: float = 0.18,
+    max_pad_x: int = 24,
+) -> int:
+    """Compute adaptive horizontal crop margin scaled by line height."""
+    if not pts:
+        return int(max(0, min_pad_x))
+    ys = [int(p[1]) for p in pts]
+    line_h = max(1, max(ys) - min(ys) + 1)
+    return int(min(max_pad_x, max(min_pad_x, round(float(height_ratio) * float(line_h)))))
+
+
+def crop_masked_line(rgb_image: Image.Image, line: TextLine, pad_x: int | None = None) -> Image.Image:
     """Crop a text line tightly around its polygon and fill outside pixels with paper tone."""
     w, h = rgb_image.size
     pts = line.polygon or line.baseline
     if not pts:
         return rgb_image
-    pad = max(0, int(pad_x))
+    pad = compute_adaptive_pad_x(pts) if pad_x is None else max(0, int(pad_x))
     xs = [p[0] for p in pts]
     ys = [p[1] for p in pts]
     x0 = max(0, min(xs) - pad)
@@ -86,11 +102,13 @@ def dewarp_baseline_crop(
     rgb_image: Image.Image,
     line: TextLine,
     *,
-    pad_x: int = 4,
+    pad_x: int | None = None,
     min_bend_px: float = 2.0,
 ) -> tuple[Image.Image, bool]:
     """Straighten curved or tilted line crops along their baseline, passing straight lines untouched."""
-    crop = crop_masked_line(rgb_image, line, pad_x=pad_x)
+    pts = line.polygon or line.baseline
+    pad = compute_adaptive_pad_x(pts) if pad_x is None else max(0, int(pad_x))
+    crop = crop_masked_line(rgb_image, line, pad_x=pad)
     if len(line.baseline) < 2:
         return crop, False
 
@@ -98,11 +116,9 @@ def dewarp_baseline_crop(
     if float(max(base_ys) - min(base_ys)) < float(min_bend_px):
         return crop, False
 
-    pts = line.polygon or line.baseline
     xs = [p[0] for p in pts]
     ys = [p[1] for p in pts]
     w, h = rgb_image.size
-    pad = max(0, int(pad_x))
     x0 = max(0, min(xs) - pad)
     y0 = max(0, min(ys))
     x1 = min(w, max(xs) + 1 + pad)
@@ -441,6 +457,53 @@ def normalize_dark_crop(
 
     lifted = np.clip(np.rint(arr * scale), 0, 255).astype(np.uint8)
     return Image.fromarray(lifted, mode=out_mode), True
+
+
+def normalize_pale_crop(
+    crop: Image.Image,
+    *,
+    contrast_threshold: float = 90.0,
+    min_span: float = 12.0,
+    target_span: float = 128.0,
+    max_gain: float = 1.65,
+) -> tuple[Image.Image, bool]:
+    """Apply gentle single-pass local contrast stretch to pale low-contrast line crops.
+
+    Expands ink depth linearly below the estimated paper tone while leaving normal
+    contrast crops (``p95 - p05 >= contrast_threshold``) and blank crops untouched,
+    and preserving RGB ratios for cinnabar ink.
+    """
+    if crop.mode not in ("L", "RGB", "RGBA"):
+        return crop, False
+
+    was_gray = crop.mode == "L"
+    rgb_img = crop.convert("RGB") if crop.mode != "RGB" else crop
+    rgb_u8 = np.asarray(rgb_img, dtype=np.uint8)
+    if rgb_u8.size == 0:
+        return crop, False
+
+    fg = _non_mask_pixels(rgb_u8)
+    if not np.any(fg):
+        fg = np.ones(rgb_u8.shape[:2], dtype=bool)
+
+    rgb_f = rgb_u8.astype(np.float32)
+    lum = 0.299 * rgb_f[:, :, 0] + 0.587 * rgb_f[:, :, 1] + 0.114 * rgb_f[:, :, 2]
+    p05, p95 = np.percentile(lum[fg], [5.0, 95.0])
+    span = float(p95 - p05)
+    if span >= float(contrast_threshold) or span < float(min_span):
+        return crop, False
+
+    gain = float(np.clip(float(target_span) / max(span, 18.0), 1.0, float(max_gain)))
+    if gain <= 1.02:
+        return crop, False
+
+    bg_rgb = np.percentile(rgb_f[fg], 92.0, axis=0).astype(np.float32)
+    out_f = bg_rgb[np.newaxis, np.newaxis, :] - (bg_rgb[np.newaxis, np.newaxis, :] - rgb_f) * gain
+    out_u8 = np.clip(np.rint(out_f), 0, 255).astype(np.uint8)
+    out_img = Image.fromarray(out_u8, mode="RGB")
+    if was_gray:
+        out_img = out_img.convert("L")
+    return out_img, True
 
 
 def _estimate_page_background_2d(rgb_img: Image.Image) -> np.ndarray:

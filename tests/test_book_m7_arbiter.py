@@ -442,3 +442,65 @@ def test_two_pass_12in1_m7_integration_preserves_styles_and_review(
     ln = proj.get_page(pid).regions[0].lines[0]
     assert ln.text == "а б"
     assert any(sp.kind == "rubric" for sp in ln.styles)
+
+
+def test_book_m7_min_lines_guard_disables_tiny_books_and_keeps_override() -> None:
+    from typolith.engines.book_m7_arbiter import (
+        DEFAULT_M7_MIN_LINES,
+        build_book_m7_context_from_pages,
+    )
+    from typolith.engines.decoder import CharNgramLM
+    from typolith.ir.models import Page
+
+    def _make_pages(n_lines: int) -> list[Page]:
+        lines = [
+            TextLine(
+                id=f"g_{i}",
+                reading_order=i,
+                text="сла́ва бо́гꙋ во вы́шнихъ",
+                status="ok",
+                conf=0.96,
+                polygon=[(0, 0), (100, 0), (100, 20), (0, 20)],
+                baseline=[(0, 18), (100, 18)],
+            )
+            for i in range(n_lines)
+        ]
+        return [
+            Page(
+                id="p0001",
+                index=0,
+                image_filename="p0001.png",
+                width=400,
+                height=800,
+                regions=[
+                    TextRegion(
+                        id="r0",
+                        reading_order=0,
+                        region_type="paragraph",
+                        polygon=[(0, 0), (400, 0), (400, 800), (0, 800)],
+                        lines=lines,
+                    )
+                ],
+            )
+        ]
+
+    tiny_pages = _make_pages(30)
+    ctx_tiny = build_book_m7_context_from_pages(tiny_pages)
+    assert ctx_tiny.active is False
+    assert ctx_tiny.skip_reason == "too_few_lines"
+    assert ctx_tiny.book_lm is None
+    assert ctx_tiny.rel_info["m7_active"] is False
+    assert ctx_tiny.rel_info["min_lines"] == DEFAULT_M7_MIN_LINES
+
+    explicit_lm = CharNgramLM.train_from_texts(["сла́ва бо́гꙋ"] * 4, order=3, min_count=1)
+    ctx_ov = build_book_m7_context_from_pages(tiny_pages, override_book_lm=explicit_lm, override_book_weight=0.25)
+    assert ctx_ov.active is True
+    assert ctx_ov.book_lm is explicit_lm
+    assert ctx_ov.rel_info["book_lm_weight"] == 0.25
+
+    big_pages = _make_pages(DEFAULT_M7_MIN_LINES)
+    ctx_big = build_book_m7_context_from_pages(big_pages)
+    assert ctx_big.active is True
+    assert ctx_big.skip_reason == ""
+    assert ctx_big.book_lm is not None
+    assert ctx_big.rel_info["m7_active"] is True

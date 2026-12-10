@@ -2080,7 +2080,9 @@ class TypolithProject:
                 override_book_lm=ov_lm,
                 override_book_weight=ov_w,
             )
-            if (
+            if not bool(getattr(book_m7_context, "active", True)):
+                book_m7_context = None
+            elif (
                 "char_lm_override" not in pass2_extra_lm
                 and book_m7_context.book_lm is not None
                 and _accepts_kwarg(engine.recognize_lines, "char_lm_override")

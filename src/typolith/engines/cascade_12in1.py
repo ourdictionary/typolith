@@ -37,6 +37,24 @@ from typolith.engines.decoder import (
 )
 
 try:
+    from typolith.engines.preprocess import compute_adaptive_pad_x
+except ImportError:
+
+    def compute_adaptive_pad_x(  # type: ignore[misc]
+        pts: Sequence[tuple[int, int]] | None,
+        *,
+        min_pad_x: int = 6,
+        height_ratio: float = 0.18,
+        max_pad_x: int = 24,
+    ) -> int:
+        if not pts:
+            return int(max(0, min_pad_x))
+        ys = [int(p[1]) for p in pts]
+        line_h = max(1, max(ys) - min(ys) + 1)
+        return int(min(max_pad_x, max(min_pad_x, round(float(height_ratio) * float(line_h)))))
+
+
+try:
     from typolith.engines.quantize import (
         build_ort_provider_specs,
         configure_ort_session_options,
@@ -1250,7 +1268,7 @@ def recrop_word_window(
     num_spans: int = 2,
     pad_top_px: int = 8,
     pad_side_px: int = 12,
-    crop_pad_x: int = 4,
+    crop_pad_x: int | None = None,
     expand_left_px: int = 0,
     expand_right_px: int = 0,
     expand_top_px: int = 0,
@@ -1283,11 +1301,22 @@ def recrop_word_window(
         pw, ph = rgb_img.size
         xs = [p[0] for p in pts]
         ys = [p[1] for p in pts]
-        line_x0 = max(0, min(xs) - crop_pad_x)
-        line_y0 = max(0, min(ys))
-        line_x1 = min(pw, max(xs) + 1 + crop_pad_x)
-        line_y1 = min(ph, max(ys) + 1)
-        if line_x1 - line_x0 == cw and line_y1 - line_y0 == ch:
+        pad_candidates = (
+            [compute_adaptive_pad_x(pts), 4]
+            if crop_pad_x is None
+            else [max(0, int(crop_pad_x))]
+        )
+        matched_bounds: tuple[int, int, int, int] | None = None
+        for eff_pad in pad_candidates:
+            cand_x0 = max(0, min(xs) - eff_pad)
+            cand_y0 = max(0, min(ys))
+            cand_x1 = min(pw, max(xs) + 1 + eff_pad)
+            cand_y1 = min(ph, max(ys) + 1)
+            if cand_x1 - cand_x0 == cw and cand_y1 - cand_y0 == ch:
+                matched_bounds = (cand_x0, cand_y0, cand_x1, cand_y1)
+                break
+        if matched_bounds is not None:
+            line_x0, line_y0, line_x1, line_y1 = matched_bounds
             if num_spans <= 1:
                 rx0 = max(0, line_x0 - pad_side_px)
                 rx1 = min(pw, line_x1 + pad_side_px)
@@ -2860,7 +2889,7 @@ def arbitrate_book_m7_line(
     book_m7_context: Any = None,
 ) -> tuple[str, float]:
     """Arbitrate one disputed line using Zero-AED Multi-CTC book calibration (``M7_unified``)."""
-    if book_m7_context is None:
+    if book_m7_context is None or not bool(getattr(book_m7_context, "active", True)):
         return cascade_text, 0.0
     from typolith.engines.book_m7_arbiter import decode_m7_unified_arbiter
 
