@@ -618,24 +618,25 @@ def _fit_surface_ridge(
     dy_pts: np.ndarray,
     weights: np.ndarray,
 ) -> list[float]:
-    """Fit 6-parameter 2D polynomial surface delta_y(u, v) with ridge regularization."""
+    """Fit 6-parameter 2D polynomial surface delta_y(u, v) with nuisance intercepts and ridge regularization."""
     u1 = u_pts
     u2 = u1 * u1
     u3 = u2 * u1
-    design = np.column_stack([u1, v_pts * u1, u2, v_pts * u2, u3, v_pts * u3]).astype(np.float64)
+    ones = np.ones_like(u1)
+    design = np.column_stack([ones, v_pts, u1, v_pts * u1, u2, v_pts * u2, u3, v_pts * u3]).astype(np.float64)
     w = np.maximum(1e-4, weights.astype(np.float64))
     wd = design * w[:, np.newaxis]
     ata = design.T @ wd
     atb = wd.T @ dy_pts.astype(np.float64)
-    # Regularize cubic and v-varying terms slightly stronger so paper surface never ripples
-    reg = np.diag([1.5, 4.5, 1.5, 5.0, 4.0, 8.0])
+    # Nuisance offsets [1, v] get light penalty; cubic and v-varying terms stronger so paper surface never ripples
+    reg = np.diag([0.05, 0.25, 1.5, 4.5, 1.0, 4.5, 3.5, 7.5])
     try:
         sol = np.linalg.solve(ata + reg, atb)
     except np.linalg.LinAlgError:
         return [0.0] * 6
     if not np.all(np.isfinite(sol)):
         return [0.0] * 6
-    return [float(x) for x in sol.tolist()]
+    return [float(x) for x in sol[2:8].tolist()]
 
 
 def estimate_baseline_curl_field(
@@ -766,19 +767,28 @@ def estimate_baseline_curl_field(
                 continue
             best_lag = 0
             best_corr = -1.0
+            corr_by_lag: dict[int, float] = {}
             for lag in range(-max_lag, max_lag + 1):
                 p_b = profs[s_idx + 1][max_lag + lag : len(profs[s_idx + 1]) - max_lag + lag]
                 norm_b = float(np.linalg.norm(p_b))
                 if norm_b <= 1e-6:
                     continue
                 corr = float(np.dot(p_a, p_b) / (norm_a * norm_b))
+                corr_by_lag[lag] = corr
                 if corr > best_corr:
                     best_corr = corr
                     best_lag = lag
             if best_corr >= 0.50:
                 # Positive lag means strip[s+1] pattern sits `best_lag` px lower than strip[s].
                 # Clamp step noise so sparse bands cannot random-walk across rows.
-                step_dy = float(best_lag) if abs(best_lag) <= 3 else 0.0
+                frac = 0.0
+                if (best_lag - 1) in corr_by_lag and (best_lag + 1) in corr_by_lag:
+                    c_m = corr_by_lag[best_lag - 1]
+                    c_p = corr_by_lag[best_lag + 1]
+                    denom = c_m - 2.0 * best_corr + c_p
+                    if denom < -1e-6:
+                        frac = float(np.clip(0.5 * (c_m - c_p) / denom, -0.5, 0.5))
+                step_dy = (float(best_lag) + frac) if abs(best_lag) <= 3 else 0.0
                 cum_y.append(cum_y[-1] + step_dy)
                 cum_conf.append(best_corr)
                 band_steps += 1
