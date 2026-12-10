@@ -53,11 +53,17 @@ def _cluster_rows(
     med_h = float(statistics.median(heights)) if heights else 24.0
     sorted_entries = sorted(entries, key=lambda item: (item[1][5], item[1][0], item[0].reading_order))
 
+    # Cluster normal-height cells first so tall vertically-merged (rowspan) cells
+    # cannot stretch a single row band across subsequent rows.
+    normal_entries = [item for item in sorted_entries if item[1][6] <= 1.75 * med_h]
+    tall_entries = [item for item in sorted_entries if item[1][6] > 1.75 * med_h]
+
     rows: list[list[tuple[TextLine, tuple[int, int, int, int, float, float, float]]]] = []
     row_boxes: list[tuple[int, int, float, float]] = []  # (y0, y1, mean_cy, mean_h)
 
-    for ln, box in sorted_entries:
-        x0, y0, x1, y1, _cx, cy, h = box
+    def _add_normal_to_row(item: tuple[TextLine, tuple[int, int, int, int, float, float, float]]) -> None:
+        ln, box = item
+        _x0, y0, _x1, y1, _cx, cy, h = box
         best_idx = -1
         best_dist = float("inf")
         for r_idx, (ry0, ry1, rcy, rh) in enumerate(row_boxes):
@@ -70,16 +76,39 @@ def _cluster_rows(
                     best_dist = dist
                     best_idx = r_idx
         if best_idx < 0:
-            rows.append([(ln, box)])
+            rows.append([item])
             row_boxes.append((y0, y1, cy, h))
         else:
             row_items = rows[best_idx]
-            row_items.append((ln, box))
-            ny0 = min(item[1][1] for item in row_items)
-            ny1 = max(item[1][3] for item in row_items)
-            ncys = sum(item[1][5] for item in row_items) / len(row_items)
-            nhs = sum(item[1][6] for item in row_items) / len(row_items)
+            row_items.append(item)
+            ny0 = min(it[1][1] for it in row_items)
+            ny1 = max(it[1][3] for it in row_items)
+            ncys = sum(it[1][5] for it in row_items) / len(row_items)
+            nhs = sum(it[1][6] for it in row_items) / len(row_items)
             row_boxes[best_idx] = (ny0, ny1, ncys, nhs)
+
+    for item in normal_entries:
+        _add_normal_to_row(item)
+
+    for item in tall_entries:
+        ln, box = item
+        _x0, y0, _x1, y1, _cx, _cy, _h = box
+        best_idx = -1
+        best_score = float("inf")
+        for r_idx, (ry0, ry1, _rcy, _rh) in enumerate(row_boxes):
+            v_ov = _vert_overlap(y0, y1, ry0, ry1)
+            if v_ov <= 0:
+                continue
+            score = abs(float(y0 - ry0)) + 0.1 * float(r_idx)
+            if score < best_score:
+                best_score = score
+                best_idx = r_idx
+        if best_idx < 0:
+            _add_normal_to_row(item)
+        else:
+            rows[best_idx].append(item)
+
+    rows.sort(key=lambda r: min(it[1][1] for it in r))
 
     for r in rows:
         r.sort(key=lambda item: (item[1][0], item[1][5], item[0].reading_order))

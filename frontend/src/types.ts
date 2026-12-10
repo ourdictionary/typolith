@@ -1285,11 +1285,15 @@ export interface FootnoteLink {
 
 export interface MarginaliaLink {
   marginalia_region_id: string;
+  cluster_index?: number;
   marginalia_line_id: string;
   marginalia_line_ids: string[];
   side: "left" | "right";
   text: string;
+  note_kind?: "biblical_ref" | "liturgical_rubric" | "callout_gloss" | "folio_mark" | "gloss" | string;
+  marker?: string | null;
   matched: boolean;
+  match_kind?: "marker" | "vertical_column" | "vertical" | "unmatched" | string;
   anchor_region_id: string | null;
   anchor_line_id: string | null;
   anchor_excerpt: string | null;
@@ -1364,6 +1368,8 @@ export interface DictionaryEntryItem {
   is_cross_ref_only: boolean;
   page_id: string;
   end_page_id: string;
+  page_ids?: string[];
+  spans_multiple_pages?: boolean;
   region_id: string;
   line_id: string;
   line_ids: Array<{ page_id: string; line_id: string }>;
@@ -1380,6 +1386,8 @@ export interface DictionaryEntriesResponse {
   with_citations: number;
   with_cross_refs: number;
   cross_ref_only_count: number;
+  multi_page_entries?: number;
+  catchwords_stripped?: number;
   query: string;
   total_matched: number;
   truncated: number;
@@ -1645,5 +1653,188 @@ export interface CanonicalApplyResponse {
   skipped_verified: number;
   skipped_stale: number;
   undo_available: boolean;
+  stats: ProjectStats;
+}
+
+export interface PageGeometryReport {
+  page_id: string;
+  width: number;
+  height: number;
+  skew_deg: number;
+  skew_conf: number;
+  max_curl_px: number;
+  mean_curl_px: number;
+  left_curl_px: number;
+  right_curl_px: number;
+  curl_source: string;
+  poly_coeffs: number[];
+  keystone_ratio: number;
+  folio_quad?: {
+    detected: boolean;
+    keystone_ratio?: number;
+    corners?: Point[];
+  };
+  spine_shadow_side: "left" | "right" | "none" | string;
+  spine_shadow_drop: number;
+  bleed_fraction: number;
+  bg_unevenness: number;
+  needs_perspective: boolean;
+  needs_deskew: boolean;
+  needs_dewarp: boolean;
+  needs_cleanup: boolean;
+  recommended_actions: string[];
+  severity: "clean" | "mild" | "moderate" | "severe";
+  rectified: boolean;
+  applied_steps: string[];
+  updated_at: number | null;
+  transform?: Record<string, unknown> | null;
+  metrics?: Record<string, unknown> | null;
+}
+
+export interface PageGeometryApplyResponse extends PageGeometryReport {
+  applied?: boolean;
+  reverted?: boolean;
+  page?: Page;
+  stats?: ProjectStats;
+}
+
+export interface BookGeometryApplyResponse {
+  processed: number;
+  rectified_count: number;
+  skipped_count: number;
+  rectified_pages: string[];
+  skipped_pages: string[];
+  elapsed_sec: number;
+  pages: Array<{
+    page_id: string;
+    applied: boolean;
+    applied_steps: string[];
+    severity?: string;
+    skew_deg?: number;
+    max_curl_px?: number;
+    keystone_ratio?: number;
+  }>;
+  stats: ProjectStats;
+}
+
+export interface DropCapitalBinding {
+  id: string;
+  source: "explicit_region" | "ornament_notch" | "paragraph_notch" | string;
+  region_id: string | null;
+  bbox: number[];
+  is_rubric: boolean;
+  rubric_ratio: number;
+  recognized_letter: string;
+  host_region_id: string | null;
+  host_line_id: string | null;
+  indented_line_ids: string[];
+  span_lines: number;
+  host_excerpt: string;
+}
+
+export interface VyazHeadingCandidate {
+  region_id: string;
+  line_id: string | null;
+  region_type: string;
+  bbox: number[];
+  height_ratio: number;
+  aspect_ratio: number;
+  is_rubric: boolean;
+  rubric_ratio: number;
+  vyaz_score: number;
+  text: string;
+  suggested_type: string;
+}
+
+export interface ParallelColumnCell {
+  col_index: number;
+  script: string;
+  region_ids: string[];
+  line_ids: string[];
+  text: string;
+}
+
+export interface ParallelColumnRow {
+  row_index: number;
+  y_top: number;
+  y_bottom: number;
+  anchor_marker: string | null;
+  columns: ParallelColumnCell[];
+}
+
+export interface ParallelColumnsReport {
+  page_id: string;
+  mode: "single" | "flowing" | "parallel";
+  columns_count: number;
+  column_bounds: number[][];
+  column_scripts: string[];
+  sync_ratio: number;
+  script_divergent: boolean;
+  aligned_rows: ParallelColumnRow[];
+}
+
+export interface TableCellData {
+  col: number;
+  colspan: number;
+  rowspan: number;
+  text: string;
+  line_ids: string[];
+  covered_by_rowspan?: boolean;
+}
+
+export interface TableRowData {
+  row_index: number;
+  is_header: boolean;
+  cells: TableCellData[];
+}
+
+export interface ReconstructedTable {
+  page_id: string | null;
+  region_id: string;
+  rows_count: number;
+  cols_count: number;
+  column_bounds: number[][];
+  visual_grid?: {
+    v_rules: number[];
+    h_rules: number[];
+  };
+  rows: TableRowData[];
+}
+
+export interface ImplicitTableCandidate {
+  candidate_id: string;
+  page_id: string;
+  region_ids: string[];
+  line_ids: string[];
+  bbox: number[];
+  rows_count: number;
+  cols_count: number;
+  preview_table: ReconstructedTable;
+}
+
+export interface MedievalLayoutReport {
+  page_id: string;
+  drop_capitals: DropCapitalBinding[];
+  vyaz_headings: VyazHeadingCandidate[];
+  parallel_columns: ParallelColumnsReport;
+  tables: ReconstructedTable[];
+  implicit_tables: ImplicitTableCandidate[];
+  note_links: PageNoteLinksResponse;
+  summary: {
+    drop_capitals_count: number;
+    vyaz_headings_count: number;
+    column_mode: "single" | "flowing" | "parallel";
+    columns_count: number;
+    tables_count: number;
+    implicit_tables_count: number;
+    marginalia_count: number;
+    footnotes_count: number;
+  };
+}
+
+export interface PromoteTableResponse {
+  page: Page;
+  region_id: string;
+  table: ReconstructedTable;
   stats: ProjectStats;
 }

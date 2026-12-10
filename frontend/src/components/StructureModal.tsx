@@ -5,14 +5,19 @@ import {
   BookOpen,
   CheckCircle2,
   Columns2,
+  Compass,
+  Copy,
   Download,
   GitCompareArrows,
   Info,
+  LayoutGrid,
   Plus,
   RefreshCw,
+  RotateCcw,
   Search,
   Sparkles,
   StickyNote,
+  Table2,
   Trash2,
   Upload,
   WrapText,
@@ -24,6 +29,7 @@ import { apiUrl } from "../platform";
 import type {
   AmbiguousStyleSuggestion,
   BookAdapterStatus,
+  BookGeometryApplyResponse,
   BookLexiconApplyResponse,
   BookLexiconResponse,
   BookLmStatus,
@@ -39,20 +45,28 @@ import type {
   DictionaryAuditResponse,
   DictionaryEntriesResponse,
   LangCode,
+  MedievalLayoutReport,
+  Page,
+  PageGeometryApplyResponse,
+  PageGeometryReport,
   PageNoteLinksResponse,
   PowerMode,
+  PromoteTableResponse,
+  ReconstructedTable,
   SplitSpreadsResponse,
 } from "../types";
 import { CustomSelect, type SelectOption } from "./CustomSelect";
 import { ModalFrame } from "./Modals";
 
-type StructureTab =
+export type StructureTab =
   | "alphabet"
   | "entries"
   | "dehyphen"
   | "styles"
   | "lexicon"
   | "spreads"
+  | "geometry"
+  | "medieval"
   | "notes"
   | "collate";
 
@@ -60,11 +74,13 @@ interface StructureModalProps {
   t: Messages;
   lang: LangCode;
   activePageId: string | null;
+  initialTab?: StructureTab;
   selectedModel?: string;
   computeDevice?: ComputeDevice;
   powerMode?: PowerMode;
   onJumpLine: (pageId: string, lineId: string) => void;
   onRefreshPage: () => Promise<void>;
+  onGeometryChanged?: (updatedPage?: Page) => Promise<void>;
   onSpreadsSplit?: (res: SplitSpreadsResponse) => Promise<void>;
   onClose: () => void;
 }
@@ -73,15 +89,17 @@ export function StructureModal({
   t,
   lang,
   activePageId,
+  initialTab = "lexicon",
   selectedModel,
   computeDevice = "auto",
   powerMode = "normal",
   onJumpLine,
   onRefreshPage,
+  onGeometryChanged,
   onSpreadsSplit,
   onClose,
 }: StructureModalProps) {
-  const [tab, setTab] = useState<StructureTab>("lexicon");
+  const [tab, setTab] = useState<StructureTab>(initialTab);
   const [alphabet, setAlphabet] = useState<DictionaryAlphabetProfile>("auto");
   const [showAllHeadwords, setShowAllHeadwords] = useState(false);
   const [auditData, setAuditData] = useState<DictionaryAuditResponse | null>(null);
@@ -116,6 +134,20 @@ export function StructureModal({
   const [collateData, setCollateData] = useState<CollationResponse | null>(null);
   const [collateShowAll, setCollateShowAll] = useState(false);
   const [collateExportBusy, setCollateExportBusy] = useState(false);
+  const [geometryData, setGeometryData] = useState<PageGeometryReport | null>(null);
+  const [geoDeskew, setGeoDeskew] = useState(true);
+  const [geoDewarp, setGeoDewarp] = useState(true);
+  const [geoPerspective, setGeoPerspective] = useState(true);
+  const [geoShadows, setGeoShadows] = useState(false);
+  const [geoBleed, setGeoBleed] = useState(false);
+  const [geometryBookResult, setGeometryBookResult] = useState<BookGeometryApplyResponse | null>(
+    null
+  );
+  const [medievalData, setMedievalData] = useState<MedievalLayoutReport | null>(null);
+  const [medievalSubTab, setMedievalSubTab] = useState<"dropvyaz" | "parallel" | "tables">(
+    "dropvyaz"
+  );
+  const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -532,6 +564,246 @@ export function StructureModal({
     [lang]
   );
 
+  const loadGeometry = useCallback(
+    async (pageId: string) => {
+      setLoading(true);
+      setError(null);
+      try {
+        const res = await fetch(apiUrl(`/api/pages/${encodeURIComponent(pageId)}/geometry`));
+        if (!res.ok) throw await extractApiError(res, lang, "structure");
+        setGeometryData((await res.json()) as PageGeometryReport);
+      } catch (err) {
+        setError(formatUserError(err, lang, "structure"));
+      } finally {
+        setLoading(false);
+      }
+    },
+    [lang]
+  );
+
+  const applyPageGeometry = useCallback(
+    async (pageId: string) => {
+      setLoading(true);
+      setError(null);
+      try {
+        const res = await fetch(apiUrl(`/api/pages/${encodeURIComponent(pageId)}/geometry/apply`), {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            mode: "force",
+            deskew: geoDeskew,
+            dewarp: geoDewarp,
+            perspective: geoPerspective,
+            cleanup_shadows: geoShadows,
+            suppress_bleedthrough: geoBleed,
+          }),
+        });
+        if (!res.ok) throw await extractApiError(res, lang, "structure");
+        const applied = (await res.json()) as PageGeometryApplyResponse;
+        setGeometryData(applied);
+        if (onGeometryChanged) {
+          await onGeometryChanged(applied.page);
+        } else {
+          await onRefreshPage();
+        }
+      } catch (err) {
+        setError(formatUserError(err, lang, "structure"));
+      } finally {
+        setLoading(false);
+      }
+    },
+    [geoDeskew, geoDewarp, geoPerspective, geoShadows, geoBleed, lang, onGeometryChanged, onRefreshPage]
+  );
+
+  const revertPageGeometry = useCallback(
+    async (pageId: string) => {
+      setLoading(true);
+      setError(null);
+      try {
+        const res = await fetch(apiUrl(`/api/pages/${encodeURIComponent(pageId)}/geometry/revert`), {
+          method: "POST",
+        });
+        if (!res.ok) throw await extractApiError(res, lang, "structure");
+        const reverted = (await res.json()) as PageGeometryApplyResponse;
+        setGeometryData(reverted);
+        if (onGeometryChanged) {
+          await onGeometryChanged(reverted.page);
+        } else {
+          await onRefreshPage();
+        }
+      } catch (err) {
+        setError(formatUserError(err, lang, "structure"));
+      } finally {
+        setLoading(false);
+      }
+    },
+    [lang, onGeometryChanged, onRefreshPage]
+  );
+
+  const applyBookGeometry = useCallback(async () => {
+    setLoading(true);
+    setError(null);
+    try {
+      const res = await fetch(apiUrl("/api/project/geometry/apply-all"), {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          mode: "auto",
+          deskew: geoDeskew,
+          dewarp: geoDewarp,
+          perspective: geoPerspective,
+          cleanup_shadows: geoShadows,
+          suppress_bleedthrough: geoBleed,
+        }),
+      });
+      if (!res.ok) throw await extractApiError(res, lang, "structure");
+      const batchRes = (await res.json()) as BookGeometryApplyResponse;
+      setGeometryBookResult(batchRes);
+      if (activePageId) {
+        await loadGeometry(activePageId);
+      }
+      if (onGeometryChanged) {
+        await onGeometryChanged();
+      } else {
+        await onRefreshPage();
+      }
+    } catch (err) {
+      setError(formatUserError(err, lang, "structure"));
+    } finally {
+      setLoading(false);
+    }
+  }, [
+    geoDeskew,
+    geoDewarp,
+    geoPerspective,
+    geoShadows,
+    geoBleed,
+    activePageId,
+    lang,
+    loadGeometry,
+    onGeometryChanged,
+    onRefreshPage,
+  ]);
+
+  const loadMedievalLayout = useCallback(
+    async (pageId: string) => {
+      setLoading(true);
+      setError(null);
+      try {
+        const res = await fetch(
+          apiUrl(`/api/pages/${encodeURIComponent(pageId)}/medieval-layout`)
+        );
+        if (!res.ok) throw await extractApiError(res, lang, "structure");
+        setMedievalData((await res.json()) as MedievalLayoutReport);
+      } catch (err) {
+        setError(formatUserError(err, lang, "structure"));
+      } finally {
+        setLoading(false);
+      }
+    },
+    [lang]
+  );
+
+  const promoteImplicitTable = useCallback(
+    async (pageId: string, lineIds: string[]) => {
+      setLoading(true);
+      setError(null);
+      try {
+        const res = await fetch(
+          apiUrl(`/api/pages/${encodeURIComponent(pageId)}/tables/promote`),
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ line_ids: lineIds }),
+          }
+        );
+        if (!res.ok) throw await extractApiError(res, lang, "structure");
+        (await res.json()) as PromoteTableResponse;
+        await onRefreshPage();
+        await loadMedievalLayout(pageId);
+      } catch (err) {
+        setError(formatUserError(err, lang, "structure"));
+      } finally {
+        setLoading(false);
+      }
+    },
+    [lang, loadMedievalLayout, onRefreshPage]
+  );
+
+  const copyTextWithFeedback = useCallback((key: string, text: string) => {
+    if (!text) return;
+    void navigator.clipboard?.writeText(text);
+    setCopiedKey(key);
+    window.setTimeout(() => {
+      setCopiedKey((prev) => (prev === key ? null : prev));
+    }, 1600);
+  }, []);
+
+  const buildTableMarkdownClient = useCallback((tbl: ReconstructedTable): string => {
+    const numCols = Math.max(1, tbl.cols_count || 1);
+    const toCols = (rowIdx: number): string[] => {
+      const row = tbl.rows[rowIdx];
+      const cols: string[] = [];
+      for (const cell of row?.cells ?? []) {
+        cols.push((cell.text || "").replace(/\|/g, "\\|").replace(/\n+/g, " ").trim());
+        const span = Math.max(1, cell.colspan || 1);
+        for (let i = 1; i < span; i += 1) cols.push("");
+      }
+      while (cols.length < numCols) cols.push("");
+      return cols.slice(0, numCols);
+    };
+    if (tbl.rows.length === 0) return "";
+    const out = [
+      `| ${toCols(0).join(" | ")} |`,
+      `| ${Array.from({ length: numCols }, () => "---").join(" | ")} |`,
+    ];
+    for (let r = 1; r < tbl.rows.length; r += 1) {
+      out.push(`| ${toCols(r).join(" | ")} |`);
+    }
+    return out.join("\n");
+  }, []);
+
+  const buildTableCsvClient = useCallback((tbl: ReconstructedTable): string => {
+    const numCols = Math.max(1, tbl.cols_count || 1);
+    const esc = (v: string) => {
+      const clean = v.replace(/\n+/g, " ").trim();
+      return /[",\n]/.test(clean) ? `"${clean.replace(/"/g, '""')}"` : clean;
+    };
+    return tbl.rows
+      .map((row) => {
+        const cols: string[] = [];
+        for (const cell of row.cells) {
+          cols.push(esc(cell.text || ""));
+          const span = Math.max(1, cell.colspan || 1);
+          for (let i = 1; i < span; i += 1) cols.push("");
+        }
+        while (cols.length < numCols) cols.push("");
+        return cols.slice(0, numCols).join(",");
+      })
+      .join("\n");
+  }, []);
+
+  const buildParallelMarkdownClient = useCallback((report: MedievalLayoutReport["parallel_columns"]) => {
+    if (!report.aligned_rows.length || report.columns_count < 2) return "";
+    const ncols = report.columns_count;
+    const headers = Array.from(
+      { length: ncols },
+      (_, idx) => `Col ${idx + 1} (${report.column_scripts[idx] ?? ""})`
+    );
+    const lines = [
+      `| ${headers.join(" | ")} |`,
+      `| ${Array.from({ length: ncols }, () => "---").join(" | ")} |`,
+    ];
+    for (const r of report.aligned_rows) {
+      const cells = r.columns.map((c) =>
+        (c.text || "").replace(/\|/g, "\\|").replace(/\n+/g, " ").trim()
+      );
+      while (cells.length < ncols) cells.push("");
+      lines.push(`| ${cells.slice(0, ncols).join(" | ")} |`);
+    }
+    return lines.join("\n");
+  }, []);
+
   const runCollation = useCallback(async () => {
     setLoading(true);
     setError(null);
@@ -633,6 +905,10 @@ export function StructureModal({
       void loadLexicon();
     } else if (tab === "spreads") {
       void loadSpreads();
+    } else if (tab === "geometry" && activePageId) {
+      void loadGeometry(activePageId);
+    } else if (tab === "medieval" && activePageId) {
+      void loadMedievalLayout(activePageId);
     } else if (tab === "notes" && activePageId) {
       void loadNoteLinks(activePageId);
     }
@@ -646,6 +922,8 @@ export function StructureModal({
     loadDehyphen,
     loadLexicon,
     loadSpreads,
+    loadGeometry,
+    loadMedievalLayout,
     loadNoteLinks,
   ]);
 
@@ -689,6 +967,26 @@ export function StructureModal({
 
           <div className="struct-nav-group">
             <div className="struct-nav-group-label">{t.structGroupPages}</div>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={tab === "geometry"}
+              className={tab === "geometry" ? "struct-nav-btn active" : "struct-nav-btn"}
+              onClick={() => setTab("geometry")}
+            >
+              <Compass size={15} />
+              <span>{t.structTabGeometry}</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={tab === "medieval"}
+              className={tab === "medieval" ? "struct-nav-btn active" : "struct-nav-btn"}
+              onClick={() => setTab("medieval")}
+            >
+              <LayoutGrid size={15} />
+              <span>{t.structTabMedieval}</span>
+            </button>
             <button
               type="button"
               role="tab"
@@ -921,6 +1219,18 @@ export function StructureModal({
                 <span className="struct-kpi">
                   <strong>{entriesData.with_cross_refs}</strong> {t.structEntriesCrossRefKpi}
                 </span>
+                {(entriesData.multi_page_entries ?? 0) > 0 && (
+                  <span className="struct-kpi ok">
+                    <strong>{entriesData.multi_page_entries}</strong>{" "}
+                    {t.structEntriesMultiPageKpi}
+                  </span>
+                )}
+                {(entriesData.catchwords_stripped ?? 0) > 0 && (
+                  <span className="struct-kpi">
+                    <strong>{entriesData.catchwords_stripped}</strong>{" "}
+                    {t.structEntriesCatchwordsKpi}
+                  </span>
+                )}
               </div>
 
               {entriesData.entries.length === 0 ? (
@@ -948,9 +1258,11 @@ export function StructureModal({
                             </span>
                           )}
                           <span className="muted mono-num">
-                            {entry.page_id === entry.end_page_id
-                              ? entry.page_id
-                              : `${entry.page_id}–${entry.end_page_id}`}
+                            {entry.page_ids && entry.page_ids.length > 1
+                              ? `${entry.page_ids[0]} → ${entry.page_ids[entry.page_ids.length - 1]}`
+                              : entry.page_id === entry.end_page_id
+                                ? entry.page_id
+                                : `${entry.page_id}–${entry.end_page_id}`}
                           </span>
                         </div>
                         <div className="struct-dict-senses">
@@ -1647,6 +1959,485 @@ export function StructureModal({
         </div>
       )}
 
+      {tab === "geometry" && (
+        <div className="struct-panel">
+          {!activePageId ? (
+            <p className="muted">{t.accuracyNeedPageHint}</p>
+          ) : geometryData ? (
+            <>
+              <div className="struct-kpis">
+                <span
+                  className={
+                    geometryData.severity === "clean" ? "struct-kpi ok" : "struct-kpi warn"
+                  }
+                >
+                  {geometryData.severity === "clean"
+                    ? t.structGeoStatusClean
+                    : t.structGeoStatusNeedsFix}
+                </span>
+                {geometryData.rectified && (
+                  <span className="struct-kpi ok">{t.structGeoRectifiedBadge}</span>
+                )}
+                <span className="struct-kpi">
+                  <strong className="mono-num">
+                    {geometryData.skew_deg > 0 ? "+" : ""}
+                    {geometryData.skew_deg.toFixed(2)}°
+                  </strong>{" "}
+                  {t.structGeoSkewKpi}
+                </span>
+                <span className={geometryData.needs_dewarp ? "struct-kpi warn" : "struct-kpi"}>
+                  <strong className="mono-num">{geometryData.max_curl_px.toFixed(1)} px</strong>{" "}
+                  {t.structGeoCurlKpi}
+                </span>
+                <span
+                  className={geometryData.needs_perspective ? "struct-kpi warn" : "struct-kpi"}
+                >
+                  <strong className="mono-num">
+                    {(geometryData.keystone_ratio * 100).toFixed(1)}%
+                  </strong>{" "}
+                  {t.structGeoPerspectiveKpi}
+                </span>
+                {geometryData.spine_shadow_drop > 0 && (
+                  <span className="struct-kpi">
+                    <strong className="mono-num">
+                      {geometryData.spine_shadow_drop.toFixed(0)}
+                    </strong>{" "}
+                    {t.structGeoShadowKpi}
+                  </span>
+                )}
+                {geometryData.bleed_fraction > 0 && (
+                  <span className="struct-kpi">
+                    <strong className="mono-num">
+                      {(geometryData.bleed_fraction * 100).toFixed(1)}%
+                    </strong>{" "}
+                    {t.structGeoBleedKpi}
+                  </span>
+                )}
+              </div>
+
+              <div className="struct-card">
+                <div className="struct-geo-options">
+                  <label className="checkbox-field">
+                    <input
+                      type="checkbox"
+                      checked={geoDeskew}
+                      onChange={(e) => setGeoDeskew(e.target.checked)}
+                    />
+                    <span>{t.structGeoOptDeskew}</span>
+                  </label>
+                  <label className="checkbox-field">
+                    <input
+                      type="checkbox"
+                      checked={geoDewarp}
+                      onChange={(e) => setGeoDewarp(e.target.checked)}
+                    />
+                    <span>{t.structGeoOptDewarp}</span>
+                  </label>
+                  <label className="checkbox-field">
+                    <input
+                      type="checkbox"
+                      checked={geoPerspective}
+                      onChange={(e) => setGeoPerspective(e.target.checked)}
+                    />
+                    <span>{t.structGeoOptPerspective}</span>
+                  </label>
+                  <label className="checkbox-field">
+                    <input
+                      type="checkbox"
+                      checked={geoShadows}
+                      onChange={(e) => setGeoShadows(e.target.checked)}
+                    />
+                    <span>{t.structGeoOptShadows}</span>
+                  </label>
+                  <label className="checkbox-field">
+                    <input
+                      type="checkbox"
+                      checked={geoBleed}
+                      onChange={(e) => setGeoBleed(e.target.checked)}
+                    />
+                    <span>{t.structGeoOptBleed}</span>
+                  </label>
+                </div>
+
+                <div className="struct-actions" style={{ flexWrap: "wrap", marginTop: 6 }}>
+                  <button
+                    type="button"
+                    className="btn-primary"
+                    disabled={
+                      loading ||
+                      (!geoDeskew && !geoDewarp && !geoPerspective && !geoShadows && !geoBleed)
+                    }
+                    onClick={() => void applyPageGeometry(activePageId)}
+                  >
+                    <Compass size={14} />
+                    <span>{t.structGeoApplyPageBtn}</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="tb-btn"
+                    disabled={
+                      loading ||
+                      (!geoDeskew && !geoDewarp && !geoPerspective && !geoShadows && !geoBleed)
+                    }
+                    onClick={() => void applyBookGeometry()}
+                  >
+                    <RefreshCw size={14} />
+                    <span>{t.structGeoApplyBookBtn}</span>
+                  </button>
+                  {geometryData.rectified && (
+                    <button
+                      type="button"
+                      className="tb-btn"
+                      disabled={loading}
+                      onClick={() => void revertPageGeometry(activePageId)}
+                    >
+                      <RotateCcw size={14} />
+                      <span>{t.structGeoRevertBtn}</span>
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              {geometryBookResult && (
+                <div className="struct-ok-box">
+                  <CheckCircle2 size={16} />
+                  <span>
+                    {t.structGeoBookSummaryPrefix}{" "}
+                    <strong>{geometryBookResult.rectified_count}</strong> /{" "}
+                    {geometryBookResult.processed} · {t.structGeoBookSkipped}{" "}
+                    <strong>{geometryBookResult.skipped_count}</strong> (
+                    {geometryBookResult.elapsed_sec.toFixed(1)}s)
+                  </span>
+                </div>
+              )}
+            </>
+          ) : null}
+        </div>
+      )}
+
+      {tab === "medieval" && (
+        <div className="struct-panel">
+          {!activePageId ? (
+            <p className="muted">{t.accuracyNeedPageHint}</p>
+          ) : medievalData ? (
+            <>
+              <div className="struct-toolbar">
+                <div className="struct-subpills" role="tablist">
+                  <button
+                    type="button"
+                    className={medievalSubTab === "dropvyaz" ? "filter-pill active" : "filter-pill"}
+                    onClick={() => setMedievalSubTab("dropvyaz")}
+                  >
+                    {t.structMedSubDropVyaz} (
+                    {medievalData.drop_capitals.length + medievalData.vyaz_headings.length})
+                  </button>
+                  <button
+                    type="button"
+                    className={medievalSubTab === "parallel" ? "filter-pill active" : "filter-pill"}
+                    onClick={() => setMedievalSubTab("parallel")}
+                  >
+                    {t.structMedSubParallel} ({medievalData.summary.columns_count})
+                  </button>
+                  <button
+                    type="button"
+                    className={medievalSubTab === "tables" ? "filter-pill active" : "filter-pill"}
+                    onClick={() => setMedievalSubTab("tables")}
+                  >
+                    {t.structMedSubTables} (
+                    {medievalData.tables.length + medievalData.implicit_tables.length})
+                  </button>
+                </div>
+                <button
+                  type="button"
+                  className="tb-btn"
+                  disabled={loading}
+                  onClick={() => void loadMedievalLayout(activePageId)}
+                >
+                  <RefreshCw size={14} />
+                </button>
+              </div>
+
+              {medievalSubTab === "dropvyaz" && (
+                <div className="struct-list">
+                  <div className="muted">{t.structMedDropCapitalsTitle}</div>
+                  {medievalData.drop_capitals.length === 0 ? (
+                    <div className="struct-ok-box">{t.structMedNoDropCapitals}</div>
+                  ) : (
+                    medievalData.drop_capitals.map((dc) => (
+                      <div key={dc.id} className="struct-row">
+                        <div className="struct-row-main">
+                          <div className="struct-row-title" style={{ flexWrap: "wrap" }}>
+                            <strong className="archival-text">
+                              {dc.recognized_letter || dc.source}
+                            </strong>
+                            {dc.is_rubric && (
+                              <span className="cluster-reason-tag">{t.structMedRubricBadge}</span>
+                            )}
+                            <span className="muted mono-num">
+                              {dc.span_lines} {t.structMedIndentLinesLabel}
+                            </span>
+                          </div>
+                          {dc.host_excerpt && (
+                            <div className="muted archival-text">{dc.host_excerpt}</div>
+                          )}
+                        </div>
+                        {dc.host_line_id && (
+                          <button
+                            type="button"
+                            className="mini-link-btn"
+                            onClick={() => {
+                              onJumpLine(medievalData.page_id, dc.host_line_id!);
+                              onClose();
+                            }}
+                          >
+                            {t.structMedJumpBtn}
+                          </button>
+                        )}
+                      </div>
+                    ))
+                  )}
+
+                  <div className="muted" style={{ marginTop: 6 }}>
+                    {t.structMedVyazTitle}
+                  </div>
+                  {medievalData.vyaz_headings.length === 0 ? (
+                    <div className="struct-ok-box">{t.structMedNoVyaz}</div>
+                  ) : (
+                    medievalData.vyaz_headings.map((vy, vi) => (
+                      <div key={`${vy.region_id}-${vy.line_id ?? vi}`} className="struct-row">
+                        <div className="struct-row-main">
+                          <div className="struct-row-title" style={{ flexWrap: "wrap" }}>
+                            <span className="cluster-reason-tag">
+                              {t.structMedHeightRatioLabel} {vy.height_ratio}×
+                            </span>
+                            {vy.is_rubric && (
+                              <span className="cluster-reason-tag">{t.structMedRubricBadge}</span>
+                            )}
+                            <span className="archival-text">{vy.text || vy.region_id}</span>
+                          </div>
+                        </div>
+                        {vy.line_id && (
+                          <button
+                            type="button"
+                            className="mini-link-btn"
+                            onClick={() => {
+                              onJumpLine(medievalData.page_id, vy.line_id!);
+                              onClose();
+                            }}
+                          >
+                            {t.structMedJumpBtn}
+                          </button>
+                        )}
+                      </div>
+                    ))
+                  )}
+                </div>
+              )}
+
+              {medievalSubTab === "parallel" && (
+                <div className="struct-panel">
+                  <div className="struct-toolbar">
+                    <div className="struct-kpis">
+                      <span
+                        className={
+                          medievalData.parallel_columns.mode === "parallel"
+                            ? "struct-kpi ok"
+                            : "struct-kpi"
+                        }
+                      >
+                        {medievalData.parallel_columns.mode === "parallel"
+                          ? t.structMedModeParallel
+                          : medievalData.parallel_columns.mode === "flowing"
+                            ? t.structMedModeFlowing
+                            : t.structMedModeSingle}
+                      </span>
+                      {medievalData.parallel_columns.columns_count >= 2 && (
+                        <span className="struct-kpi">
+                          <strong className="mono-num">
+                            {Math.round(medievalData.parallel_columns.sync_ratio * 100)}%
+                          </strong>{" "}
+                          {t.structMedSyncRatioLabel}
+                        </span>
+                      )}
+                    </div>
+                    {medievalData.parallel_columns.columns_count >= 2 &&
+                      medievalData.parallel_columns.aligned_rows.length > 0 && (
+                        <button
+                          type="button"
+                          className="tb-btn"
+                          onClick={() =>
+                            copyTextWithFeedback(
+                              "parallel-md",
+                              buildParallelMarkdownClient(medievalData.parallel_columns)
+                            )
+                          }
+                        >
+                          <Copy size={14} />
+                          <span>
+                            {copiedKey === "parallel-md"
+                              ? t.structMedCopiedNotice
+                              : t.structMedCopyMarkdown}
+                          </span>
+                        </button>
+                      )}
+                  </div>
+
+                  {medievalData.parallel_columns.columns_count < 2 ||
+                  medievalData.parallel_columns.aligned_rows.length === 0 ? (
+                    <div className="struct-ok-box">{t.structMedNoParallel}</div>
+                  ) : (
+                    <div className="struct-table-wrap">
+                      <table className="struct-table-preview struct-parallel-table">
+                        <thead>
+                          <tr>
+                            {medievalData.parallel_columns.column_scripts.map((sc, ci) => (
+                              <th key={`pc-h-${ci}`}>
+                                {ci + 1} · {sc}
+                              </th>
+                            ))}
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {medievalData.parallel_columns.aligned_rows.map((row) => (
+                            <tr key={`pc-r-${row.row_index}`}>
+                              {row.columns.map((cell) => (
+                                <td key={`pc-c-${row.row_index}-${cell.col_index}`} className="archival-text">
+                                  {cell.text}
+                                </td>
+                              ))}
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {medievalSubTab === "tables" && (
+                <div className="struct-list">
+                  {medievalData.tables.length === 0 &&
+                  medievalData.implicit_tables.length === 0 ? (
+                    <div className="struct-ok-box">{t.structMedNoTables}</div>
+                  ) : null}
+
+                  {medievalData.tables.map((tbl) => (
+                    <div key={tbl.region_id} className="struct-card">
+                      <div className="struct-toolbar">
+                        <div className="struct-kpis">
+                          <span className="struct-kpi ok">
+                            <Table2 size={13} />{" "}
+                            <strong className="mono-num">
+                              {tbl.rows_count}×{tbl.cols_count}
+                            </strong>
+                          </span>
+                          {tbl.visual_grid &&
+                            (tbl.visual_grid.v_rules.length > 0 ||
+                              tbl.visual_grid.h_rules.length > 0) && (
+                              <span className="cluster-reason-tag">
+                                {t.structMedVisualGridBadge}
+                              </span>
+                            )}
+                        </div>
+                        <div className="struct-actions">
+                          <button
+                            type="button"
+                            className="tb-btn"
+                            onClick={() =>
+                              copyTextWithFeedback(
+                                `tbl-md-${tbl.region_id}`,
+                                buildTableMarkdownClient(tbl)
+                              )
+                            }
+                          >
+                            <Copy size={13} />
+                            <span>
+                              {copiedKey === `tbl-md-${tbl.region_id}`
+                                ? t.structMedCopiedNotice
+                                : t.structMedCopyMarkdown}
+                            </span>
+                          </button>
+                          <button
+                            type="button"
+                            className="tb-btn"
+                            onClick={() =>
+                              copyTextWithFeedback(
+                                `tbl-csv-${tbl.region_id}`,
+                                buildTableCsvClient(tbl)
+                              )
+                            }
+                          >
+                            <Copy size={13} />
+                            <span>
+                              {copiedKey === `tbl-csv-${tbl.region_id}`
+                                ? t.structMedCopiedNotice
+                                : t.structMedCopyCsv}
+                            </span>
+                          </button>
+                        </div>
+                      </div>
+                      <div className="struct-table-wrap">
+                        <table className="struct-table-preview">
+                          <tbody>
+                            {tbl.rows.map((row) => (
+                              <tr
+                                key={`${tbl.region_id}-r-${row.row_index}`}
+                                className={row.is_header ? "is-header-row" : undefined}
+                              >
+                                {row.cells
+                                  .filter((c) => !c.covered_by_rowspan)
+                                  .map((cell) => (
+                                    <td
+                                      key={`${tbl.region_id}-c-${row.row_index}-${cell.col}`}
+                                      colSpan={cell.colspan > 1 ? cell.colspan : undefined}
+                                      rowSpan={cell.rowspan > 1 ? cell.rowspan : undefined}
+                                      className="archival-text"
+                                    >
+                                      {cell.text}
+                                    </td>
+                                  ))}
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </div>
+                    </div>
+                  ))}
+
+                  {medievalData.implicit_tables.length > 0 && (
+                    <div className="muted" style={{ marginTop: 6 }}>
+                      {t.structMedImplicitTablesTitle}
+                    </div>
+                  )}
+                  {medievalData.implicit_tables.map((cand) => (
+                    <div key={cand.candidate_id} className="struct-row">
+                      <div className="struct-row-main">
+                        <div className="struct-row-title">
+                          <span className="cluster-reason-tag mono-num">
+                            {cand.rows_count}×{cand.cols_count}
+                          </span>
+                          <span className="muted mono-num">
+                            {cand.line_ids.length} lines · {cand.region_ids.join(", ")}
+                          </span>
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        className="btn-primary"
+                        disabled={loading}
+                        onClick={() => void promoteImplicitTable(activePageId, cand.line_ids)}
+                      >
+                        {t.structMedPromoteTableBtn}
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </>
+          ) : null}
+        </div>
+      )}
+
       {tab === "notes" && (
         <div className="struct-panel">
           {!activePageId ? (
@@ -1733,10 +2524,33 @@ export function StructureModal({
                   {noteLinksData.marginalia.map((mg, idx) => (
                     <div key={`${mg.marginalia_line_id}-${idx}`} className="struct-row">
                       <div className="struct-row-main">
-                        <div className="struct-row-title">
+                        <div className="struct-row-title" style={{ flexWrap: "wrap" }}>
                           <span className="cluster-reason-tag">
                             {mg.side === "left" ? t.structNotesSideLeft : t.structNotesSideRight}
                           </span>
+                          {mg.note_kind && (
+                            <span className="cluster-reason-tag">
+                              {mg.note_kind === "biblical_ref"
+                                ? t.structNotesKindBiblical
+                                : mg.note_kind === "liturgical_rubric"
+                                  ? t.structNotesKindRubric
+                                  : mg.note_kind === "callout_gloss"
+                                    ? t.structNotesKindCallout
+                                    : mg.note_kind === "folio_mark"
+                                      ? t.structNotesKindFolio
+                                      : t.structNotesKindGloss}
+                            </span>
+                          )}
+                          {mg.match_kind && mg.matched && (
+                            <span className="cluster-reason-tag">
+                              {mg.match_kind === "marker"
+                                ? t.structNotesMatchMarker
+                                : mg.match_kind === "vertical_column"
+                                  ? t.structNotesMatchColumn
+                                  : t.structNotesMatchVertical}
+                            </span>
+                          )}
+                          {mg.marker && <span className="cluster-reason-tag">{mg.marker}</span>}
                           <span className="archival-text">{mg.text}</span>
                         </div>
                         {mg.anchor_excerpt && (

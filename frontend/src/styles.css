@@ -7064,6 +7064,51 @@ kbd {
   line-height: 1.45;
 }
 
+.struct-subpills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.375rem;
+}
+
+.struct-geo-options {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(14rem, 1fr));
+  gap: 0.45rem 0.85rem;
+}
+
+.struct-table-wrap {
+  width: 100%;
+  overflow-x: auto;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  background: var(--surface-panel);
+}
+
+.struct-table-preview {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.8125rem;
+  line-height: 1.4;
+}
+
+.struct-table-preview th,
+.struct-table-preview td {
+  border: 1px solid var(--border-subtle);
+  padding: 0.375rem 0.5rem;
+  vertical-align: top;
+  text-align: left;
+}
+
+.struct-table-preview tr.is-header-row td,
+.struct-table-preview thead th {
+  background: var(--surface-subtle);
+  font-weight: 600;
+}
+
+.struct-parallel-table th {
+  white-space: nowrap;
+}
+
 .scholarly-tip-anchor {
   position: relative;
   display: inline-flex;

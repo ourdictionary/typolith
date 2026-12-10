@@ -4,6 +4,7 @@ import {
   CheckSquare,
   ChevronDown,
   Columns2,
+  Compass,
   Cpu,
   Download,
   Eraser,
@@ -104,6 +105,8 @@ interface TopBarProps {
   onChangeRestoreScan: (mode: RestoreScanMode) => void;
   onChangeReviewStrictness: (mode: ReviewStrictness) => void;
   onEnhancePages: (scope: ScanScope, mode: ScanEnhanceMode) => void;
+  onRectifyCurrentPage: () => void;
+  onOpenGeometry: () => void;
   onDetectStylesScope: (scope: ScanScope) => void;
   onSegmentCurrent: () => void;
   onSegmentSelected: () => void;
@@ -176,6 +179,8 @@ export function TopBar({
   onChangeRestoreScan,
   onChangeReviewStrictness,
   onEnhancePages,
+  onRectifyCurrentPage,
+  onOpenGeometry,
   onDetectStylesScope,
   onSegmentCurrent,
   onSegmentSelected,
@@ -532,6 +537,35 @@ export function TopBar({
               >
                 <RotateCcw size={15} />
                 <span>{t.scanRevertOriginal}</span>
+              </button>
+
+              <div className="popover-sep" />
+              <div className="popover-label">{t.scanGeometrySection}</div>
+              <button
+                type="button"
+                className="popover-item popover-item-icon"
+                disabled={!activePageId || busyAction !== null}
+                data-tooltip={t.scanRectifyAutoTip}
+                aria-label={t.scanRectifyAutoBtn}
+                onClick={() => {
+                  setOpenMenu(null);
+                  onRectifyCurrentPage();
+                }}
+              >
+                <Compass size={15} />
+                <span>{t.scanRectifyAutoBtn}</span>
+              </button>
+              <button
+                type="button"
+                className="popover-item popover-item-icon"
+                disabled={busyAction !== null}
+                onClick={() => {
+                  setOpenMenu(null);
+                  onOpenGeometry();
+                }}
+              >
+                <Settings2 size={15} />
+                <span>{t.scanGeometrySetupBtn}</span>
               </button>
 
               <div className="popover-sep" />

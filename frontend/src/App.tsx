@@ -23,7 +23,7 @@ import { PageSidebar } from "./components/PageSidebar";
 import { ProcessingLogModal } from "./components/ProcessingLogModal";
 import { QuickReviewModal } from "./components/QuickReviewModal";
 import { ReadingView } from "./components/ReadingView";
-import { StructureModal } from "./components/StructureModal";
+import { StructureModal, type StructureTab } from "./components/StructureModal";
 import { TopBar } from "./components/TopBar";
 import { VirtualizedLineList } from "./components/VirtualizedLineList";
 import { WordClustersModal } from "./components/WordClustersModal";
@@ -51,6 +51,7 @@ import type {
   LayoutBackend,
   LineStatus,
   Page,
+  PageGeometryApplyResponse,
   PageScanStatus,
   PageSummary,
   Point,
@@ -300,6 +301,7 @@ export default function App() {
   const [activeScanStatus, setActiveScanStatus] = useState<PageScanStatus | null>(null);
   const [canvasImageView, setCanvasImageView] = useState<CanvasImageView>("auto");
   const [imageVersion, setImageVersion] = useState<number>(0);
+  const [structureInitialTab, setStructureInitialTab] = useState<StructureTab>("lexicon");
 
   const [workspaceMode, setWorkspaceMode] = useState<WorkspaceMode>("studio");
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
@@ -1326,6 +1328,53 @@ export default function App() {
     },
     [resolveScopePageIds, powerMode, activePageId, loadOverview, showNotice, t, lang]
   );
+
+  const handleRectifyCurrentPage = useCallback(async () => {
+    if (!activePageId) return;
+    setBusyAction("enhance");
+    setActivity({
+      kind: "enhance",
+      label: `${t.scanRectifyAutoBtn}: ${activePageId}`,
+      current: 1,
+      total: 1,
+      startedAt: Date.now(),
+      estimatedTotalMs: null,
+      completedUnits: 0,
+      totalUnits: 1,
+    });
+    setError(null);
+    try {
+      const res = await fetch(
+        apiUrl(`/api/pages/${encodeURIComponent(activePageId)}/geometry/apply`),
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ mode: "auto" }),
+        }
+      );
+      if (!res.ok) {
+        throw await extractApiError(res, lang, "structure");
+      }
+      const data = (await res.json()) as PageGeometryApplyResponse;
+      if (data.page) {
+        setActivePage(data.page);
+      }
+      setImageVersion((v) => v + 1);
+      await loadOverview();
+      const scanRes = await fetch(
+        apiUrl(`/api/pages/${encodeURIComponent(activePageId)}/scan-status`)
+      );
+      if (scanRes.ok) {
+        setActiveScanStatus((await scanRes.json()) as PageScanStatus);
+      }
+      showNotice(data.applied ? t.scanRectifiedNotice : t.scanGeometryCleanNotice);
+    } catch (err) {
+      setError(formatUserError(err, lang, "structure"));
+    } finally {
+      setBusyAction(null);
+      setActivity(null);
+    }
+  }, [activePageId, loadOverview, showNotice, t, lang]);
 
   const handleDetectStylesScope = useCallback(
     async (scope: ScanScope) => {
@@ -2592,6 +2641,11 @@ export default function App() {
         onChangeRestoreScan={setRestoreScan}
         onChangeReviewStrictness={setReviewStrictness}
         onEnhancePages={(scope, mode) => void handleEnhancePages(scope, mode)}
+        onRectifyCurrentPage={() => void handleRectifyCurrentPage()}
+        onOpenGeometry={() => {
+          setStructureInitialTab("geometry");
+          setActiveModal("structure");
+        }}
         onDetectStylesScope={(scope) => void handleDetectStylesScope(scope)}
         onSegmentCurrent={() => void handleSegmentCurrent()}
         onSegmentSelected={() => void handleSegmentSelected()}
@@ -2657,7 +2711,10 @@ export default function App() {
             onOpenQa={() => setActiveModal("qa")}
             onOpenClusters={() => setActiveModal("clusters")}
             onOpenQuickReview={() => setActiveModal("quick-review")}
-            onOpenStructure={() => setActiveModal("structure")}
+            onOpenStructure={() => {
+              setStructureInitialTab("lexicon");
+              setActiveModal("structure");
+            }}
             onOpenIntelligence={() => setActiveModal("intelligence")}
             onJumpFlagged={() => void handleNextFlagged()}
             searchInputRef={searchInputRef}
@@ -3044,6 +3101,7 @@ export default function App() {
           t={t}
           lang={lang}
           activePageId={activePageId}
+          initialTab={structureInitialTab}
           selectedModel={selectedModel}
           computeDevice={computeDevice}
           powerMode={powerMode}
@@ -3058,6 +3116,26 @@ export default function App() {
                 apiUrl(`/api/pages/${encodeURIComponent(activePageId)}`)
               ).then((r) => r.json())) as Page;
               setActivePage(refreshed);
+            }
+          }}
+          onGeometryChanged={async (updatedPage) => {
+            setImageVersion((v) => v + 1);
+            await loadOverview();
+            if (updatedPage) {
+              setActivePage(updatedPage);
+            } else if (activePageId) {
+              const resp = await fetch(apiUrl(`/api/pages/${encodeURIComponent(activePageId)}`));
+              if (resp.ok) {
+                setActivePage((await resp.json()) as Page);
+              }
+            }
+            if (activePageId) {
+              const scanRes = await fetch(
+                apiUrl(`/api/pages/${encodeURIComponent(activePageId)}/scan-status`)
+              );
+              if (scanRes.ok) {
+                setActiveScanStatus((await scanRes.json()) as PageScanStatus);
+              }
             }
           }}
           onSpreadsSplit={async (res) => {

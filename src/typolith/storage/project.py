@@ -9,6 +9,7 @@ import json
 import os
 import random
 import re
+import shutil
 import statistics
 import subprocess
 import tempfile
@@ -414,6 +415,7 @@ class TypolithProject:
         self.manifest_path = self.root / "project.typolith.json"
         self.pages_dir = self.root / "pages"
         self.enhanced_dir = self.root / ".enhanced"
+        self.geometry_backup_dir = self.root / ".geometry_originals"
         self.page_xml_dir = self.root / "page"
         self.db_path = self.root / "project.typolith.db"
         self._manifest: ProjectManifest | None = None
@@ -909,6 +911,567 @@ class TypolithProject:
         info = self.page_enhance_info(page_id)
         return {**info, **quality}
 
+    def _geometry_meta_path(self, page_id: str) -> Path:
+        return self.geometry_backup_dir / f"{page_id}.json"
+
+    def _cleanup_geometry_backup(self, page_id: str) -> None:
+        meta_path = self._geometry_meta_path(page_id)
+        targets: list[Path] = [meta_path, self.geometry_backup_dir / f"{page_id}.xml"]
+        if meta_path.is_file():
+            try:
+                meta = json.loads(meta_path.read_text(encoding="utf-8"))
+                if isinstance(meta, dict):
+                    for key in ("backup_image", "backup_xml"):
+                        val = meta.get(key)
+                        if isinstance(val, str) and val:
+                            targets.append(self.geometry_backup_dir / val)
+            except Exception:
+                pass
+        if self.geometry_backup_dir.is_dir():
+            for img_cand in self.geometry_backup_dir.glob(f"{page_id}.orig.*"):
+                targets.append(img_cand)
+        for target in targets:
+            try:
+                target.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+    def page_geometry_info(self, page_id: str) -> dict[str, Any]:
+        """Return non-destructive geometry rectification state for ``page_id``."""
+        orig_path = self.page_image_path(page_id)
+        if not orig_path.is_file():
+            raise FileNotFoundError(f"Missing page image: {orig_path}")
+        meta_path = self._geometry_meta_path(page_id)
+        empty = {
+            "page_id": page_id,
+            "rectified": False,
+            "applied_steps": [],
+            "updated_at": None,
+            "transform": None,
+            "metrics": None,
+        }
+        if not meta_path.is_file():
+            return empty
+        try:
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        except Exception:
+            return empty
+        if not isinstance(meta, dict):
+            return empty
+        backup_rel = meta.get("backup_image")
+        if not isinstance(backup_rel, str) or not backup_rel:
+            return empty
+        if not (self.geometry_backup_dir / backup_rel).is_file():
+            return empty
+        return {
+            "page_id": page_id,
+            "rectified": True,
+            "applied_steps": list(meta.get("applied_steps") or []),
+            "updated_at": meta.get("updated_at"),
+            "transform": meta.get("transform"),
+            "metrics": meta.get("metrics"),
+        }
+
+    def analyze_page_geometry(self, page_id: str) -> dict[str, Any]:
+        """Analyze geometric distortion on ``page_id`` and merge current rectification state."""
+        from typolith.engines.dewarp import analyze_page_geometry as _analyze_geom
+
+        orig_path = self.page_image_path(page_id)
+        if not orig_path.is_file():
+            raise FileNotFoundError(f"Missing page image: {orig_path}")
+        page = self.get_page(page_id)
+        with Image.open(orig_path) as im:
+            rgb = im.convert("RGB")
+            rgb.load()
+        diag = _analyze_geom(rgb, page=page)
+        info = self.page_geometry_info(page_id)
+        return {**diag, **info}
+
+    @staticmethod
+    def _save_image_atomic_same_format(out_img: Image.Image, target_path: Path) -> None:
+        ext = target_path.suffix.lower()
+        fmt = "PNG"
+        save_kw: dict[str, Any] = {}
+        if ext in {".jpg", ".jpeg"}:
+            fmt = "JPEG"
+            save_kw["quality"] = 95
+        elif ext in {".tif", ".tiff"}:
+            fmt = "TIFF"
+        elif ext == ".webp":
+            fmt = "WEBP"
+            save_kw["quality"] = 95
+        elif ext == ".bmp":
+            fmt = "BMP"
+        else:
+            save_kw["optimize"] = True
+        tmp_path = target_path.with_name(f".{target_path.name}.tmp")
+        out_img.save(tmp_path, format=fmt, **save_kw)
+        os.replace(tmp_path, target_path)
+
+    @staticmethod
+    def _capture_live_line_edits(page: Page) -> dict[str, dict[str, Any]]:
+        edits: dict[str, dict[str, Any]] = {}
+        for reg in page.regions:
+            for ln in reg.lines:
+                edits[ln.id] = {
+                    "text": ln.text,
+                    "status": ln.status,
+                    "styles": ln.styles,
+                    "hypotheses": ln.hypotheses,
+                    "lexical_edits": ln.lexical_edits,
+                    "review_spans": ln.review_spans,
+                    "conf": ln.conf,
+                    "char_positions": ln.char_positions,
+                }
+        return edits
+
+    @staticmethod
+    def _restore_live_line_edits(page: Page, edits: Mapping[str, dict[str, Any]]) -> Page:
+        if not edits:
+            return page
+        new_regions: list[TextRegion] = []
+        for reg in page.regions:
+            new_lines: list[TextLine] = []
+            for ln in reg.lines:
+                if ln.id in edits:
+                    new_lines.append(ln.model_copy(update=edits[ln.id]))
+                else:
+                    new_lines.append(ln)
+            new_regions.append(reg.model_copy(update={"lines": new_lines}))
+        return page.model_copy(update={"regions": new_regions})
+
+    def _rectify_page_geometry_unlocked(
+        self,
+        page_id: str,
+        *,
+        mode: Literal["auto", "force"] = "auto",
+        deskew: bool = True,
+        dewarp: bool = True,
+        perspective: bool = True,
+        cleanup_shadows: bool = False,
+        suppress_bleedthrough: bool = False,
+    ) -> dict[str, Any]:
+        from dataclasses import asdict
+        from typolith.engines.dewarp import dewarp_page_image, remap_page_geometry
+
+        live_page = self.get_page(page_id)
+        orig_path = self.page_image_path(page_id)
+        if not orig_path.is_file():
+            raise FileNotFoundError(f"Missing page image: {orig_path}")
+
+        prev_info = self.page_geometry_info(page_id)
+        previously_rectified = bool(prev_info.get("rectified"))
+        meta_path = self._geometry_meta_path(page_id)
+
+        source_img_path = orig_path
+        source_page = live_page
+        backup_image_name = f"{page_id}.orig{orig_path.suffix}"
+        backup_xml_name = f"{page_id}.xml"
+
+        if previously_rectified and meta_path.is_file():
+            try:
+                prev_meta = json.loads(meta_path.read_text(encoding="utf-8"))
+                b_img_rel = prev_meta.get("backup_image")
+                b_xml_rel = prev_meta.get("backup_xml")
+                if isinstance(b_img_rel, str) and (self.geometry_backup_dir / b_img_rel).is_file():
+                    backup_image_name = b_img_rel
+                    source_img_path = self.geometry_backup_dir / b_img_rel
+                if isinstance(b_xml_rel, str) and (self.geometry_backup_dir / b_xml_rel).is_file():
+                    backup_xml_name = b_xml_rel
+                    source_page = read_page_xml(
+                        self.geometry_backup_dir / b_xml_rel,
+                        page_id=page_id,
+                        index=live_page.index,
+                    )
+            except Exception:
+                source_img_path = orig_path
+                source_page = live_page
+
+        live_edits = self._capture_live_line_edits(live_page)
+
+        with Image.open(source_img_path) as im:
+            orig_rgb = im.convert("RGB")
+            orig_rgb.load()
+
+        t0 = time.perf_counter()
+        out_img, transform, metrics = dewarp_page_image(
+            orig_rgb,
+            mode=mode,
+            page=source_page,
+            deskew=deskew,
+            dewarp=dewarp,
+            perspective=perspective,
+            cleanup_shadows=cleanup_shadows,
+            suppress_bleedthrough=suppress_bleedthrough,
+        )
+        elapsed_sec = time.perf_counter() - t0
+
+        if not metrics.get("applied"):
+            if previously_rectified:
+                rev = self._revert_page_geometry_unlocked(page_id)
+                return {**rev, "applied": False, "metrics": metrics}
+            return {
+                "applied": False,
+                "metrics": metrics,
+                **self.analyze_page_geometry(page_id),
+            }
+
+        self.geometry_backup_dir.mkdir(parents=True, exist_ok=True)
+        backup_img_path = self.geometry_backup_dir / backup_image_name
+        backup_xml_path = self.geometry_backup_dir / backup_xml_name
+        if not backup_img_path.is_file():
+            shutil.copy2(orig_path, backup_img_path)
+        live_xml_path = self.page_xml_dir / f"{page_id}.xml"
+        if not backup_xml_path.is_file() and live_xml_path.is_file():
+            shutil.copy2(live_xml_path, backup_xml_path)
+
+        self._save_image_atomic_same_format(out_img, orig_path)
+
+        remapped = remap_page_geometry(source_page, transform)
+        remapped = self._restore_live_line_edits(remapped, live_edits)
+        remapped.width = out_img.width
+        remapped.height = out_img.height
+        saved = self.save_page(remapped)
+
+        self.clear_page_enhancement(page_id)
+        self._invalidate_page_thumbs(page_id)
+
+        transform_dict = (
+            transform.to_dict()
+            if hasattr(transform, "to_dict")
+            else asdict(transform)
+        )
+        meta_payload = {
+            "page_id": page_id,
+            "backup_image": backup_image_name,
+            "backup_xml": backup_xml_name if backup_xml_path.is_file() else None,
+            "applied_steps": list(metrics.get("applied_ops") or []),
+            "transform": transform_dict,
+            "metrics": metrics,
+            "updated_at": round(time.time(), 3),
+        }
+        tmp_meta = meta_path.with_name(f".{meta_path.name}.tmp")
+        tmp_meta.write_text(json.dumps(meta_payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        os.replace(tmp_meta, meta_path)
+
+        rt_info = {
+            "backend": "geometry-classical",
+            "model_id": "dewarp_v1",
+            "model_file": None,
+            "device": "cpu",
+            "providers": ["Classical"],
+        }
+        self.last_runtime_info = rt_info
+        append_processing_log(
+            self.root,
+            make_log_entry(
+                operation="enhance",
+                engine="geometry-classical",
+                elapsed_sec=elapsed_sec,
+                page_id=page_id,
+                runtime_info=rt_info,
+                details={
+                    "action": "geometry",
+                    "mode": mode,
+                    "applied_steps": list(metrics.get("applied_ops") or []),
+                },
+            ),
+        )
+
+        diag = self.analyze_page_geometry(page_id)
+        return {
+            **diag,
+            "applied": True,
+            "page": saved.model_dump(),
+            "metrics": metrics,
+            "stats": self.index.get_stats(),
+        }
+
+    @_locked
+    def rectify_page_geometry(
+        self,
+        page_id: str,
+        *,
+        mode: Literal["auto", "force"] = "auto",
+        deskew: bool = True,
+        dewarp: bool = True,
+        perspective: bool = True,
+        cleanup_shadows: bool = False,
+        suppress_bleedthrough: bool = False,
+    ) -> dict[str, Any]:
+        """Rectify geometry non-destructively, backing up the archival image and PAGE XML."""
+        return self._rectify_page_geometry_unlocked(
+            page_id,
+            mode=mode,
+            deskew=deskew,
+            dewarp=dewarp,
+            perspective=perspective,
+            cleanup_shadows=cleanup_shadows,
+            suppress_bleedthrough=suppress_bleedthrough,
+        )
+
+    def _revert_page_geometry_unlocked(self, page_id: str) -> dict[str, Any]:
+        live_page = self.get_page(page_id)
+        orig_path = self.page_image_path(page_id)
+        info = self.page_geometry_info(page_id)
+        if not info.get("rectified"):
+            return {
+                "reverted": False,
+                **self.analyze_page_geometry(page_id),
+            }
+
+        meta_path = self._geometry_meta_path(page_id)
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        backup_img_path = self.geometry_backup_dir / str(meta["backup_image"])
+        backup_xml_rel = meta.get("backup_xml")
+        backup_xml_path = (
+            self.geometry_backup_dir / str(backup_xml_rel)
+            if isinstance(backup_xml_rel, str) and backup_xml_rel
+            else None
+        )
+
+        live_edits = self._capture_live_line_edits(live_page)
+
+        t0 = time.perf_counter()
+        tmp_img = orig_path.with_name(f".{orig_path.name}.tmp")
+        shutil.copy2(backup_img_path, tmp_img)
+        os.replace(tmp_img, orig_path)
+
+        with Image.open(orig_path) as im:
+            restored_w, restored_h = im.size
+
+        if backup_xml_path is not None and backup_xml_path.is_file():
+            restored_page = read_page_xml(
+                backup_xml_path,
+                page_id=page_id,
+                index=live_page.index,
+            )
+            restored_page = self._restore_live_line_edits(restored_page, live_edits)
+        else:
+            restored_page = live_page
+
+        restored_page.width = restored_w
+        restored_page.height = restored_h
+        saved = self.save_page(restored_page)
+
+        self._cleanup_geometry_backup(page_id)
+        self.clear_page_enhancement(page_id)
+        self._invalidate_page_thumbs(page_id)
+        elapsed_sec = time.perf_counter() - t0
+
+        append_processing_log(
+            self.root,
+            make_log_entry(
+                operation="enhance",
+                engine="geometry-classical",
+                elapsed_sec=elapsed_sec,
+                page_id=page_id,
+                details={"action": "geometry_revert"},
+            ),
+        )
+
+        diag = self.analyze_page_geometry(page_id)
+        return {
+            **diag,
+            "reverted": True,
+            "page": saved.model_dump(),
+            "stats": self.index.get_stats(),
+        }
+
+    @_locked
+    def revert_page_geometry(self, page_id: str) -> dict[str, Any]:
+        """Restore archival image and coordinates from ``.geometry_originals/`` while preserving text edits."""
+        return self._revert_page_geometry_unlocked(page_id)
+
+    @_locked
+    def rectify_book_geometry(
+        self,
+        page_ids: list[str] | None = None,
+        *,
+        mode: Literal["auto", "force"] = "auto",
+        deskew: bool = True,
+        dewarp: bool = True,
+        perspective: bool = True,
+        cleanup_shadows: bool = False,
+        suppress_bleedthrough: bool = False,
+    ) -> dict[str, Any]:
+        """Batch-rectify geometry across selected or all pages, skipping clean pages in auto mode."""
+        known = set(self.manifest.pages)
+        if page_ids is not None:
+            for pid in page_ids:
+                if pid not in known:
+                    raise KeyError(f"Unknown page_id: {pid}")
+            targets = list(page_ids)
+        else:
+            targets = list(self.manifest.pages)
+
+        t0 = time.perf_counter()
+        rectified_pages: list[str] = []
+        skipped_pages: list[str] = []
+        per_page: list[dict[str, Any]] = []
+
+        for pid in targets:
+            res = self._rectify_page_geometry_unlocked(
+                pid,
+                mode=mode,
+                deskew=deskew,
+                dewarp=dewarp,
+                perspective=perspective,
+                cleanup_shadows=cleanup_shadows,
+                suppress_bleedthrough=suppress_bleedthrough,
+            )
+            was_applied = bool(res.get("applied"))
+            if was_applied:
+                rectified_pages.append(pid)
+            else:
+                skipped_pages.append(pid)
+            per_page.append(
+                {
+                    "page_id": pid,
+                    "applied": was_applied,
+                    "applied_steps": list(res.get("applied_steps") or []),
+                    "severity": res.get("severity"),
+                    "skew_deg": res.get("skew_deg"),
+                    "max_curl_px": res.get("max_curl_px"),
+                    "keystone_ratio": res.get("keystone_ratio"),
+                }
+            )
+
+        elapsed_sec = round(time.perf_counter() - t0, 3)
+        return {
+            "processed": len(targets),
+            "rectified_count": len(rectified_pages),
+            "skipped_count": len(skipped_pages),
+            "rectified_pages": rectified_pages,
+            "skipped_pages": skipped_pages,
+            "elapsed_sec": elapsed_sec,
+            "pages": per_page,
+            "stats": self.index.get_stats(),
+        }
+
+    def analyze_medieval_layout(self, page_id: str) -> dict[str, Any]:
+        """Run unified medieval layout analysis on ``page_id`` using its effective page image."""
+        from typolith.engines.medieval_layout import analyze_medieval_page
+
+        page = self.get_page(page_id)
+        img_path = self.effective_page_image_path(page_id)
+        rgb: Image.Image | None = None
+        if img_path.is_file():
+            with Image.open(img_path) as im:
+                rgb = im.convert("RGB")
+                rgb.load()
+        return analyze_medieval_page(page, image=rgb)
+
+    @_locked
+    def promote_implicit_table(self, page_id: str, line_ids: list[str]) -> dict[str, Any]:
+        """Promote a group of existing lines into a dedicated ``table`` region and reconstruct it."""
+        from typolith.proofread.tables import reconstruct_table_region
+
+        unique_ids = list(dict.fromkeys(str(lid or "").strip() for lid in line_ids if str(lid or "").strip()))
+        if len(unique_ids) < 2:
+            raise ValueError("At least 2 line_ids are required to promote a table")
+        target_set = set(unique_ids)
+
+        page = self.get_page(page_id)
+        moved_lines: list[TextLine] = []
+        kept_regions: list[TextRegion] = []
+        insert_order: int | None = None
+
+        for reg in sorted(page.regions, key=lambda r: r.reading_order):
+            remaining: list[TextLine] = []
+            for ln in reg.lines:
+                if ln.id in target_set:
+                    moved_lines.append(ln)
+                    if insert_order is None:
+                        insert_order = reg.reading_order
+                else:
+                    remaining.append(ln)
+            if remaining:
+                kept_regions.append(reg.model_copy(update={"lines": remaining}))
+            elif not reg.lines:
+                # Preserve non-line decorative regions (separator, ornament, drop-capital)
+                if reg.region_type in {"separator", "ornament", "drop-capital"}:
+                    kept_regions.append(reg)
+
+        if len(moved_lines) < 2:
+            raise ValueError(f"Only {len(moved_lines)} matching lines found on page {page_id}; need at least 2")
+
+        def _line_sort_key(ln: TextLine) -> tuple[int, int]:
+            pts = ln.polygon or ln.baseline
+            if not pts:
+                return (0, 0)
+            return (min(p[1] for p in pts), min(p[0] for p in pts))
+
+        moved_lines.sort(key=_line_sort_key)
+        all_pts = [pt for ln in moved_lines for pt in (ln.polygon or ln.baseline or [])]
+        if all_pts:
+            xs = [p[0] for p in all_pts]
+            ys = [p[1] for p in all_pts]
+            poly = [(min(xs), min(ys)), (max(xs), min(ys)), (max(xs), max(ys)), (min(xs), max(ys))]
+        else:
+            poly = []
+
+        existing_reg_ids = {r.id for r in kept_regions}
+        tbl_idx = 1
+        new_reg_id = f"{page_id}_tbl_{tbl_idx}"
+        while new_reg_id in existing_reg_ids:
+            tbl_idx += 1
+            new_reg_id = f"{page_id}_tbl_{tbl_idx}"
+
+        new_region = TextRegion(
+            id=new_reg_id,
+            reading_order=insert_order if insert_order is not None else len(kept_regions),
+            region_type="table",
+            polygon=poly,
+            lines=moved_lines,
+        )
+
+        # Insert before or at insert_order, then normalize reading_order sequentially
+        combined: list[TextRegion] = []
+        inserted = False
+        for reg in kept_regions:
+            if not inserted and reg.reading_order >= new_region.reading_order:
+                combined.append(new_region)
+                inserted = True
+            combined.append(reg)
+        if not inserted:
+            combined.append(new_region)
+
+        normalized_regions: list[TextRegion] = []
+        global_line_order = 0
+        final_table_region: TextRegion | None = None
+        for r_idx, reg in enumerate(combined):
+            norm_lines: list[TextLine] = []
+            for ln in reg.lines:
+                norm_lines.append(ln.model_copy(update={"reading_order": global_line_order}))
+                global_line_order += 1
+            norm_reg = reg.model_copy(update={"reading_order": r_idx, "lines": norm_lines})
+            normalized_regions.append(norm_reg)
+            if norm_reg.id == new_reg_id:
+                final_table_region = norm_reg
+
+        page.regions = normalized_regions
+        saved = self.save_page(page)
+
+        img_path = self.effective_page_image_path(page_id)
+        rgb: Image.Image | None = None
+        if img_path.is_file():
+            with Image.open(img_path) as im:
+                rgb = im.convert("RGB")
+                rgb.load()
+
+        reconstructed = reconstruct_table_region(
+            final_table_region or new_region,
+            page_id=page_id,
+            image=rgb,
+        )
+        return {
+            "page": saved.model_dump(),
+            "region_id": new_reg_id,
+            "table": reconstructed,
+            "stats": self.index.get_stats(),
+        }
+
     @_locked
     def split_spreads(
         self,
@@ -1219,6 +1782,7 @@ class TypolithProject:
                     enh_target.unlink(missing_ok=True)
                 except OSError:
                     pass
+            self._cleanup_geometry_backup(pid)
             self._invalidate_page_thumbs(pid)
 
         self.reindex()

@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Literal
 
 import httpx
+from PIL import Image
 from fastapi import Body, FastAPI, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
@@ -305,6 +306,29 @@ class RecommendPackRequest(BaseModel):
 class EnhancePageRequest(BaseModel):
     mode: Literal["auto", "light", "deep", "off"]
     power_mode: Literal["quiet", "normal", "max"] = "normal"
+
+
+class RectifyGeometryRequest(BaseModel):
+    mode: Literal["auto", "force"] = "auto"
+    deskew: bool = True
+    dewarp: bool = True
+    perspective: bool = True
+    cleanup_shadows: bool = False
+    suppress_bleedthrough: bool = False
+
+
+class RectifyBookGeometryRequest(BaseModel):
+    page_ids: list[str] | None = None
+    mode: Literal["auto", "force"] = "auto"
+    deskew: bool = True
+    dewarp: bool = True
+    perspective: bool = True
+    cleanup_shadows: bool = False
+    suppress_bleedthrough: bool = False
+
+
+class PromoteTableRequest(BaseModel):
+    line_ids: list[str] = Field(min_length=2)
 
 
 class VerifyRequest(BaseModel):
@@ -2130,7 +2154,33 @@ def create_app(
             page = proj.get_page(page_id)
         except (KeyError, FileNotFoundError) as exc:
             raise HTTPException(status_code=404, detail=_exc_message(exc)) from exc
-        return extract_page_tables(page)
+        rgb: Image.Image | None = None
+        img_path = proj.effective_page_image_path(page_id)
+        if img_path.is_file():
+            with Image.open(img_path) as im:
+                rgb = im.convert("RGB")
+                rgb.load()
+        return extract_page_tables(page, image=rgb)
+
+    @app.get("/api/pages/{page_id}/medieval-layout")
+    def page_medieval_layout_endpoint(page_id: str) -> dict:
+        proj = _project()
+        try:
+            return proj.analyze_medieval_layout(page_id)
+        except (KeyError, FileNotFoundError) as exc:
+            raise HTTPException(status_code=404, detail=_exc_message(exc)) from exc
+        except (ValueError, RuntimeError) as exc:
+            raise HTTPException(status_code=400, detail=_exc_message(exc)) from exc
+
+    @app.post("/api/pages/{page_id}/tables/promote")
+    def promote_table_endpoint(page_id: str, body: PromoteTableRequest) -> dict:
+        proj = _project()
+        try:
+            return proj.promote_implicit_table(page_id, body.line_ids)
+        except (KeyError, FileNotFoundError) as exc:
+            raise HTTPException(status_code=404, detail=_exc_message(exc)) from exc
+        except (ValueError, RuntimeError) as exc:
+            raise HTTPException(status_code=400, detail=_exc_message(exc)) from exc
 
     @app.get("/api/project/tables")
     def project_tables_endpoint() -> dict:
@@ -2464,6 +2514,60 @@ def create_app(
                 if proj.last_runtime_info is not None:
                     res["runtime"] = proj.last_runtime_info
                 return res
+        except (KeyError, FileNotFoundError) as exc:
+            raise HTTPException(status_code=404, detail=_exc_message(exc)) from exc
+        except (ValueError, RuntimeError) as exc:
+            raise HTTPException(status_code=400, detail=_exc_message(exc)) from exc
+
+    @app.get("/api/pages/{page_id}/geometry")
+    def get_page_geometry_endpoint(page_id: str) -> dict:
+        proj = _project()
+        try:
+            return proj.analyze_page_geometry(page_id)
+        except (KeyError, FileNotFoundError) as exc:
+            raise HTTPException(status_code=404, detail=_exc_message(exc)) from exc
+
+    @app.post("/api/pages/{page_id}/geometry/apply")
+    def apply_page_geometry_endpoint(page_id: str, body: RectifyGeometryRequest) -> dict:
+        proj = _project()
+        try:
+            return proj.rectify_page_geometry(
+                page_id,
+                mode=body.mode,
+                deskew=body.deskew,
+                dewarp=body.dewarp,
+                perspective=body.perspective,
+                cleanup_shadows=body.cleanup_shadows,
+                suppress_bleedthrough=body.suppress_bleedthrough,
+            )
+        except (KeyError, FileNotFoundError) as exc:
+            raise HTTPException(status_code=404, detail=_exc_message(exc)) from exc
+        except (ValueError, RuntimeError) as exc:
+            raise HTTPException(status_code=400, detail=_exc_message(exc)) from exc
+
+    @app.post("/api/pages/{page_id}/geometry/revert")
+    def revert_page_geometry_endpoint(page_id: str) -> dict:
+        proj = _project()
+        try:
+            return proj.revert_page_geometry(page_id)
+        except (KeyError, FileNotFoundError) as exc:
+            raise HTTPException(status_code=404, detail=_exc_message(exc)) from exc
+        except (ValueError, RuntimeError) as exc:
+            raise HTTPException(status_code=400, detail=_exc_message(exc)) from exc
+
+    @app.post("/api/project/geometry/apply-all")
+    def apply_book_geometry_endpoint(body: RectifyBookGeometryRequest) -> dict:
+        proj = _project()
+        try:
+            return proj.rectify_book_geometry(
+                page_ids=body.page_ids,
+                mode=body.mode,
+                deskew=body.deskew,
+                dewarp=body.dewarp,
+                perspective=body.perspective,
+                cleanup_shadows=body.cleanup_shadows,
+                suppress_bleedthrough=body.suppress_bleedthrough,
+            )
         except (KeyError, FileNotFoundError) as exc:
             raise HTTPException(status_code=404, detail=_exc_message(exc)) from exc
         except (ValueError, RuntimeError) as exc:

@@ -775,10 +775,10 @@ def estimate_baseline_curl_field(
                 if corr > best_corr:
                     best_corr = corr
                     best_lag = lag
-            if best_corr >= 0.42:
+            if best_corr >= 0.50:
                 # Positive lag means strip[s+1] pattern sits `best_lag` px lower than strip[s].
-                # Clamp tiny single-step noise
-                step_dy = float(best_lag) if abs(best_lag) <= max(4, max_lag // 2) else 0.0
+                # Clamp step noise so sparse bands cannot random-walk across rows.
+                step_dy = float(best_lag) if abs(best_lag) <= 3 else 0.0
                 cum_y.append(cum_y[-1] + step_dy)
                 cum_conf.append(best_corr)
                 band_steps += 1
@@ -794,8 +794,15 @@ def estimate_baseline_curl_field(
         valid_mask = arr_c > 0.1
         if int(np.sum(valid_mask)) < 4:
             continue
+        # Remove linear endpoint trend across valid strips so flat tilted pages do not look curved
+        xs_valid = np.asarray(strip_xs, dtype=np.float64)[valid_mask]
+        ys_valid = arr_y[valid_mask]
+        if xs_valid.size >= 2 and (xs_valid[-1] - xs_valid[0]) > 1.0:
+            x_n = (xs_valid - xs_valid[0]) / (xs_valid[-1] - xs_valid[0])
+            slope_b = float(ys_valid[-1] - ys_valid[0])
+            xs_all_n = (np.asarray(strip_xs, dtype=np.float64) - xs_valid[0]) / (xs_valid[-1] - xs_valid[0])
+            arr_y = arr_y - slope_b * xs_all_n
         band_mean = float(np.mean(arr_y[valid_mask]))
-        # Subtract band linear endpoint slope only if tiny? Wait: let's keep curve centered around 0
         v_val = (0.5 * float(by0 + by1) - cy_s) / hy_s
         for x_s, y_rel, c_val in zip(strip_xs, (arr_y - band_mean).tolist(), arr_c.tolist()):
             if c_val <= 0.1:
@@ -902,7 +909,8 @@ def analyze_page_geometry(
 
     needs_perspective = bool(quad.get("detected") and keystone >= 0.045)
     needs_deskew = bool(abs(skew_deg) >= 0.45 and skew_conf >= 0.30)
-    needs_dewarp = bool(max_curl >= max(3.5, 0.0022 * float(h)))
+    curl_gate = max(3.5, 0.0022 * float(h)) if curl.get("source") == "baselines" else max(7.5, 0.0045 * float(h))
+    needs_dewarp = bool(max_curl >= curl_gate)
     needs_cleanup = bool(shadow_drop >= 24.0 or bleed_fraction >= 0.075)
 
     actions: list[str] = []
@@ -1046,14 +1054,21 @@ def dewarp_page_image(
             curl_info = {
                 "max_curl_px": diag_before["max_curl_px"],
                 "poly_coeffs": diag_before["poly_coeffs"],
+                "source": diag_before.get("curl_source", "strips"),
             }
     else:
         curl_info = {
             "max_curl_px": diag_before["max_curl_px"],
             "poly_coeffs": diag_before["poly_coeffs"],
+            "source": diag_before.get("curl_source", "strips"),
         }
 
-    curl_thresh = max(3.5, 0.0022 * float(persp_h)) if mode == "auto" else 1.2
+    is_baseline_curl = curl_info.get("source") == "baselines"
+    curl_thresh = (
+        (max(3.5, 0.0022 * float(persp_h)) if is_baseline_curl else max(7.5, 0.0045 * float(persp_h)))
+        if mode == "auto"
+        else 1.2
+    )
     applied_coeffs = [0.0] * 6
     if dewarp and float(curl_info["max_curl_px"]) >= curl_thresh:
         applied_coeffs = _clamp_warp_coeffs(curl_info["poly_coeffs"], persp_h)
