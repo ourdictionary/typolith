@@ -3,6 +3,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ActivityBar, type ActivityState } from "./components/ActivityBar";
 import { AccuracyModal } from "./components/AccuracyModal";
 import { BatchModal } from "./components/BatchModal";
+import { BookIntelligenceModal } from "./components/BookIntelligenceModal";
 import { GlobalTooltip } from "./components/GlobalTooltip";
 import { LineStripEditor, type UnsavedDraftSnapshot } from "./components/LineStripEditor";
 import {
@@ -86,7 +87,7 @@ function isEditableFocus(target: EventTarget | null): boolean {
   return target.isContentEditable;
 }
 
-type ModalKind = "import" | "batch" | "export" | "vlm" | "train" | "replace" | "qa" | "clusters" | "quick-review" | "structure" | "settings" | "shortcuts" | "models" | "accuracy" | "log" | null;
+type ModalKind = "import" | "batch" | "export" | "vlm" | "train" | "replace" | "qa" | "clusters" | "quick-review" | "structure" | "intelligence" | "settings" | "shortcuts" | "models" | "accuracy" | "log" | null;
 
 export default function App() {
   const [theme, setTheme] = useState<ThemeMode>(() => {
@@ -2657,6 +2658,7 @@ export default function App() {
             onOpenClusters={() => setActiveModal("clusters")}
             onOpenQuickReview={() => setActiveModal("quick-review")}
             onOpenStructure={() => setActiveModal("structure")}
+            onOpenIntelligence={() => setActiveModal("intelligence")}
             onJumpFlagged={() => void handleNextFlagged()}
             searchInputRef={searchInputRef}
           />
@@ -3007,6 +3009,31 @@ export default function App() {
               ).then((r) => r.json())) as Page;
               setActivePage(refreshed);
             }
+          }}
+          onOpenBookIntelligence={() => setActiveModal("intelligence")}
+          onClose={() => setActiveModal(null)}
+        />
+      )}
+
+      {activeModal === "intelligence" && (
+        <BookIntelligenceModal
+          t={t}
+          lang={lang}
+          activePageId={activePageId}
+          onJumpLine={(pid, lid) => {
+            setActivePageId(pid);
+            setSelectedLineId(lid);
+            setWorkspaceMode("studio");
+          }}
+          onAfterMutate={async (msg) => {
+            await loadOverview();
+            if (activePageId) {
+              const refreshed = (await fetch(
+                apiUrl(`/api/pages/${encodeURIComponent(activePageId)}`)
+              ).then((r) => r.json())) as Page;
+              setActivePage(refreshed);
+            }
+            showNotice(msg);
           }}
           onClose={() => setActiveModal(null)}
         />

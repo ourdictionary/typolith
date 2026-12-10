@@ -11,6 +11,7 @@ import {
   ReplaceAll,
   Search,
   ShieldCheck,
+  Sparkles,
   SpellCheck2,
   Trash2,
   Wand2,
@@ -74,6 +75,7 @@ interface PageSidebarProps {
   onOpenClusters: () => void;
   onOpenQuickReview: () => void;
   onOpenStructure: () => void;
+  onOpenIntelligence: () => void;
   onJumpFlagged?: () => void;
   searchInputRef: React.RefObject<HTMLInputElement | null>;
 }
@@ -105,6 +107,7 @@ export function PageSidebar({
   onOpenClusters,
   onOpenQuickReview,
   onOpenStructure,
+  onOpenIntelligence,
   onJumpFlagged,
   searchInputRef,
 }: PageSidebarProps) {
@@ -539,6 +542,15 @@ export function PageSidebar({
               >
                 <BookA size={14} />
                 <span>{t.sidebarToolStructure}</span>
+              </button>
+              <button
+                type="button"
+                className="sidebar-tool-btn"
+                onClick={onOpenIntelligence}
+                data-tooltip={t.intelligenceBtnTitle}
+              >
+                <Sparkles size={14} />
+                <span>{t.sidebarToolIntelligence}</span>
               </button>
             </div>
           </div>

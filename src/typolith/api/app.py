@@ -77,6 +77,11 @@ from typolith.proofread import (
     train_book_char_lm,
     train_book_optical_adapter,
 )
+from typolith.proofread.canonical_check import (
+    apply_canonical_ocr_fixes,
+    check_book_against_canonical,
+    export_canonical_apparatus,
+)
 from typolith.proofread.collab import merge_quire_into_project, split_project_into_quires
 from typolith.proofread.clusters import apply_disputed_card_fix, build_disputed_proofread_cards
 from typolith.proofread.domain_profile import lint_project_orthography, load_domain_profile
@@ -86,6 +91,13 @@ from typolith.proofread.factory import (
     render_quality_audit_html,
 )
 from typolith.proofread.flywheel import export_hard_corrections_dataset
+from typolith.proofread.live_book import (
+    apply_live_book_recalc,
+    find_book_anomalies,
+    get_live_intelligence_status,
+    preview_live_book_recalc,
+    rollback_live_book_recalc,
+)
 from typolith.storage.packs import (
     PackError,
     export_installed_model_as_pack,
@@ -432,6 +444,39 @@ class QuickReviewResolveRequest(BaseModel):
     targets: list[WordClusterTarget] | None = None
     apply_book_wide: bool = False
     mark_verified: bool = False
+
+
+class LiveRecalcPreviewRequest(BaseModel):
+    min_confidence: float = Field(default=0.72, ge=0.0, le=1.0)
+    max_proposals: int = Field(default=400, ge=1, le=2000)
+    include_tiers: list[Literal["user_word_rule", "lattice_rescore", "font_confusion_lexicon"]] | None = None
+
+
+class LiveRecalcApplyRequest(BaseModel):
+    proposal_ids: list[str] | None = None
+    min_confidence: float = Field(default=0.72, ge=0.0, le=1.0)
+    normalize_utn41: bool = True
+
+
+class CanonicalCheckRequest(BaseModel):
+    canonical_text: str = Field(min_length=1)
+    page_ids: list[str] | None = None
+    include_non_body: bool = False
+    export_format: Literal["markdown", "tsv", "json"] | None = None
+
+
+class CanonicalFixItem(BaseModel):
+    page_id: str
+    line_id: str
+    start: int = Field(ge=0)
+    end: int = Field(ge=0)
+    expected_original: str
+    replacement: str
+
+
+class CanonicalApplyRequest(BaseModel):
+    fixes: list[CanonicalFixItem] = Field(min_length=1)
+    normalize_utn41: bool = True
 
 
 class DetectStylesRequest(BaseModel):
@@ -1625,6 +1670,87 @@ def create_app(
                 ),
                 apply_book_wide=body.apply_book_wide,
                 mark_verified=body.mark_verified,
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=_exc_message(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=_exc_message(exc)) from exc
+
+    @app.get("/api/project/live-intelligence/status")
+    def live_intelligence_status_endpoint(
+        min_confidence: float = Query(default=0.72, ge=0.0, le=1.0),
+    ) -> dict:
+        proj = _project()
+        return get_live_intelligence_status(proj, min_confidence=min_confidence)
+
+    @app.post("/api/project/live-intelligence/preview")
+    def live_intelligence_preview_endpoint(body: LiveRecalcPreviewRequest | None = None) -> dict:
+        proj = _project()
+        req = body or LiveRecalcPreviewRequest()
+        return preview_live_book_recalc(
+            proj,
+            min_confidence=req.min_confidence,
+            max_proposals=req.max_proposals,
+            include_tiers=req.include_tiers,
+        )
+
+    @app.post("/api/project/live-intelligence/apply")
+    def live_intelligence_apply_endpoint(body: LiveRecalcApplyRequest | None = None) -> dict:
+        proj = _project()
+        req = body or LiveRecalcApplyRequest()
+        try:
+            return apply_live_book_recalc(
+                proj,
+                proposal_ids=req.proposal_ids,
+                min_confidence=req.min_confidence,
+                normalize_utn41_flag=req.normalize_utn41,
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=_exc_message(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=_exc_message(exc)) from exc
+
+    @app.post("/api/project/live-intelligence/rollback")
+    def live_intelligence_rollback_endpoint() -> dict:
+        proj = _project()
+        try:
+            return rollback_live_book_recalc(proj)
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=_exc_message(exc)) from exc
+
+    @app.get("/api/project/live-intelligence/anomalies")
+    def live_intelligence_anomalies_endpoint(
+        limit: int = Query(default=100, ge=1, le=500),
+    ) -> dict:
+        proj = _project()
+        return find_book_anomalies(proj, limit=limit)
+
+    @app.post("/api/project/canonical-check")
+    def canonical_check_endpoint(body: CanonicalCheckRequest) -> dict:
+        proj = _project()
+        try:
+            result = check_book_against_canonical(
+                proj,
+                canonical_text=body.canonical_text,
+                page_ids=body.page_ids,
+                include_non_body=body.include_non_body,
+            )
+            if body.export_format is not None:
+                result["exported"] = export_canonical_apparatus(result, fmt=body.export_format)
+            return result
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=_exc_message(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=_exc_message(exc)) from exc
+
+    @app.post("/api/project/canonical-check/apply")
+    def canonical_check_apply_endpoint(body: CanonicalApplyRequest) -> dict:
+        proj = _project()
+        try:
+            return apply_canonical_ocr_fixes(
+                proj,
+                fixes=[f.model_dump() for f in body.fixes],
+                normalize_utn41_flag=body.normalize_utn41,
             )
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=_exc_message(exc)) from exc

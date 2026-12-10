@@ -1446,3 +1446,175 @@ export interface CollationResponse {
   fill_suggestions: CollationFillSuggestion[];
   segments: CollationSegment[];
 }
+
+export type LiveRecalcTier = "user_word_rule" | "lattice_rescore" | "font_confusion_lexicon";
+
+export interface LiveWordRule {
+  src: string;
+  dst: string;
+  count: number;
+  confidence: number;
+  source?: string;
+}
+
+export interface LiveCharConfusion {
+  src: string;
+  dst: string;
+  count: number;
+  weight?: number;
+}
+
+export interface LiveRecalcProposal {
+  proposal_id: string;
+  page_id: string;
+  page_index: number;
+  line_id: string;
+  start: number;
+  end: number;
+  original: string;
+  replacement: string;
+  line_before: string;
+  line_after: string;
+  tier: LiveRecalcTier;
+  reason_code: string;
+  reason_detail: string;
+  confidence: number;
+  score_gain: number;
+  in_review_span: boolean;
+  line_status: LineStatus;
+  crop_box: number[] | null;
+  word_crop_url: string;
+  line_crop_url: string;
+}
+
+export interface LiveRecalcSummary {
+  verified_lines: number;
+  edited_lines: number;
+  word_rules_count: number;
+  char_confusions_count: number;
+  pass1_cache_lines: number;
+  proposals_count: number;
+  affected_pages: number;
+  affected_lines: number;
+  undo_available: boolean;
+  by_tier: Record<LiveRecalcTier, number>;
+}
+
+export interface LiveIntelligenceStatus extends LiveRecalcSummary {
+  elapsed_ms: number;
+  top_word_rules: LiveWordRule[];
+  top_char_confusions: LiveCharConfusion[];
+}
+
+export interface LiveRecalcPreviewResponse {
+  elapsed_ms: number;
+  summary: LiveRecalcSummary;
+  word_rules: LiveWordRule[];
+  char_confusions: LiveCharConfusion[];
+  truncated_proposals: number;
+  proposals: LiveRecalcProposal[];
+}
+
+export interface LiveRecalcApplyResponse {
+  elapsed_ms: number;
+  applied_proposals: number;
+  pages_changed: number;
+  lines_changed: number;
+  skipped_verified: number;
+  undo_available: boolean;
+  stats: ProjectStats;
+}
+
+export interface LiveRecalcRollbackResponse {
+  pages_restored: number;
+  lines_restored: number;
+  undo_available: boolean;
+  stats: ProjectStats;
+}
+
+export interface BookAnomalyOccurrence {
+  page_id: string;
+  page_index: number;
+  line_id: string;
+  start: number;
+  end: number;
+  line_text: string;
+  line_status: LineStatus;
+  line_conf: number | null;
+  crop_box: number[] | null;
+  word_crop_url: string;
+}
+
+export interface BookAnomalyItem {
+  word: string;
+  skeleton: string;
+  count: number;
+  pages_count: number;
+  reasons: string[];
+  suggested_fix: string | null;
+  suggested_count: number | null;
+  suggestion_confidence: number | null;
+  priority_score: number;
+  matched_font_confusion: string | null;
+  confirmed_fix_in_book: number;
+  occurrences: BookAnomalyOccurrence[];
+}
+
+export interface BookAnomaliesResponse {
+  elapsed_ms: number;
+  total_tokens: number;
+  total_matched: number;
+  anomalies: BookAnomalyItem[];
+}
+
+export type CanonicalDiffCategory = "ocr_typo" | "ortho_variant" | "textual_variant";
+
+export interface CanonicalDiffItem {
+  item_id: string;
+  category: CanonicalDiffCategory;
+  op: string;
+  page_id: string;
+  page_index: number;
+  line_id: string;
+  start: number;
+  end: number;
+  book_word: string;
+  canonical_word: string;
+  line_text: string;
+  line_status: LineStatus;
+  line_conf: number | null;
+  in_ocr_candidates: boolean;
+  ocr_candidates: string[];
+  ocr_distance: number | null;
+  confidence: number;
+  reason: string;
+  can_apply: boolean;
+  is_hyphenated: boolean;
+  canon_index: number;
+  word_crop_url: string;
+  line_crop_url: string;
+}
+
+export interface CanonicalCheckResponse {
+  elapsed_ms: number;
+  book_tokens: number;
+  canonical_tokens: number;
+  window_start: number;
+  window_end: number;
+  matched_tokens: number;
+  exact_matches: number;
+  alignment_coverage_pct: number;
+  counts: Record<CanonicalDiffCategory, number>;
+  items: CanonicalDiffItem[];
+  exported?: string;
+}
+
+export interface CanonicalApplyResponse {
+  applied_fixes: number;
+  pages_changed: number;
+  lines_changed: number;
+  skipped_verified: number;
+  skipped_stale: number;
+  undo_available: boolean;
+  stats: ProjectStats;
+}

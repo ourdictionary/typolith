@@ -23,6 +23,7 @@ from typolith.proofread.clusters import (
 from typolith.proofread.live_book import (
     _collect_line_ocr_candidates,
     _line_has_overlapping_review_span,
+    _undo_path,
     load_pass1_cache,
     snapshot_line_for_undo,
     write_live_undo_snapshot,
@@ -473,7 +474,7 @@ def apply_canonical_ocr_fixes(
             "lines_changed": 0,
             "skipped_verified": 0,
             "skipped_stale": 0,
-            "undo_available": True,
+            "undo_available": _undo_path(project).is_file(),
             "stats": project.index.get_stats(),
         }
 
@@ -587,7 +588,7 @@ def apply_canonical_ocr_fixes(
         "lines_changed": lines_changed,
         "skipped_verified": skipped_verified,
         "skipped_stale": skipped_stale,
-        "undo_available": bool(undo_entries),
+        "undo_available": _undo_path(project).is_file(),
         "stats": project.index.get_stats(),
     }
 
