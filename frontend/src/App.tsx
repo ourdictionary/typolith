@@ -303,7 +303,12 @@ export default function App() {
 
   const [lineListWidth, setLineListWidth] = useState(288);
   const [isResizingLineList, setIsResizingLineList] = useState(false);
-  const [stripHeight, setStripHeight] = useState(158);
+  const [isResizingStrip, setIsResizingStrip] = useState(false);
+  const [stripHeight, setStripHeight] = useState<number>(() => {
+    const saved = Number(localStorage.getItem("typolith_strip_height"));
+    if (Number.isFinite(saved) && saved >= 128 && saved <= 520) return Math.round(saved);
+    return 196;
+  });
 
   const [query, setQuery] = useState("");
   const [searchMode, setSearchMode] = useState<SearchMode>("both");
@@ -323,6 +328,7 @@ export default function App() {
   }, [activePageId, selectedLineId]);
 
   const [notice, setNotice] = useState<string | null>(null);
+  const [noticeAction, setNoticeAction] = useState<{ label: string; onClick: () => void } | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   const [activeModal, setActiveModal] = useState<ModalKind>(null);
@@ -335,12 +341,17 @@ export default function App() {
 
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const noticeTimerRef = useRef<number | null>(null);
+  const undoActionRef = useRef<() => void>(() => {});
 
-  const showNotice = useCallback((msg: string) => {
+  const showNotice = useCallback((msg: string, action?: { label: string; onClick: () => void }) => {
     setError(null);
     setNotice(msg);
+    setNoticeAction(action ?? null);
     if (noticeTimerRef.current) window.clearTimeout(noticeTimerRef.current);
-    noticeTimerRef.current = window.setTimeout(() => setNotice(null), 4200);
+    noticeTimerRef.current = window.setTimeout(() => {
+      setNotice(null);
+      setNoticeAction(null);
+    }, action ? 6500 : 4200);
   }, []);
 
   const loadOverview = useCallback(async () => {
@@ -773,6 +784,7 @@ export default function App() {
         setActivePage(data.page);
         setActivePageId(command.pageId);
         if (command.focusLineId) setSelectedLineId(command.focusLineId);
+        setImageVersion((v) => v + 1);
         await loadOverview();
         showNotice(`↩ ${command.label}`);
       }
@@ -828,6 +840,7 @@ export default function App() {
         setActivePage(data.page);
         setActivePageId(command.pageId);
         if (command.focusLineId) setSelectedLineId(command.focusLineId);
+        setImageVersion((v) => v + 1);
         await loadOverview();
         showNotice(`↪ ${command.label}`);
       }
@@ -841,6 +854,10 @@ export default function App() {
     loadOverview,
     showNotice,
   ]);
+
+  useEffect(() => {
+    undoActionRef.current = () => void handleUndo();
+  }, [handleUndo]);
 
   const handleToggleSelectPage = useCallback(
     (pageId: string, shiftKey: boolean, visibleOrder: string[]) => {
@@ -1940,6 +1957,7 @@ export default function App() {
         }
         const data = (await res.json()) as { page: Page };
         setActivePage(data.page);
+        setImageVersion((v) => v + 1);
         pushPageUndo(lineId, beforePage, data.page, lineId);
       } catch (err) {
         setError(formatUserError(err, lang, "geometry"));
@@ -1992,13 +2010,18 @@ export default function App() {
         setActivePage(data.page);
         const allLines = data.page.regions.flatMap((r) => r.lines);
         setSelectedLineId(allLines[0]?.id ?? null);
+        setImageVersion((v) => v + 1);
         pushPageUndo(`− ${lineId}`, beforePage, data.page, lineId);
         await loadOverview();
+        showNotice(t.lineDeletedNotice, {
+          label: t.undoActionBtn,
+          onClick: () => undoActionRef.current(),
+        });
       } catch (err) {
         setError(formatUserError(err, lang, "deleteLine"));
       }
     },
-    [activePageId, activePage, pushPageUndo, loadOverview, lang]
+    [activePageId, activePage, pushPageUndo, loadOverview, showNotice, t.lineDeletedNotice, t.undoActionBtn, lang]
   );
 
   const handleSplitLine = useCallback(
@@ -2022,13 +2045,18 @@ export default function App() {
         const data = (await res.json()) as { page: Page; second_line: TextLine };
         setActivePage(data.page);
         setSelectedLineId(data.second_line.id);
+        setImageVersion((v) => v + 1);
         pushPageUndo(`split ${lineId}`, beforePage, data.page, lineId);
         await loadOverview();
+        showNotice(t.lineSplitNotice, {
+          label: t.undoActionBtn,
+          onClick: () => undoActionRef.current(),
+        });
       } catch (err) {
         setError(formatUserError(err, lang, "splitLine"));
       }
     },
-    [activePageId, activePage, pushPageUndo, loadOverview, lang]
+    [activePageId, activePage, pushPageUndo, loadOverview, showNotice, t.lineSplitNotice, t.undoActionBtn, lang]
   );
 
   const handleMergeLine = useCallback(
@@ -2052,13 +2080,18 @@ export default function App() {
         const data = (await res.json()) as { page: Page; line: TextLine };
         setActivePage(data.page);
         setSelectedLineId(data.line.id);
+        setImageVersion((v) => v + 1);
         pushPageUndo(`merge ${lineId}`, beforePage, data.page, data.line.id);
         await loadOverview();
+        showNotice(t.linesMergedNotice, {
+          label: t.undoActionBtn,
+          onClick: () => undoActionRef.current(),
+        });
       } catch (err) {
         setError(formatUserError(err, lang, "mergeLine"));
       }
     },
-    [activePageId, activePage, pushPageUndo, loadOverview, lang]
+    [activePageId, activePage, pushPageUndo, loadOverview, showNotice, t.linesMergedNotice, t.undoActionBtn, lang]
   );
 
   const handleUpdateRegionType = useCallback(
@@ -2243,6 +2276,24 @@ export default function App() {
   // Global keyboard shortcuts
   useEffect(() => {
     const onKeyDown = (evt: KeyboardEvent) => {
+      if (evt.key === "Escape" && !evt.ctrlKey && !evt.metaKey && !evt.altKey) {
+        if (dragActive) {
+          evt.preventDefault();
+          setDragActive(false);
+          return;
+        }
+        if (
+          !activeModal &&
+          !pendingDeletePageIds?.length &&
+          canvasTool !== "select" &&
+          !document.querySelector(".csel-menu") &&
+          !isEditableFocus(document.activeElement)
+        ) {
+          evt.preventDefault();
+          setCanvasTool("select");
+          return;
+        }
+      }
       if ((evt.metaKey || evt.ctrlKey) && (evt.key.toLowerCase() === "k" || evt.code === "KeyK")) {
         evt.preventDefault();
         setSidebarCollapsed(false);
@@ -2366,6 +2417,8 @@ export default function App() {
     pageLines,
     activeModal,
     pendingDeletePageIds,
+    canvasTool,
+    dragActive,
   ]);
 
   // Global drag-and-drop import
@@ -2395,15 +2448,21 @@ export default function App() {
         void handleUploadFiles(e.dataTransfer.files, 300, false);
       }
     };
+    const onWindowBlur = () => {
+      depth = 0;
+      setDragActive(false);
+    };
     window.addEventListener("dragenter", onDragEnter);
     window.addEventListener("dragover", onDragOver);
     window.addEventListener("dragleave", onDragLeave);
     window.addEventListener("drop", onDrop);
+    window.addEventListener("blur", onWindowBlur);
     return () => {
       window.removeEventListener("dragenter", onDragEnter);
       window.removeEventListener("dragover", onDragOver);
       window.removeEventListener("dragleave", onDragLeave);
       window.removeEventListener("drop", onDrop);
+      window.removeEventListener("blur", onWindowBlur);
     };
   }, [handleUploadFiles]);
 
@@ -2413,12 +2472,16 @@ export default function App() {
     const startX = evt.clientX;
     const startW = lineListWidth;
     setIsResizingLineList(true);
+    document.body.style.cursor = "col-resize";
+    document.body.style.userSelect = "none";
     const onMove = (e: MouseEvent) => {
       const next = Math.max(220, Math.min(560, startW - (e.clientX - startX)));
       setLineListWidth(next);
     };
     const onUp = () => {
       setIsResizingLineList(false);
+      document.body.style.cursor = "";
+      document.body.style.userSelect = "";
       window.removeEventListener("mousemove", onMove);
       window.removeEventListener("mouseup", onUp);
     };
@@ -2429,12 +2492,25 @@ export default function App() {
   function startVerticalResize(evt: React.MouseEvent) {
     evt.preventDefault();
     const startY = evt.clientY;
-    const startH = stripHeight;
+    const targetStrip = evt.currentTarget.nextElementSibling as HTMLElement | null;
+    const measuredH = targetStrip?.getBoundingClientRect().height;
+    const startH =
+      measuredH && Number.isFinite(measuredH) && measuredH > 0 ? Math.round(measuredH) : stripHeight;
+    const maxH = Math.min(540, Math.max(260, Math.floor(window.innerHeight * 0.62)));
+    let latestH = startH;
+    setIsResizingStrip(true);
+    document.body.style.cursor = "row-resize";
+    document.body.style.userSelect = "none";
     const onMove = (e: MouseEvent) => {
-      const next = Math.max(124, Math.min(460, startH - (e.clientY - startY)));
+      const next = Math.max(128, Math.min(maxH, startH - (e.clientY - startY)));
+      latestH = next;
       setStripHeight(next);
     };
     const onUp = () => {
+      setIsResizingStrip(false);
+      document.body.style.cursor = "";
+      document.body.style.userSelect = "";
+      localStorage.setItem("typolith_strip_height", String(Math.round(latestH)));
       window.removeEventListener("mousemove", onMove);
       window.removeEventListener("mouseup", onUp);
     };
@@ -2675,7 +2751,10 @@ export default function App() {
             )}
           </div>
 
-          <div className="resizer-h" onMouseDown={startVerticalResize} />
+          <div
+            className={isResizingStrip ? "resizer-h is-dragging" : "resizer-h"}
+            onMouseDown={startVerticalResize}
+          />
 
           <LineStripEditor
             pageId={activePage?.id ?? null}
@@ -2707,7 +2786,7 @@ export default function App() {
 
       {/* Global Drag & Drop overlay */}
       {dragActive && (
-        <div className="drop-overlay">
+        <div className="drop-overlay" onClick={() => setDragActive(false)}>
           <div className="drop-overlay-card">
             <UploadCloud size={40} />
             <h2>{t.dropOverlayTitle}</h2>
@@ -2732,7 +2811,28 @@ export default function App() {
             <div className="toast toast-info" role="status">
               <CheckCircle2 size={16} className="toast-icon toast-icon-ok" />
               <span>{notice}</span>
-              <button type="button" onClick={() => setNotice(null)} aria-label="Close">
+              {noticeAction && (
+                <button
+                  type="button"
+                  className="toast-action-btn"
+                  onClick={() => {
+                    const fn = noticeAction.onClick;
+                    setNotice(null);
+                    setNoticeAction(null);
+                    fn();
+                  }}
+                >
+                  {noticeAction.label}
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => {
+                  setNotice(null);
+                  setNoticeAction(null);
+                }}
+                aria-label="Close"
+              >
                 <X size={14} />
               </button>
             </div>

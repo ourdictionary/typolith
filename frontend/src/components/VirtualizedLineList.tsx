@@ -205,10 +205,9 @@ export function VirtualizedLineList({
 
   useEffect(() => {
     if (collapsed) return;
-    rowVirtualizer.measure();
     const timer = window.setTimeout(() => {
       rowVirtualizer.measure();
-    }, 260);
+    }, 380);
     return () => window.clearTimeout(timer);
   }, [collapsed, rowVirtualizer]);
 

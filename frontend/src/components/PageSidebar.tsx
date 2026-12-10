@@ -143,10 +143,9 @@ export function PageSidebar({
 
   useEffect(() => {
     if (collapsed) return;
-    rowVirtualizer.measure();
     const timer = window.setTimeout(() => {
       rowVirtualizer.measure();
-    }, 260);
+    }, 380);
     return () => window.clearTimeout(timer);
   }, [collapsed, rowVirtualizer]);
 
@@ -229,111 +228,129 @@ export function PageSidebar({
             placeholder={t.searchPlaceholder}
           />
         </div>
-        {query.trim() && (
-          <div className="search-mode-bar" role="radiogroup" aria-label={t.searchPlaceholder}>
-            {(
-              [
-                { id: "both", label: t.searchModeAll },
-                { id: "diplomatic", label: t.searchModeDiplomatic },
-                { id: "modern", label: t.searchModeModern },
-              ] as const
-            ).map((opt) => (
-              <button
-                key={opt.id}
-                type="button"
-                role="radio"
-                aria-checked={searchMode === opt.id}
-                className={searchMode === opt.id ? "filter-pill active" : "filter-pill"}
-                onClick={() => onChangeSearchMode(opt.id)}
-              >
-                {opt.label}
-              </button>
-            ))}
-          </div>
-        )}
-      </div>
-
-      {!query.trim() && (
-        <div className="sidebar-controls">
-          <div className="filter-pills">
-            <button
-              type="button"
-              className={filter === "all" ? "filter-pill active" : "filter-pill"}
-              onClick={() => setFilter("all")}
-            >
-              {t.filterAll}
-            </button>
-            <button
-              type="button"
-              className={filter === "flagged" ? "filter-pill active" : "filter-pill"}
-              onClick={() => setFilter("flagged")}
-            >
-              {t.filterFlagged}
-            </button>
-            <button
-              type="button"
-              className={filter === "done" ? "filter-pill active" : "filter-pill"}
-              onClick={() => setFilter("done")}
-            >
-              {t.filterDone}
-            </button>
-          </div>
-
-          <div className="view-toggle">
-            <button
-              type="button"
-              className={viewMode === "thumbs" ? "mini-icon active" : "mini-icon"}
-              onClick={() => setViewMode("thumbs")}
-              data-tooltip={t.viewThumbs}
-            >
-              <LayoutGrid size={15} />
-            </button>
-            <button
-              type="button"
-              className={viewMode === "list" ? "mini-icon active" : "mini-icon"}
-              onClick={() => setViewMode("list")}
-              data-tooltip={t.viewList}
-            >
-              <List size={15} />
-            </button>
+        <div
+          className={query.trim() ? "smooth-collapse is-open" : "smooth-collapse"}
+          aria-hidden={!query.trim()}
+          inert={!query.trim() ? true : undefined}
+        >
+          <div className="smooth-collapse-inner">
+            <div className="search-mode-bar" role="radiogroup" aria-label={t.searchPlaceholder}>
+              {(
+                [
+                  { id: "both", label: t.searchModeAll },
+                  { id: "diplomatic", label: t.searchModeDiplomatic },
+                  { id: "modern", label: t.searchModeModern },
+                ] as const
+              ).map((opt) => (
+                <button
+                  key={opt.id}
+                  type="button"
+                  role="radio"
+                  aria-checked={searchMode === opt.id}
+                  className={searchMode === opt.id ? "filter-pill active" : "filter-pill"}
+                  onClick={() => onChangeSearchMode(opt.id)}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
           </div>
         </div>
-      )}
+      </div>
 
-      {!query.trim() && selectedPageIds.length > 0 && (
-        <div className="sidebar-selection-bar">
-          <span className="selection-count mono-num">
-            {t.selectedPagesCount} {selectedPageIds.length}
-          </span>
-          <div className="selection-actions">
-            {selectedPageIds.length < filteredIds.length && (
+      <div
+        className={!query.trim() ? "smooth-collapse is-open" : "smooth-collapse"}
+        aria-hidden={Boolean(query.trim())}
+        inert={query.trim() ? true : undefined}
+      >
+        <div className="smooth-collapse-inner">
+          <div className="sidebar-controls">
+            <div className="filter-pills">
+              <button
+                type="button"
+                className={filter === "all" ? "filter-pill active" : "filter-pill"}
+                onClick={() => setFilter("all")}
+              >
+                {t.filterAll}
+              </button>
+              <button
+                type="button"
+                className={filter === "flagged" ? "filter-pill active" : "filter-pill"}
+                onClick={() => setFilter("flagged")}
+              >
+                {t.filterFlagged}
+              </button>
+              <button
+                type="button"
+                className={filter === "done" ? "filter-pill active" : "filter-pill"}
+                onClick={() => setFilter("done")}
+              >
+                {t.filterDone}
+              </button>
+            </div>
+
+            <div className="view-toggle">
+              <button
+                type="button"
+                className={viewMode === "thumbs" ? "mini-icon active" : "mini-icon"}
+                onClick={() => setViewMode("thumbs")}
+                data-tooltip={t.viewThumbs}
+              >
+                <LayoutGrid size={14} />
+              </button>
+              <button
+                type="button"
+                className={viewMode === "list" ? "mini-icon active" : "mini-icon"}
+                onClick={() => setViewMode("list")}
+                data-tooltip={t.viewList}
+              >
+                <List size={14} />
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div
+        className={!query.trim() && selectedPageIds.length > 0 ? "smooth-collapse is-open" : "smooth-collapse"}
+        aria-hidden={Boolean(query.trim()) || selectedPageIds.length === 0}
+        inert={query.trim() || selectedPageIds.length === 0 ? true : undefined}
+      >
+        <div className="smooth-collapse-inner">
+          <div className="sidebar-selection-bar">
+            <span className="selection-count mono-num">
+              {t.selectedPagesCount} {selectedPageIds.length}
+            </span>
+            <div className="selection-actions">
+              {selectedPageIds.length < filteredIds.length && (
+                <button
+                  type="button"
+                  className="selection-link-btn"
+                  onClick={() => onSelectAllPages(filteredIds)}
+                >
+                  {t.selectAllPages} ({filteredIds.length})
+                </button>
+              )}
               <button
                 type="button"
                 className="selection-link-btn"
-                onClick={() => onSelectAllPages(filteredIds)}
+                onClick={onClearSelectedPages}
               >
-                {t.selectAllPages} ({filteredIds.length})
+                {t.clearPageSelection}
               </button>
-            )}
-            <button
-              type="button"
-              className="selection-link-btn"
-              onClick={onClearSelectedPages}
-            >
-              {t.clearPageSelection}
-            </button>
-            <button
-              type="button"
-              className="selection-danger-btn"
-              disabled={busy}
-              onClick={() => onRequestDeletePages(selectedPageIds)}
-            >
-              <Trash2 size={12} />
-              <span>{t.deleteSelectedPagesBtn}</span>
-            </button>
+              <button
+                type="button"
+                className="selection-danger-btn"
+                disabled={busy}
+                onClick={() => onRequestDeletePages(selectedPageIds)}
+              >
+                <Trash2 size={12} />
+                <span>{t.deleteSelectedPagesBtn}</span>
+              </button>
+            </div>
           </div>
         </div>
-      )}
+      </div>
 
       {query.trim() ? (
         <ul className="nav-list">
@@ -471,55 +488,61 @@ export function PageSidebar({
             className={toolsOpen ? "sidebar-tools-chevron open" : "sidebar-tools-chevron"}
           />
         </button>
-        {toolsOpen && (
-          <div className="sidebar-tools-grid">
-            <button
-              type="button"
-              className="sidebar-tool-btn"
-              onClick={onOpenReplace}
-              data-tooltip={t.replaceTitle}
-            >
-              <ReplaceAll size={14} />
-              <span>{t.sidebarToolReplace}</span>
-            </button>
-            <button
-              type="button"
-              className="sidebar-tool-btn"
-              onClick={onOpenQa}
-              data-tooltip={t.qaBtnTitle}
-            >
-              <ShieldCheck size={14} />
-              <span>{t.sidebarToolQa}</span>
-            </button>
-            <button
-              type="button"
-              className="sidebar-tool-btn"
-              onClick={onOpenQuickReview}
-              data-tooltip={t.quickReviewBtnTitle}
-            >
-              <ListChecks size={14} />
-              <span>{t.sidebarToolQuickReview}</span>
-            </button>
-            <button
-              type="button"
-              className="sidebar-tool-btn"
-              onClick={onOpenClusters}
-              data-tooltip={t.clustersBtnTitle}
-            >
-              <SpellCheck2 size={14} />
-              <span>{t.sidebarToolClusters}</span>
-            </button>
-            <button
-              type="button"
-              className="sidebar-tool-btn"
-              onClick={onOpenStructure}
-              data-tooltip={t.structureBtnTitle}
-            >
-              <BookA size={14} />
-              <span>{t.sidebarToolStructure}</span>
-            </button>
+        <div
+          className={toolsOpen ? "smooth-collapse is-open" : "smooth-collapse"}
+          aria-hidden={!toolsOpen}
+          inert={!toolsOpen ? true : undefined}
+        >
+          <div className="smooth-collapse-inner">
+            <div className="sidebar-tools-grid">
+              <button
+                type="button"
+                className="sidebar-tool-btn"
+                onClick={onOpenReplace}
+                data-tooltip={t.replaceTitle}
+              >
+                <ReplaceAll size={14} />
+                <span>{t.sidebarToolReplace}</span>
+              </button>
+              <button
+                type="button"
+                className="sidebar-tool-btn"
+                onClick={onOpenQa}
+                data-tooltip={t.qaBtnTitle}
+              >
+                <ShieldCheck size={14} />
+                <span>{t.sidebarToolQa}</span>
+              </button>
+              <button
+                type="button"
+                className="sidebar-tool-btn"
+                onClick={onOpenQuickReview}
+                data-tooltip={t.quickReviewBtnTitle}
+              >
+                <ListChecks size={14} />
+                <span>{t.sidebarToolQuickReview}</span>
+              </button>
+              <button
+                type="button"
+                className="sidebar-tool-btn"
+                onClick={onOpenClusters}
+                data-tooltip={t.clustersBtnTitle}
+              >
+                <SpellCheck2 size={14} />
+                <span>{t.sidebarToolClusters}</span>
+              </button>
+              <button
+                type="button"
+                className="sidebar-tool-btn"
+                onClick={onOpenStructure}
+                data-tooltip={t.structureBtnTitle}
+              >
+                <BookA size={14} />
+                <span>{t.sidebarToolStructure}</span>
+              </button>
+            </div>
           </div>
-        )}
+        </div>
       </div>
 
       <div className="sidebar-footer">

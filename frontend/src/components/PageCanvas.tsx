@@ -287,11 +287,14 @@ export function PageCanvas({
     const onUp = (e: KeyboardEvent) => {
       if (e.code === "Space") setSpaceDown(false);
     };
+    const onBlur = () => setSpaceDown(false);
     window.addEventListener("keydown", onDown);
     window.addEventListener("keyup", onUp);
+    window.addEventListener("blur", onBlur);
     return () => {
       window.removeEventListener("keydown", onDown);
       window.removeEventListener("keyup", onUp);
+      window.removeEventListener("blur", onBlur);
     };
   }, []);
 
@@ -323,6 +326,15 @@ export function PageCanvas({
           el.isContentEditable ||
           Boolean(el.closest(".cm-editor")));
       if (isEditable) return;
+      if (e.key === "Escape" && tool !== "select" && !document.querySelector(".csel-menu")) {
+        e.preventDefault();
+        dragRef.current = null;
+        setDrawBox(null);
+        setDraftPoly(null);
+        setDraftBaseline(null);
+        onChangeTool("select");
+        return;
+      }
       if (e.key === "+" || e.key === "=") {
         e.preventDefault();
         setZoom((z) => clamp(+(z + 0.15).toFixed(2), 0.15, 3.0));
@@ -342,7 +354,7 @@ export function PageCanvas({
     };
     window.addEventListener("keydown", onCanvasKey);
     return () => window.removeEventListener("keydown", onCanvasKey);
-  }, [modalOpen, fitWidth, fitPage]);
+  }, [modalOpen, tool, onChangeTool, fitWidth, fitPage]);
 
   useEffect(() => {
     return () => {
@@ -918,8 +930,24 @@ export function PageCanvas({
                 </strong>
               </button>
             )}
-          {tool === "draw" && <span className="tool-hint-pill">{t.drawHint}</span>}
-          {tool === "edit" && <span className="tool-hint-pill">{t.editHint}</span>}
+          {tool !== "select" && (
+            <div className="tool-hint-group">
+              <span className="tool-hint-pill">{tool === "draw" ? t.drawHint : t.editHint}</span>
+              <button
+                type="button"
+                className="tool-exit-btn"
+                onClick={() => {
+                  dragRef.current = null;
+                  setDrawBox(null);
+                  setDraftPoly(null);
+                  setDraftBaseline(null);
+                  onChangeTool("select");
+                }}
+              >
+                {t.exitToolBtn} (Esc)
+              </button>
+            </div>
+          )}
         </div>
 
         {selectedLine && (

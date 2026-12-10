@@ -987,9 +987,10 @@ export function LineStripEditor({
   const hasMultipleHypotheses = Boolean(
     (optical && (opticalAlt || vlm)) || (opticalAlt && vlm) || line.status === "disagree"
   );
+  const baseCropH = Math.max(46, Math.min(180, Math.round(heightPx - 128)));
 
   return (
-    <div ref={stripPaneRef} className="strip-pane" style={{ minHeight: `${heightPx}px` }}>
+    <div ref={stripPaneRef} className="strip-pane" style={{ height: `${heightPx}px` }}>
       <div className="strip-header">
         <div className="strip-meta">
           <div className="pager-group">
@@ -1268,8 +1269,8 @@ export function LineStripEditor({
               }}
               style={{
                 maxWidth: cropScale === 1 ? "100%" : "none",
-                maxHeight: cropScale === 1 ? "52px" : undefined,
-                height: cropScale === 1 ? "auto" : `${Math.round(52 * cropScale)}px`,
+                maxHeight: cropScale === 1 ? `${baseCropH}px` : undefined,
+                height: cropScale === 1 ? "auto" : `${Math.round(baseCropH * cropScale)}px`,
                 filter: filterCss || undefined,
               }}
             />

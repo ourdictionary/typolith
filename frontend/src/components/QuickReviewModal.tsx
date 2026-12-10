@@ -235,7 +235,12 @@ export function QuickReviewModal({
         if (e.key === "Escape") {
           e.preventDefault();
           e.stopPropagation();
-          setEditMode(false);
+          if (paletteOpen) {
+            setPaletteOpen(false);
+            editInputRef.current?.focus();
+          } else {
+            setEditMode(false);
+          }
           return;
         }
         if (e.key === "Tab" && completions.length > 0) {
@@ -330,6 +335,7 @@ export function QuickReviewModal({
     return () => window.removeEventListener("keydown", onKeyDown, true);
   }, [
     editMode,
+    paletteOpen,
     completions,
     compIdx,
     customText,
@@ -615,86 +621,98 @@ export function QuickReviewModal({
               </button>
             </div>
 
-            {editMode && (
-              <div className="qr-edit-box">
-                <div className="qr-edit-row">
-                  <input
-                    ref={editInputRef}
-                    type="text"
-                    className="archival-text qr-edit-input"
-                    value={customText}
-                    onChange={(e) => setCustomText(e.target.value)}
-                    placeholder={t.quickReviewCustomPlaceholder}
-                  />
-                  {hasUtn41OrderIssue(customText) && (
+            <div
+              className={editMode ? "smooth-collapse is-open" : "smooth-collapse"}
+              aria-hidden={!editMode}
+              inert={!editMode ? true : undefined}
+            >
+              <div className="smooth-collapse-inner">
+                <div className="qr-edit-box">
+                  <div className="qr-edit-row">
+                    <input
+                      ref={editInputRef}
+                      type="text"
+                      className="archival-text qr-edit-input"
+                      value={customText}
+                      onChange={(e) => setCustomText(e.target.value)}
+                      placeholder={t.quickReviewCustomPlaceholder}
+                    />
+                    {hasUtn41OrderIssue(customText) && (
+                      <button
+                        type="button"
+                        className="utn41-fix-pill"
+                        onClick={() => setCustomText(normalizeUtn41(customText))}
+                        data-tooltip={t.loupeFixUtn41Title}
+                      >
+                        {t.clustersNormalizeUtn41}
+                      </button>
+                    )}
                     <button
                       type="button"
-                      className="utn41-fix-pill"
-                      onClick={() => setCustomText(normalizeUtn41(customText))}
-                      data-tooltip={t.loupeFixUtn41Title}
+                      className={paletteOpen ? "mini-action-btn active" : "mini-action-btn"}
+                      aria-expanded={paletteOpen}
+                      data-tooltip={t.paletteToggleTitle}
+                      onMouseDown={(e) => e.preventDefault()}
+                      onClick={() => setPaletteOpen((v) => !v)}
                     >
-                      {t.clustersNormalizeUtn41}
+                      <Keyboard size={14} />
+                      <span>{t.paletteToggle}</span>
                     </button>
-                  )}
-                  <button
-                    type="button"
-                    className={paletteOpen ? "mini-action-btn active" : "mini-action-btn"}
-                    aria-expanded={paletteOpen}
-                    data-tooltip={t.paletteToggleTitle}
-                    onMouseDown={(e) => e.preventDefault()}
-                    onClick={() => setPaletteOpen((v) => !v)}
-                  >
-                    <Keyboard size={14} />
-                    <span>{t.paletteToggle}</span>
-                  </button>
-                  <button
-                    type="button"
-                    className="btn-primary"
-                    disabled={resolving || !customText.trim()}
-                    onClick={() => void resolveCurrent("replace", customText)}
-                  >
-                    <Check size={14} />
-                    <span>{t.quickReviewApplyEditBtn}</span>
-                  </button>
-                  <button
-                    type="button"
-                    className="tb-btn"
-                    onClick={() => {
-                      setEditMode(false);
-                      setPaletteOpen(false);
-                    }}
-                  >
-                    {t.quickReviewCancelEditBtn}
-                  </button>
-                </div>
-                {paletteOpen && (
-                  <GraphemePalette
-                    compact
-                    scriptProfile={scriptProfile}
-                    lang={lang}
-                    onInsert={insertGlyphAtCaret}
-                  />
-                )}
-                {completions.length > 0 && (
-                  <div className="predictive-bar">
-                    {completions.map((item, idx) => (
-                      <button
-                        key={`${item.text}-${item.source}`}
-                        type="button"
-                        className={idx === compIdx ? "predictive-item active" : "predictive-item"}
-                        onMouseDown={(e) => {
-                          e.preventDefault();
-                          setCustomText(item.text);
-                        }}
-                      >
-                        <span className="archival-text">{item.text}</span>
-                      </button>
-                    ))}
-                    <span className="predictive-hint">{t.predictiveHint}</span>
+                    <button
+                      type="button"
+                      className="btn-primary"
+                      disabled={resolving || !customText.trim()}
+                      onClick={() => void resolveCurrent("replace", customText)}
+                    >
+                      <Check size={14} />
+                      <span>{t.quickReviewApplyEditBtn}</span>
+                    </button>
+                    <button
+                      type="button"
+                      className="tb-btn"
+                      onClick={() => {
+                        setEditMode(false);
+                        setPaletteOpen(false);
+                      }}
+                    >
+                      {t.quickReviewCancelEditBtn}
+                    </button>
                   </div>
-                )}
+                  <div
+                    className={paletteOpen ? "smooth-collapse is-open" : "smooth-collapse"}
+                    aria-hidden={!paletteOpen}
+                    inert={!paletteOpen ? true : undefined}
+                  >
+                    <div className="smooth-collapse-inner">
+                      <GraphemePalette
+                        compact
+                        scriptProfile={scriptProfile}
+                        lang={lang}
+                        onInsert={insertGlyphAtCaret}
+                      />
+                    </div>
+                  </div>
+                  {completions.length > 0 && (
+                    <div className="predictive-bar">
+                      {completions.map((item, idx) => (
+                        <button
+                          key={`${item.text}-${item.source}`}
+                          type="button"
+                          className={idx === compIdx ? "predictive-item active" : "predictive-item"}
+                          onMouseDown={(e) => {
+                            e.preventDefault();
+                            setCustomText(item.text);
+                          }}
+                        >
+                          <span className="archival-text">{item.text}</span>
+                        </button>
+                      ))}
+                      <span className="predictive-hint">{t.predictiveHint}</span>
+                    </div>
+                  )}
+                </div>
               </div>
-            )}
+            </div>
 
             <div className="qr-footer-bar">
               {activeItem.book_count > activeItem.occurrences_count ? (

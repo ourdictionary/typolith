@@ -112,13 +112,24 @@ export function CustomSelect<T extends string = string>({
       setOpen(false);
     };
 
+    const onKeyDownCapture = (evt: KeyboardEvent) => {
+      if (evt.key === "Escape") {
+        evt.preventDefault();
+        evt.stopPropagation();
+        setOpen(false);
+        triggerRef.current?.focus();
+      }
+    };
+
     window.addEventListener("mousedown", onDocDown);
     window.addEventListener("resize", onResize);
     window.addEventListener("scroll", onScroll, true);
+    window.addEventListener("keydown", onKeyDownCapture, true);
     return () => {
       window.removeEventListener("mousedown", onDocDown);
       window.removeEventListener("resize", onResize);
       window.removeEventListener("scroll", onScroll, true);
+      window.removeEventListener("keydown", onKeyDownCapture, true);
     };
   }, [open]);
 

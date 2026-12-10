@@ -84,7 +84,10 @@ interface ModalFrameProps {
 export function ModalFrame({ title, subtitle, onClose, children, wide }: ModalFrameProps) {
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
+      if (e.key === "Escape") {
+        if (document.querySelector(".csel-menu")) return;
+        onClose();
+      }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
@@ -1199,7 +1202,10 @@ export function SettingsDrawer({
     const onKey = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null;
       if (target?.closest('[data-typolith-portal="true"]')) return;
-      if (e.key === "Escape") onClose();
+      if (e.key === "Escape") {
+        if (document.querySelector(".csel-menu")) return;
+        onClose();
+      }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
@@ -1402,98 +1408,104 @@ export function SettingsDrawer({
               />
             </button>
 
-            {showAdvancedLayout && (
-              <div className="collapsible-adv-body">
-                <div className="field">
-                  <div className="field-label-row">
-                    <span>{t.raiseTopSetting}</span>
-                    <span className="value-pill mono-num">{raiseTop} px</span>
-                  </div>
-                  <input
-                    type="range"
-                    className="styled-range"
-                    min={0}
-                    max={120}
-                    value={raiseTop}
-                    onChange={(e) => setRaiseTop(Number(e.target.value))}
-                  />
-                  <small className="field-help">{t.raiseTopHelp}</small>
-                </div>
-
-                <label className="checkbox-field" title={t.autoRaiseTopHelp}>
-                  <input
-                    type="checkbox"
-                    checked={autoRaiseTop}
-                    onChange={(e) => setAutoRaiseTop(e.target.checked)}
-                  />
-                  <span>{t.autoRaiseTopLabel}</span>
-                </label>
-
-                <div className="field">
-                  <span>{t.rubricPreprocessLabel}</span>
-                  <div className="segmented-control power-mode-seg" role="radiogroup" aria-label={t.rubricPreprocessLabel}>
-                    {(
-                      [
-                        { value: "auto", label: t.rubricPreprocessAuto },
-                        { value: "cinnabar", label: t.rubricPreprocessCinnabar },
-                        { value: "off", label: t.rubricPreprocessOff },
-                      ] as const
-                    ).map((opt) => (
-                      <button
-                        key={opt.value}
-                        type="button"
-                        role="radio"
-                        aria-checked={rubricPreprocess === opt.value}
-                        className={`seg-btn ${rubricPreprocess === opt.value ? "active" : ""}`}
-                        onClick={() => onChangeRubricPreprocess(opt.value)}
-                      >
-                        {opt.label}
-                      </button>
-                    ))}
-                  </div>
-                  <small className="field-help">{t.rubricPreprocessHint}</small>
-                </div>
-
-                <div className="field">
-                  <div className="field-label-row">
-                    <span>{t.eynollahModelsDirLabel}</span>
-                    {engines?.eynollah_models_source === "env" && (
-                      <span className="pill-muted">{t.eynollahModelsDirFromEnv}</span>
-                    )}
-                    {engines?.eynollah_models_dir && engines.eynollah_models_valid === true && (
-                      <span className="pill-ok" title={engines.eynollah_models_dir}>
-                        {t.eynollahModelsDirFound}
-                      </span>
-                    )}
-                    {engines?.eynollah_models_dir && engines.eynollah_models_valid === false && (
-                      <span className="pill-muted" title={engines.eynollah_models_dir}>
-                        {t.eynollahModelsDirMissing}
-                      </span>
-                    )}
-                  </div>
-                  <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
+            <div
+              className={showAdvancedLayout ? "smooth-collapse is-open" : "smooth-collapse"}
+              aria-hidden={!showAdvancedLayout}
+              inert={!showAdvancedLayout ? true : undefined}
+            >
+              <div className="smooth-collapse-inner">
+                <div className="collapsible-adv-body">
+                  <div className="field">
+                    <div className="field-label-row">
+                      <span>{t.raiseTopSetting}</span>
+                      <span className="value-pill mono-num">{raiseTop} px</span>
+                    </div>
                     <input
-                      type="text"
-                      value={eynollahModelsDir}
-                      placeholder={t.eynollahModelsDirPlaceholder}
-                      onChange={(e) => setEynollahModelsDir(e.target.value)}
-                      style={{ flex: 1 }}
+                      type="range"
+                      className="styled-range"
+                      min={0}
+                      max={120}
+                      value={raiseTop}
+                      onChange={(e) => setRaiseTop(Number(e.target.value))}
                     />
-                    {eynollahModelsDir.trim() && (
-                      <button
-                        type="button"
-                        className="tb-btn"
-                        disabled={busy}
-                        onClick={() => setEynollahModelsDir("")}
-                      >
-                        {t.eynollahModelsDirClear}
-                      </button>
-                    )}
+                    <small className="field-help">{t.raiseTopHelp}</small>
                   </div>
-                  <small className="field-help">{t.eynollahModelsDirHelp}</small>
+
+                  <label className="checkbox-field" title={t.autoRaiseTopHelp}>
+                    <input
+                      type="checkbox"
+                      checked={autoRaiseTop}
+                      onChange={(e) => setAutoRaiseTop(e.target.checked)}
+                    />
+                    <span>{t.autoRaiseTopLabel}</span>
+                  </label>
+
+                  <div className="field">
+                    <span>{t.rubricPreprocessLabel}</span>
+                    <div className="segmented-control power-mode-seg" role="radiogroup" aria-label={t.rubricPreprocessLabel}>
+                      {(
+                        [
+                          { value: "auto", label: t.rubricPreprocessAuto },
+                          { value: "cinnabar", label: t.rubricPreprocessCinnabar },
+                          { value: "off", label: t.rubricPreprocessOff },
+                        ] as const
+                      ).map((opt) => (
+                        <button
+                          key={opt.value}
+                          type="button"
+                          role="radio"
+                          aria-checked={rubricPreprocess === opt.value}
+                          className={`seg-btn ${rubricPreprocess === opt.value ? "active" : ""}`}
+                          onClick={() => onChangeRubricPreprocess(opt.value)}
+                        >
+                          {opt.label}
+                        </button>
+                      ))}
+                    </div>
+                    <small className="field-help">{t.rubricPreprocessHint}</small>
+                  </div>
+
+                  <div className="field">
+                    <div className="field-label-row">
+                      <span>{t.eynollahModelsDirLabel}</span>
+                      {engines?.eynollah_models_source === "env" && (
+                        <span className="pill-muted">{t.eynollahModelsDirFromEnv}</span>
+                      )}
+                      {engines?.eynollah_models_dir && engines.eynollah_models_valid === true && (
+                        <span className="pill-ok" title={engines.eynollah_models_dir}>
+                          {t.eynollahModelsDirFound}
+                        </span>
+                      )}
+                      {engines?.eynollah_models_dir && engines.eynollah_models_valid === false && (
+                        <span className="pill-muted" title={engines.eynollah_models_dir}>
+                          {t.eynollahModelsDirMissing}
+                        </span>
+                      )}
+                    </div>
+                    <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
+                      <input
+                        type="text"
+                        value={eynollahModelsDir}
+                        placeholder={t.eynollahModelsDirPlaceholder}
+                        onChange={(e) => setEynollahModelsDir(e.target.value)}
+                        style={{ flex: 1 }}
+                      />
+                      {eynollahModelsDir.trim() && (
+                        <button
+                          type="button"
+                          className="tb-btn"
+                          disabled={busy}
+                          onClick={() => setEynollahModelsDir("")}
+                        >
+                          {t.eynollahModelsDirClear}
+                        </button>
+                      )}
+                    </div>
+                    <small className="field-help">{t.eynollahModelsDirHelp}</small>
+                  </div>
                 </div>
               </div>
-            )}
+            </div>
 
             <div className="settings-card-footer">
               <button
@@ -1654,89 +1666,95 @@ export function SettingsDrawer({
               />
             </button>
 
-            {showEngineDiag && (
-              <div className="collapsible-adv-body">
-                {engines && (
-                  <div className="engines-list">
-                    <div className="engine-row">
-                      <span className="engine-name">{t.engineDiagLayout}: Typolith-Layout (ONNX)</span>
-                      <span className={engines.layout["onnx-layout"] ? "pill-ok" : "pill-muted"}>
-                        {engines.layout["onnx-layout"] ? t.engineDiagReady : t.notInstalled}
-                      </span>
+            <div
+              className={showEngineDiag ? "smooth-collapse is-open" : "smooth-collapse"}
+              aria-hidden={!showEngineDiag}
+              inert={!showEngineDiag ? true : undefined}
+            >
+              <div className="smooth-collapse-inner">
+                <div className="collapsible-adv-body">
+                  {engines && (
+                    <div className="engines-list">
+                      <div className="engine-row">
+                        <span className="engine-name">{t.engineDiagLayout}: Typolith-Layout (ONNX)</span>
+                        <span className={engines.layout["onnx-layout"] ? "pill-ok" : "pill-muted"}>
+                          {engines.layout["onnx-layout"] ? t.engineDiagReady : t.notInstalled}
+                        </span>
+                      </div>
+                      <div className="engine-row" title={engines.eynollah_models_dir ?? undefined}>
+                        <span className="engine-name">{t.engineDiagLayout}: Eynollah (SBB)</span>
+                        <span className={engines.layout.eynollah ? "pill-ok" : "pill-muted"}>
+                          {engines.layout.eynollah ? t.engineDiagReady : t.notInstalled}
+                        </span>
+                      </div>
+                      <div className="engine-row">
+                        <span className="engine-name">{t.engineDiagLayout}: Projection</span>
+                        <span className="pill-ok">{t.engineDiagReady}</span>
+                      </div>
+                      <div className="engine-row">
+                        <span className="engine-name">{t.engineDiagLayout}: Kraken blla</span>
+                        <span className={engines.layout.blla ? "pill-ok" : "pill-muted"}>
+                          {engines.layout.blla ? t.engineDiagReady : t.notInstalled}
+                        </span>
+                      </div>
+                      <div className="engine-row">
+                        <span className="engine-name">{t.engineDiagOptical}: ONNX Runtime</span>
+                        {onnxProviders.length > 0 ? (
+                          <div className="provider-chips">
+                            {onnxProviders.map((prov) => (
+                              <span key={prov} className="provider-chip mono-num">
+                                {prov}
+                              </span>
+                            ))}
+                          </div>
+                        ) : (
+                          <span className="pill-muted">{t.notInstalled}</span>
+                        )}
+                      </div>
+                      <div className="engine-row">
+                        <span className="engine-name">{t.engineDiagOptical}: Kraken</span>
+                        <span className={engines.optical.kraken ? "pill-ok" : "pill-muted"}>
+                          {engines.optical.kraken ? t.engineDiagReady : t.notInstalled}
+                        </span>
+                      </div>
+                      <div className="engine-row">
+                        <span className="engine-name">{t.engineDiagRestore}: Typolith-Restore (ONNX)</span>
+                        <span className={engines.restore_model_available ? "pill-ok" : "pill-muted"}>
+                          {engines.restore_model_available ? t.engineDiagReady : t.notInstalled}
+                        </span>
+                      </div>
+                      <div className="engine-row">
+                        <span className="engine-name">{t.engineDiagStyle}: Typolith-Style (ONNX)</span>
+                        <span className={engines.style_model_available ? "pill-ok" : "pill-muted"}>
+                          {engines.style_model_available ? t.engineDiagReady : t.notInstalled}
+                        </span>
+                      </div>
                     </div>
-                    <div className="engine-row" title={engines.eynollah_models_dir ?? undefined}>
-                      <span className="engine-name">{t.engineDiagLayout}: Eynollah (SBB)</span>
-                      <span className={engines.layout.eynollah ? "pill-ok" : "pill-muted"}>
-                        {engines.layout.eynollah ? t.engineDiagReady : t.notInstalled}
-                      </span>
-                    </div>
-                    <div className="engine-row">
-                      <span className="engine-name">{t.engineDiagLayout}: Projection</span>
-                      <span className="pill-ok">{t.engineDiagReady}</span>
-                    </div>
-                    <div className="engine-row">
-                      <span className="engine-name">{t.engineDiagLayout}: Kraken blla</span>
-                      <span className={engines.layout.blla ? "pill-ok" : "pill-muted"}>
-                        {engines.layout.blla ? t.engineDiagReady : t.notInstalled}
-                      </span>
-                    </div>
-                    <div className="engine-row">
-                      <span className="engine-name">{t.engineDiagOptical}: ONNX Runtime</span>
-                      {onnxProviders.length > 0 ? (
-                        <div className="provider-chips">
-                          {onnxProviders.map((prov) => (
-                            <span key={prov} className="provider-chip mono-num">
-                              {prov}
-                            </span>
-                          ))}
-                        </div>
-                      ) : (
-                        <span className="pill-muted">{t.notInstalled}</span>
-                      )}
-                    </div>
-                    <div className="engine-row">
-                      <span className="engine-name">{t.engineDiagOptical}: Kraken</span>
-                      <span className={engines.optical.kraken ? "pill-ok" : "pill-muted"}>
-                        {engines.optical.kraken ? t.engineDiagReady : t.notInstalled}
-                      </span>
-                    </div>
-                    <div className="engine-row">
-                      <span className="engine-name">{t.engineDiagRestore}: Typolith-Restore (ONNX)</span>
-                      <span className={engines.restore_model_available ? "pill-ok" : "pill-muted"}>
-                        {engines.restore_model_available ? t.engineDiagReady : t.notInstalled}
-                      </span>
-                    </div>
-                    <div className="engine-row">
-                      <span className="engine-name">{t.engineDiagStyle}: Typolith-Style (ONNX)</span>
-                      <span className={engines.style_model_available ? "pill-ok" : "pill-muted"}>
-                        {engines.style_model_available ? t.engineDiagReady : t.notInstalled}
-                      </span>
-                    </div>
+                  )}
+
+                  <div className="modal-divider" />
+
+                  <div className="maintenance-block" style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                    <button
+                      type="button"
+                      className="tb-btn"
+                      onClick={() => {
+                        onClose();
+                        onOpenProcessingLog();
+                      }}
+                    >
+                      <History size={15} />
+                      <span>{t.processingLogBtn}</span>
+                    </button>
+                    <button type="button" className="tb-btn" disabled={busy} onClick={() => void onReindex()}>
+                      <RefreshCw size={15} />
+                      <span>{t.reindexBtn}</span>
+                    </button>
+                    <small className="field-help">{t.reindexHelp}</small>
                   </div>
-                )}
-
-                <div className="modal-divider" />
-
-                <div className="maintenance-block" style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-                  <button
-                    type="button"
-                    className="tb-btn"
-                    onClick={() => {
-                      onClose();
-                      onOpenProcessingLog();
-                    }}
-                  >
-                    <History size={15} />
-                    <span>{t.processingLogBtn}</span>
-                  </button>
-                  <button type="button" className="tb-btn" disabled={busy} onClick={() => void onReindex()}>
-                    <RefreshCw size={15} />
-                    <span>{t.reindexBtn}</span>
-                  </button>
-                  <small className="field-help">{t.reindexHelp}</small>
                 </div>
               </div>
-            )}
+            </div>
           </section>
         </div>
       </aside>
@@ -2402,6 +2420,9 @@ export function ModelCatalogModal({
   const [krakenOverwrite, setKrakenOverwrite] = useState(false);
   const [krakenBusy, setKrakenBusy] = useState(false);
   const [krakenError, setKrakenError] = useState<string | null>(null);
+  const [krakenOpen, setKrakenOpen] = useState(false);
+  const [customOpen, setCustomOpen] = useState(() => (engines?.registry.models?.length ?? 0) === 0);
+  const [onnxHintOpen, setOnnxHintOpen] = useState(false);
   const krakenExportReady = engines?.optical.kraken_onnx_export !== false;
   const pollTimersRef = useRef<Record<string, number>>({});
 
@@ -2773,155 +2794,208 @@ export function ModelCatalogModal({
         </div>
       )}
 
-      <details className="catalog-custom-details catalog-kraken-details">
-        <summary className="catalog-custom-summary">
+      <div className="catalog-custom-details catalog-kraken-details">
+        <button
+          type="button"
+          className="catalog-custom-summary"
+          aria-expanded={krakenOpen}
+          onClick={() => setKrakenOpen((v) => !v)}
+        >
           <Sparkles size={15} />
           <span>{t.krakenImportHeading}</span>
-        </summary>
-        <div className="model-upload-box">
-          <p className="model-upload-hint">{t.krakenImportSub}</p>
-          {!krakenExportReady && (
-            <div className="kraken-deps-note warn-box">{t.krakenDepsMissing}</div>
-          )}
-          <div className="kraken-import-row">
-            <label className="tb-btn file-picker-label">
-              <FolderUp size={15} />
-              <span>{t.krakenChooseFile}</span>
-              <input
-                key={krakenInputKey}
-                type="file"
-                accept=".mlmodel,.safetensors"
-                onChange={(e) => {
-                  const chosen = e.target.files?.[0] ?? null;
-                  setKrakenFile(chosen);
+          <ChevronDown
+            size={14}
+            className={krakenOpen ? "sidebar-tools-chevron open" : "sidebar-tools-chevron"}
+          />
+        </button>
+        <div
+          className={krakenOpen ? "smooth-collapse is-open" : "smooth-collapse"}
+          aria-hidden={!krakenOpen}
+          inert={!krakenOpen ? true : undefined}
+        >
+          <div className="smooth-collapse-inner">
+            <div className="model-upload-box">
+              <p className="model-upload-hint">{t.krakenImportSub}</p>
+              {!krakenExportReady && (
+                <div className="kraken-deps-note warn-box">{t.krakenDepsMissing}</div>
+              )}
+              <div className="kraken-import-row">
+                <label className="tb-btn file-picker-label">
+                  <FolderUp size={15} />
+                  <span>{t.krakenChooseFile}</span>
+                  <input
+                    key={krakenInputKey}
+                    type="file"
+                    accept=".mlmodel,.safetensors"
+                    onChange={(e) => {
+                      const chosen = e.target.files?.[0] ?? null;
+                      setKrakenFile(chosen);
+                      setKrakenError(null);
+                    }}
+                    hidden
+                  />
+                </label>
+                {krakenFile && (
+                  <span className="file-chip mono-num">{krakenFile.name}</span>
+                )}
+              </div>
+              <label className="field kraken-name-field">
+                <span>{t.krakenNameLabel}</span>
+                <input
+                  type="text"
+                  className="text-input kraken-name-input"
+                  value={krakenModelName}
+                  placeholder={t.krakenNamePlaceholder}
+                  disabled={busy || krakenBusy || !krakenExportReady}
+                  onChange={(e) => {
+                    setKrakenModelName(e.target.value);
+                    setKrakenError(null);
+                  }}
+                />
+              </label>
+              <label className="kraken-overwrite-check">
+                <input
+                  type="checkbox"
+                  checked={krakenOverwrite}
+                  disabled={busy || krakenBusy || !krakenExportReady}
+                  onChange={(e) => {
+                    setKrakenOverwrite(e.target.checked);
+                    setKrakenError(null);
+                  }}
+                />
+                <span>{t.krakenOverwriteLabel}</span>
+              </label>
+              {krakenError && (
+                <div className="catalog-error-box warn-box">{krakenError}</div>
+              )}
+              <button
+                type="button"
+                className="btn-primary"
+                disabled={busy || krakenBusy || !krakenFile || !krakenExportReady}
+                title={!krakenExportReady ? t.krakenDepsMissing : undefined}
+                onClick={async () => {
+                  if (!krakenFile) return;
+                  setKrakenBusy(true);
                   setKrakenError(null);
+                  try {
+                    const res = await onImportKraken(
+                      krakenFile,
+                      installScope,
+                      krakenOverwrite,
+                      krakenModelName
+                    );
+                    if (res.ok) {
+                      setKrakenFile(null);
+                      setKrakenModelName("");
+                      setKrakenOverwrite(false);
+                      setKrakenError(null);
+                      setKrakenInputKey((k) => k + 1);
+                    } else {
+                      setKrakenError(res.error ?? t.krakenImportHeading);
+                    }
+                  } finally {
+                    setKrakenBusy(false);
+                  }
                 }}
-                hidden
-              />
-            </label>
-            {krakenFile && (
-              <span className="file-chip mono-num">{krakenFile.name}</span>
-            )}
+              >
+                {krakenBusy ? (
+                  <Loader2 size={15} className="spin" />
+                ) : (
+                  <RefreshCw size={15} />
+                )}
+                <span>{krakenBusy ? t.krakenConverting : t.krakenConvertRun}</span>
+              </button>
+            </div>
           </div>
-          <label className="field kraken-name-field">
-            <span>{t.krakenNameLabel}</span>
-            <input
-              type="text"
-              className="text-input kraken-name-input"
-              value={krakenModelName}
-              placeholder={t.krakenNamePlaceholder}
-              disabled={busy || krakenBusy || !krakenExportReady}
-              onChange={(e) => {
-                setKrakenModelName(e.target.value);
-                setKrakenError(null);
-              }}
-            />
-          </label>
-          <label className="kraken-overwrite-check">
-            <input
-              type="checkbox"
-              checked={krakenOverwrite}
-              disabled={busy || krakenBusy || !krakenExportReady}
-              onChange={(e) => {
-                setKrakenOverwrite(e.target.checked);
-                setKrakenError(null);
-              }}
-            />
-            <span>{t.krakenOverwriteLabel}</span>
-          </label>
-          {krakenError && (
-            <div className="catalog-error-box warn-box">{krakenError}</div>
-          )}
-          <button
-            type="button"
-            className="btn-primary"
-            disabled={busy || krakenBusy || !krakenFile || !krakenExportReady}
-            title={!krakenExportReady ? t.krakenDepsMissing : undefined}
-            onClick={async () => {
-              if (!krakenFile) return;
-              setKrakenBusy(true);
-              setKrakenError(null);
-              try {
-                const res = await onImportKraken(
-                  krakenFile,
-                  installScope,
-                  krakenOverwrite,
-                  krakenModelName
-                );
-                if (res.ok) {
-                  setKrakenFile(null);
-                  setKrakenModelName("");
-                  setKrakenOverwrite(false);
-                  setKrakenError(null);
-                  setKrakenInputKey((k) => k + 1);
-                } else {
-                  setKrakenError(res.error ?? t.krakenImportHeading);
-                }
-              } finally {
-                setKrakenBusy(false);
-              }
-            }}
-          >
-            {krakenBusy ? (
-              <Loader2 size={15} className="spin" />
-            ) : (
-              <RefreshCw size={15} />
-            )}
-            <span>{krakenBusy ? t.krakenConverting : t.krakenConvertRun}</span>
-          </button>
         </div>
-      </details>
+      </div>
 
-      <details className="catalog-custom-details" open={rawEntries.length === 0}>
-        <summary className="catalog-custom-summary">
+      <div className="catalog-custom-details">
+        <button
+          type="button"
+          className="catalog-custom-summary"
+          aria-expanded={customOpen}
+          onClick={() => setCustomOpen((v) => !v)}
+        >
           <UploadCloud size={15} />
           <span>{t.catalogCustomHeading}</span>
-        </summary>
-        <div className="model-upload-box">
-          <p className="model-upload-hint">{t.catalogCustomSub}</p>
-          <label className="tb-btn file-picker-label">
-            <FolderUp size={15} />
-            <span>{t.modelChooseFiles}</span>
-            <input
-              key={customInputKey}
-              type="file"
-              multiple
-              accept=".onnx,.json,.safetensors,.mlmodel,.zip"
-              onChange={(e) => setCustomFiles(e.target.files)}
-              hidden
-            />
-          </label>
-          {customFiles && customFiles.length > 0 && (
-            <div className="model-upload-files">
-              {Array.from(customFiles).map((f) => (
-                <span key={f.name} className="file-chip mono-num">
-                  {f.name}
-                </span>
-              ))}
+          <ChevronDown
+            size={14}
+            className={customOpen ? "sidebar-tools-chevron open" : "sidebar-tools-chevron"}
+          />
+        </button>
+        <div
+          className={customOpen ? "smooth-collapse is-open" : "smooth-collapse"}
+          aria-hidden={!customOpen}
+          inert={!customOpen ? true : undefined}
+        >
+          <div className="smooth-collapse-inner">
+            <div className="model-upload-box">
+              <p className="model-upload-hint">{t.catalogCustomSub}</p>
+              <label className="tb-btn file-picker-label">
+                <FolderUp size={15} />
+                <span>{t.modelChooseFiles}</span>
+                <input
+                  key={customInputKey}
+                  type="file"
+                  multiple
+                  accept=".onnx,.json,.safetensors,.mlmodel,.zip"
+                  onChange={(e) => setCustomFiles(e.target.files)}
+                  hidden
+                />
+              </label>
+              {customFiles && customFiles.length > 0 && (
+                <div className="model-upload-files">
+                  {Array.from(customFiles).map((f) => (
+                    <span key={f.name} className="file-chip mono-num">
+                      {f.name}
+                    </span>
+                  ))}
+                </div>
+              )}
+              <button
+                type="button"
+                className="btn-primary"
+                disabled={busy || !customFiles || customFiles.length === 0}
+                onClick={async () => {
+                  if (!customFiles) return;
+                  const ok = await onUploadModel(customFiles, installScope);
+                  if (ok) {
+                    setCustomFiles(null);
+                    setCustomInputKey((k) => k + 1);
+                  }
+                }}
+              >
+                <UploadCloud size={15} />
+                <span>{t.modelUploadRun}</span>
+              </button>
+              <div className="code-hint-details">
+                <button
+                  type="button"
+                  className="catalog-hint-toggle"
+                  aria-expanded={onnxHintOpen}
+                  onClick={() => setOnnxHintOpen((v) => !v)}
+                >
+                  <span>{t.onnxHintSummary}</span>
+                  <ChevronDown
+                    size={13}
+                    className={onnxHintOpen ? "sidebar-tools-chevron open" : "sidebar-tools-chevron"}
+                  />
+                </button>
+                <div
+                  className={onnxHintOpen ? "smooth-collapse is-open" : "smooth-collapse"}
+                  aria-hidden={!onnxHintOpen}
+                  inert={!onnxHintOpen ? true : undefined}
+                >
+                  <div className="smooth-collapse-inner">
+                    <code className="code-hint">{t.onnxHint}</code>
+                  </div>
+                </div>
+              </div>
             </div>
-          )}
-          <button
-            type="button"
-            className="btn-primary"
-            disabled={busy || !customFiles || customFiles.length === 0}
-            onClick={async () => {
-              if (!customFiles) return;
-              const ok = await onUploadModel(customFiles, installScope);
-              if (ok) {
-                setCustomFiles(null);
-                setCustomInputKey((k) => k + 1);
-              }
-            }}
-          >
-            <UploadCloud size={15} />
-            <span>{t.modelUploadRun}</span>
-          </button>
-          <details className="code-hint-details">
-            <summary>{t.onnxHintSummary}</summary>
-            <code className="code-hint">{t.onnxHint}</code>
-          </details>
+          </div>
         </div>
-      </details>
+      </div>
     </ModalFrame>
   );
 }

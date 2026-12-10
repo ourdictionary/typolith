@@ -219,6 +219,7 @@ export function TopBar({
     };
     const onKeyDown = (evt: KeyboardEvent) => {
       if (evt.key === "Escape") {
+        if (document.querySelector(".csel-menu")) return;
         setOpenMenu(null);
       }
     };
@@ -388,7 +389,7 @@ export function TopBar({
     <header className="studio-topbar" ref={menuHostRef}>
       <div className="topbar-brand">
         <div className="brand-mark">
-          <TypolithLogo width={27} height={40} />
+          <TypolithLogo width={18} height={27} />
         </div>
         <div className="brand-titles">
           <span className="brand-name">Typolith</span>
@@ -653,31 +654,37 @@ export function TopBar({
                   }}
                 />
               </button>
-              {showAdvancedSeg && (
-                <div className="collapsible-adv-body">
-                  <div className="popover-label">{t.segmentEngineLabel}</div>
-                  <CustomSelect
-                    size="md"
-                    value={layoutBackend}
-                    options={layoutOptions}
-                    onChange={onChangeLayoutBackend}
-                    ariaLabel={t.segmentEngineLabel}
-                  />
-                  {(engines?.layout_models?.length ?? 0) > 0 &&
-                    (layoutBackend === "auto" || layoutBackend === "onnx-layout") && (
-                      <>
-                        <div className="popover-label">{t.layoutModelLabel}</div>
-                        <CustomSelect
-                          size="md"
-                          value={selectedLayoutModel}
-                          options={layoutModelOptions}
-                          onChange={onChangeSelectedLayoutModel}
-                          ariaLabel={t.layoutModelLabel}
-                        />
-                      </>
-                    )}
+              <div
+                className={showAdvancedSeg ? "smooth-collapse is-open" : "smooth-collapse"}
+                aria-hidden={!showAdvancedSeg}
+                inert={!showAdvancedSeg ? true : undefined}
+              >
+                <div className="smooth-collapse-inner">
+                  <div className="collapsible-adv-body">
+                    <div className="popover-label">{t.segmentEngineLabel}</div>
+                    <CustomSelect
+                      size="md"
+                      value={layoutBackend}
+                      options={layoutOptions}
+                      onChange={onChangeLayoutBackend}
+                      ariaLabel={t.segmentEngineLabel}
+                    />
+                    {(engines?.layout_models?.length ?? 0) > 0 &&
+                      (layoutBackend === "auto" || layoutBackend === "onnx-layout") && (
+                        <>
+                          <div className="popover-label">{t.layoutModelLabel}</div>
+                          <CustomSelect
+                            size="md"
+                            value={selectedLayoutModel}
+                            options={layoutModelOptions}
+                            onChange={onChangeSelectedLayoutModel}
+                            ariaLabel={t.layoutModelLabel}
+                          />
+                        </>
+                      )}
+                  </div>
                 </div>
-              )}
+              </div>
             </div>
           )}
         </div>
@@ -806,140 +813,152 @@ export function TopBar({
                       }}
                     />
                   </button>
-                  {showAdvancedOcr && (
-                    <div className="collapsible-adv-body">
-                      <div className="popover-power-row">
-                        <span className="popover-power-label">{t.computeDeviceLabel}</span>
-                        <div
-                          className="segmented-control power-mode-seg power-mode-seg-sm"
-                          role="radiogroup"
-                          aria-label={t.computeDeviceLabel}
-                        >
-                          <button
-                            type="button"
-                            role="radio"
-                            aria-checked={computeDevice === "auto"}
-                            className={`seg-btn ${computeDevice === "auto" ? "active" : ""}`}
-                            onClick={() => onChangeComputeDevice("auto")}
+                  <div
+                    className={showAdvancedOcr ? "smooth-collapse is-open" : "smooth-collapse"}
+                    aria-hidden={!showAdvancedOcr}
+                    inert={!showAdvancedOcr ? true : undefined}
+                  >
+                    <div className="smooth-collapse-inner">
+                      <div className="collapsible-adv-body">
+                        <div className="popover-power-row">
+                          <span className="popover-power-label">{t.computeDeviceLabel}</span>
+                          <div
+                            className="segmented-control power-mode-seg power-mode-seg-sm"
+                            role="radiogroup"
+                            aria-label={t.computeDeviceLabel}
                           >
-                            {t.deviceAuto}
-                          </button>
-                          <button
-                            type="button"
-                            role="radio"
-                            aria-checked={computeDevice === "cuda" || computeDevice === "mps"}
-                            className={`seg-btn ${computeDevice === "cuda" || computeDevice === "mps" ? "active" : ""}`}
-                            onClick={() => onChangeComputeDevice(gpuDevice)}
-                          >
-                            {t.deviceGpu}
-                          </button>
-                          <button
-                            type="button"
-                            role="radio"
-                            aria-checked={computeDevice === "cpu"}
-                            className={`seg-btn ${computeDevice === "cpu" ? "active" : ""}`}
-                            onClick={() => onChangeComputeDevice("cpu")}
-                          >
-                            {t.deviceCpu}
-                          </button>
-                        </div>
-                      </div>
-                      <div className="popover-power-row">
-                        <span className="popover-power-label">{t.powerModeShortLabel}</span>
-                        <div
-                          className="segmented-control power-mode-seg power-mode-seg-sm"
-                          role="radiogroup"
-                          aria-label={t.powerModeLabel}
-                        >
-                          {(
-                            [
-                              { value: "quiet", label: t.powerModeQuiet, tip: t.powerModeQuietTip },
-                              { value: "normal", label: t.powerModeNormal, tip: t.powerModeNormalTip },
-                              { value: "max", label: t.powerModeMaxShort, tip: t.powerModeMaxTip },
-                            ] as const
-                          ).map((opt) => (
                             <button
-                              key={opt.value}
                               type="button"
                               role="radio"
-                              aria-checked={powerMode === opt.value}
-                              className={`seg-btn ${powerMode === opt.value ? "active" : ""}`}
-                              data-tooltip={opt.tip}
-                              onClick={() => onChangePowerMode(opt.value)}
+                              aria-checked={computeDevice === "auto"}
+                              className={`seg-btn ${computeDevice === "auto" ? "active" : ""}`}
+                              onClick={() => onChangeComputeDevice("auto")}
                             >
-                              {opt.label}
+                              {t.deviceAuto}
                             </button>
-                          ))}
+                            <button
+                              type="button"
+                              role="radio"
+                              aria-checked={computeDevice === "cuda" || computeDevice === "mps"}
+                              className={`seg-btn ${computeDevice === "cuda" || computeDevice === "mps" ? "active" : ""}`}
+                              onClick={() => onChangeComputeDevice(gpuDevice)}
+                            >
+                              {t.deviceGpu}
+                            </button>
+                            <button
+                              type="button"
+                              role="radio"
+                              aria-checked={computeDevice === "cpu"}
+                              className={`seg-btn ${computeDevice === "cpu" ? "active" : ""}`}
+                              onClick={() => onChangeComputeDevice("cpu")}
+                            >
+                              {t.deviceCpu}
+                            </button>
+                          </div>
                         </div>
-                      </div>
-                      <div className="popover-power-row">
-                        <span className="popover-power-label">{t.restoreScanLabel}</span>
-                        <CustomSelect
-                          size="sm"
-                          value={restoreScan}
-                          options={restoreOptions}
-                          onChange={onChangeRestoreScan}
-                          ariaLabel={t.restoreScanLabel}
-                        />
-                      </div>
-                      <div className="popover-power-row">
-                        <span className="popover-power-label">{t.reviewStrictnessLabel}</span>
-                        <CustomSelect
-                          size="sm"
-                          value={reviewStrictness}
-                          options={strictnessOptions}
-                          onChange={onChangeReviewStrictness}
-                          ariaLabel={t.reviewStrictnessLabel}
-                        />
-                      </div>
-                      {engines?.style_model_available && (engines?.local_models?.length ?? 0) >= 2 && (
-                        <div className="popover-arbitration-box" style={{ marginBottom: 4 }}>
-                          <label className="popover-arb-check">
-                            <input
-                              type="checkbox"
-                              checked={autoRouteScripts}
-                              onChange={(e) => onChangeAutoRouteScripts(e.target.checked)}
-                            />
-                            <span>{t.autoRouteScriptsLabel}</span>
-                          </label>
-                          <div className="popover-footnote">{t.autoRouteScriptsHint}</div>
+                        <div className="popover-power-row">
+                          <span className="popover-power-label">{t.powerModeShortLabel}</span>
+                          <div
+                            className="segmented-control power-mode-seg power-mode-seg-sm"
+                            role="radiogroup"
+                            aria-label={t.powerModeLabel}
+                          >
+                            {(
+                              [
+                                { value: "quiet", label: t.powerModeQuiet, tip: t.powerModeQuietTip },
+                                { value: "normal", label: t.powerModeNormal, tip: t.powerModeNormalTip },
+                                { value: "max", label: t.powerModeMaxShort, tip: t.powerModeMaxTip },
+                              ] as const
+                            ).map((opt) => (
+                              <button
+                                key={opt.value}
+                                type="button"
+                                role="radio"
+                                aria-checked={powerMode === opt.value}
+                                className={`seg-btn ${powerMode === opt.value ? "active" : ""}`}
+                                data-tooltip={opt.tip}
+                                onClick={() => onChangePowerMode(opt.value)}
+                              >
+                                {opt.label}
+                              </button>
+                            ))}
+                          </div>
                         </div>
-                      )}
-                      {secondaryModelOptions.length > 0 && (
-                        <div className="popover-arbitration-box">
-                          <label className="popover-arb-check">
-                            <input
-                              type="checkbox"
-                              checked={dualModelEnabled}
-                              onChange={(e) => onChangeDualModelEnabled(e.target.checked)}
-                            />
-                            <span>{t.arbToggleLabel}</span>
-                          </label>
-                          {dualModelEnabled && (
-                            <div className="popover-arb-sub">
-                              <div className="popover-power-label">{t.arbSecondaryLabel}</div>
-                              <CustomSelect
-                                size="md"
-                                value={secondaryModel}
-                                options={secondaryModelOptions}
-                                onChange={onChangeSecondaryModel}
-                                ariaLabel={t.arbSecondaryLabel}
+                        <div className="popover-power-row">
+                          <span className="popover-power-label">{t.restoreScanLabel}</span>
+                          <CustomSelect
+                            size="sm"
+                            value={restoreScan}
+                            options={restoreOptions}
+                            onChange={onChangeRestoreScan}
+                            ariaLabel={t.restoreScanLabel}
+                          />
+                        </div>
+                        <div className="popover-power-row">
+                          <span className="popover-power-label">{t.reviewStrictnessLabel}</span>
+                          <CustomSelect
+                            size="sm"
+                            value={reviewStrictness}
+                            options={strictnessOptions}
+                            onChange={onChangeReviewStrictness}
+                            ariaLabel={t.reviewStrictnessLabel}
+                          />
+                        </div>
+                        {engines?.style_model_available && (engines?.local_models?.length ?? 0) >= 2 && (
+                          <div className="popover-arbitration-box" style={{ marginBottom: 4 }}>
+                            <label className="popover-arb-check">
+                              <input
+                                type="checkbox"
+                                checked={autoRouteScripts}
+                                onChange={(e) => onChangeAutoRouteScripts(e.target.checked)}
                               />
-                              <label className="popover-arb-check">
-                                <input
-                                  type="checkbox"
-                                  checked={autoVerifyAgree}
-                                  onChange={(e) => onChangeAutoVerifyAgree(e.target.checked)}
-                                />
-                                <span>{t.arbAutoVerifyLabel}</span>
-                              </label>
-                              <div className="popover-footnote">{t.arbHint}</div>
+                              <span>{t.autoRouteScriptsLabel}</span>
+                            </label>
+                            <div className="popover-footnote">{t.autoRouteScriptsHint}</div>
+                          </div>
+                        )}
+                        {secondaryModelOptions.length > 0 && (
+                          <div className="popover-arbitration-box">
+                            <label className="popover-arb-check">
+                              <input
+                                type="checkbox"
+                                checked={dualModelEnabled}
+                                onChange={(e) => onChangeDualModelEnabled(e.target.checked)}
+                              />
+                              <span>{t.arbToggleLabel}</span>
+                            </label>
+                            <div
+                              className={dualModelEnabled ? "smooth-collapse is-open" : "smooth-collapse"}
+                              aria-hidden={!dualModelEnabled}
+                              inert={!dualModelEnabled ? true : undefined}
+                            >
+                              <div className="smooth-collapse-inner">
+                                <div className="popover-arb-sub">
+                                  <div className="popover-power-label">{t.arbSecondaryLabel}</div>
+                                  <CustomSelect
+                                    size="md"
+                                    value={secondaryModel}
+                                    options={secondaryModelOptions}
+                                    onChange={onChangeSecondaryModel}
+                                    ariaLabel={t.arbSecondaryLabel}
+                                  />
+                                  <label className="popover-arb-check">
+                                    <input
+                                      type="checkbox"
+                                      checked={autoVerifyAgree}
+                                      onChange={(e) => onChangeAutoVerifyAgree(e.target.checked)}
+                                    />
+                                    <span>{t.arbAutoVerifyLabel}</span>
+                                  </label>
+                                  <div className="popover-footnote">{t.arbHint}</div>
+                                </div>
+                              </div>
                             </div>
-                          )}
-                        </div>
-                      )}
+                          </div>
+                        )}
+                      </div>
                     </div>
-                  )}
+                  </div>
                   <div className="popover-sep" />
                   <div className="popover-label">{t.recognizeToolsSection}</div>
                   <button
