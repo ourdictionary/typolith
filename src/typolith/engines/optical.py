@@ -217,8 +217,14 @@ def _resolve_precision_mode() -> Literal["auto", "fp32", "int8"]:
 
 def _resolve_cascade_aed_enabled() -> bool:
     """Return True when the Bidir AED arbiter is enabled in Stratum-B word windows."""
-    raw = os.environ.get("TYPOLITH_CASCADE_AED", "1").strip().lower()
-    return raw not in {"0", "false", "off", "no"}
+    raw = os.environ.get("TYPOLITH_CASCADE_AED", "0").strip().lower()
+    return raw in {"1", "true", "on", "yes"}
+
+
+def _resolve_dual_view_restore_enabled() -> bool:
+    """Return True when low-contrast dual-view illumination restore second pass is enabled."""
+    raw = os.environ.get("TYPOLITH_DUAL_VIEW_RESTORE", "0").strip().lower()
+    return raw in {"1", "true", "on", "yes"}
 
 
 def _resolve_recognition_mode(mode: str | None) -> RecognitionMode:
@@ -1736,7 +1742,7 @@ class OnnxCtcOpticalEngine:
                 else lg_raw
             )
 
-            if restore_scan == "off" and measure_crop_contrast(base_crop) < 90.0:
+            if _resolve_dual_view_restore_enabled() and restore_scan == "off" and measure_crop_contrast(base_crop) < 90.0:
                 flat_crop, flat_ok = flatten_illumination_crop(base_crop, mode="restore")
                 if flat_ok:
                     alt_ten = self._prepare_tensor(
@@ -2009,7 +2015,7 @@ class OnnxCtcOpticalEngine:
                 else lg_2d
             )
             dual_win = 0
-            if restore_scan == "off" and measure_crop_contrast(base_crop) < 90.0:
+            if _resolve_dual_view_restore_enabled() and restore_scan == "off" and measure_crop_contrast(base_crop) < 90.0:
                 flat_base, flat_ok = flatten_illumination_crop(base_crop, mode="restore")
                 if flat_ok:
                     aft_ten = self._prepare_tensor(
@@ -2628,7 +2634,7 @@ class OnnxCtcOpticalEngine:
             )
             dual_win = 0
             win_contrast = measure_crop_contrast(win_crop)
-            if restore_scan == "off" and win_contrast < 90.0:
+            if _resolve_dual_view_restore_enabled() and restore_scan == "off" and win_contrast < 90.0:
                 flat_win, flat_applied = flatten_illumination_crop(win_crop, mode="restore")
                 if flat_applied:
                     alt_ten = self._prepare_tensor(
@@ -2786,7 +2792,7 @@ class OnnxCtcOpticalEngine:
                     else full_tea_lg_raw_2d
                 )
                 dual_win = 0
-                if restore_scan == "off" and line_low_contrast:
+                if _resolve_dual_view_restore_enabled() and restore_scan == "off" and line_low_contrast:
                     flat_base, flat_ok = flatten_illumination_crop(base_crop, mode="restore")
                     if flat_ok:
                         aft_ten = self._prepare_tensor(

@@ -34,6 +34,8 @@ from typolith.engines.decoder import selective_ctc_decode_detailed
 from typolith.engines.optical import (
     OnnxCtcOpticalEngine,
     OnnxModelMeta,
+    _resolve_cascade_aed_enabled,
+    _resolve_dual_view_restore_enabled,
     prepare_onnx_line_tensor,
     warm_up_optical_model,
 )
@@ -378,6 +380,7 @@ def test_12in1_full_cascade_onnx_e2e(tmp_path: Path, monkeypatch: pytest.MonkeyP
     pytest.importorskip("onnx")
     monkeypatch.setenv("TYPOLITH_ONNX_USE_COREML", "0")
     monkeypatch.setenv("TYPOLITH_DISABLE_MICRO_TTA", "1")
+    monkeypatch.setenv("TYPOLITH_CASCADE_AED", "1")
     # Synthetic +4/-6 Student logits intentionally test Tier-1/Tier-2 disagreement escalation.
     monkeypatch.setenv("TYPOLITH_CASCADE_TIER0", "0")
     from onnx import TensorProto, helper, numpy_helper
@@ -1655,7 +1658,16 @@ def test_cascade_aed_disabled_uses_multictc_lm_scorer(
         def run(self, *_args: Any, **_kwargs: Any) -> list[np.ndarray]:
             return [np.zeros((1, 20, len(alphabet)), dtype=np.float32)]
 
+    monkeypatch.delenv("TYPOLITH_CASCADE_AED", raising=False)
+    monkeypatch.delenv("TYPOLITH_DUAL_VIEW_RESTORE", raising=False)
+    assert _resolve_cascade_aed_enabled() is False
+    assert _resolve_dual_view_restore_enabled() is False
+
     monkeypatch.setattr("onnxruntime.InferenceSession", lambda *a, **kw: _FakeSess())
+    eng_default = OnnxCtcOpticalEngine(dummy, meta_path, power_mode="quiet")
+    assert eng_default._arbiter is None
+    assert eng_default.runtime_info()["aed_enabled"] is False
+
     monkeypatch.setenv("TYPOLITH_CASCADE_AED", "0")
     eng = OnnxCtcOpticalEngine(dummy, meta_path, power_mode="quiet")
     assert eng._arbiter is None
