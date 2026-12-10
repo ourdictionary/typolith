@@ -204,11 +204,24 @@ def test_fit_and_calibrate_safety_gate_blocks_random_noise_regression() -> None:
     assert adapter.stats()["observed_lines"] == 16
 
 
+def test_book_adapter_disabled_by_default(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pytest.importorskip("onnx")
+    monkeypatch.setenv("TYPOLITH_ONNX_USE_COREML", "0")
+    monkeypatch.delenv("TYPOLITH_BOOK_ADAPT", raising=False)
+    alphabet = ["", "а", "б", " "]
+    m_path = _write_test_model_with_meta(tmp_path / "models_def", "m_def", [1, 0, 3, 2, 0, 0], alphabet)
+    eng = OnnxCtcOpticalEngine(m_path, power_mode="normal")
+    assert eng.book_adapter is None
+
+
 def test_adapter_persistence_roundtrip_and_compatibility_guard(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     pytest.importorskip("onnx")
     monkeypatch.setenv("TYPOLITH_ONNX_USE_COREML", "0")
+    monkeypatch.setenv("TYPOLITH_BOOK_ADAPT", "1")
     alphabet = ["", "а", "б", " "]
     m_path = _write_test_model_with_meta(tmp_path / "models", "m_compat", [1, 0, 3, 2, 0, 0], alphabet)
     eng = OnnxCtcOpticalEngine(m_path, power_mode="normal")
@@ -261,6 +274,7 @@ def test_warm_start_disk_load_incremental_and_corrected_priority(
 ) -> None:
     pytest.importorskip("onnx")
     monkeypatch.setenv("TYPOLITH_ONNX_USE_COREML", "0")
+    monkeypatch.setenv("TYPOLITH_BOOK_ADAPT", "1")
     alphabet = ["", "а", "б", " "]
     m_path = _write_test_model_with_meta(tmp_path / "m", "m_warm", [1, 0, 3, 2, 0, 0], alphabet)
 
@@ -391,6 +405,7 @@ def test_single_teacher_path_applies_book_adapter_logits(
 ) -> None:
     pytest.importorskip("onnx")
     monkeypatch.setenv("TYPOLITH_ONNX_USE_COREML", "0")
+    monkeypatch.setenv("TYPOLITH_BOOK_ADAPT", "1")
     alphabet = ["", "а", "б", " "]
     # Base Teacher outputs "а б", while single line is verified after training to alter logits
     m_path = _write_test_model_with_meta(tmp_path / "m", "m_single", [1, 0, 3, 2, 0, 0], alphabet)
@@ -443,6 +458,7 @@ def test_api_book_adapter_and_self_adapt_e2e(
 ) -> None:
     pytest.importorskip("onnx")
     monkeypatch.setenv("TYPOLITH_ONNX_USE_COREML", "0")
+    monkeypatch.setenv("TYPOLITH_BOOK_ADAPT", "1")
     alphabet = ["", "а", "б", " "]
     shared_models = tmp_path / "shared_models"
     _write_test_model_with_meta(shared_models, "m_api", [1, 0, 3, 2, 0, 0], alphabet)
@@ -539,6 +555,7 @@ def test_live_hsbm_typolith_pack_book_adapter_smoke(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("TYPOLITH_ONNX_USE_COREML", "0")
+    monkeypatch.setenv("TYPOLITH_BOOK_ADAPT", "1")
     models_root = tmp_path / "installed_models"
     packs_root = tmp_path / "installed_packs"
     install_pack(HSBM_REAL_PACK, models_root, packs_root)
@@ -695,6 +712,7 @@ def test_cascade_routing_uses_direct_teacher_only_when_adapter_non_noop(
 ) -> None:
     pytest.importorskip("onnx")
     monkeypatch.setenv("TYPOLITH_ONNX_USE_COREML", "0")
+    monkeypatch.setenv("TYPOLITH_BOOK_ADAPT", "1")
     alphabet = ["", "а", "б", " "]
     # Teacher outputs "а б", while Student/Skeptic outputs "б б" unless bypassed by active adapter.
     tea_path = _write_test_model_with_meta(tmp_path / "m", "m_tea", [1, 0, 3, 2, 0, 0], alphabet, with_enc_feat=True)

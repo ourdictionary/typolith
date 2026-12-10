@@ -462,6 +462,7 @@ def _cmd_ocr(args: argparse.Namespace) -> int:
                     device=getattr(args, "device", "auto"),
                     fast_draft=bool(getattr(args, "fast_draft", False)),
                     review_strictness=getattr(args, "review_strictness", None),
+                    recognition_mode=str(getattr(args, "recognition_mode", "auto") or "auto"),
                 )
                 used_engine = engine_name
                 total_lines += sum(len(r.lines) for r in page.regions)
@@ -489,6 +490,7 @@ def _cmd_ocr(args: argparse.Namespace) -> int:
                 device=getattr(args, "device", "auto"),
                 fast_draft=bool(getattr(args, "fast_draft", False)),
                 review_strictness=getattr(args, "review_strictness", None),
+                recognition_mode=str(getattr(args, "recognition_mode", "auto") or "auto"),
             )
             used_engine = engine_name
             total_lines += sum(len(r.lines) for r in page.regions)
@@ -801,6 +803,7 @@ def _cmd_batch(args: argparse.Namespace) -> int:
                 route_min_conf=args.route_min_conf,
                 fast_draft=bool(getattr(args, "fast_draft", False)),
                 review_strictness=getattr(args, "review_strictness", None),
+                recognition_mode=str(getattr(args, "recognition_mode", "auto") or "auto"),
             )
             processed_pages = [pg.id for pg, _ in results]
         elif steps == "segment_only":
@@ -828,6 +831,7 @@ def _cmd_batch(args: argparse.Namespace) -> int:
                         route_min_conf=args.route_min_conf,
                         fast_draft=bool(getattr(args, "fast_draft", False)),
                         review_strictness=getattr(args, "review_strictness", None),
+                        recognition_mode=str(getattr(args, "recognition_mode", "auto") or "auto"),
                     )
                     processed_pages.append(pg.id)
                 except ValueError:
@@ -1686,6 +1690,12 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Proofreading sensitivity preset for conformal flagging: strict (0.05%%), standard (0.10%%), or fast (0.15%%)",
     )
+    p_ocr.add_argument(
+        "--recognition-mode",
+        choices=["auto", "fast", "quality"],
+        default="auto",
+        help="Optical recognition mode: auto (default), fast (12-in-1 cascade), or quality (direct full-line teacher)",
+    )
     p_ocr.set_defaults(func=_cmd_ocr)
 
     p_exp = sub.add_parser("export-onnx", help="Convert a Kraken checkpoint (.safetensors) to ONNX + metadata JSON")
@@ -1853,6 +1863,12 @@ def build_parser() -> argparse.ArgumentParser:
         choices=["strict", "standard", "fast"],
         default=None,
         help="Proofreading sensitivity preset for conformal flagging: strict (0.05%%), standard (0.10%%), or fast (0.15%%)",
+    )
+    p_bat.add_argument(
+        "--recognition-mode",
+        choices=["auto", "fast", "quality"],
+        default="auto",
+        help="Optical recognition mode: auto (default), fast (12-in-1 cascade), or quality (direct full-line teacher)",
     )
     p_bat.add_argument(
         "--auto-route-scripts",

@@ -9,11 +9,13 @@ import importlib.util
 import json
 import math
 import os
+import platform
 import shutil
 import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unicodedata
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
@@ -34,6 +36,8 @@ from typolith.engines.cascade_12in1 import (
     MondrianConformalGate,
     align_tier1_words,
     arbitrate_book_m7_line,
+    build_stratum_a_features,
+    build_stratum_b_features,
     build_tier0_student_spans,
     classify_review_span_severity,
     collect_review_candidates,
@@ -50,6 +54,7 @@ from typolith.engines.cascade_12in1 import (
     resolve_review_target_cer,
     score_arbiter_candidates,
     select_best_dual_view,
+    should_use_full_line_teacher,
     word_spans,
     word_structural_penalty,
 )
@@ -91,6 +96,7 @@ from typolith.ir.models import ColorSpan, Hypothesis, LexicalEdit, Page, ReviewS
 from typolith.storage.pagexml import read_page_xml, write_page_xml
 
 PowerMode = Literal["quiet", "normal", "max"]
+RecognitionMode = Literal["auto", "fast", "quality"]
 
 
 def compute_alphabet_sha(alphabet: list[str]) -> str:
@@ -196,13 +202,139 @@ def _resolve_coreml_mode() -> Literal["auto", "on", "off"]:
 
 
 def _resolve_precision_mode() -> Literal["auto", "fp32", "int8"]:
-    """Resolve ONNX model precision mode from ``TYPOLITH_ONNX_PRECISION``."""
-    raw = os.environ.get("TYPOLITH_ONNX_PRECISION", "").strip().lower()
+    """Resolve ONNX model precision mode from ``TYPOLITH_ONNX_PRECISION`` (or ``TYPOLITH_PRECISION``)."""
+    raw = (
+        os.environ.get("TYPOLITH_ONNX_PRECISION")
+        or os.environ.get("TYPOLITH_PRECISION")
+        or ""
+    ).strip().lower()
     if raw in {"fp32", "float32"}:
         return "fp32"
     if raw in {"int8", "uint8", "quant"}:
         return "int8"
     return "auto"
+
+
+def _resolve_cascade_aed_enabled() -> bool:
+    """Return True when the Bidir AED arbiter is enabled in Stratum-B word windows."""
+    raw = os.environ.get("TYPOLITH_CASCADE_AED", "1").strip().lower()
+    return raw not in {"0", "false", "off", "no"}
+
+
+def _resolve_recognition_mode(mode: str | None) -> RecognitionMode:
+    """Normalize explicit recognition mode into ``auto``, ``fast``, or ``quality``."""
+    raw = (mode or "auto").strip().lower()
+    if raw == "quality":
+        return "quality"
+    if raw == "fast":
+        return "fast"
+    return "auto"
+
+
+_BENCH_WIDTHS_V1: tuple[int, ...] = (192, 256, 320, 384, 448, 512, 576, 640, 320, 448)
+
+
+def _select_auto_cpu_precision(
+    fp32_path: Path,
+    int8_path: Path,
+    meta: OnnxModelMeta,
+    *,
+    cpu_providers: list[str],
+    eff_intra_threads: int,
+    inter_threads: int,
+    requested_device: str,
+) -> Literal["fp32", "int8"]:
+    """Pick ``int8`` on CPU only when a cached micro-benchmark shows >= 5% speedup over ``fp32``."""
+    heuristic: Literal["fp32", "int8"] = (
+        "int8"
+        if (sys.platform == "darwin" and platform.machine().lower() in {"arm64", "aarch64"})
+        else "fp32"
+    )
+    bench_env = os.environ.get("TYPOLITH_PRECISION_BENCH", "").strip().lower()
+    if bench_env in {"0", "false", "off", "no"} or (
+        "PYTEST_CURRENT_TEST" in os.environ and bench_env not in {"1", "true", "on", "yes"}
+    ):
+        return heuristic
+
+    try:
+        import onnxruntime as ort
+
+        fp32_st = fp32_path.stat()
+        int8_st = int8_path.stat()
+        cache_key = (
+            f"{sys.platform}|{platform.machine().lower()}|{ort.__version__}|"
+            f"{fp32_path.name}|{fp32_st.st_size}|{int8_st.st_size}|{int(eff_intra_threads)}"
+        )
+    except Exception:
+        return heuristic
+
+    cache_override = os.environ.get("TYPOLITH_PRECISION_CACHE", "").strip()
+    cache_path = (
+        Path(cache_override)
+        if cache_override
+        else (Path.home() / ".cache" / "typolith" / "precision_bench_v1.json")
+    )
+    cached_data: dict[str, str] = {}
+    if cache_path.is_file():
+        try:
+            loaded = json.loads(cache_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                cached_data = {str(k): str(v) for k, v in loaded.items()}
+        except (OSError, json.JSONDecodeError):
+            cached_data = {}
+    cached_choice = cached_data.get(cache_key)
+    if cached_choice == "int8":
+        return "int8"
+    if cached_choice == "fp32":
+        return "fp32"
+
+    def _time_cpu_model(model_file: Path) -> float:
+        so = ort.SessionOptions()
+        configure_ort_session_options(so, cpu_providers, eff_intra_threads, inter_threads)
+        sess = ort.InferenceSession(
+            str(model_file),
+            sess_options=so,
+            providers=build_ort_provider_specs(cpu_providers, device=requested_device),
+        )
+        in_name = sess.get_inputs()[0].name
+        out_name = sess.get_outputs()[0].name
+        ch = int(meta.channels)
+        ih = int(meta.input_height)
+        is_nchw = meta.input_layout == "NCHW"
+        dummies = {
+            w: (
+                np.zeros((1, ch, ih, w), dtype=np.float32)
+                if is_nchw
+                else np.zeros((1, ih, w, ch), dtype=np.float32)
+            )
+            for w in set(_BENCH_WIDTHS_V1)
+        }
+        for warm_w in (192, 320):
+            sess.run([out_name], {in_name: dummies[warm_w]})
+        t0 = time.perf_counter()
+        for bw in _BENCH_WIDTHS_V1:
+            sess.run([out_name], {in_name: dummies[bw]})
+        return (time.perf_counter() - t0) * 1000.0 / float(len(_BENCH_WIDTHS_V1))
+
+    try:
+        fp32_ms = _time_cpu_model(fp32_path)
+        int8_ms = _time_cpu_model(int8_path)
+        decision: Literal["fp32", "int8"] = "int8" if int8_ms < fp32_ms * 0.95 else "fp32"
+    except Exception:
+        return heuristic
+
+    try:
+        cache_path.parent.mkdir(parents=True, exist_ok=True)
+        cached_data[cache_key] = decision
+        tmp_path = cache_path.with_suffix(".tmp")
+        tmp_path.write_text(
+            json.dumps(cached_data, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        os.replace(tmp_path, cache_path)
+    except OSError:
+        pass
+    return decision
 
 
 def _resolve_safe_sidecar_path(
@@ -873,29 +1005,41 @@ class OnnxCtcOpticalEngine:
         precision_mode = _resolve_precision_mode()
         has_gpu_ep = any(p in cpu_providers for p in ("CUDAExecutionProvider", "DmlExecutionProvider"))
         has_openvino = "OpenVINOExecutionProvider" in cpu_providers
+        eff_intra_threads = min(4, max(1, (os.cpu_count() or 4) // 2)) if has_gpu_ep else intra_threads
 
         active_model_path = resolved_model
         self.precision: Literal["fp32", "int8"] = "fp32"
         if not has_gpu_ep and precision_mode != "fp32":
-            comp = resolve_companion_int8_path(resolved_model, self.meta)
-            if comp is not None:
-                active_model_path = comp
-                self.precision = "int8"
-            elif precision_mode == "int8" or (
-                precision_mode == "auto"
-                and self.meta.auto_int8_cpu
-                and not has_gpu_ep
-                and not has_openvino
+            int8_cand = resolve_companion_int8_path(resolved_model, self.meta)
+            if int8_cand is None and (
+                precision_mode == "int8"
+                or (
+                    precision_mode == "auto"
+                    and self.meta.auto_int8_cpu
+                    and not has_openvino
+                )
             ):
                 try:
-                    cached_int8 = resolve_cached_int8_model(resolved_model)
+                    int8_cand = resolve_cached_int8_model(resolved_model)
                 except Exception:
-                    cached_int8 = None
-                if cached_int8 is not None:
-                    active_model_path = cached_int8
+                    int8_cand = None
+            if int8_cand is not None:
+                if precision_mode == "int8":
+                    active_model_path = int8_cand
                     self.precision = "int8"
-
-        eff_intra_threads = min(4, max(1, (os.cpu_count() or 4) // 2)) if has_gpu_ep else intra_threads
+                elif not has_openvino:
+                    chosen_prec = _select_auto_cpu_precision(
+                        resolved_model,
+                        int8_cand,
+                        self.meta,
+                        cpu_providers=cpu_providers,
+                        eff_intra_threads=eff_intra_threads,
+                        inter_threads=inter_threads,
+                        requested_device=self.requested_device,
+                    )
+                    if chosen_prec == "int8":
+                        active_model_path = int8_cand
+                        self.precision = "int8"
 
         def _load_or_get_session(model_file: Path) -> Any:
             model_resolved = model_file.resolve()
@@ -1019,13 +1163,13 @@ class OnnxCtcOpticalEngine:
         self._conformal_gate: MondrianConformalGate | None = None
         self._last_min_char_confs: dict[str, float] = {}
         self._last_max_blank_ambiguities: dict[str, float] = {}
-        book_adapt_env = os.environ.get("TYPOLITH_BOOK_ADAPT", "1").strip().lower()
+        book_adapt_env = os.environ.get("TYPOLITH_BOOK_ADAPT", "0").strip().lower()
         self._book_adapter: BookRidgeHeadAdapter | None = (
             BookRidgeHeadAdapter(
                 vocab_size=len(self.meta.alphabet),
                 blank_index=self.meta.blank_index,
             )
-            if (self.has_enc_feat_output and book_adapt_env not in {"0", "false", "off"})
+            if (self.has_enc_feat_output and book_adapt_env in {"1", "true", "on", "yes"})
             else None
         )
         cascade_env = os.environ.get("TYPOLITH_CASCADE_MODE", "").strip().lower()
@@ -1052,7 +1196,11 @@ class OnnxCtcOpticalEngine:
                     )
                 except Exception:
                     self._skeptic_engine = None
-            arb_path = resolve_companion_arbiter_path(resolved_model, self.meta)
+            arb_path = (
+                resolve_companion_arbiter_path(resolved_model, self.meta)
+                if _resolve_cascade_aed_enabled()
+                else None
+            )
             if arb_path is not None and arb_path.resolve() != resolved_model:
                 try:
                     self._arbiter = BidirAedRescorer(
@@ -1088,6 +1236,7 @@ class OnnxCtcOpticalEngine:
             "providers": active_providers,
             "coreml_enabled": bool(self._coreml_enabled),
             "is_12in1": bool(self._student_engine is not None or self._skeptic_engine is not None),
+            "aed_enabled": bool(self._arbiter is not None),
         }
         if self._student_engine is not None:
             info["student_providers"] = list(self._student_engine.providers)
@@ -1703,6 +1852,335 @@ class OnnxCtcOpticalEngine:
         self.last_aux_styled_line_ids = aux_styled_ids
         return [ln for ln in out if ln is not None]
 
+    def _build_full_teacher_review_spans(
+        self,
+        tea_lg: np.ndarray,
+        line_text: str,
+        *,
+        active_gate: MondrianConformalGate | None,
+        eff_lexicon: CompactLexicon | None,
+        doc_prior: DocumentLexiconPrior | None,
+        low_conf_threshold: float,
+        alt_words_seq: tuple[list[tuple[str, int, int]], ...] = (),
+        precomputed_dec: dict[str, Any] | None = None,
+    ) -> tuple[list[ReviewSpan], int, int, int]:
+        """Build word-level ReviewSpans from full-line Teacher logits without Student slicing or AED."""
+        if not line_text:
+            return [], 0, 0, 0
+        tea_dec = precomputed_dec or decode_ctc_word_metrics(
+            tea_lg,
+            self.meta.alphabet,
+            blank_index=self.meta.blank_index,
+            normalize_unicode=self.meta.normalize_unicode,
+            temperature=float(self.meta.temperature),
+            with_beam=False,
+        )
+        tea_text = str(tea_dec.get("text") or "")
+        tea_confs = [float(c) for c in (tea_dec.get("char_confs") or [])]
+        tea_margins = [float(m) for m in (tea_dec.get("char_margins") or [])]
+        exact_align = tea_text == line_text and len(tea_confs) == len(line_text)
+
+        line_ws = word_spans(line_text)
+        total_w = len(line_ws)
+        flagged_letter = 0
+        flagged_minor = 0
+        review_spans: list[ReviewSpan] = []
+        for w_idx, (w_str, s_off, e_off) in enumerate(line_ws):
+            if exact_align:
+                w_confs = tea_confs[s_off:e_off]
+                w_margs = tea_margins[s_off:e_off] if len(tea_margins) == len(line_text) else []
+                min_cc = float(min(w_confs)) if w_confs else float(tea_dec.get("min_char_conf", 0.0))
+                min_m12 = float(min(w_margs)) if w_margs else float(tea_dec.get("min_margin", 0.0))
+                w_for_confs = w_str
+            else:
+                min_cc, min_m12, w_confs, _, w_for_confs = extract_center_char_metrics(tea_dec, w_str)
+
+            lex_mult = compute_lexical_risk_multiplier(
+                w_str,
+                lexicon=eff_lexicon,
+                doc_prior=doc_prior,
+            )
+            if active_gate is not None:
+                u_b = build_stratum_b_features(
+                    tea_win_cc=min_cc,
+                    tea_win_m12=min_m12,
+                    aed_margin=2.0,
+                    l2r_disagree=0.0,
+                    tea_differs_winner=False,
+                    stu_cc=min_cc,
+                    skep_cc=min_cc,
+                )
+                raw_risk_b, _ = active_gate.evaluate_stratum_b(u_b)
+                eff_risk = float(raw_risk_b) * lex_mult
+                span_ok = eff_risk <= active_gate.tau_b
+            else:
+                eff_risk = max(0.0, 1.0 - min_cc) * lex_mult
+                span_ok = min_cc >= float(low_conf_threshold)
+
+            if not span_ok:
+                alts: list[str] = []
+                for alt_ws in alt_words_seq:
+                    if len(alt_ws) == total_w:
+                        aw = str(alt_ws[w_idx][0] or "").strip()
+                        if aw and aw not in alts:
+                            alts.append(aw)
+                alt_tup = tuple(alts)
+                sev = classify_review_span_severity(w_str, alt_tup, w_confs, w_for_confs)
+                if sev == "letter":
+                    flagged_letter += 1
+                else:
+                    flagged_minor += 1
+                cands = collect_review_candidates(w_str, alt_tup, max_items=4)
+                review_spans.append(
+                    ReviewSpan(
+                        offset=s_off,
+                        length=max(1, e_off - s_off),
+                        severity=sev,
+                        risk=round(eff_risk, 5),
+                        stratum="B",
+                        candidates=cands,
+                    )
+                )
+        return review_spans, total_w, flagged_letter, flagged_minor
+
+    def _recognize_lines_quality(
+        self,
+        *,
+        out: list[TextLine | None],
+        pending_items: list[tuple[int, TextLine]],
+        crops_by_id: dict[str, Image.Image],
+        rgb_img: Image.Image,
+        rgb_np: np.ndarray,
+        low_conf_threshold: float,
+        effective_detect_rubric: bool,
+        effective_rubric_preprocess: Literal["auto", "off", "cinnabar"],
+        normalize_dark: bool,
+        restore_scan: RestoreMode,
+        char_lm_override: CharNgramLM | BlendedCharLM | None,
+        doc_prior: DocumentLexiconPrior | None,
+        enable_lexical_checker: bool,
+        lexicon_override: CompactLexicon | None,
+        review_strictness: str | float | None = None,
+        book_m7_context: Any | None = None,
+    ) -> list[TextLine]:
+        """Run direct full-line Teacher recognition with beam+LM+lexicon and zero Student/Skeptic calls."""
+        for _, orig_line in pending_items:
+            crops_by_id[orig_line.id].load()
+
+        if (
+            self._book_adapter is not None
+            and self._book_adapter._dirty
+            and self._book_adapter._total_frames >= self._book_adapter.min_total_frames
+        ):
+            self._book_adapter.recompute()
+
+        eff_lexicon = lexicon_override if lexicon_override is not None else self.lexicon
+        active_gate = self._conformal_gate
+        if active_gate is not None and review_strictness is not None:
+            req_target_cer = resolve_review_target_cer(
+                review_strictness,
+                default_target=float(active_gate.target_cer_pct),
+            )
+            active_gate = active_gate.with_target_cer(req_target_cer)
+        active_target_cer = (
+            float(active_gate.target_cer_pct)
+            if active_gate is not None
+            else float(self.meta.crc_target_cer)
+        )
+
+        def _infer_quality_one(
+            entry: tuple[int, TextLine],
+        ) -> tuple[int, TextLine, np.ndarray, tuple[float, float], int]:
+            orig_idx, orig_line = entry
+            base_crop = crops_by_id[orig_line.id]
+            tx_span = _compute_tensor_content_span(base_crop.size[0], base_crop.size[1], self.meta)
+            ten = self._prepare_tensor(
+                base_crop,
+                rubric_preprocess=effective_rubric_preprocess,
+                normalize_dark=normalize_dark,
+                restore_scan=restore_scan,
+            )
+            lg_raw, enc = self._run_teacher_with_enc(ten)
+            lg_2d = lg_raw[0] if lg_raw.ndim == 3 else lg_raw
+            enc_2d = (enc[0] if enc.ndim == 3 else enc) if enc is not None else None
+            tea_lg_2d = (
+                self._book_adapter.adapt_logits(enc_2d, lg_2d)
+                if (self._book_adapter is not None and enc_2d is not None)
+                else lg_2d
+            )
+            dual_win = 0
+            if restore_scan == "off" and measure_crop_contrast(base_crop) < 90.0:
+                flat_base, flat_ok = flatten_illumination_crop(base_crop, mode="restore")
+                if flat_ok:
+                    aft_ten = self._prepare_tensor(
+                        flat_base,
+                        rubric_preprocess=effective_rubric_preprocess,
+                        normalize_dark=normalize_dark,
+                        restore_scan="off",
+                    )
+                    aft_raw, aft_enc = self._run_teacher_with_enc(aft_ten)
+                    aft_raw_2d = aft_raw[0] if aft_raw.ndim == 3 else aft_raw
+                    aft_enc_2d = (aft_enc[0] if aft_enc.ndim == 3 else aft_enc) if aft_enc is not None else None
+                    aft_2d = (
+                        self._book_adapter.adapt_logits(aft_enc_2d, aft_raw_2d)
+                        if (self._book_adapter is not None and aft_enc_2d is not None)
+                        else aft_raw_2d
+                    )
+                    raw_dec = decode_ctc_word_metrics(
+                        tea_lg_2d,
+                        self.meta.alphabet,
+                        blank_index=self.meta.blank_index,
+                        normalize_unicode=self.meta.normalize_unicode,
+                        temperature=float(self.meta.temperature),
+                        with_beam=False,
+                    )
+                    alt_dec = decode_ctc_word_metrics(
+                        aft_2d,
+                        self.meta.alphabet,
+                        blank_index=self.meta.blank_index,
+                        normalize_unicode=self.meta.normalize_unicode,
+                        temperature=float(self.meta.temperature),
+                        with_beam=False,
+                    )
+                    _, v_src = select_best_dual_view(raw_dec, alt_dec)
+                    if v_src == "restored":
+                        tea_lg_2d = aft_2d
+                        dual_win = 1
+            return orig_idx, orig_line, tea_lg_2d, tx_span, dual_win
+
+        q_workers = (
+            1
+            if self.power_mode == "quiet"
+            else (min(2, self.line_workers) if self._coreml_enabled else self.line_workers)
+        )
+        if q_workers > 1 and len(pending_items) > 1:
+            q_results = list(_get_optical_pool(min(q_workers, len(pending_items))).map(_infer_quality_one, pending_items))
+        else:
+            q_results = [_infer_quality_one(entry) for entry in pending_items]
+
+        min_char_confs: dict[str, float] = {}
+        max_blank_ambs: dict[str, float] = {}
+        aux_styled_ids: set[str] = set()
+        pass1_records: dict[str, dict[str, Any]] = {}
+        total_words = 0
+        crc_flagged_spans = 0
+        crc_flagged_letter_spans = 0
+        crc_flagged_minor_spans = 0
+        crc_flagged_lines = 0
+        dual_view_restored_wins = 0
+        m7_arbitrated = 0
+        m7_changed = 0
+
+        for orig_idx, orig_line, tea_lg_2d, tx_span, dual_win in q_results:
+            dual_view_restored_wins += dual_win
+            updated = self._decode_logits_to_line(
+                orig_line,
+                tea_lg_2d,
+                rgb_np=rgb_np,
+                low_conf_threshold=low_conf_threshold,
+                detect_rubric=effective_detect_rubric,
+                content_x_span=tx_span,
+                char_lm_override=char_lm_override,
+                doc_prior=doc_prior,
+                enable_lexical_checker=enable_lexical_checker,
+                lexicon_override=lexicon_override,
+                min_char_conf_out=min_char_confs,
+                max_blank_amb_out=max_blank_ambs,
+                aux_styled_out=aux_styled_ids,
+            )
+            if book_m7_context is not None:
+                m7_arbitrated += 1
+                m7_txt, _ = arbitrate_book_m7_line(
+                    line_id=orig_line.id,
+                    cascade_text=updated.text,
+                    stu_text="",
+                    skep_text="",
+                    tea_logits=tea_lg_2d,
+                    stu_logits=None,
+                    skep_logits=None,
+                    alphabet=self.meta.alphabet,
+                    blank_index=self.meta.blank_index,
+                    normalize_unicode=self.meta.normalize_unicode,
+                    static_lm=self.char_lm,
+                    book_m7_context=book_m7_context,
+                )
+                m7_norm = normalize_profile_script_homoglyphs(m7_txt, self.meta.script_profile)
+                if m7_norm and m7_norm != updated.text:
+                    m7_changed += 1
+                    updated.hypotheses.append(
+                        Hypothesis(
+                            source="optical_alt",
+                            text=updated.text,
+                            conf=updated.conf,
+                            model_id=f"{self.meta.model_id}:quality_raw",
+                        )
+                    )
+                    updated.text = m7_norm
+                    _upsert_optical_hypothesis(
+                        updated,
+                        text=m7_norm,
+                        conf=float(updated.conf or 0.0),
+                        model_id=self.meta.model_id,
+                    )
+
+            r_spans, n_w, n_let, n_min = self._build_full_teacher_review_spans(
+                tea_lg_2d,
+                updated.text,
+                active_gate=active_gate,
+                eff_lexicon=eff_lexicon,
+                doc_prior=doc_prior,
+                low_conf_threshold=low_conf_threshold,
+            )
+            updated.review_spans = r_spans
+            total_words += n_w
+            crc_flagged_spans += len(r_spans)
+            crc_flagged_letter_spans += n_let
+            crc_flagged_minor_spans += n_min
+            if r_spans:
+                crc_flagged_lines += 1
+                if updated.status == "ok":
+                    updated.status = "low_conf"
+
+            min_cc_val = float(min_char_confs.get(orig_line.id, updated.conf or 0.0))
+            pass1_records[orig_line.id] = {
+                "line_id": orig_line.id,
+                "cascade_pred": updated.text,
+                "tea_pred": updated.text,
+                "stu_pred": "",
+                "skep_pred": "",
+                "tea_min_char_conf": min_cc_val,
+                "conf": round(max(0.0, min(1.0, float(updated.conf or 0.0))), 4),
+                "status": updated.status,
+            }
+            out[orig_idx] = updated
+
+        self.last_pass1_line_records = pass1_records
+        self.last_cascade_stats = {
+            "mode": "quality",
+            "student_accepted": 0,
+            "tier0_skipped_skeptic": 0,
+            "teacher_escalated": len(pending_items),
+            "full_line_teacher": len(pending_items),
+            "total": len(pending_items),
+            "total_words": total_words,
+            "stratum_a_spans": 0,
+            "stratum_b_spans": total_words,
+            "crc_flagged_spans": crc_flagged_spans,
+            "crc_flagged_letter_spans": crc_flagged_letter_spans,
+            "crc_flagged_minor_spans": crc_flagged_minor_spans,
+            "crc_flagged_lines": crc_flagged_lines,
+            "review_target_cer": round(active_target_cer, 4),
+            "edge_expanded_spans": 0,
+            "dual_view_restored_wins": dual_view_restored_wins,
+            "fast_draft": 0,
+            "m7_arbitrated": m7_arbitrated,
+            "m7_changed": m7_changed,
+        }
+        self._last_min_char_confs = min_char_confs
+        self._last_max_blank_ambiguities = max_blank_ambs
+        self.last_aux_styled_line_ids = aux_styled_ids
+        return [ln for ln in out if ln is not None]
+
     def _recognize_lines_12in1(
         self,
         *,
@@ -2249,27 +2727,32 @@ class OnnxCtcOpticalEngine:
 
         if not fast_draft:
             for line_pos, (_, orig_line) in enumerate(pending_items):
-                stu_dec, skep_dec, spans, stratum_a_flags, n_stratum_b_est, _ = t1_decoded[line_pos]
+                stu_dec, skep_dec, spans, stratum_a_flags, n_stratum_b_est, line_low_contrast = t1_decoded[line_pos]
                 base_crop = crops_by_id[orig_line.id]
                 if not spans:
                     tier2_jobs.append((0, -int(base_crop.size[0]), line_pos, "empty", None))
                     continue
-                use_full = len(spans) >= 4 and (n_stratum_b_est >= 3 or n_stratum_b_est / float(len(spans)) >= 0.45)
+                use_full = should_use_full_line_teacher(
+                    num_spans=len(spans),
+                    n_stratum_b=n_stratum_b_est,
+                    line_low_contrast=line_low_contrast,
+                    book_m7_active=(book_m7_context is not None),
+                )
                 line_use_full[line_pos] = use_full
                 if use_full:
                     tier2_jobs.append((0, -int(base_crop.size[0]), line_pos, "full_line", None))
+                    continue
                 for si, sp in enumerate(spans):
                     if stratum_a_flags[si]:
                         continue
                     exp_l, exp_r = needs_edge_expansion(si, len(spans), sp)
                     exp_t = 8 if word_structural_penalty(sp["stu_text"] or sp["skep_text"]) > 0 else 0
                     span_edge_flags[(line_pos, si)] = (exp_l, exp_r, exp_t)
-                    if not (use_full and not exp_l and not exp_r and exp_t == 0):
-                        left_sp = spans[si - 1] if si > 0 else None
-                        right_sp = spans[si + 1] if si + 1 < len(spans) else None
-                        f_lo = left_sp["frame_lo"] if left_sp is not None else sp["frame_lo"]
-                        f_hi = right_sp["frame_hi"] if right_sp is not None else sp["frame_hi"]
-                        tier2_jobs.append((1, -(int(f_hi) - int(f_lo) + 1), line_pos, "span_win", si))
+                    left_sp = spans[si - 1] if si > 0 else None
+                    right_sp = spans[si + 1] if si + 1 < len(spans) else None
+                    f_lo = left_sp["frame_lo"] if left_sp is not None else sp["frame_lo"]
+                    f_hi = right_sp["frame_hi"] if right_sp is not None else sp["frame_hi"]
+                    tier2_jobs.append((1, -(int(f_hi) - int(f_lo) + 1), line_pos, "span_win", si))
 
         empty_results: dict[int, tuple[np.ndarray, tuple[float, float]]] = {}
         full_results: dict[int, dict[str, Any]] = {}
@@ -2293,7 +2776,6 @@ class OnnxCtcOpticalEngine:
                 return kind, line_pos, None, (t_lg, t_x_span)
 
             if kind == "full_line":
-                total_frames = max(1, len(stu_dec["blank_amb_frames"]), len(skep_dec["blank_amb_frames"]))
                 ft_ten, full_tea_x_span = _get_teacher_line_tensor(orig_line.id, base_crop)
                 ft_lg_raw, ft_enc = self._run_teacher_with_enc(ft_ten)
                 full_tea_lg_raw_2d = ft_lg_raw[0] if ft_lg_raw.ndim == 3 else ft_lg_raw
@@ -2339,73 +2821,13 @@ class OnnxCtcOpticalEngine:
                         )
                         _, f_src = select_best_dual_view(raw_f_dec, alt_f_dec)
                         if f_src == "restored":
-                            full_tea_lg_raw_2d = aft_lg_raw_2d
                             full_tea_lg_2d = aft_lg_2d
-                            full_tea_enc_2d = aft_enc_2d
                             dual_win = 1
 
-                span_slices: dict[int, dict[str, Any]] = {}
-                full_t = int(full_tea_lg_2d.shape[0])
-                span_w_stu = max(1e-6, float(stu_x_span[1] - stu_x_span[0]))
-                tx_span_w = max(1e-6, float(full_tea_x_span[1] - full_tea_x_span[0]))
-                for si, sp in enumerate(spans):
-                    if stratum_a_flags[si]:
-                        continue
-                    exp_l, exp_r, exp_t = span_edge_flags[(line_pos, si)]
-                    if exp_l or exp_r or exp_t != 0:
-                        continue
-                    left_sp = spans[si - 1] if si > 0 else None
-                    right_sp = spans[si + 1] if si + 1 < len(spans) else None
-                    f_lo = left_sp["frame_lo"] if left_sp is not None else sp["frame_lo"]
-                    f_hi = right_sp["frame_hi"] if right_sp is not None else sp["frame_hi"]
-                    rel_lo = max(0.0, min(1.0, (float(f_lo) / float(total_frames) - float(stu_x_span[0])) / span_w_stu))
-                    rel_hi = max(rel_lo, min(1.0, (float(f_hi + 1) / float(total_frames) - float(stu_x_span[0])) / span_w_stu))
-                    tf_lo = max(0, int(math.floor((float(full_tea_x_span[0]) + rel_lo * tx_span_w) * float(full_t))) - 4)
-                    tf_hi = min(full_t, int(math.ceil((float(full_tea_x_span[0]) + rel_hi * tx_span_w) * float(full_t))) + 4)
-                    if tf_hi - tf_lo >= 8:
-                        tea_w_lg_raw = full_tea_lg_raw_2d[tf_lo:tf_hi]
-                        tea_w_lg = full_tea_lg_2d[tf_lo:tf_hi]
-                        tea_w_enc = full_tea_enc_2d[tf_lo:tf_hi] if full_tea_enc_2d is not None else None
-                        tea_w_dec = decode_ctc_word_metrics(
-                            tea_w_lg,
-                            self.meta.alphabet,
-                            blank_index=self.meta.blank_index,
-                            normalize_unicode=self.meta.normalize_unicode,
-                            temperature=float(self.meta.temperature),
-                            with_beam=True,
-                        )
-                        arb_scores = _maybe_precompute_arbiter(
-                            spans=spans,
-                            stratum_a_flags=stratum_a_flags,
-                            si=si,
-                            tea_w_dec=tea_w_dec,
-                            tea_w_enc=tea_w_enc,
-                        )
-                        span_slices[si] = {
-                            "tea_w_lg_raw": tea_w_lg_raw,
-                            "tea_w_lg": tea_w_lg,
-                            "tea_w_enc": tea_w_enc,
-                            "tea_w_dec": tea_w_dec,
-                            "dual_win": 0,
-                            "arb_scores": arb_scores,
-                        }
-                    else:
-                        span_slices[si] = _run_span_word_window(
-                            orig_line=orig_line,
-                            base_crop=base_crop,
-                            stu_x_span=stu_x_span,
-                            total_frames=total_frames,
-                            spans=spans,
-                            stratum_a_flags=stratum_a_flags,
-                            si=si,
-                            exp_l=False,
-                            exp_r=False,
-                            exp_t=0,
-                        )
                 return kind, line_pos, None, {
                     "dual_win": dual_win,
-                    "span_slices": span_slices,
-                    "full_tea_lg": full_tea_lg_2d if book_m7_context is not None else None,
+                    "full_tea_lg": full_tea_lg_2d,
+                    "full_tea_x_span": full_tea_x_span,
                 }
 
             si = int(payload)
@@ -2441,8 +2863,6 @@ class OnnxCtcOpticalEngine:
                     empty_results[line_pos] = res
                 elif kind == "full_line":
                     full_results[line_pos] = res
-                    for si, sl_res in res["span_slices"].items():
-                        span_results[(line_pos, si)] = sl_res
                 else:
                     span_results[(line_pos, int(payload))] = res
 
@@ -2451,6 +2871,7 @@ class OnnxCtcOpticalEngine:
         aux_styled_ids: set[str] = set()
         accepted_cnt = 0
         escalated_lines = 0
+        full_line_teacher_cnt = 0
         stratum_a_spans = 0
         stratum_b_spans = 0
         total_words = 0
@@ -2538,8 +2959,137 @@ class OnnxCtcOpticalEngine:
                 out[orig_idx] = res_empty_ln
                 continue
 
-            if line_pos in full_results:
-                dual_view_restored_wins += int(full_results[line_pos]["dual_win"])
+            if not fast_draft and line_use_full[line_pos] and line_pos in full_results:
+                fr = full_results[line_pos]
+                full_tea_lg_2d = fr["full_tea_lg"]
+                dual_view_restored_wins += int(fr["dual_win"])
+                escalated_lines += 1
+                full_line_teacher_cnt += 1
+                updated = self._decode_logits_to_line(
+                    orig_line,
+                    full_tea_lg_2d,
+                    rgb_np=rgb_np,
+                    low_conf_threshold=low_conf_threshold,
+                    detect_rubric=effective_detect_rubric,
+                    content_x_span=fr["full_tea_x_span"],
+                    char_lm_override=char_lm_override,
+                    doc_prior=doc_prior,
+                    enable_lexical_checker=enable_lexical_checker,
+                    lexicon_override=lexicon_override,
+                    min_char_conf_out=min_char_confs,
+                    max_blank_amb_out=max_blank_ambs,
+                    aux_styled_out=aux_styled_ids,
+                )
+                if book_m7_context is not None:
+                    m7_arbitrated += 1
+                    m7_txt, _ = arbitrate_book_m7_line(
+                        line_id=orig_line.id,
+                        cascade_text=updated.text,
+                        stu_text=str(stu_dec.get("text") or ""),
+                        skep_text=str(skep_dec.get("text") or ""),
+                        tea_logits=full_tea_lg_2d,
+                        stu_logits=stu_lg,
+                        skep_logits=skep_logits_by_pos.get(line_pos),
+                        alphabet=self.meta.alphabet,
+                        blank_index=self.meta.blank_index,
+                        normalize_unicode=self.meta.normalize_unicode,
+                        static_lm=self.char_lm,
+                        book_m7_context=book_m7_context,
+                    )
+                    m7_norm = normalize_profile_script_homoglyphs(m7_txt, self.meta.script_profile)
+                    if m7_norm and m7_norm != updated.text:
+                        m7_changed += 1
+                        updated.hypotheses.append(
+                            Hypothesis(
+                                source="optical_alt",
+                                text=updated.text,
+                                conf=updated.conf,
+                                model_id=f"{self.meta.model_id}:optical_raw",
+                            )
+                        )
+                        updated.text = m7_norm
+                        _upsert_optical_hypothesis(
+                            updated,
+                            text=m7_norm,
+                            conf=float(updated.conf or 0.0),
+                            model_id=self.meta.model_id,
+                        )
+                elif stu_dec["text"] and unicodedata.normalize("NFC", stu_dec["text"]) != updated.text:
+                    updated.hypotheses.append(
+                        Hypothesis(
+                            source="optical_alt",
+                            text=stu_dec["text"],
+                            conf=round(float(stu_dec["mean_conf"]), 4),
+                            model_id=stu.meta.model_id,
+                        )
+                    )
+
+                alt_ws_seq = (
+                    word_spans(str(stu_dec.get("text") or "")),
+                    word_spans(str(skep_dec.get("text") or "")),
+                )
+                r_spans, n_w, n_let, n_min = self._build_full_teacher_review_spans(
+                    full_tea_lg_2d,
+                    updated.text,
+                    active_gate=active_gate,
+                    eff_lexicon=eff_lexicon,
+                    doc_prior=doc_prior,
+                    low_conf_threshold=low_conf_threshold,
+                    alt_words_seq=alt_ws_seq,
+                )
+                updated.review_spans = r_spans
+                total_words += n_w
+                stratum_b_spans += n_w
+                crc_flagged_spans += len(r_spans)
+                crc_flagged_letter_spans += n_let
+                crc_flagged_minor_spans += n_min
+                line_disagreed_stu = (
+                    unicodedata.normalize("NFC", updated.text)
+                    != unicodedata.normalize("NFC", str(stu_dec.get("text") or ""))
+                )
+                if r_spans:
+                    crc_flagged_lines += 1
+                    updated.status = "disagree" if line_disagreed_stu else "low_conf"
+                elif not updated.text or float(updated.conf or 0.0) < low_conf_threshold:
+                    updated.status = "low_conf"
+
+                if stu_aux is not None and orig_line.id not in aux_styled_ids:
+                    aux_styled_ids.add(orig_line.id)
+                    stu_char_pos = (
+                        ctc_align_char_positions(
+                            stu_lg,
+                            stu_dec["text"],
+                            alphabet=stu.meta.alphabet,
+                            blank_index=stu.meta.blank_index,
+                            normalize_unicode=stu.meta.normalize_unicode,
+                            content_x_start=stu_x_span[0],
+                            content_x_end=stu_x_span[1],
+                        )
+                        if stu_dec["text"]
+                        else None
+                    )
+                    raw_styles = stu._decode_aux_styles(stu_aux, stu_char_pos, stu_dec["text"], stu_x_span)
+                    if raw_styles:
+                        tmp_stu = orig_line.model_copy(deep=True)
+                        tmp_stu.text = stu_dec["text"]
+                        tmp_stu.styles = raw_styles
+                        transferred = self._transfer_aux_styles(tmp_stu, updated)
+                        if transferred:
+                            merged_styles = list(updated.styles) + list(transferred)
+                            updated.styles = coalesce_color_spans(merged_styles, text=updated.text)
+
+                pass1_records[orig_line.id] = {
+                    "line_id": orig_line.id,
+                    "cascade_pred": updated.text,
+                    "stu_pred": str(stu_dec.get("text") or ""),
+                    "skep_pred": str(skep_dec.get("text") or ""),
+                    "stu_min_char_conf": float(stu_dec.get("min_char_conf", 0.0)),
+                    "skep_min_char_conf": float(skep_dec.get("min_char_conf", 0.0)),
+                    "conf": round(max(0.0, min(1.0, float(updated.conf or 0.0))), 4),
+                    "status": updated.status,
+                }
+                out[orig_idx] = updated
+                continue
 
             line_escalated = False
             line_crc_flagged = False
@@ -2570,14 +3120,7 @@ class OnnxCtcOpticalEngine:
                     total_words += 1
                     st_word = sp["stu_text"]
                     stu_w_confs, stu_w_txt = _slice_student_word_confs(st_word)
-                    u_a = [
-                        max(0.0, 1.0 - sp["stu_cc"]),
-                        max(0.0, 1.0 - sp["skep_cc"]),
-                        min(1.0, sp["b_amb"]),
-                        max(0.0, 1.0 - min(sp["m12"], 4.0) / 4.0),
-                        word_structural_penalty(st_word),
-                        1.0 if len(st_word) <= 2 else 0.0,
-                    ]
+                    u_a = build_stratum_a_features(sp)
                     lex_mult = compute_lexical_risk_multiplier(
                         st_word,
                         lexicon=eff_lexicon,
@@ -2692,34 +3235,53 @@ class OnnxCtcOpticalEngine:
                 aed_margin = 2.0
                 l2r_disagree = 0.0
                 ranked_wins: list[str] = list(unique_wins)
-                if self._arbiter is not None and tea_w_enc is not None and len(unique_wins) >= 2:
-                    if arb_scores is not None and left_ctx == left_stu:
-                        mean_lps, l2r_lps, r2l_lps = arb_scores
+                if len(unique_wins) >= 2:
+                    if self._arbiter is not None and tea_w_enc is not None:
+                        if arb_scores is not None and left_ctx == left_stu:
+                            mean_lps, l2r_lps, r2l_lps = arb_scores
+                        else:
+                            mean_lps, l2r_lps, r2l_lps = self._arbiter.score_candidates(tea_w_enc, unique_wins)
+                        l2r_top = unique_wins[int(np.argmax(l2r_lps))]
+                        r2l_top = unique_wins[int(np.argmax(r2l_lps))]
+                        l2r_disagree = (
+                            1.0
+                            if unicodedata.normalize("NFC", l2r_top) != unicodedata.normalize("NFC", r2l_top)
+                            else 0.0
+                        )
+                        token_lens = [len(self._arbiter._encode_nfd(c)) + 1 for c in unique_wins]
+                        winner_win, aed_margin, scored_wins = score_arbiter_candidates(
+                            unique_wins,
+                            mean_lps,
+                            ctc_lp_map=ctc_lp_map,
+                            tea_win_greedy=tea_win_greedy,
+                            stu_win=stu_win,
+                            skep_win=skep_win,
+                            stu_cc=float(sp["stu_cc"]),
+                            skep_cc=float(sp["skep_cc"]),
+                            low_contrast=line_low_contrast,
+                            token_lens=token_lens,
+                            char_lm=eff_lm,
+                            lexicon=eff_lexicon,
+                            doc_prior=doc_prior,
+                            use_aed=True,
+                        )
                     else:
-                        mean_lps, l2r_lps, r2l_lps = self._arbiter.score_candidates(tea_w_enc, unique_wins)
-                    l2r_top = unique_wins[int(np.argmax(l2r_lps))]
-                    r2l_top = unique_wins[int(np.argmax(r2l_lps))]
-                    l2r_disagree = (
-                        1.0
-                        if unicodedata.normalize("NFC", l2r_top) != unicodedata.normalize("NFC", r2l_top)
-                        else 0.0
-                    )
-                    token_lens = [len(self._arbiter._encode_nfd(c)) + 1 for c in unique_wins]
-                    winner_win, aed_margin, scored_wins = score_arbiter_candidates(
-                        unique_wins,
-                        mean_lps,
-                        ctc_lp_map=ctc_lp_map,
-                        tea_win_greedy=tea_win_greedy,
-                        stu_win=stu_win,
-                        skep_win=skep_win,
-                        stu_cc=float(sp["stu_cc"]),
-                        skep_cc=float(sp["skep_cc"]),
-                        low_contrast=line_low_contrast,
-                        token_lens=token_lens,
-                        char_lm=eff_lm,
-                        lexicon=eff_lexicon,
-                        doc_prior=doc_prior,
-                    )
+                        winner_win, aed_margin, scored_wins = score_arbiter_candidates(
+                            unique_wins,
+                            [],
+                            ctc_lp_map=ctc_lp_map,
+                            tea_win_greedy=tea_win_greedy,
+                            stu_win=stu_win,
+                            skep_win=skep_win,
+                            stu_cc=float(sp["stu_cc"]),
+                            skep_cc=float(sp["skep_cc"]),
+                            low_contrast=line_low_contrast,
+                            token_lens=None,
+                            char_lm=eff_lm,
+                            lexicon=eff_lexicon,
+                            doc_prior=doc_prior,
+                            use_aed=False,
+                        )
                     if scored_wins:
                         ranked_wins = [cand_txt for _, cand_txt in scored_wins]
 
@@ -2753,14 +3315,15 @@ class OnnxCtcOpticalEngine:
                 )
                 if l2r_disagree > 0.0 or tea_differs_winner or tea_differs_stu:
                     line_had_disagreement = True
-                u_b = [
-                    max(0.0, 1.0 - tea_win_cc),
-                    max(0.0, 1.0 - min(tea_win_m12, 4.0) / 4.0),
-                    max(0.0, 1.0 - min(aed_margin, 2.5) / 2.5),
-                    l2r_disagree,
-                    1.0 if tea_differs_winner else 0.0,
-                    max(0.0, 1.0 - min(sp["stu_cc"], sp["skep_cc"])),
-                ]
+                u_b = build_stratum_b_features(
+                    tea_win_cc=tea_win_cc,
+                    tea_win_m12=tea_win_m12,
+                    aed_margin=aed_margin,
+                    l2r_disagree=l2r_disagree,
+                    tea_differs_winner=tea_differs_winner,
+                    stu_cc=float(sp["stu_cc"]),
+                    skep_cc=float(sp["skep_cc"]),
+                )
                 lex_mult = compute_lexical_risk_multiplier(
                     pred_center,
                     lexicon=eff_lexicon,
@@ -3067,6 +3630,7 @@ class OnnxCtcOpticalEngine:
             "student_accepted": accepted_cnt,
             "tier0_skipped_skeptic": tier0_skipped_cnt,
             "teacher_escalated": escalated_lines,
+            "full_line_teacher": full_line_teacher_cnt,
             "total": len(pending_items),
             "total_words": total_words,
             "stratum_a_spans": stratum_a_spans,
@@ -3604,8 +4168,10 @@ class OnnxCtcOpticalEngine:
         only_line_ids: set[str] | None = None,
         review_strictness: str | float | None = None,
         book_m7_context: Any | None = None,
+        recognition_mode: RecognitionMode = "auto",
     ) -> list[TextLine]:
         rgb_img, rgb_np = _load_page_rgb(image_path, page_image)
+        eff_recognition_mode = _resolve_recognition_mode(recognition_mode)
         min_char_confs: dict[str, float] = {}
         max_blank_ambs: dict[str, float] = {}
         aux_styled_ids: set[str] = set()
@@ -3627,6 +4193,38 @@ class OnnxCtcOpticalEngine:
                 pending_items.append((idx, line))
 
         crops_by_id: dict[str, Image.Image] = dict(precomputed_crops) if precomputed_crops is not None else {}
+        if eff_recognition_mode == "quality" and not fast_draft and pending_items and not self._has_active_book_adapter():
+            missing_crop_lines = [it[1] for it in pending_items if it[1].id not in crops_by_id]
+            if missing_crop_lines:
+                crop_workers = min(4, self.line_workers) if (len(missing_crop_lines) >= 8 and self.line_workers > 1) else 1
+                if crop_workers > 1:
+                    for ln, (cr, _) in zip(
+                        missing_crop_lines,
+                        _get_optical_pool(crop_workers).map(lambda l: dewarp_baseline_crop(rgb_img, l), missing_crop_lines),
+                    ):
+                        crops_by_id[ln.id] = cr
+                else:
+                    for ln in missing_crop_lines:
+                        crops_by_id[ln.id] = dewarp_baseline_crop(rgb_img, ln)[0]
+            return self._recognize_lines_quality(
+                out=out,
+                pending_items=pending_items,
+                crops_by_id=crops_by_id,
+                rgb_img=rgb_img,
+                rgb_np=rgb_np,
+                low_conf_threshold=low_conf_threshold,
+                effective_detect_rubric=effective_detect_rubric,
+                effective_rubric_preprocess=effective_rubric_preprocess,
+                normalize_dark=normalize_dark,
+                restore_scan=restore_scan,
+                char_lm_override=char_lm_override,
+                doc_prior=doc_prior,
+                enable_lexical_checker=enable_lexical_checker,
+                lexicon_override=lexicon_override,
+                review_strictness=review_strictness,
+                book_m7_context=book_m7_context,
+            )
+
         escalated_stu_by_id: dict[str, TextLine] = {}
         if self._student_engine is not None and self._skeptic_engine is not None and pending_items:
             missing_crop_lines = [it[1] for it in pending_items if it[1].id not in crops_by_id]

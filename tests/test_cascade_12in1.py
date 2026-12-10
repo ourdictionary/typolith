@@ -385,10 +385,18 @@ def test_12in1_full_cascade_onnx_e2e(tmp_path: Path, monkeypatch: pytest.MonkeyP
 
     # Alphabet: 0='', 1='а', 2='б', 3=' '
     alphabet = ["", "а", "б", " "]
-    # Line words: Student outputs "а б", Skeptic outputs "а бб" (word 1 agrees, word 2 disagrees -> Teacher + AED!)
-    _build_ctc_onnx(tmp_path / "m.student_bigru.onnx", [1, 1, 0, 3, 3, 2, 2], vocab=len(alphabet))
-    _build_ctc_onnx(tmp_path / "m.skeptic_conv.onnx", [1, 1, 0, 3, 3, 2, 0, 2], vocab=len(alphabet))
-    # Teacher outputs "а б" (when cropped on word 2, base_table starts with 'а' + ' ' + 'б' -> extracts center "б")
+    # Line words: Student outputs "а а а б", Skeptic outputs "а а а бб" (3 words agree, word 4 disagrees -> Teacher + AED)
+    _build_ctc_onnx(
+        tmp_path / "m.student_bigru.onnx",
+        [1, 1, 0, 3, 1, 0, 3, 1, 0, 3, 3, 2, 2],
+        vocab=len(alphabet),
+    )
+    _build_ctc_onnx(
+        tmp_path / "m.skeptic_conv.onnx",
+        [1, 1, 0, 3, 1, 0, 3, 1, 0, 3, 3, 2, 0, 2],
+        vocab=len(alphabet),
+    )
+    # Teacher outputs "а б" (when cropped on word 4, window covers "а" + " " + "б" -> extracts center "б")
     _build_ctc_onnx(tmp_path / "m.onnx", [1, 0, 3, 2, 0, 0], vocab=len(alphabet), with_enc_feat=True)
 
     # Tiny Bidir AED model: (enc_feat, enc_mask, token_ids) -> logits favouring 'б'
@@ -479,7 +487,9 @@ def test_12in1_full_cascade_onnx_e2e(tmp_path: Path, monkeypatch: pytest.MonkeyP
     assert warm["has_conformal_gate"] is True
 
     img_path = tmp_path / "page.png"
-    Image.new("RGB", (200, 64), (245, 245, 245)).save(img_path)
+    page_arr = np.full((64, 200, 3), 245, dtype=np.uint8)
+    page_arr[20:42, 16:174] = 20
+    Image.fromarray(page_arr, mode="RGB").save(img_path)
     lines = [
         TextLine(
             id="line1",
@@ -492,7 +502,7 @@ def test_12in1_full_cascade_onnx_e2e(tmp_path: Path, monkeypatch: pytest.MonkeyP
     out = eng.recognize_lines(img_path, lines, detect_rubric=False)
     assert len(out) == 1
     assert eng.last_cascade_stats is not None
-    assert eng.last_cascade_stats["stratum_a_spans"] == 1
+    assert eng.last_cascade_stats["stratum_a_spans"] == 3
     assert eng.last_cascade_stats["stratum_b_spans"] == 1
     assert eng.last_cascade_stats["teacher_escalated"] == 1
     assert out[0].status == "disagree"  # Flagged by strict tau_b=0.001 CRC gate
@@ -1043,8 +1053,10 @@ def test_dense_line_full_teacher_fast_path(monkeypatch, tmp_path: Path) -> None:
     ln = TextLine(id="l1", baseline=[(10, 42), (390, 42)], polygon=[(10, 10), (390, 10), (390, 50), (10, 50)])
     out_lines = eng_tea.recognize_lines(page_path, [ln], page_image=page_img, restore_scan="off")
     assert len(out_lines) == 1
-    # 1 full-line call + 2 edge-expanded span calls (spans 0 and 5), skipping 4 interior recrop calls!
-    assert len(teacher_calls) == 3
+    # Clean full-line Teacher path runs ONCE without extra span_win recrop calls
+    assert len(teacher_calls) == 1
+    assert eng_tea.last_cascade_stats is not None
+    assert eng_tea.last_cascade_stats["full_line_teacher"] == 1
 
 
 def test_mondrian_gate_chosen_robust_precedence(tmp_path: Path) -> None:
@@ -1524,6 +1536,259 @@ def test_stage_b1_shared_helpers_and_gate_validation() -> None:
     assert MondrianConformalGate._from_dict(good_gate, target_cer=0.25).used_fallback is False
     # Missing target key triggers fallback flag
     assert MondrianConformalGate._from_dict(good_gate, target_cer=0.50).used_fallback is True
+
+
+def test_auto_cpu_precision_selector_cache_and_threshold(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from typolith.engines.optical import OnnxModelMeta, _select_auto_cpu_precision
+
+    fp32_p = tmp_path / "m.onnx"
+    int8_p = tmp_path / "m.int8.onnx"
+    fp32_p.write_bytes(b"fp32_bytes_01")
+    int8_p.write_bytes(b"int8_bytes_02")
+    meta = OnnxModelMeta(model_id="m", alphabet=["", "a", " "], input_height=32, channels=1)
+    cache_p = tmp_path / "prec_cache.json"
+
+    monkeypatch.setenv("TYPOLITH_PRECISION_BENCH", "1")
+    monkeypatch.setenv("TYPOLITH_PRECISION_CACHE", str(cache_p))
+
+    class _DummyIO:
+        def __init__(self, name: str) -> None:
+            self.name = name
+
+    class _FakeSess:
+        def __init__(self, path: str, **_kw: Any) -> None:
+            self.is_int8 = path.endswith(".int8.onnx")
+
+        def get_inputs(self):
+            return [_DummyIO("x")]
+
+        def get_outputs(self):
+            return [_DummyIO("logits")]
+
+        def run(self, *_args: Any, **_kwargs: Any) -> list[np.ndarray]:
+            return [np.zeros((1, 4, 3), dtype=np.float32)]
+
+    monkeypatch.setattr("onnxruntime.InferenceSession", _FakeSess)
+
+    # Simulate slow int8 -> must pick fp32 and cache it
+    tick = {"v": 0.0}
+
+    def _perf_slow() -> float:
+        tick["v"] += 0.005
+        return tick["v"]
+
+    monkeypatch.setattr("typolith.engines.optical.time.perf_counter", _perf_slow)
+    assert (
+        _select_auto_cpu_precision(
+            fp32_p,
+            int8_p,
+            meta,
+            cpu_providers=["CPUExecutionProvider"],
+            eff_intra_threads=2,
+            inter_threads=1,
+            requested_device="cpu",
+        )
+        == "fp32"
+    )
+    assert cache_p.is_file()
+
+    # Subsequent call hits cache even if InferenceSession raises
+    monkeypatch.setattr(
+        "onnxruntime.InferenceSession",
+        lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("cache missed")),
+    )
+    assert (
+        _select_auto_cpu_precision(
+            fp32_p,
+            int8_p,
+            meta,
+            cpu_providers=["CPUExecutionProvider"],
+            eff_intra_threads=2,
+            inter_threads=1,
+            requested_device="cpu",
+        )
+        == "fp32"
+    )
+
+
+def test_cascade_aed_disabled_uses_multictc_lm_scorer(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    dummy = tmp_path / "tea_noaed.onnx"
+    dummy.write_bytes(b"stub")
+    aed_stub = tmp_path / "tea_noaed.aed.onnx"
+    aed_stub.write_bytes(b"stub_aed")
+    alphabet = ["", "а", "б", " "]
+    meta_path = tmp_path / "tea_noaed.typolith-model.json"
+    meta_path.write_text(
+        json.dumps(
+            {
+                "model_id": "tea_noaed",
+                "alphabet": alphabet,
+                "input_height": 32,
+                "channels": 3,
+                "pad_x": 4,
+                "width_multiple": 4,
+                "prefer_coreml": False,
+                "arbiter_model": "tea_noaed.aed.onnx",
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    class _DummyIO:
+        def __init__(self, name: str) -> None:
+            self.name = name
+            self.shape = ["N", 3, 32, "W"]
+
+    class _FakeSess:
+        def get_inputs(self):
+            return [_DummyIO("x")]
+
+        def get_outputs(self):
+            return [_DummyIO("logits")]
+
+        def run(self, *_args: Any, **_kwargs: Any) -> list[np.ndarray]:
+            return [np.zeros((1, 20, len(alphabet)), dtype=np.float32)]
+
+    monkeypatch.setattr("onnxruntime.InferenceSession", lambda *a, **kw: _FakeSess())
+    monkeypatch.setenv("TYPOLITH_CASCADE_AED", "0")
+    eng = OnnxCtcOpticalEngine(dummy, meta_path, power_mode="quiet")
+    assert eng._arbiter is None
+    assert eng.runtime_info()["aed_enabled"] is False
+
+
+def test_clean_full_line_teacher_and_quality_mode(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    dummy = tmp_path / "tea_fl.onnx"
+    dummy.write_bytes(b"stub")
+    alphabet = ["", "а", "б", " "]
+    meta_path = tmp_path / "tea_fl.typolith-model.json"
+    meta_path.write_text(
+        json.dumps(
+            {
+                "model_id": "tea_fl",
+                "alphabet": alphabet,
+                "input_height": 32,
+                "channels": 3,
+                "pad_x": 4,
+                "width_multiple": 4,
+                "prefer_coreml": False,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    class _DummyIO:
+        def __init__(self, name: str) -> None:
+            self.name = name
+            self.shape = ["N", 3, 32, "W"]
+
+    class _FakeSess:
+        def get_inputs(self):
+            return [_DummyIO("x")]
+
+        def get_outputs(self):
+            return [_DummyIO("logits")]
+
+    monkeypatch.setattr("onnxruntime.InferenceSession", lambda *a, **kw: _FakeSess())
+    monkeypatch.setattr("typolith.engines.optical.resolve_char_lm_path", lambda *a, **kw: None)
+    monkeypatch.setenv("TYPOLITH_DISABLE_MICRO_TTA", "1")
+    monkeypatch.setenv("TYPOLITH_CASCADE_TIER0", "0")
+
+    # 2 words ("а б") that both disagree -> should_use_full_line_teacher is True
+    t_tot = 28
+    stu_lg = np.full((t_tot, len(alphabet)), -6.0, dtype=np.float32)
+    skep_lg = np.full((t_tot, len(alphabet)), -6.0, dtype=np.float32)
+    tea_lg = np.full((t_tot, len(alphabet)), -6.0, dtype=np.float32)
+    for pos, ch in [(4, 1), (12, 3), (20, 2)]:
+        stu_lg[pos, 1 if ch != 3 else 3] = 3.0
+        skep_lg[pos, 2 if ch != 3 else 3] = 3.0
+        tea_lg[pos, ch] = 4.5
+    for mat in (stu_lg, skep_lg, tea_lg):
+        for t in range(t_tot):
+            if np.max(mat[t, 1:]) < 0:
+                mat[t, 0] = 4.0
+
+    eng_stu = OnnxCtcOpticalEngine(dummy, meta_path, power_mode="quiet")
+    eng_skep = OnnxCtcOpticalEngine(dummy, meta_path, power_mode="quiet")
+    eng_tea = OnnxCtcOpticalEngine(dummy, meta_path, power_mode="quiet")
+    eng_tea._student_engine = eng_stu
+    eng_tea._skeptic_engine = eng_skep
+
+    stu_calls = 0
+    skep_calls = 0
+    tea_calls = 0
+
+    def _stu_run(ten: np.ndarray):
+        nonlocal stu_calls
+        stu_calls += 1
+        return stu_lg[None, :, :], None
+
+    def _skep_run(ten: np.ndarray):
+        nonlocal skep_calls
+        skep_calls += 1
+        return skep_lg[None, :, :], None
+
+    def _tea_run(ten: np.ndarray):
+        nonlocal tea_calls
+        tea_calls += 1
+        return tea_lg[None, :, :], None
+
+    monkeypatch.setattr(eng_stu, "_run_outputs", _stu_run)
+    monkeypatch.setattr(eng_skep, "_run_outputs", _skep_run)
+    monkeypatch.setattr(eng_tea, "_run_teacher_with_enc", _tea_run)
+    monkeypatch.setattr(
+        "typolith.engines.optical.arbitrate_book_m7_line",
+        lambda **kw: (kw["cascade_text"], 0.5),
+    )
+
+    page_path = tmp_path / "p_fl.png"
+    page_arr = np.full((60, 240, 3), 245, dtype=np.uint8)
+    page_arr[20:42, 20:210] = 20
+    page_img = Image.fromarray(page_arr, mode="RGB")
+    page_img.save(page_path)
+    line = TextLine(id="l1", baseline=[(10, 42), (220, 42)], polygon=[(10, 10), (220, 10), (220, 50), (10, 50)])
+
+    # Even with book_m7_context active, Teacher runs ONCE on full line (no span_win, no double call)
+    out_fast = eng_tea.recognize_lines(
+        page_path,
+        [line],
+        page_image=page_img,
+        restore_scan="off",
+        book_m7_context=object(),
+        recognition_mode="fast",
+    )
+    assert out_fast[0].text == "а б"
+    assert tea_calls == 1
+    assert eng_tea.last_cascade_stats is not None
+    assert eng_tea.last_cascade_stats["full_line_teacher"] == 1
+    assert eng_tea.last_cascade_stats["m7_arbitrated"] == 1
+
+    # Quality mode bypasses Student & Skeptic completely
+    stu_calls = 0
+    skep_calls = 0
+    tea_calls = 0
+    out_qual = eng_tea.recognize_lines(
+        page_path,
+        [line],
+        page_image=page_img,
+        restore_scan="off",
+        recognition_mode="quality",
+    )
+    assert out_qual[0].text == "а б"
+    assert stu_calls == 0
+    assert skep_calls == 0
+    assert tea_calls == 1
+    assert eng_tea.last_cascade_stats is not None
+    assert eng_tea.last_cascade_stats["mode"] == "quality"
+
 
 
 

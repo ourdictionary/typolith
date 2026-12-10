@@ -1695,6 +1695,7 @@ class TypolithProject:
         device: str = "auto",
         fast_draft: bool = False,
         review_strictness: str | float | None = None,
+        recognition_mode: Literal["auto", "fast", "quality"] = "auto",
     ) -> tuple[Page, str]:
         """Run optical CTC recognition (with optional 2-model arbitration or per-line script routing)."""
         from typolith.engines.decoder import BlendedCharLM
@@ -1761,6 +1762,7 @@ class TypolithProject:
                 min_script_conf=route_min_conf,
                 page_image=page_image,
                 book_char_lm=active_book_lm,
+                recognition_mode=recognition_mode,
             )
             self.last_routing_report = routing_report
             if routing_report.get("enabled") and routing_report.get("models_used"):
@@ -1799,6 +1801,8 @@ class TypolithProject:
                 extra_kw["fast_draft"] = True
             if review_strictness is not None and _accepts_kwarg(engine.recognize_lines, "review_strictness"):
                 extra_kw["review_strictness"] = review_strictness
+            if recognition_mode != "auto" and _accepts_kwarg(engine.recognize_lines, "recognition_mode"):
+                extra_kw["recognition_mode"] = recognition_mode
             extra_kw.update(_book_lm_extra(engine))
             recognized = engine.recognize_lines(
                 image_path=image_path,
@@ -1916,6 +1920,7 @@ class TypolithProject:
                     "precision": (rt_info or {}).get("precision"),
                     "is_12in1": bool((rt_info or {}).get("is_12in1", False)),
                     "restore_scan": eff_restore,
+                    "recognition_mode": recognition_mode,
                 },
             ),
         )
@@ -1954,6 +1959,7 @@ class TypolithProject:
         power_mode: Literal["quiet", "normal", "max"] = "normal",
         use_book_lm: bool = True,
         review_strictness: str | float | None = None,
+        recognition_mode: Literal["auto", "fast", "quality"] = "auto",
     ) -> dict[str, Any]:
         """Run 2-pass book recognition: Pass 1 fast draft builds full-book prior -> Pass 2 refines only flagged lines."""
         import time
@@ -1980,6 +1986,7 @@ class TypolithProject:
         supports_page_img = _accepts_kwarg(engine.recognize_lines, "page_image")
         supports_review_strictness = _accepts_kwarg(engine.recognize_lines, "review_strictness")
         supports_book_m7 = _accepts_kwarg(engine.recognize_lines, "book_m7_context")
+        supports_recognition_mode = _accepts_kwarg(engine.recognize_lines, "recognition_mode")
 
         active_book_lm = load_active_book_lm(self) if use_book_lm else None
         extra_lm: dict[str, Any] = {}
@@ -1993,7 +2000,7 @@ class TypolithProject:
         # Warm-start book adapter before Pass 1 when verified pages or persisted adapter exist
         self._warm_start_book_adapter(engine)
 
-        # Pass 1: fast draft across all segmented pages
+        # Pass 1: fast draft (or direct full-line Teacher in quality mode) across all segmented pages
         pass1_pages = 0
         pass1_lines = 0
         pass1_records: dict[str, dict[str, Any]] = {}
@@ -2013,8 +2020,10 @@ class TypolithProject:
             kw: dict[str, Any] = {**extra_lm}
             if p_restore != "off":
                 kw["restore_scan"] = p_restore
-            if supports_fast_draft:
+            if supports_fast_draft and recognition_mode != "quality":
                 kw["fast_draft"] = True
+            if supports_recognition_mode and recognition_mode != "auto":
+                kw["recognition_mode"] = recognition_mode
             if review_strictness is not None and supports_review_strictness:
                 kw["review_strictness"] = review_strictness
             recognized = engine.recognize_lines(
@@ -2114,6 +2123,8 @@ class TypolithProject:
                 kw["doc_prior"] = full_doc_prior
             if supports_fast_draft:
                 kw["fast_draft"] = False
+            if supports_recognition_mode and recognition_mode != "auto":
+                kw["recognition_mode"] = recognition_mode
             if review_strictness is not None and supports_review_strictness:
                 kw["review_strictness"] = review_strictness
             if book_m7_context is not None and supports_book_m7:
@@ -2453,6 +2464,7 @@ class TypolithProject:
         use_book_lm: bool = True,
         fast_draft: bool = False,
         review_strictness: str | float | None = None,
+        recognition_mode: Literal["auto", "fast", "quality"] = "auto",
     ) -> list[tuple[Page, str]]:
         """Run layout segmentation and OCR across pages with 3-stage layout/OCR/save overlap."""
         from concurrent.futures import ThreadPoolExecutor
@@ -2533,6 +2545,9 @@ class TypolithProject:
         )
         optical_accepts_review_strictness = (
             False if optical_engine is None else _accepts_kwarg(optical_engine.recognize_lines, "review_strictness")
+        )
+        optical_accepts_recognition_mode = (
+            False if optical_engine is None else _accepts_kwarg(optical_engine.recognize_lines, "recognition_mode")
         )
 
         from typolith.engines.lex_checker import DocumentLexiconPrior
@@ -2635,6 +2650,7 @@ class TypolithProject:
                     min_script_conf=route_min_conf,
                     page_image=rgb_img,
                     book_char_lm=active_book_lm,
+                    recognition_mode=recognition_mode,
                 )
                 assert agg_routing is not None
                 agg_routing["enabled"] = agg_routing["enabled"] or bool(r_rep.get("enabled"))
@@ -2665,6 +2681,8 @@ class TypolithProject:
                     extra_kw["fast_draft"] = True
                 if review_strictness is not None and optical_accepts_review_strictness:
                     extra_kw["review_strictness"] = review_strictness
+                if recognition_mode != "auto" and optical_accepts_recognition_mode:
+                    extra_kw["recognition_mode"] = recognition_mode
                 recognized = optical_engine.recognize_lines(
                     image_path=self.effective_page_image_path(page.id),
                     lines=lines,

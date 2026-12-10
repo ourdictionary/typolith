@@ -579,6 +579,7 @@ def _run_single_engine(
     device: str = "auto",
     page_image: Image.Image | None = None,
     book_char_lm: tuple[Any, float] | None = None,
+    recognition_mode: str = "auto",
 ) -> tuple[list[TextLine], dict[str, Any] | None]:
     engine = load_optical_engine(
         model_path=model_path,
@@ -589,6 +590,8 @@ def _run_single_engine(
     extra: dict[str, Any] = {"restore_scan": restore_scan} if restore_scan != "off" else {}
     if page_image is not None and _accepts_page_image(engine.recognize_lines):
         extra["page_image"] = page_image
+    if recognition_mode != "auto" and _accepts_kwarg(engine.recognize_lines, "recognition_mode"):
+        extra["recognition_mode"] = recognition_mode
     if book_char_lm is not None and _accepts_kwarg(engine.recognize_lines, "char_lm_override"):
         book_lm, book_weight = book_char_lm
         base_lm = getattr(engine, "char_lm", None)
@@ -626,6 +629,7 @@ def route_and_recognize_lines(
     style_model_path: Path | None = None,
     page_image: Image.Image | None = None,
     book_char_lm: tuple[Any, float] | None = None,
+    recognition_mode: str = "auto",
 ) -> tuple[list[TextLine], dict[str, Any]]:
     """Route unverified lines to per-script optical models via OnnxStyleEngine pre-OCR."""
     norm_map = normalize_script_models(script_models)
@@ -653,6 +657,7 @@ def route_and_recognize_lines(
             device=device,
             page_image=page_image,
             book_char_lm=book_char_lm,
+            recognition_mode=recognition_mode,
         )
         if isinstance(raw_res, tuple) and len(raw_res) == 2:
             recognized, runtime_info = raw_res
@@ -769,6 +774,7 @@ def route_and_recognize_lines(
             device=device,
             page_image=rgb_img,
             book_char_lm=book_char_lm,
+            recognition_mode=recognition_mode,
         )
         if isinstance(raw_res, tuple) and len(raw_res) == 2:
             recognized_bucket, bucket_rt = raw_res
